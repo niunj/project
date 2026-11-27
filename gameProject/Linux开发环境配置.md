@@ -29,7 +29,7 @@ sudo pacman -S wine
 #### 2. 下载抖音开发者工具（Windows 版本）
 
 ```bash
-cd /home/mte/FOLD/DouJavaScript
+cd /home/mte/FOLD/GitProject/gameProject
 
 # 创建工具目录
 mkdir -p tools
@@ -164,7 +164,7 @@ docker run -it \
 
 ```bash
 # 创建项目目录
-cd /home/mte/FOLD/DouJavaScript
+cd /home/mte/FOLD/GitProject/gameProject
 mkdir my-douyin-game
 cd my-douyin-game
 
@@ -207,8 +207,8 @@ sudo nano /etc/samba/smb.conf
 
 添加以下内容：
 ```
-[DouJavaScript]
-path = /home/mte/FOLD/DouJavaScript
+[gameProject]
+path = /home/mte/FOLD/GitProject/gameProject
 browseable = yes
 read only = no
 ```
@@ -306,7 +306,7 @@ npm install --save-dev prettier
 ### 创建基础项目结构
 
 ```bash
-cd /home/mte/FOLD/DouJavaScript
+cd /home/mte/FOLD/GitProject/gameProject
 
 # 创建项目
 mkdir -p my-douyin-game/{src/{core,utils,scenes},images,audio}

@@ -8,19 +8,9 @@ echo "抖音小游戏代码合并工具"
 echo "================================"
 echo ""
 
-# 设置项目目录
-PROJECT_DIR="/home/mte/FOLD/DouJavaScript/universal-game"
-OUTPUT_FILE="$PROJECT_DIR/game.js"
-
-# 检查项目目录是否存在
-if [ ! -d "$PROJECT_DIR" ]; then
-    echo "错误：项目目录不存在"
-    echo "请先创建项目或修改 PROJECT_DIR 变量"
-    exit 1
-fi
-
-# 进入项目目录
-cd "$PROJECT_DIR"
+# 使用脚本所在的目录
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")" || exit 1
+OUTPUT_FILE="$PWD/game.js"
 
 # 显示要合并的文件
 echo "将要合并的文件："
