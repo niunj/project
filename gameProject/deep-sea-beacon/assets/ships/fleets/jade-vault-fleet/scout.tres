@@ -1,0 +1,9 @@
+[gd_resource type="AtlasTexture" load_steps=2 format=3]
+
+[ext_resource type="Texture2D" path="res://assets/ships/fleets/jade-vault-fleet/atlas.png" id="1_atlas"]
+
+[resource]
+resource_name = "青梭侦察艇"
+atlas = ExtResource("1_atlas")
+region = Rect2(70, 262, 421, 345)
+filter_clip = true

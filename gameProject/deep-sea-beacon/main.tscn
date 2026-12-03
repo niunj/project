@@ -19,8 +19,27 @@ anchor_bottom = 1.0
 grow_horizontal = 2
 grow_vertical = 2
 
-[node name="Status" type="Label" parent="Center"]
+[node name="Menu" type="VBoxContainer" parent="Center"]
+layout_mode = 2
+theme_override_constants/separation = 14
+
+[node name="Status" type="Label" parent="Center/Menu"]
 layout_mode = 2
 theme_override_font_sizes/font_size = 24
-text = "Deep Sea Beacon"
+text = "断轨信标"
 horizontal_alignment = 1
+
+[node name="Explorer" type="Button" parent="Center/Menu"]
+custom_minimum_size = Vector2(232, 44)
+layout_mode = 2
+text = "探索星球"
+
+[node name="Guide" type="Button" parent="Center/Menu"]
+custom_minimum_size = Vector2(232, 44)
+layout_mode = 2
+text = "资产图鉴"
+
+[node name="Combat" type="Button" parent="Center/Menu"]
+custom_minimum_size = Vector2(232, 44)
+layout_mode = 2
+text = "战斗动画"

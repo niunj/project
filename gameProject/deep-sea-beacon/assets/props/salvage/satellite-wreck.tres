@@ -1,0 +1,9 @@
+[gd_resource type="AtlasTexture" load_steps=2 format=3]
+
+[ext_resource type="Texture2D" path="res://assets/props/salvage/atlas.png" id="1_atlas"]
+
+[resource]
+resource_name = "卫星残段"
+atlas = ExtResource("1_atlas")
+region = Rect2(1519, 106, 554, 507)
+filter_clip = true
