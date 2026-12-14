@@ -1,0 +1,130 @@
+--- a/lib/rendering/NativeCloudTemporal.cpp
++++ b/lib/rendering/NativeCloudTemporal.cpp
+@@ -101,12 +101,9 @@
+ };
+ 
+ uint32_t cloudGuideStride(VkExtent2D extent) {
+-    // The clear-space guard checks a halo outside each guide cell. Cap
+-    // its screen footprint so narrow silhouettes still receive fine rays.
+-    // A six-pixel guide cell is still rejected at depth/opacity curvature,
+-    // while reducing the expensive local-cloud pilot rays by roughly 40% at
+-    // 1080p.
+-    return std::clamp(extent.height/180u,2u,6u);
++    // The reconstruction checks current-frame curvature and opaque depth
++    // before accepting a guide cell. Cap the spacing at eight display pixels.
++    return std::clamp(extent.height/135u,2u,8u);
+ }
+ 
+ VkExtent2D cloudGuideExtent(VkExtent2D extent,uint32_t stride) {
+--- a/shaders/viewport/native_voxel_cloud_surface.glsl
++++ b/shaders/viewport/native_voxel_cloud_surface.glsl
+@@ -55,6 +55,8 @@
+     vec2 weight=vec2(pixel-lower)/vec2(upper-lower);
+     vec4 colors[4],motions[4];
+     float here=texelFetch(opaqueDepth,pixel,0).r;
++    float nearestSurface=here;
++    bool endpointVaries=false;
+     vec4 cmin=vec4(65504.0),cmax=vec4(0);
+     float minDepth=65504.0,maxDepth=0.0,minOldDepth=65504.0,maxOldDepth=0.0;
+     for(int i=0;i<4;++i) {
+@@ -70,11 +72,17 @@
+         float surface=texelFetch(opaqueDepth,source,0).r;
+         // Check the full-resolution opaque endpoint before accepting another
+         // ray. In particular a pole or tree in a sky cell clips this ray only.
+-        if(abs(surface-here)>.025*min(surface,here)+1.e-10)return false;
++        nearestSurface=max(nearestSurface,surface);
++        endpointVaries=endpointVaries||abs(surface-here)>.025*min(surface,here)+1.e-10;
+         cmin=min(cmin,colors[i]); cmax=max(cmax,colors[i]);
+         minDepth=min(minDepth,motions[i].w); maxDepth=max(maxDepth,motions[i].w);
+         minOldDepth=min(minOldDepth,motions[i].z); maxOldDepth=max(maxOldDepth,motions[i].z);
+     }
++    // When all pilot rays are optically thick, a distant terrain-depth
++    // discontinuity cannot change their visible front. Keep exact rays if
++    // any opaque surface is within four centroid distances, or at a wisp.
++    if(endpointVaries && (cmin.a<.995 || maxDepth+2.0>=nativeCloudHistoryDepth(nearestSurface)))
++        return false;
+     // A monotone slope in a resolved tuft can span several guide values and
+     // still interpolate accurately. Check the curvature across *adjacent*
+     // cells before reusing such rays. A missing/thin isolated filament, a
+@@ -121,6 +129,15 @@
+     // all low-opacity or discontinuous cells.
+     if(cmin.a>.12&&maxDepth-minDepth<=.35&&maxOldDepth-minOldDepth<=.35&&
+        (maxOldDepth<1.0||minOldDepth>=1.0))return true;
++    // An opacity centroid can move abruptly between two dense lobes even
++    // when their outgoing radiance is smooth. Reuse the current radiance in
++    // that case, but disable its uncertain correspondence with the old frame.
++    // Thin fronts, foreground intersections and lightning retain depth tests.
++    bool smoothBody=cmin.a>.30 && maxDepth-minDepth<=.35;
++    if((cmin.a>.65 || smoothBody) && nearlyUniform && voxelFrame.lightningLower.w<=0.0) {
++        if(!compatibleMotion)motion.xyz=vec3(0);
++        return true;
++    }
+     // An old correspondence can end at a rain front while the four
+     // current rays still describe one smooth layer. Reject its history
+     // independently of whether its present-day radiance can be reconstructed.
+--- a/shaders/viewport/native_voxel_volume_cloud.glsl
++++ b/shaders/viewport/native_voxel_volume_cloud.glsl
+@@ -425,7 +425,7 @@
+         // skirt. Cutting equally deeply into thin peripheral lobes made
+         // small cumuli dissolve into disconnected flecks.
+         float body=smoothstep(.065,.42,lobe);
+-        erosion+=resolvedCap*mix(.16,1.0,body)*((.16+.42*shoulder)*(1.0-cap)-.065);
++        erosion+=resolvedCap*mix(.16,1.0,body)*((.16+(.42+.095*body)*shoulder)*(1.0-cap)-.065);
+     }
+ #endif
+     float eroded = max(0.0, lobe - erosion);
+@@ -955,7 +955,9 @@
+     // The correction only changes this sample's scattered light. Weight
+     // its refinement by the share that actually reaches the observer.
+     float resolved=smoothstep(.12,.32,slope);
+-    float correction=mix(resolved,variation*smoothstep(.012,.050,contribution),grazing);
++    // Bound refinement by the actual error reaching the eye. Even a sharp
++    // lattice gradient at the back of an opaque cloud has little influence.
++    float correction=mix(resolved,variation,grazing)*smoothstep(.010,.050,slope*contribution);
+     // Skip the expensive secondary traversal for sub-percent corrections,
+     // with continuous weight as it comes back into use.
+     return 1.0-correction*smoothstep(.005,.025,correction);
+@@ -1118,6 +1120,13 @@
+         float crownWeight=topView*(1.0-smoothstep(52.0,125.0,pixelM));
+         step=mix(step,max(coverageStep,min(step,max(28.0,1.65*pixelM))),crownWeight);
+ #endif
++#ifdef NATIVE_CLOUD_READ_TRANSPORT
++        // The remaining signal is bounded by transmittance. Integrate the
++        // attenuated interior on longer intervals; the entry, thin wisps
++        // and a clear line of sight retain the original quadrature.
++        step*=1.0+1.25*(1.0-smoothstep(.12,.83,result.transmittance))+
++            1.35*(1.0-smoothstep(.02,.38,result.transmittance));
++#endif
+         float end = min(boundary, cursor + step);
+         float extent = end - cursor;
+         uvec2 densityObjects=segmentObjects;
+@@ -1147,7 +1156,7 @@
+         // Two taps within a few metres mostly repeat the same density.
+         // Across all viewing directions, collapse a tap pair once its
+         // spacing falls below the smallest resolved density feature.
+-        quadrature*=smoothstep(3.5,11.,extent*.57735*quadrature);
++        quadrature*=smoothstep(4.5,14.,extent*.57735*quadrature);
+         quadrature*=mix(1.0,smoothstep(6.5,22.0,extent),grazing);
+ #endif
+         if (quadrature > .10) {
+@@ -1231,7 +1240,10 @@
+         // in the receiver's correlated near field. Clamp the chord in thin
+         // objects and the optical correction so a wisp cannot black out.
+         float chord=min(78.0,.24*min(cloud.radiiSeed.y,min(cloud.radiiSeed.x,cloud.radiiSeed.z)));
+-        float receiverDepth=clamp(nativeCloudExtinction(localCondensate)*chord,-.26,.26);
++        // Dense pockets attenuate the local direct beam more than diffuse
++        // skylight. The signed correction also lets a gap remain backlit.
++        float pocket=clamp(nativeCloudExtinction(localCondensate)*chord,-.32,.32);
++        float receiverDepth=pocket*(1.0+.30*smoothstep(.005,.026,extinction));
+         light=max(vec2(0),light+vec2(1.0,.72)*receiverDepth);
+         // Local scattering uses a fixed neighbourhood length. Changing the
+         // numerical march spacing therefore leaves the light mixture stable.
+@@ -1278,7 +1290,7 @@
+         vec2 dx=vec2(radius,0);
+         float along=nativeCloudSheetCrown(uv+dx)-nativeCloudSheetCrown(uv-dx);
+         float across=nativeCloudSheetCrown(uv+dx.yx)-nativeCloudSheetCrown(uv-dx.yx);
+-        vec2 slope=(along*axis+across*side)*min(.62*radii.y/spacing,.72)/(2.0*radius);
++        vec2 slope=(along*axis+across*side)*min(.76*radii.y/spacing,.88)/(2.0*radius);
+         slope-=radii.y*(heading*local.x/radii.x+vec2(-heading.y,heading.x)*local.z/radii.z);
+         float incidence=dot(normalize(vec3(-slope.x,1,-slope.y)),sunlight);
+         float projected=clamp((.20+max(0.0,incidence))/(.20+sunlight.y),.36,1.22);

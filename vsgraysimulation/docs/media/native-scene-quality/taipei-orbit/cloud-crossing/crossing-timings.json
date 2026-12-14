@@ -1,0 +1,278 @@
+{
+  "before": {
+    "full": {
+      "frames": 769,
+      "p95-ms": {
+        "gpu-ms": 40.9496,
+        "render-readback-wall-ms": 48.3619
+      }
+    },
+    "crossing": {
+      "frames": 132,
+      "p95-ms": {
+        "gpu-ms": 61.7347,
+        "render-readback-wall-ms": 68.44
+      }
+    }
+  },
+  "after": {
+    "full": {
+      "frames": 769,
+      "p95-ms": {
+        "gpu-ms": 32.5403,
+        "render-readback-wall-ms": 38.1463
+      }
+    },
+    "crossing": {
+      "frames": 132,
+      "p95-ms": {
+        "gpu-ms": 31.5236,
+        "render-readback-wall-ms": 36.6439
+      }
+    }
+  },
+  "before-with-pass-timestamps": {
+    "full": {
+      "frames": 769,
+      "p95-ms": {
+        "gpu-ms": 40.6328,
+        "render-readback-wall-ms": 49.9748,
+        "gpu-pass-GPU-cluster-cull-and-resident-LOD-selection-ms": 0.0104,
+        "gpu-pass-build-native-screen-depth-mip-0-ms": 0.126,
+        "gpu-pass-build-native-screen-depth-mip-1-ms": 0.0389,
+        "gpu-pass-build-native-screen-depth-mip-10-ms": 0.0061,
+        "gpu-pass-build-native-screen-depth-mip-2-ms": 0.0143,
+        "gpu-pass-build-native-screen-depth-mip-3-ms": 0.0081,
+        "gpu-pass-build-native-screen-depth-mip-4-ms": 0.0061,
+        "gpu-pass-build-native-screen-depth-mip-5-ms": 0.0061,
+        "gpu-pass-build-native-screen-depth-mip-6-ms": 0.0061,
+        "gpu-pass-build-native-screen-depth-mip-7-ms": 0.0061,
+        "gpu-pass-build-native-screen-depth-mip-8-ms": 0.0061,
+        "gpu-pass-build-native-screen-depth-mip-9-ms": 0.0061,
+        "gpu-pass-copy-displayed-sRGB8-color-ms": 1.11,
+        "gpu-pass-hybrid-opaque-screen-lighting-ms": 0.9564,
+        "gpu-pass-integrate-cloud-guide-rays-ms": 9.6563,
+        "gpu-pass-integrate-directional-cloud-transmittance-ms": 0.1536,
+        "gpu-pass-integrate-object-space-cloud-light-transport-ms": 1.536,
+        "gpu-pass-integrate-water-reflection-sky-and-cloud-field-ms": 0.3174,
+        "gpu-pass-ocean-surface-and-water-path-ms": 6.9151,
+        "gpu-pass-opaque-scene-snapshot-for-ocean-ms": 0.1956,
+        "gpu-pass-opaque-voxel-surfaces-and-sky-ms": 20.951,
+        "gpu-pass-publish-host-pixels-ms": 0.0023,
+        "gpu-pass-publish-native-screen-lighting-ms": 0.084,
+        "gpu-pass-publish-opaque-temporal-color-ms": 0.0901,
+        "gpu-pass-publish-voxel-pages-ms": 0.3807,
+        "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": 20.7544,
+        "gpu-pass-rasterize-simulation-wake-and-persistent-foam-ms": 0.0,
+        "gpu-pass-refresh-dirty-solid-voxel-probes-ms": 0.0156,
+        "gpu-pass-refresh-dirty-virtual-shadow-pages-ms": 0.4875,
+        "gpu-pass-resolve-advected-cloud-history-and-composite-HDR-ms": 0.5188,
+        "gpu-pass-snapshot-target-edge-radiance-ms": 0.2939,
+        "gpu-pass-target-edge-subpixel-coverage-ms": 4.9879,
+        "gpu-pass-temporal-resolve-of-opaque-HDR-ms": 0.6236,
+        "gpu-pass-tone-map-display-color-on-GPU-ms": 0.1014,
+        "gpu-pass-trace-sparse-solid-voxels-ms": 1.0926
+      }
+    },
+    "crossing": {
+      "frames": 132,
+      "p95-ms": {
+        "gpu-ms": 61.3055,
+        "render-readback-wall-ms": 69.4101,
+        "gpu-pass-GPU-cluster-cull-and-resident-LOD-selection-ms": 0.0075,
+        "gpu-pass-build-native-screen-depth-mip-0-ms": 0.0635,
+        "gpu-pass-build-native-screen-depth-mip-1-ms": 0.0204,
+        "gpu-pass-build-native-screen-depth-mip-10-ms": 0.0041,
+        "gpu-pass-build-native-screen-depth-mip-2-ms": 0.0082,
+        "gpu-pass-build-native-screen-depth-mip-3-ms": 0.0051,
+        "gpu-pass-build-native-screen-depth-mip-4-ms": 0.0042,
+        "gpu-pass-build-native-screen-depth-mip-5-ms": 0.0041,
+        "gpu-pass-build-native-screen-depth-mip-6-ms": 0.0041,
+        "gpu-pass-build-native-screen-depth-mip-7-ms": 0.0041,
+        "gpu-pass-build-native-screen-depth-mip-8-ms": 0.0041,
+        "gpu-pass-build-native-screen-depth-mip-9-ms": 0.0041,
+        "gpu-pass-copy-displayed-sRGB8-color-ms": 1.4172,
+        "gpu-pass-hybrid-opaque-screen-lighting-ms": 0.7414,
+        "gpu-pass-integrate-cloud-guide-rays-ms": 15.7225,
+        "gpu-pass-integrate-directional-cloud-transmittance-ms": 0.0959,
+        "gpu-pass-integrate-object-space-cloud-light-transport-ms": 1.324,
+        "gpu-pass-integrate-water-reflection-sky-and-cloud-field-ms": 0.172,
+        "gpu-pass-ocean-surface-and-water-path-ms": 1.8401,
+        "gpu-pass-opaque-scene-snapshot-for-ocean-ms": 0.3154,
+        "gpu-pass-opaque-voxel-surfaces-and-sky-ms": 3.9954,
+        "gpu-pass-publish-host-pixels-ms": 0.002,
+        "gpu-pass-publish-native-screen-lighting-ms": 0.0461,
+        "gpu-pass-publish-opaque-temporal-color-ms": 0.0635,
+        "gpu-pass-publish-voxel-pages-ms": 0.312,
+        "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": 38.869,
+        "gpu-pass-refresh-dirty-solid-voxel-probes-ms": 0.0103,
+        "gpu-pass-refresh-dirty-virtual-shadow-pages-ms": 0.8428,
+        "gpu-pass-resolve-advected-cloud-history-and-composite-HDR-ms": 0.6523,
+        "gpu-pass-snapshot-target-edge-radiance-ms": 0.0026,
+        "gpu-pass-target-edge-subpixel-coverage-ms": 1.5491,
+        "gpu-pass-temporal-resolve-of-opaque-HDR-ms": 0.593,
+        "gpu-pass-tone-map-display-color-on-GPU-ms": 0.0748,
+        "gpu-pass-trace-sparse-solid-voxels-ms": 0.5161
+      }
+    }
+  },
+  "after-with-pass-timestamps": {
+    "full": {
+      "frames": 769,
+      "p95-ms": {
+        "gpu-ms": 34.0162,
+        "render-readback-wall-ms": 39.8283,
+        "gpu-pass-GPU-cluster-cull-and-resident-LOD-selection-ms": 0.0123,
+        "gpu-pass-build-native-screen-depth-mip-0-ms": 0.1352,
+        "gpu-pass-build-native-screen-depth-mip-1-ms": 0.044,
+        "gpu-pass-build-native-screen-depth-mip-10-ms": 0.0072,
+        "gpu-pass-build-native-screen-depth-mip-2-ms": 0.0154,
+        "gpu-pass-build-native-screen-depth-mip-3-ms": 0.0082,
+        "gpu-pass-build-native-screen-depth-mip-4-ms": 0.0072,
+        "gpu-pass-build-native-screen-depth-mip-5-ms": 0.0072,
+        "gpu-pass-build-native-screen-depth-mip-6-ms": 0.0072,
+        "gpu-pass-build-native-screen-depth-mip-7-ms": 0.0072,
+        "gpu-pass-build-native-screen-depth-mip-8-ms": 0.0072,
+        "gpu-pass-build-native-screen-depth-mip-9-ms": 0.0072,
+        "gpu-pass-copy-displayed-sRGB8-color-ms": 1.0363,
+        "gpu-pass-hybrid-opaque-screen-lighting-ms": 0.853,
+        "gpu-pass-integrate-cloud-guide-rays-ms": 2.5856,
+        "gpu-pass-integrate-directional-cloud-transmittance-ms": 0.1587,
+        "gpu-pass-integrate-object-space-cloud-light-transport-ms": 1.0476,
+        "gpu-pass-integrate-water-reflection-sky-and-cloud-field-ms": 0.2621,
+        "gpu-pass-ocean-surface-and-water-path-ms": 6.9755,
+        "gpu-pass-opaque-scene-snapshot-for-ocean-ms": 0.213,
+        "gpu-pass-opaque-voxel-surfaces-and-sky-ms": 24.1459,
+        "gpu-pass-publish-host-pixels-ms": 0.0023,
+        "gpu-pass-publish-native-screen-lighting-ms": 0.086,
+        "gpu-pass-publish-opaque-temporal-color-ms": 0.0993,
+        "gpu-pass-publish-voxel-pages-ms": 0.4395,
+        "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": 15.0794,
+        "gpu-pass-rasterize-simulation-wake-and-persistent-foam-ms": 0.0,
+        "gpu-pass-refresh-dirty-solid-voxel-probes-ms": 0.0179,
+        "gpu-pass-refresh-dirty-virtual-shadow-pages-ms": 0.4873,
+        "gpu-pass-resolve-advected-cloud-history-and-composite-HDR-ms": 0.4565,
+        "gpu-pass-snapshot-target-edge-radiance-ms": 0.0109,
+        "gpu-pass-target-edge-subpixel-coverage-ms": 4.7206,
+        "gpu-pass-temporal-resolve-of-opaque-HDR-ms": 0.4621,
+        "gpu-pass-tone-map-display-color-on-GPU-ms": 0.1004,
+        "gpu-pass-trace-sparse-solid-voxels-ms": 1.1786
+      }
+    },
+    "crossing": {
+      "frames": 132,
+      "p95-ms": {
+        "gpu-ms": 31.3636,
+        "render-readback-wall-ms": 38.0194,
+        "gpu-pass-GPU-cluster-cull-and-resident-LOD-selection-ms": 0.0073,
+        "gpu-pass-build-native-screen-depth-mip-0-ms": 0.0584,
+        "gpu-pass-build-native-screen-depth-mip-1-ms": 0.0195,
+        "gpu-pass-build-native-screen-depth-mip-10-ms": 0.0041,
+        "gpu-pass-build-native-screen-depth-mip-2-ms": 0.008,
+        "gpu-pass-build-native-screen-depth-mip-3-ms": 0.0051,
+        "gpu-pass-build-native-screen-depth-mip-4-ms": 0.0041,
+        "gpu-pass-build-native-screen-depth-mip-5-ms": 0.0041,
+        "gpu-pass-build-native-screen-depth-mip-6-ms": 0.0041,
+        "gpu-pass-build-native-screen-depth-mip-7-ms": 0.0041,
+        "gpu-pass-build-native-screen-depth-mip-8-ms": 0.0041,
+        "gpu-pass-build-native-screen-depth-mip-9-ms": 0.0041,
+        "gpu-pass-copy-displayed-sRGB8-color-ms": 0.639,
+        "gpu-pass-hybrid-opaque-screen-lighting-ms": 0.3348,
+        "gpu-pass-integrate-cloud-guide-rays-ms": 3.2102,
+        "gpu-pass-integrate-directional-cloud-transmittance-ms": 0.0946,
+        "gpu-pass-integrate-object-space-cloud-light-transport-ms": 0.7014,
+        "gpu-pass-integrate-water-reflection-sky-and-cloud-field-ms": 0.1684,
+        "gpu-pass-ocean-surface-and-water-path-ms": 1.8606,
+        "gpu-pass-opaque-scene-snapshot-for-ocean-ms": 0.13,
+        "gpu-pass-opaque-voxel-surfaces-and-sky-ms": 3.688,
+        "gpu-pass-publish-host-pixels-ms": 0.002,
+        "gpu-pass-publish-native-screen-lighting-ms": 0.044,
+        "gpu-pass-publish-opaque-temporal-color-ms": 0.0616,
+        "gpu-pass-publish-voxel-pages-ms": 0.3084,
+        "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": 20.4237,
+        "gpu-pass-refresh-dirty-solid-voxel-probes-ms": 0.0106,
+        "gpu-pass-refresh-dirty-virtual-shadow-pages-ms": 0.8799,
+        "gpu-pass-resolve-advected-cloud-history-and-composite-HDR-ms": 0.6094,
+        "gpu-pass-snapshot-target-edge-radiance-ms": 0.0027,
+        "gpu-pass-target-edge-subpixel-coverage-ms": 1.4432,
+        "gpu-pass-temporal-resolve-of-opaque-HDR-ms": 0.4547,
+        "gpu-pass-tone-map-display-color-on-GPU-ms": 0.0614,
+        "gpu-pass-trace-sparse-solid-voxels-ms": 0.5172
+      }
+    }
+  },
+  "settings": {
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "exposure": "1",
+    "utc": "2026 9 10 1.5",
+    "fps": 24,
+    "crossing-seconds": [
+      12,
+      17.5
+    ],
+    "warmup": 5,
+    "vertical-fov-degrees": 53,
+    "tile-budget": 96,
+    "percentile": "nearest rank"
+  },
+  "display-luma-regions": [
+    {
+      "serial": 330,
+      "xyxy": [
+        715,
+        420,
+        1075,
+        690
+      ],
+      "before": {
+        "mean-y8": 178.7596,
+        "low-frequency-std-y8": 31.981,
+        "high-frequency-mean-abs-y8": 1.2866
+      },
+      "after": {
+        "mean-y8": 178.1046,
+        "low-frequency-std-y8": 31.7399,
+        "high-frequency-mean-abs-y8": 1.2884
+      }
+    },
+    {
+      "serial": 350,
+      "xyxy": [
+        893,
+        277,
+        1453,
+        697
+      ],
+      "before": {
+        "mean-y8": 206.8445,
+        "low-frequency-std-y8": 6.3871,
+        "high-frequency-mean-abs-y8": 0.1241
+      },
+      "after": {
+        "mean-y8": 206.2369,
+        "low-frequency-std-y8": 6.9288,
+        "high-frequency-mean-abs-y8": 0.1261
+      }
+    },
+    {
+      "serial": 378,
+      "xyxy": [
+        554,
+        480,
+        1174,
+        945
+      ],
+      "before": {
+        "mean-y8": 182.1646,
+        "low-frequency-std-y8": 9.3726,
+        "high-frequency-mean-abs-y8": 0.2704
+      },
+      "after": {
+        "mean-y8": 183.3983,
+        "low-frequency-std-y8": 9.5465,
+        "high-frequency-mean-abs-y8": 0.2694
+      }
+    }
+  ]
+}
