@@ -1,0 +1,87 @@
+{
+  "source_day": "coastal-showcase.mp4",
+  "reused_day_ranges": [
+    [
+      1177,
+      1369,
+      "凯库拉  ·  日间海岸"
+    ],
+    [
+      858,
+      1014,
+      "台北近海  ·  海空同框"
+    ],
+    [
+      1033,
+      1177,
+      "台北近海  ·  舰面"
+    ],
+    [
+      288,
+      384,
+      "台北上空  ·  白天云层"
+    ]
+  ],
+  "chapters_start_frames": [
+    [
+      0,
+      "凯库拉  ·  日间海岸"
+    ],
+    [
+      192,
+      "台北近海  ·  海空同框"
+    ],
+    [
+      348,
+      "台北近海  ·  舰面"
+    ],
+    [
+      492,
+      "台北上空  ·  白天云层"
+    ],
+    [
+      588,
+      "台北云上  ·  午后"
+    ],
+    [
+      780,
+      "西望  ·  日落"
+    ],
+    [
+      948,
+      "日落后  ·  暮光"
+    ],
+    [
+      1068,
+      "东望  ·  月夜"
+    ]
+  ],
+  "frames": 1117,
+  "fps": 24,
+  "captured_frames": 673,
+  "new_cut_frames": 529,
+  "uncut_source_frame_ranges": [
+    [
+      0,
+      468
+    ],
+    [
+      576,
+      673
+    ]
+  ],
+  "dissolve_frames": 36,
+  "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "size": [
+    1920,
+    1080
+  ],
+  "date_local": "2026-09-26",
+  "local_hours": [
+    16.45,
+    19.5
+  ],
+  "exposure": "native camera gain ramp; accelerated solar clock, wind in shot seconds",
+  "new_shot_gpu_p95_ms": 80.8197,
+  "new_shot_render_readback_p95_ms": 84.163
+}
