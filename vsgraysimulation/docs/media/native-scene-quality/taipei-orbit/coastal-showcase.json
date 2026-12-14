@@ -1,0 +1,87 @@
+{
+  "overall": {
+    "frames": 1369,
+    "gpu_p95_ms": 50.3708,
+    "render_readback_p95_ms": 60.8391
+  },
+  "fps": 24,
+  "size": [
+    1920,
+    1080
+  ],
+  "percentile": "nearest rank, recorded source frames only",
+  "taipei": {
+    "source": "Sentinel-2B 2024-02-14 / Copernicus GLO-30 DSM",
+    "primary_base_top_m": [
+      1400,
+      3200
+    ],
+    "upper_visual_layers_base_top_m_cover": [
+      [
+        3750,
+        4750,
+        0.22
+      ],
+      [
+        7900,
+        9000,
+        0.27
+      ]
+    ]
+  },
+  "kaikoura": {
+    "source": "LINZ orthophoto / LiDAR bare-earth DEM",
+    "source_ortho_m": 0.05,
+    "source_dem_m": 1
+  },
+  "shots": {
+    "flight-0": {
+      "frames": 288,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "utc": "2026 9 10 1.5",
+      "exposure": 1.0,
+      "gpu_p95_ms": 41.3277,
+      "render_readback_p95_ms": 50.3364
+    },
+    "sky-0": {
+      "frames": 120,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "utc": "2026 9 10 1.5",
+      "exposure": 1.0,
+      "gpu_p95_ms": 45.7011,
+      "render_readback_p95_ms": 50.6393
+    },
+    "flight-288": {
+      "frames": 288,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "utc": "2026 9 10 1.5",
+      "exposure": 1.0,
+      "gpu_p95_ms": 43.558,
+      "render_readback_p95_ms": 51.0172
+    },
+    "flight-816": {
+      "frames": 337,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "utc": "2026 9 10 1.5",
+      "exposure": 1.0,
+      "gpu_p95_ms": 36.3235,
+      "render_readback_p95_ms": 52.8883
+    },
+    "deck-0": {
+      "frames": 144,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "utc": "2026 9 10 1.5",
+      "exposure": 1.0,
+      "gpu_p95_ms": 61.406,
+      "render_readback_p95_ms": 67.5021
+    },
+    "terrain-0": {
+      "frames": 192,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "utc": "2026 12 8 0",
+      "exposure": 1.0,
+      "gpu_p95_ms": 24.1403,
+      "render_readback_p95_ms": 47.9116
+    }
+  }
+}
