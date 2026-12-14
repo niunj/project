@@ -1,0 +1,68 @@
+{
+  "before": {
+    "full": {
+      "frames": 1153,
+      "p95-ms": {
+        "gpu-ms": 32.9732,
+        "render-readback-wall-ms": 42.6743
+      }
+    },
+    "high": {
+      "frames": 144,
+      "p95-ms": {
+        "gpu-ms": 17.5064,
+        "render-readback-wall-ms": 25.2924
+      }
+    },
+    "aircraft-and-ship": {
+      "frames": 144,
+      "p95-ms": {
+        "gpu-ms": 33.7791,
+        "render-readback-wall-ms": 38.2766
+      }
+    },
+    "seam-adjacent-horizontal-pairs-over-5-of-255": 5096
+  },
+  "after": {
+    "full": {
+      "frames": 1153,
+      "p95-ms": {
+        "gpu-ms": 40.4999,
+        "render-readback-wall-ms": 52.1035
+      }
+    },
+    "high": {
+      "frames": 144,
+      "p95-ms": {
+        "gpu-ms": 16.5792,
+        "render-readback-wall-ms": 26.0293
+      }
+    },
+    "aircraft-and-ship": {
+      "frames": 144,
+      "p95-ms": {
+        "gpu-ms": 25.6165,
+        "render-readback-wall-ms": 32.0964
+      }
+    },
+    "seam-adjacent-horizontal-pairs-over-5-of-255": 0
+  },
+  "settings": {
+    "size": "1920 1080",
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "utc": "2026 9 10 1.5",
+    "exposure": "1",
+    "wind-speed-mps": "4",
+    "fps": 24,
+    "warmup": 5,
+    "percentile": "nearest rank",
+    "high-seconds": [
+      13,
+      19
+    ],
+    "aircraft-and-ship-seconds": [
+      36.5,
+      42.5
+    ]
+  }
+}
