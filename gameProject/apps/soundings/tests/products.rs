@@ -74,3 +74,29 @@ fn withdrawal() {
     assert!(rgba.chunks_exact(4).all(|px| px == &rgba[..4]));
     assert!(v.apply_update(&u1).is_err());
 }
+#[test]
+#[ignore = "S-104 time-series fixture"]
+fn lazy_frames() {
+    let mut v = View::default();
+    v.resize(420, 320).unwrap();
+    v.configure_cache(0, 8, 0, "", 0).unwrap();
+    v.open(&input("104US00_Florida_Ovp_20260101_20260110.h5"))
+        .unwrap();
+    assert_eq!(v.metrics()["raster"]["reads"], 0);
+    let mut a = vec![0; 420 * 320 * 4];
+    let mut b = a.clone();
+    v.render(&mut a).unwrap();
+    let first = v.metrics()["raster"]["reads"].as_u64().unwrap();
+    assert!(first > 0);
+    v.set_time(719).unwrap();
+    assert_eq!(v.metrics()["raster"]["reads"], first);
+    v.render(&mut b).unwrap();
+    assert!(a != b);
+    let reads = v.metrics()["raster"]["reads"].as_u64().unwrap();
+    assert!(reads > first);
+    v.set_time(0).unwrap();
+    v.render(&mut b).unwrap();
+    assert!(a == b);
+    assert_eq!(v.metrics()["raster"]["reads"], reads);
+    assert!(v.metrics()["raster"]["bytes"].as_u64().unwrap() <= 8 << 20);
+}

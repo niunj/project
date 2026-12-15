@@ -1,0 +1,6 @@
+[package]
+name = "soundings-tile-cache"
+version = "0.3.0"
+edition = "2021"
+[dependencies]
+sha2 = "0.10"

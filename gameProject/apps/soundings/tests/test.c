@@ -24,7 +24,7 @@ int main(void) {
   snd_style(v, SND_ALL, 1);
   CHECK(snd_render(v, b, sizeof(b)) && memcmp(a, b, sizeof(a)));
   CHECK(strstr(snd_pick(v, 160, 120), "122.24"));
-  CHECK(snd_api_version() == 0x10001);
+  CHECK(snd_api_version() == 0x10002);
   CHECK(strstr(snd_capabilities(v), "S-111"));
   CHECK(snd_feature_count(v) > 0);
   snd_feature f;

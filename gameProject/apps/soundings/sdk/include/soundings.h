@@ -23,7 +23,7 @@ enum snd_layer {
   SND_GRID = 32,
   SND_ALL = 63
 };
-/* ABI 1.1. Existing 1.0 calls retain their original signatures.
+/* ABI 1.2. Existing 1.0 and 1.1 calls retain their original signatures.
    One thread at a time per handle. Different handles may run concurrently.
    All coordinates use longitude then latitude in WGS 84 decimal degrees.
    Pixels start at the upper-left corner. Distances are in metres. */
@@ -110,6 +110,63 @@ SND_API uint32_t snd_time_count(const snd_view *);
 SND_API const char *snd_time_at(snd_view *, uint32_t index);
 SND_API int32_t snd_set_time(snd_view *, uint32_t index);
 SND_API const char *snd_sample(snd_view *, double lon, double lat);
+
+/* ABI 1.2. Backends and budgets (MiB). Native disk cache is opt-in.
+   A failed switch leaves the active backend unchanged. */
+enum snd_backend { SND_CPU=0, SND_WGPU=1 };
+enum snd_event { SND_CHANGED=1, SND_ERROR=2 };
+SND_API int32_t snd_set_backend(snd_view *, uint32_t backend);
+SND_API int32_t snd_configure_cache(snd_view *, uint32_t tiles, uint32_t grid_per_layer,
+                                    uint32_t gpu, const uint8_t *directory_utf8,
+                                    uint32_t bytes, uint32_t disk);
+SND_API int32_t snd_clear_cache(snd_view *, int32_t include_disk);
+SND_API const char *snd_metrics(snd_view *);
+SND_API uint32_t snd_take_events(snd_view *); /* returns and clears coalesced flags */
+
+/* Visible base tiles, followed separately by transparent premultiplied overlay.
+   Clip x/y to viewport. A key contains 32 bytes, RGBA contains side*side*4.
+   Both pointers expire when the callback returns. No re-entry. Return 1 to continue. */
+typedef int32_t (*snd_tile_fn)(void *user, const uint8_t *key, int32_t x, int32_t y,
+                              uint32_t side, const uint8_t *rgba);
+SND_API int32_t snd_visit_tiles(snd_view *, snd_tile_fn callback, void *user);
+/* Copy 4 x 16 R8 mask bytes and 4 repeat lengths for host line shaders. */
+SND_API int32_t snd_line_atlas(uint8_t *mask, uint32_t capacity, uint8_t *periods, uint32_t count);
+SND_API int32_t snd_render_overlay(snd_view *, uint8_t *rgba, uint32_t capacity);
+SND_API int32_t snd_render_region(snd_view *, uint32_t x, uint32_t y, uint32_t width,
+                                  uint32_t height, uint8_t *rgba, uint32_t capacity, uint32_t stride);
+
+/* Ordered additional datasets. ID 0 signals failure. Base dataset remains independent.
+   Increasing z, then ID. Opacity is 0..1. Indices in snd_pick.overlays are layer-local. */
+SND_API uint32_t snd_layer_add(snd_view *, const uint8_t *data, uint32_t length);
+typedef struct snd_dataset_bytes { const uint8_t *data; uint32_t length; } snd_dataset_bytes;
+/* Atomic batch import. Output capacity counts IDs, input order is preserved. */
+SND_API int32_t snd_layer_import(snd_view *, const snd_dataset_bytes *datasets,
+                                uint32_t count, uint32_t *ids, uint32_t capacity);
+SND_API const char *snd_layers(snd_view *);
+SND_API int32_t snd_layer_set(snd_view *, uint32_t id, int32_t visible, float opacity, int32_t z);
+SND_API int32_t snd_layer_time(snd_view *, uint32_t id, uint32_t index);
+SND_API int32_t snd_layer_remove(snd_view *, uint32_t id);
+/* Replace annotation array (UTF-8). See docs/abi.md for JSON schema. */
+SND_API int32_t snd_annotations(snd_view *, const uint8_t *json, uint32_t bytes);
+/* Approximate spherical polyline length and closed area. */
+SND_API const char *snd_measure(snd_view *, const snd_point *points, uint32_t count);
+
+#if !defined(__wasm32__)
+/* Non-recursive candidate filenames. No file content is loaded. */
+SND_API const char *snd_scan_directory(snd_view *, const uint8_t *directory_utf8, uint32_t bytes);
+/* Native snapshot jobs. One caller per job. Inputs copied before return.
+   Finish once on originating view. For open use NULL,0. A render made obsolete by
+   a view change fails. Cancel requests cancellation, destroy joins and frees. */
+typedef struct snd_job snd_job;
+enum snd_job_state { SND_INVALID=0, SND_RUNNING=1, SND_READY=2, SND_FAILED=3,
+                     SND_CANCELLED=4, SND_CONSUMED=5 };
+SND_API snd_job *snd_open_async(snd_view *, const uint8_t *data, uint32_t length);
+SND_API snd_job *snd_render_async(snd_view *);
+SND_API uint32_t snd_job_poll(snd_job *, uint32_t *percent);
+SND_API void snd_job_cancel(snd_job *);
+SND_API int32_t snd_job_finish(snd_view *, snd_job *, uint8_t *rgba, uint32_t capacity);
+SND_API void snd_job_destroy(snd_job *);
+#endif
 
 SND_API const char *snd_info(snd_view *);
 SND_API const char *snd_pick(snd_view *, double pixel_x, double pixel_y);

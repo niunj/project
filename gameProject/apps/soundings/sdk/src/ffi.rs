@@ -1,6 +1,7 @@
 //! Unsafe code is confined to the host boundary. Handles must be live and
 //! exclusively borrowed. The caller owns input and output byte arrays.
 use super::*;
+mod engine;
 use std::{
     ffi::{c_char, CString},
     panic::{catch_unwind, AssertUnwindSafe},
@@ -10,6 +11,7 @@ pub struct Handle {
     view: View,
     error: CString,
     reply: CString,
+    events: u32,
 }
 #[no_mangle]
 pub extern "C" fn snd_abi() -> u32 {
@@ -22,6 +24,7 @@ pub extern "C" fn snd_create() -> *mut Handle {
             view: View::default(),
             error: CString::default(),
             reply: CString::default(),
+            events: 0,
         }))
     })
     .unwrap_or(ptr::null_mut())
@@ -34,12 +37,17 @@ pub unsafe extern "C" fn snd_destroy(h: *mut Handle) {
 }
 fn run(h: Option<&mut Handle>, op: impl FnOnce(&mut View) -> Result<()>) -> i32 {
     let Some(h) = h else { return 0 };
+    let revision = h.view.revision;
     match catch_unwind(AssertUnwindSafe(|| op(&mut h.view))).unwrap_or(Err("SDK internal error")) {
         Ok(()) => {
+            if h.view.revision != revision {
+                h.events |= 1;
+            }
             h.error = CString::default();
             1
         }
         Err(e) => {
+            h.events |= 2;
             h.error = CString::new(e).unwrap_or_default();
             0
         }
@@ -207,13 +215,13 @@ unsafe fn utf8<'a>(s: *const u8, n: u32) -> Result<&'a str> {
 }
 #[no_mangle]
 pub extern "C" fn snd_api_version() -> u32 {
-    0x00010001
+    0x00010002
 }
 #[no_mangle]
 pub extern "C" fn snd_capabilities(h: Option<&mut Handle>) -> *const c_char {
     checked(h, |_| {
         Ok(
-            json!({"abi":"1.1","sdk":env!("CARGO_PKG_VERSION"),"navigation":false,"encrypted":false,"maxBytes":67108864,"maxPixels":16777216,"portrayal":"simplified","catalogues":["S-57","S-101 2.0.0"],"products":{"S-57":"base, partial record updates, cancellation","S-101":"2.0 base, insert/delete updates","S-102":"regular bathymetry and uncertainty","S-104":"DCF2 water level and trend","S-111":"DCF2 current speed and direction","S-124":"2.0.0 base GML warning geometry"},"s52":false,"portrayalCatalogue":false,"s98":false}),
+            json!({"abi":"1.2","asyncJobs":cfg!(not(target_arch="wasm32")),"diskCache":cfg!(not(target_arch="wasm32")),"wgpuCompiled":cfg!(all(feature="gpu",not(target_arch="wasm32"))),"tileSize":tiles::SIDE,"overlays":16,"sdk":env!("CARGO_PKG_VERSION"),"navigation":false,"encrypted":false,"maxBytes":67108864,"maxPixels":16777216,"portrayal":"simplified","catalogues":["S-57","S-101 2.0.0"],"products":{"S-57":"base, partial record updates, cancellation","S-101":"2.0 base, insert/delete updates","S-102":"regular bathymetry and uncertainty","S-104":"DCF2 water level and trend","S-111":"DCF2 current speed and direction","S-124":"2.0.0 base GML warning geometry"},"s52":false,"portrayalCatalogue":false,"s98":false}),
         )
     })
 }
@@ -506,7 +514,7 @@ pub extern "C" fn snd_set_time(h: Option<&mut Handle>, index: u32) -> i32 {
 pub extern "C" fn snd_sample(h: Option<&mut Handle>, lon: f64, lat: f64) -> *const c_char {
     checked(h, |v| {
         let p = Point::geo(lon, lat, None)?;
-        Ok(v.chart.grid.as_ref().ok_or("No grid")?.sample(p))
+        v.chart.grid.as_ref().ok_or("No grid")?.sample(p, v.time)
     })
 }
 #[no_mangle]
@@ -563,7 +571,9 @@ pub extern "C" fn snd_attribute(h: Option<&mut Handle>, index: u32, attr: u32) -
 }
 #[no_mangle]
 pub extern "C" fn snd_grid_info(h: Option<&mut Handle>) -> *const c_char {
-    checked(h, |v| Ok(v.chart.grid.as_ref().ok_or("No grid")?.info()))
+    checked(h, |v| {
+        Ok(v.chart.grid.as_ref().ok_or("No grid")?.info(v.time))
+    })
 }
 #[no_mangle]
 pub unsafe extern "C" fn snd_grid_read(
@@ -586,14 +596,12 @@ pub unsafe extern "C" fn snd_grid_read(
         {
             return Err("Invalid grid window or capacity");
         }
-        let buf = &g.frames[g.active].1;
-        for j in 0..height as usize {
-            let start = (row as usize + j) * g.nx + col as usize;
-            ptr::copy_nonoverlapping(
-                buf.as_ptr().add(start),
-                out.add(j * width as usize),
-                width as usize,
-            );
+        let mut sample = g.sampler(v.time);
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                out.add(y * width as usize + x)
+                    .write(sample.read(col as usize + x, row as usize + y)?);
+            }
         }
         Ok(())
     })

@@ -1,5 +1,5 @@
 use super::*;
-use ab_glyph::{point, Font, FontRef, ScaleFont};
+use ab_glyph::{Font, FontRef, ScaleFont};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, Stroke, Transform,
 };
@@ -9,6 +9,9 @@ struct Canvas<'a> {
     font: FontRef<'static>,
     night: bool,
     occupied: Vec<bool>,
+    atlas: Option<&'a mut atlas::Atlas>,
+    vertices: usize,
+    source_vertices: usize,
 }
 fn paint(c: Ink, alpha: u8) -> Paint<'static> {
     let mut p = Paint::default();
@@ -98,34 +101,67 @@ impl Canvas<'_> {
         {
             return false;
         }
-        let w = self.pix.width() as usize;
-        let h = self.pix.height() as usize;
-        for ch in s.chars() {
-            let glyph = font.scaled_glyph(ch);
-            let adv = font.h_advance(glyph.id);
-            let mut g = glyph;
-            g.position = point(pen, (y + (font.ascent() + font.descent()) / 2.).round());
-            pen += adv;
-            if let Some(outline) = self.font.outline_glyph(g) {
-                let min = outline.px_bounds().min;
-                let data = self.pix.data_mut();
-                outline.draw(|dx, dy, t| {
-                    let px = (min.x as i32 + dx as i32) as usize;
-                    let py = (min.y as i32 + dy as i32) as usize;
-                    if px < w && py < h {
-                        let idx = (py * w + px) * 4;
-                        for (i, col) in [(c >> 16) as u8, (c >> 8) as u8, c as u8]
-                            .iter()
-                            .enumerate()
-                        {
-                            data[idx + i] =
-                                (data[idx + i] as f32 * (1. - t) + *col as f32 * t).round() as u8;
-                        }
-                    }
-                });
+        let baseline = (y + (font.ascent() + font.descent()) / 2.).round();
+        if let Some(sheet) = self.atlas.as_deref_mut() {
+            for ch in s.chars() {
+                sheet.glyph(&mut self.pix, &font, ch, (pen, baseline), c);
+                pen += font.h_advance(font.glyph_id(ch));
             }
         }
         true
+    }
+    fn sprite(&mut self, f: &Feature, x: f32, y: f32, overview: bool) {
+        let night = self.night;
+        let font = self.font.clone();
+        let code = if overview {
+            if f.kind.contains("Light") {
+                9
+            } else {
+                8
+            }
+        } else if f.kind == "NavwarnPart" {
+            1
+        } else if f.kind.contains("Light") {
+            2
+        } else if matches!(
+            f.kind.as_str(),
+            "Wreck" | "Obstruction" | "UnderwaterAwashRock"
+        ) {
+            3
+        } else if f.layer == MARKS {
+            match f.attr("colour").as_bytes().first() {
+                Some(b'3') => 4,
+                Some(b'4') => 5,
+                _ => 6,
+            }
+        } else {
+            7
+        };
+        if let Some(sheet) = self.atlas.as_deref_mut() {
+            sheet.symbol(&mut self.pix, code + 16 * (night as u8), x, y, |surface| {
+                let mut c = Canvas {
+                    pix: surface,
+                    font,
+                    night,
+                    occupied: vec![],
+                    atlas: None,
+                    vertices: 0,
+                    source_vertices: 0,
+                };
+                if overview {
+                    c.dot(20., 20., 5., c.color(0xffffff, 0x172b39), 255);
+                    c.dot(
+                        20.,
+                        20.,
+                        3.6,
+                        if code == 9 { 0xe79928 } else { 0x814d7f },
+                        255,
+                    )
+                } else {
+                    c.mark(f, 20., 20.)
+                }
+            })
+        }
     }
     fn mark(&mut self, f: &Feature, x: f32, y: f32) {
         let ink = self.color(0x183c50, 0xb5d7de);
@@ -191,18 +227,23 @@ impl Canvas<'_> {
     }
     fn geometry(&mut self, v: &View, f: &Feature) {
         let mut pb = PathBuilder::new();
-        for path in &f.paths {
+        let lod = v.lod();
+        for (path_id, path) in f.paths.iter().enumerate() {
             let (x, y) = v.pixel(path[0]);
+            self.vertices += 1;
+            self.source_vertices += path.len();
             pb.move_to(x, y);
-            // Skip subpixel intermediate vertices but preserve both endpoints.
-            let mut last = (x, y);
-            for (i, &p) in path[1..].iter().enumerate() {
-                let (x, y) = v.pixel(p);
-                if i + 2 < path.len() && (x - last.0).abs().max((y - last.1).abs()) < 0.65 {
+            for (i, &p) in path.iter().enumerate().skip(1) {
+                if f.detail
+                    .get(path_id)
+                    .and_then(|d| d.get(i))
+                    .is_some_and(|&level| i32::from(level) < lod)
+                {
                     continue;
                 }
+                let (x, y) = v.pixel(p);
                 pb.line_to(x, y);
-                last = (x, y);
+                self.vertices += 1;
             }
             if f.shape == Shape::Area {
                 pb.close()
@@ -253,12 +294,28 @@ impl Canvas<'_> {
                             None,
                         );
                     }
-                    self.stroke(
-                        &path,
-                        col,
-                        if alpha > 0 { 1.4 } else { 0.8 },
-                        if alpha > 0 { 210 } else { 110 },
-                    );
+                    let pattern = match f.kind.as_str() {
+                        "RestrictedArea" => Some(0),
+                        "AnchorageArea" => Some(1),
+                        "Fairway" => Some(2),
+                        _ => None,
+                    };
+                    if let Some(i) = pattern {
+                        self.pix.stroke_path(
+                            &path,
+                            &paint(col, 210),
+                            &atlas::lines()[i],
+                            Transform::identity(),
+                            None,
+                        )
+                    } else {
+                        self.stroke(
+                            &path,
+                            col,
+                            if alpha > 0 { 1.4 } else { 0.8 },
+                            if alpha > 0 { 210 } else { 110 },
+                        )
+                    }
                     return;
                 }
             };
@@ -281,17 +338,28 @@ impl Canvas<'_> {
                 "Road" => (0xb6a583, 0.95, 230),
                 _ => (self.color(0x996b95, 0xbc8ab8), 1., 160),
             };
-            self.stroke(&path, col, w, a);
+            if f.kind == "DepthContour" {
+                self.pix.stroke_path(
+                    &path,
+                    &paint(col, a),
+                    &atlas::lines()[3],
+                    Transform::identity(),
+                    None,
+                )
+            } else {
+                self.stroke(&path, col, w, a)
+            }
         }
     }
-    fn raster(&mut self, v: &View, g: &products::Grid) {
+    fn raster(&mut self, v: &View, g: &products::Grid) -> Result<()> {
+        let mut sample = g.sampler(v.time);
         let lons: Vec<_> = (0..v.w)
             .map(|x| v.world(x as f64 + 0.5, 0.).lon())
             .collect();
         for y in 0..v.h {
             let lat = v.world(0., y as f64 + 0.5).lat();
             for (x, &lon) in lons.iter().enumerate() {
-                let Some([a, _]) = g.at(lon, lat) else {
+                let Some([a, _]) = sample.at(lon, lat)? else {
                     continue;
                 };
                 let (start, end, t) = match g.kind {
@@ -301,6 +369,7 @@ impl Canvas<'_> {
                 };
                 let t = t.clamp(0., 1.);
                 let i = (y as usize * v.w as usize + x) * 4;
+                self.pix.data_mut()[i + 3] = 255;
                 for c in 0..3 {
                     self.pix.data_mut()[i + c] = ((start[c] + (end[c] - start[c]) * t)
                         * if v.night { 0.48 } else { 1. })
@@ -308,11 +377,15 @@ impl Canvas<'_> {
                 }
             }
         }
+        Ok(())
+    }
+    fn arrows(&mut self, v: &View, g: &products::Grid) -> Result<()> {
+        let mut sample = g.sampler(v.time);
         if g.kind == "SurfaceCurrent" {
             for y in (18..v.h).step_by(36) {
                 for x in (18..v.w).step_by(36) {
                     let p = v.world(x as f64, y as f64);
-                    let Some([speed, bearing]) = g.at(p.lon(), p.lat()) else {
+                    let Some([speed, bearing]) = sample.at(p.lon(), p.lat())? else {
                         continue;
                     };
                     if !bearing.is_finite() || speed <= 0. {
@@ -337,6 +410,7 @@ impl Canvas<'_> {
                 }
             }
         }
+        Ok(())
     }
     fn grid(&mut self, v: &View) {
         let (w, h) = (v.w as f32, v.h as f32);
@@ -388,41 +462,118 @@ impl Canvas<'_> {
 }
 impl View {
     pub fn render(&self, buf: &mut [u8]) -> Result<()> {
-        self.draw(buf).map(|_| ())
+        self.draw(buf, None, false).map(|_| ())
     }
     pub(super) fn render_traced(&mut self, buf: &mut [u8]) -> Result<()> {
-        self.draw_status = self.draw(buf)?;
+        self.draw_status = self.draw(buf, None, false)?;
         Ok(())
     }
-    fn draw(&self, buf: &mut [u8]) -> Result<Vec<&'static str>> {
+    pub(crate) fn draw(
+        &self,
+        buf: &mut [u8],
+        region: Option<[i32; 4]>,
+        overlay_only: bool,
+    ) -> Result<Vec<&'static str>> {
         let len = (self.w * self.h * 4) as usize;
-        let pix = PixmapMut::from_bytes(
-            buf.get_mut(..len).ok_or("RGBA buffer too small")?,
-            self.w,
-            self.h,
-        )
-        .ok_or("Invalid image")?;
-        let font = FontRef::try_from_slice(include_bytes!("../assets/LiberationSans-Regular.ttf"))
-            .map_err(|_| "Invalid font")?;
-        let mut c = Canvas {
-            pix,
-            font,
-            night: self.night,
-            occupied: vec![false; (self.w.div_ceil(4) * self.h.div_ceil(4)) as usize],
-        };
-        c.pix.fill(if self.night {
-            Color::from_rgba8(16, 39, 56, 255)
-        } else if self.chart.format != "DEMO" {
-            Color::from_rgba8(221, 227, 228, 255)
+        let buf = buf.get_mut(..len).ok_or("RGBA buffer too small")?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let start = std::time::Instant::now();
+        let mut engine = self.engine.lock().map_err(|_| "Renderer unavailable")?;
+        let status = self.pass(&mut engine, buf, region, overlay_only)?;
+        for l in self
+            .scene
+            .layers
+            .iter()
+            .filter(|l| l.visible && l.opacity > 0.)
+        {
+            let mut layer = vec![0; len];
+            self.overlay(l)
+                .pass(&mut engine, &mut layer, region, false)?;
+            let mut pix = PixmapMut::from_bytes(buf, self.w, self.h).ok_or("Invalid viewport")?;
+            let src =
+                tiny_skia::PixmapRef::from_bytes(&layer, self.w, self.h).ok_or("Invalid layer")?;
+            let paint = tiny_skia::PixmapPaint {
+                opacity: l.opacity,
+                ..Default::default()
+            };
+            pix.draw_pixmap(0, 0, src, &paint, Transform::identity(), None);
+        }
+        if !self.scene.marks.is_empty() {
+            let mut c = Canvas {
+                pix: PixmapMut::from_bytes(buf, self.w, self.h).ok_or("Invalid viewport")?,
+                night: self.night,
+                font: face()?,
+                occupied: vec![false; (self.w.div_ceil(4) * self.h.div_ceil(4)) as usize],
+                atlas: Some(&mut engine.atlas),
+                vertices: 0,
+                source_vertices: 0,
+            };
+            for m in &self.scene.marks {
+                let points: Vec<_> = m.path.iter().map(|&p| self.pixel(p)).collect();
+                let (x, y) = points[0];
+                if m.polygon {
+                    let mut path = PathBuilder::new();
+                    path.move_to(x, y);
+                    for &(a, b) in &points[1..] {
+                        path.line_to(a, b)
+                    }
+                    path.close();
+                    if let Some(p) = path.finish() {
+                        c.pix.fill_path(
+                            &p,
+                            &paint(m.color, 74),
+                            FillRule::EvenOdd,
+                            Transform::identity(),
+                            None,
+                        );
+                        c.stroke(&p, m.color, 2., 255);
+                    }
+                } else if points.len() == 1 {
+                    c.dot(x, y, 5., m.color, 255)
+                } else {
+                    c.line(&points, m.color, 2., 255)
+                }
+                c.label(x, y - 16., &m.text, 16., m.color);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        engine.finished(start.elapsed().as_secs_f64() * 1000.);
+        #[cfg(target_arch = "wasm32")]
+        engine.finished(0.);
+        Ok(status)
+    }
+    fn pass(
+        &self,
+        engine: &mut tiles::Engine,
+        buf: &mut [u8],
+        region: Option<[i32; 4]>,
+        overlay_only: bool,
+    ) -> Result<Vec<&'static str>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(task) = &self.task {
+            task.check()?
+        }
+        if overlay_only {
+            buf.fill(0)
         } else {
-            Color::from_rgba8(224, 241, 246, 255)
-        });
+            engine.base(self, buf, region)?;
+        }
         if self.chart.withdrawn {
             return Ok(vec![]);
         }
+        let pix = PixmapMut::from_bytes(buf, self.w, self.h).ok_or("Invalid viewport")?;
+        let mut c = Canvas {
+            pix,
+            night: self.night,
+            font: face()?,
+            occupied: vec![false; (self.w.div_ceil(4) * self.h.div_ceil(4)) as usize],
+            atlas: Some(&mut engine.atlas),
+            vertices: 0,
+            source_vertices: 0,
+        };
         if let Some(g) = &self.chart.grid {
             if self.layers & DEPTH != 0 {
-                c.raster(self, g);
+                c.arrows(self, g)?;
             }
         }
         let mut status = vec!["outsideViewport"; self.chart.items.len()];
@@ -433,7 +584,6 @@ impl View {
         for &id in &ids {
             let f = &self.chart.items[id];
             if f.shape != Shape::Points {
-                c.geometry(self, f);
                 status[id] = "geometrySubmitted";
             }
         }
@@ -468,24 +618,9 @@ impl View {
                         continue;
                     }
                     status[id] = "symbolSubmitted";
-                    if overview {
-                        c.dot(x, y, 5., c.color(0xffffff, 0x172b39), 255);
-                        c.dot(
-                            x,
-                            y,
-                            3.6,
-                            if f.kind.contains("Light") {
-                                0xe79928
-                            } else {
-                                0x814d7f
-                            },
-                            255,
-                        );
-                    } else {
-                        c.mark(f, x, y);
-                        if !name.is_empty() && (name.len() < 20 || self.mpp < 4.) {
-                            c.label(x, y + 23., name, 14., ink);
-                        }
+                    c.sprite(f, x, y, overview);
+                    if !overview && !name.is_empty() && (name.len() < 20 || self.mpp < 4.) {
+                        c.label(x, y + 23., name, 14., ink);
                     }
                 }
             } else if f.kind == "LandArea" && !name.is_empty() {
@@ -519,5 +654,75 @@ impl View {
             }
         }
         Ok(status)
+    }
+}
+
+fn face() -> Result<FontRef<'static>> {
+    static FONT: std::sync::OnceLock<Option<FontRef<'static>>> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        FontRef::try_from_slice(include_bytes!("../assets/LiberationSans-Regular.ttf")).ok()
+    })
+    .clone()
+    .ok_or("Invalid font")
+}
+impl View {
+    pub(crate) fn draw_tile(
+        &self,
+        x: i32,
+        y: i32,
+    ) -> Result<(soundings_tile_cache::Tile, usize, usize)> {
+        use tiles::{GUTTER, SIDE};
+        let n = SIDE + GUTTER * 2;
+        let mut tile = self.snapshot();
+        let top = self.world(0., 0.);
+        tile.w = n;
+        tile.h = n;
+        tile.center = Point::xy(
+            ((top.x / self.mpp).round() + x as f64 + SIDE as f64 / 2.) * self.mpp,
+            ((top.y / self.mpp).round() - y as f64 - SIDE as f64 / 2.) * self.mpp,
+        );
+        let mut bytes = vec![0; (n * n * 4) as usize];
+        let pix = PixmapMut::from_bytes(&mut bytes, n, n).ok_or("Invalid tile")?;
+        let mut c = Canvas {
+            pix,
+            font: face()?,
+            occupied: vec![],
+            night: self.night,
+            atlas: None,
+            vertices: 0,
+            source_vertices: 0,
+        };
+        c.pix.fill(if self.transparent {
+            Color::TRANSPARENT
+        } else if self.night {
+            Color::from_rgba8(16, 39, 56, 255)
+        } else if self.chart.format == "DEMO" {
+            Color::from_rgba8(224, 241, 246, 255)
+        } else {
+            Color::from_rgba8(221, 227, 228, 255)
+        });
+        let rect = Bounds {
+            lo: tile.world(0., n as f64),
+            hi: tile.world(n as f64, 0.),
+        };
+        if rect.intersects(self.chart.index.bounds) {
+            if let Some(g) = &self.chart.grid {
+                if self.layers & DEPTH != 0 {
+                    c.raster(&tile, g)?
+                }
+            }
+            for id in tile.visible(rect) {
+                let f = &self.chart.items[id];
+                if f.shape != Shape::Points {
+                    c.geometry(&tile, f)
+                }
+            }
+        }
+        let mut data = Vec::with_capacity((SIDE * SIDE * 4) as usize);
+        for j in GUTTER..GUTTER + SIDE {
+            let i = ((j * n + GUTTER) * 4) as usize;
+            data.extend_from_slice(&c.pix.data_mut()[i..i + (SIDE * 4) as usize]);
+        }
+        Ok((data.into(), c.vertices, c.source_vertices))
     }
 }

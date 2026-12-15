@@ -24,5 +24,10 @@ export class ChartSDK {
   demo():void; fit():void; pan(dx:number,dy:number):void;
   zoom(factor:number,x:number,y:number):void; style(mask:number,night:boolean):void;
   pick(x:number,y:number):Selection; info():ChartInfo; render():Uint8ClampedArray;
+  metrics():Record<string,unknown>; configureCache(tiles?:number,grid?:number):void;
+  clearCache():void; layers():Array<Record<string,unknown>>; addLayer(bytes:ArrayBuffer):number;
+  setLayer(id:number,visible:boolean,opacity:number,z:number):void;
+  layerTime(id:number,index:number):void; removeLayer(id:number):void;
+  annotate(marks:Array<{points:[number,number][];polygon?:boolean;text?:string;color?:number}>):void;
   dispose():void;
 }

@@ -7,10 +7,21 @@ using namespace godot;
 class ChartView : public RefCounted {
   GDCLASS(ChartView, RefCounted)
   snd_view *view = snd_create();
+  snd_job *job = nullptr;
   int width = 960, height = 640;
 
 protected:
   static void _bind_methods() {
+    ClassDB::bind_method(D_METHOD("begin_load", "bytes"), &ChartView::begin_load);
+    ClassDB::bind_method(D_METHOD("begin_render"), &ChartView::begin_render);
+    ClassDB::bind_method(D_METHOD("poll_job"), &ChartView::poll_job);
+    ClassDB::bind_method(D_METHOD("finish_load"), &ChartView::finish_load);
+    ClassDB::bind_method(D_METHOD("take_pixels"), &ChartView::take_pixels);
+    ClassDB::bind_method(D_METHOD("cancel_job"), &ChartView::cancel_job);
+    ClassDB::bind_method(D_METHOD("metrics"), &ChartView::metrics);
+    ClassDB::bind_method(D_METHOD("use_gpu", "enabled"), &ChartView::use_gpu);
+    ClassDB::bind_method(D_METHOD("cache_directory", "path"), &ChartView::cache_directory);
+    ClassDB::bind_method(D_METHOD("last_error"), &ChartView::last_error);
     ClassDB::bind_method(D_METHOD("load_cell", "bytes"), &ChartView::load_cell);
     ClassDB::bind_method(D_METHOD("apply_update", "bytes"), &ChartView::apply_update);
     ClassDB::bind_method(D_METHOD("set_time", "index"), &ChartView::set_time);
@@ -30,7 +41,47 @@ protected:
   }
 
 public:
-  ~ChartView() override { snd_destroy(view); }
+  ~ChartView() override { cancel_job(); snd_destroy(view); }
+  void cancel_job() {
+    if (job) {
+      snd_job_cancel(job);
+      snd_job_destroy(job);
+      job = nullptr;
+    }
+  }
+  bool begin_load(const PackedByteArray &bytes) {
+    if (job || bytes.size() > 67108864) return false;
+    job = snd_open_async(view, bytes.ptr(), bytes.size());
+    return job != nullptr;
+  }
+  bool begin_render() {
+    if (job) return false;
+    job = snd_render_async(view);
+    return job != nullptr;
+  }
+  int poll_job() { return snd_job_poll(job, nullptr); }
+  String last_error() const { return String::utf8(snd_error(view)); }
+  String finish_load() {
+    if (poll_job() == SND_RUNNING) return "Job still running";
+    bool ok = snd_job_finish(view, job, nullptr, 0);
+    cancel_job();
+    return ok ? String() : last_error();
+  }
+  PackedByteArray take_pixels() {
+    PackedByteArray data;
+    if (poll_job() == SND_RUNNING) return data;
+    if (data.resize(width * height * 4) != OK ||
+        !snd_job_finish(view, job, data.ptrw(), data.size())) data.clear();
+    cancel_job();
+    return data;
+  }
+  bool use_gpu(bool enabled) { return snd_set_backend(view, enabled ? SND_WGPU : SND_CPU); }
+  bool cache_directory(const String &path) {
+    auto s = path.utf8();
+    return snd_configure_cache(view, 64, 48, 64,
+        reinterpret_cast<const uint8_t *>(s.get_data()), s.length(), path.is_empty() ? 0 : 256);
+  }
+  String metrics() const { return String::utf8(snd_metrics(view)); }
   String load_cell(const PackedByteArray &bytes) {
     if (bytes.size() > 67108864)
       return "Cell exceeds 64 MiB";

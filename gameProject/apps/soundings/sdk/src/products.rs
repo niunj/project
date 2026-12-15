@@ -4,8 +4,8 @@ use hdf5_reader::{group::Group, messages::datatype::Datatype, Hdf5File};
 const BAD: &str = "Invalid or unsupported S-100 grid";
 type Pair = (f64, f64);
 pub struct Grid {
-    pub frames: Vec<(String, Vec<[f32; 2]>)>,
-    pub active: usize,
+    pub frames: Vec<(String, Group)>,
+    pages: Mutex<Pages>,
     crs: u32,
     origin: Pair,
     step: Pair,
@@ -80,29 +80,223 @@ fn corner(crs: u32, x: f64, y: f64) -> Result<Point> {
     }
     Point::geo(lon, lat, None)
 }
-impl Grid {
-    pub fn info(&self) -> Value {
-        json!({"specification":self.spec,"epsg":self.crs,"verticalDatum":self.datum,"origin":self.origin,"spacing":self.step,"columns":self.nx,"rows":self.ny,"fields":self.fields,"count":self.frames.len(),"active":self.active,"time":self.frames[self.active].0})
-    }
-    pub fn at(&self, lon: f64, lat: f64) -> Option<[f32; 2]> {
-        let (x, y) = project(self.crs, lon, lat);
-        let i = ((x - self.origin.0) / self.step.0).round();
-        let j = ((y - self.origin.1) / self.step.1).round();
-        if !(i >= 0. && i < self.nx as f64 && j >= 0. && j < self.ny as f64) {
-            return None;
+// File-backed hyperslabs. Each cursor pins only its most recent block.
+use hdf5_reader::{error::Error, H5Type, SliceInfo, SliceInfoElem};
+use soundings_tile_cache::Lru;
+const PAGE: usize = 256;
+#[derive(Clone, Copy)]
+struct ValuePair([f32; 2]);
+impl H5Type for ValuePair {
+    fn hdf5_type() -> Datatype {
+        Datatype::Compound {
+            size: 8,
+            fields: vec![],
         }
-        let a = self.frames[self.active].1[j as usize * self.nx + i as usize];
-        a[0].is_finite().then_some(a)
     }
-    pub(super) fn sample(&self, p: Point) -> Value {
-        let Some([a, b]) = self.at(p.lon(), p.lat()) else {
-            return Value::Null;
+    fn element_size(dtype: &Datatype) -> usize {
+        if let Datatype::Compound { size, .. } = dtype {
+            *size as usize
+        } else {
+            0
+        }
+    }
+    fn from_bytes(bytes: &[u8], dtype: &Datatype) -> hdf5_reader::error::Result<Self> {
+        let bad = || Error::InvalidData("Malformed grid sample".into());
+        let Datatype::Compound { fields, .. } = dtype else {
+            return Err(bad());
         };
-        json!({"type":self.kind,"id":1,"geometry":"Grid","attributes":{(self.fields[0]):a,(self.fields[1]):b,"time":self.frames[self.active].0}})
+        let mut pair = [f32::NAN; 2];
+        for field in fields {
+            let key = field.name.as_str();
+            let slot = match key {
+                "depth" | "surfaceCurrentSpeed" | "waterLevelHeight" => 0,
+                "uncertainty" | "waterLevelTrend" | "surfaceCurrentDirection" => 1,
+                _ => continue,
+            };
+            let slice = bytes.get(field.byte_offset as usize..).ok_or_else(bad)?;
+            let v = if key == "waterLevelTrend" {
+                *slice.first().ok_or_else(bad)? as f32
+            } else {
+                f32::from_bytes(slice, &field.datatype)?
+            };
+            if v.is_finite()
+                && v.abs() < 1e6
+                && v != -9999.
+                && !(v == -123. && !matches!(key, "depth" | "uncertainty"))
+                && !(key == "waterLevelTrend" && v == 0.)
+            {
+                pair[slot] = v
+            }
+        }
+        Ok(Self(pair))
     }
 }
-pub fn grid(bytes: &[u8]) -> Result<Chart> {
-    let file = Hdf5File::from_bytes(bytes).map_err(|_| "Invalid HDF5 file")?;
+type Block = Arc<Vec<ValuePair>>;
+type SharedBlock = Arc<std::sync::OnceLock<Result<Block>>>;
+struct Pages {
+    cache: Lru<(usize, usize, usize), SharedBlock>,
+    hits: u64,
+    reads: u64,
+}
+impl Pages {
+    fn new(n: usize) -> Self {
+        Self {
+            cache: Lru::new(n),
+            hits: 0,
+            reads: 0,
+        }
+    }
+}
+pub struct Sampler<'a> {
+    grid: &'a Grid,
+    time: usize,
+    x0: usize,
+    y0: usize,
+    stride: usize,
+    data: Option<Block>,
+}
+impl Sampler<'_> {
+    pub fn read(&mut self, x: usize, y: usize) -> Result<[f32; 2]> {
+        if self.data.is_none() || x / PAGE != self.x0 / PAGE || y / PAGE != self.y0 / PAGE {
+            let x0 = x / PAGE * PAGE;
+            let y0 = y / PAGE * PAGE;
+            let data = self.grid.block(self.time, x0, y0)?;
+            self.x0 = x0;
+            self.y0 = y0;
+            self.stride = PAGE.min(self.grid.nx - x0);
+            self.data = Some(data);
+        }
+        Ok(self.data.as_ref().ok_or(BAD)?[(y - self.y0) * self.stride + x - self.x0].0)
+    }
+    pub fn at(&mut self, lon: f64, lat: f64) -> Result<Option<[f32; 2]>> {
+        let g = self.grid;
+        let (x, y) = project(g.crs, lon, lat);
+        let i = ((x - g.origin.0) / g.step.0).round();
+        let j = ((y - g.origin.1) / g.step.1).round();
+        if !(i >= 0. && i < g.nx as f64 && j >= 0. && j < g.ny as f64) {
+            return Ok(None);
+        }
+        let a = self.read(i as usize, j as usize)?;
+        Ok(a[0].is_finite().then_some(a))
+    }
+}
+impl Grid {
+    pub fn info(&self, time: usize) -> Value {
+        json!({"specification":self.spec,"epsg":self.crs,"verticalDatum":self.datum,"origin":self.origin,"spacing":self.step,"columns":self.nx,"rows":self.ny,"fields":self.fields,"count":self.frames.len(),"active":time,"time":self.frames[time].0})
+    }
+    fn dataset(&self, index: usize) -> Result<hdf5_reader::Dataset> {
+        self.frames
+            .get(index)
+            .ok_or(BAD)?
+            .1
+            .dataset("values")
+            .map_err(|_| "Missing grid values")
+    }
+    pub fn validate(&self, index: usize) -> Result<()> {
+        let ds = self.dataset(index)?;
+        if ds.shape() != [self.ny as u64, self.nx as u64] {
+            return Err("Grid shape mismatch");
+        }
+        let Datatype::Compound { size, fields } = ds.dtype() else {
+            return Err(BAD);
+        };
+        if !(5..=64).contains(size) {
+            return Err(BAD);
+        }
+        for &k in &self.fields {
+            let field = fields
+                .iter()
+                .find(|f| f.name == k)
+                .ok_or("Missing grid column")?;
+            let ok = if k == "waterLevelTrend" {
+                matches!(
+                    field.datatype,
+                    Datatype::FixedPoint { size: 1, .. } | Datatype::Enum { .. }
+                ) && field.byte_offset < *size
+            } else {
+                matches!(field.datatype, Datatype::FloatingPoint { size: 4, .. })
+                    && field.byte_offset <= size - 4
+            };
+            if !ok {
+                return Err(BAD);
+            }
+        }
+        Ok(())
+    }
+    fn block(&self, t: usize, x: usize, y: usize) -> Result<Block> {
+        let key = (t, x, y);
+        let mut pages = self.pages.lock().map_err(|_| BAD)?;
+        let slot = if let Some(slot) = pages.cache.get(key).cloned() {
+            pages.hits += 1;
+            slot
+        } else {
+            let slot = SharedBlock::default();
+            pages.reads += 1;
+            pages.cache.insert(
+                key,
+                slot.clone(),
+                PAGE.min(self.nx - x) * PAGE.min(self.ny - y) * 8,
+            );
+            slot
+        };
+        drop(pages);
+        // Decode unrelated pages concurrently, sharing a single in-flight decode per key.
+        slot.get_or_init(|| self.decode(t, x, y)).clone()
+    }
+    fn decode(&self, t: usize, x: usize, y: usize) -> Result<Block> {
+        let range = |start: usize, max: usize| SliceInfoElem::Slice {
+            start: start as u64,
+            end: (start + PAGE).min(max) as u64,
+            step: 1,
+        };
+        let selection = SliceInfo {
+            selections: vec![range(y, self.ny), range(x, self.nx)],
+        };
+        let ds = self.dataset(t)?;
+        let values = ds
+            .read_slice::<ValuePair>(&selection)
+            .map_err(|_| "Could not decode grid block")?;
+        let (data, offset) = values.into_raw_vec_and_offset();
+        if offset.unwrap_or(0) != 0 || data.len() != PAGE.min(self.nx - x) * PAGE.min(self.ny - y) {
+            return Err(BAD);
+        }
+        Ok(Arc::new(data))
+    }
+    pub fn stats(&self) -> Value {
+        let p = self.pages.lock().unwrap_or_else(|e| e.into_inner());
+        json!({"blocks":p.cache.count(),"bytes":p.cache.bytes(),"hits":p.hits,"reads":p.reads,"blockSize":PAGE})
+    }
+    pub fn reset(&self, limit: usize) {
+        *self.pages.lock().unwrap_or_else(|e| e.into_inner()) = Pages::new(limit)
+    }
+    pub fn sampler(&self, time: usize) -> Sampler<'_> {
+        Sampler {
+            grid: self,
+            time,
+            x0: 0,
+            y0: 0,
+            stride: 0,
+            data: None,
+        }
+    }
+    pub fn sample(&self, p: Point, t: usize) -> Result<Value> {
+        let Some([a, b]) = self.sampler(t).at(p.lon(), p.lat())? else {
+            return Ok(Value::Null);
+        };
+        Ok(
+            json!({"type":self.kind,"id":1,"geometry":"Grid","attributes":{(self.fields[0]):a,(self.fields[1]):b,"time":self.frames[t].0}}),
+        )
+    }
+}
+
+pub fn grid(bytes: &[u8], progress: &dyn Fn(u32) -> Result<()>) -> Result<Chart> {
+    let file = Hdf5File::from_bytes_with_options(
+        bytes,
+        hdf5_reader::OpenOptions::default()
+            .with_max_read_bytes(64 << 20)
+            .with_max_chunk_bytes(64 << 20),
+    )
+    .map_err(|_| "Invalid HDF5 file")?;
     let root = file.root_group().map_err(|_| BAD)?;
     let spec = string(&root, "productSpecification")?;
     let (format, kind, fields) = match spec.as_str() {
@@ -167,88 +361,22 @@ pub fn grid(bytes: &[u8]) -> Result<Chart> {
         || ny == 0
         || groups.is_empty()
         || groups.len() > 4096
-        || nx.saturating_mul(ny).saturating_mul(groups.len()) > 12_000_000
+        || nx.saturating_mul(ny) > 268_435_456
     {
-        return Err("Invalid grid or more than 12M samples");
+        return Err("Invalid grid or frame exceeds 256M samples");
     }
     let mut frames = vec![];
-    for t in groups {
-        let ds = t.dataset("values").map_err(|_| "Missing grid values")?;
-        if ds.shape() != [ny as u64, nx as u64] {
-            return Err("Grid shape mismatch");
+    let count = groups.len();
+    for (i, t) in groups.into_iter().enumerate() {
+        if i.is_multiple_of(32) {
+            progress(20 + (i * 65 / count) as u32)?;
         }
-        let Datatype::Compound { size, fields: cols } = ds.dtype() else {
-            return Err(BAD);
-        };
-        let size = *size as usize;
-        if !(5..=64).contains(&size) {
-            return Err(BAD);
-        }
-        let offset = |name: &str, byte: bool| -> Result<usize> {
-            let c = cols
-                .iter()
-                .find(|c| c.name == name)
-                .ok_or("Missing grid column")?;
-            let off = c.byte_offset as usize;
-            if byte {
-                if !matches!(
-                    c.datatype,
-                    Datatype::FixedPoint { size: 1, .. } | Datatype::Enum { .. }
-                ) || off >= size
-                {
-                    return Err(BAD);
-                }
-            } else if !matches!(c.datatype, Datatype::FloatingPoint { size: 4, .. })
-                || off > size - 4
-            {
-                return Err(BAD);
-            }
-            Ok(off)
-        };
-        let trend = format == "S-104";
-        let ia = offset(fields[0], false)?;
-        let ib = offset(fields[1], trend)?;
-        let raw = ds
-            .read_native_bytes()
-            .map_err(|_| "Failed to decode HDF5 values")?;
-        if raw.len() != nx * ny * size {
-            return Err(BAD);
-        }
-        let data = raw
-            .chunks_exact(size)
-            .map(|row| {
-                let float = |i: usize| {
-                    let v = f32::from_ne_bytes(row[i..i + 4].try_into().unwrap());
-                    if !v.is_finite()
-                        || v.abs() >= 1e6
-                        || v == -9999.
-                        || (format != "S-102" && v == -123.)
-                    {
-                        f32::NAN
-                    } else {
-                        v
-                    }
-                };
-                [
-                    float(ia),
-                    if trend {
-                        if row[ib] == 0 {
-                            f32::NAN
-                        } else {
-                            row[ib] as f32
-                        }
-                    } else {
-                        float(ib)
-                    },
-                ]
-            })
-            .collect();
         let time = if format == "S-102" {
             String::new()
         } else {
             string(&t, "timePoint")?
         };
-        frames.push((time, data));
+        frames.push((time, t));
     }
     let mut bounds = Bounds::empty();
     for (i, j) in [(0, 0), (nx, 0), (nx, ny), (0, ny)] {
@@ -268,8 +396,7 @@ pub fn grid(bytes: &[u8]) -> Result<Chart> {
         items: vec![],
         index: Index {
             bounds,
-            ids: vec![],
-            children: None,
+            tree: Default::default(),
         },
         skipped: 0,
         omitted: vec![],
@@ -281,7 +408,7 @@ pub fn grid(bytes: &[u8]) -> Result<Chart> {
     };
     chart.grid = Some(Grid {
         frames,
-        active: 0,
+        pages: Mutex::new(Pages::new(48 << 20)),
         crs,
         origin,
         step,
@@ -292,6 +419,7 @@ pub fn grid(bytes: &[u8]) -> Result<Chart> {
         datum: number(&root, "verticalDatum").ok(),
         kind,
     });
+    chart.grid.as_ref().ok_or(BAD)?.validate(0)?;
     Ok(chart)
 }
 pub fn warnings(bytes: &[u8]) -> Result<Chart> {

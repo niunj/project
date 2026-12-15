@@ -8,7 +8,7 @@ dist = Path("dist")
 dist.mkdir(exist_ok=True)
 notices = [Path("sdk/assets/FONT-LICENSE.txt"), *Path("docs/licenses").glob("*.txt")]
 def sources():
-    for directory in ("sdk","bindings","tools","tests","examples","docs","godot"):
+    for directory in ("crates","sdk","bindings","tools","tests","examples","docs","godot"):
         for p in Path(directory).rglob("*"):
             if p.is_file() and not any(part in (".godot","bin","__pycache__") for part in p.parts) and p.suffix!=".uid":
                 yield p
@@ -17,7 +17,13 @@ def sources():
 def pack(name,files):
     with ZipFile(dist/name,"w",compression=ZIP_DEFLATED,compresslevel=5) as out:
         for p,dest in files:
-            out.write(p,dest)
+            if dest=="docs/architecture.md" and name=="Soundings-SDK.zip":
+                doc=Path(p).read_text()
+                for ref in ("crates/","sdk/src/","examples/","tests/engine.rs","README.md"):
+                    doc=doc.replace("](../"+ref,"](../source/"+ref)
+                out.writestr(dest,doc)
+            else:
+                out.write(p,dest)
     with ZipFile(dist/name) as archive:
         assert archive.testzip() is None
     print(name,(dist/name).stat().st_size)
@@ -35,6 +41,7 @@ sdk=[
  ("bindings/web/sdk.js","web/sdk.js"),("bindings/web/sdk.d.ts","web/sdk.d.ts"),
  ("sdk/include/soundings.h","include/soundings.h"),
  ("docs/abi.md","docs/abi.md"),("docs/products.md","docs/products.md"),
+ ("docs/architecture.md","docs/architecture.md"),("tests/runtime.c","tests/runtime.c"),
  ("tests/test.c","tests/test.c"),("tests/grid.c","tests/grid.c"),
  ("tools/sources.json","tools/sources.json"),("tools/catalog.py","tools/catalog.py"),
  ("sdk/include/soundings.h","sdk/include/soundings.h"),

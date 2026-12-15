@@ -21,6 +21,11 @@ var night := false
 var sheet := false
 var compact := false
 var dirty := true
+var background := false
+var rendering := false
+var pan_preview := Vector2.ZERO
+var loading := false
+var queued_file := PackedByteArray()
 var ratio := 1.0
 var ui := 1.0
 var screen := Vector2.ZERO
@@ -53,12 +58,21 @@ func _ready():
 	dialog.file_selected.connect(load_chart)
 	get_window().files_dropped.connect(func(files): if files.size(): load_chart(files[0]))
 	resized.connect(layout)
+	var args := OS.get_cmdline_user_args()
+	if "--gpu" in args and not chart.use_gpu(true):
+		push_warning("GPU 初始化失败，使用 CPU  ·  " + chart.last_error())
+	if "--disk-cache" in args and not chart.cache_directory(ProjectSettings.globalize_path("user://cache")):
+		push_warning(chart.last_error())
 	layout()
+	var export_image := false
 	for arg in OS.get_cmdline_user_args():
 		if arg.get_extension().to_lower() in ["gml","h5","hdf5"] or arg.get_extension().is_valid_int():
 			load_chart(arg)
 		if arg.begins_with("--capture="):
+			export_image = true
 			capture.call_deferred(arg.trim_prefix("--capture="))
+
+	background = not export_image and (DisplayServer.get_name() != "headless" or "--async" in args)
 
 func capture(path:String):
 	await get_tree().process_frame
@@ -73,7 +87,16 @@ func load_chart(path:String):
 	else:
 		var ext:=path.get_extension()
 		var bytes:=file.get_buffer(file.get_length())
-		error = chart.apply_update(bytes) if ext.length()==3 and ext.is_valid_int() and int(ext)>0 else chart.load_cell(bytes)
+		var update := ext.length()==3 and ext.is_valid_int() and int(ext)>0
+		if background and not update:
+			queued_file = bytes
+			error = ""
+			queue_redraw()
+			return
+		if update and (loading or not queued_file.is_empty()):
+			error = "请等基础图幅加载完成后再应用更新"
+		else:
+			error = chart.apply_update(bytes) if update else chart.load_cell(bytes)
 	if error.is_empty():
 		changed()
 	else:
@@ -103,15 +126,46 @@ func changed():
 	queue_redraw()
 
 func _process(_dt):
-	if not dirty:
-		return
-	var data := chart.render()
-	info = JSON.parse_string(chart.info())
-	dirty = false
-	if data.is_empty():
-		error = "图像绘制失败"
+	if loading:
+		if chart.poll_job() == 1:
+			return
+		loading = false
+		error = chart.finish_load()
+		if error.is_empty():
+			changed()
+		else:
+			queue_redraw()
+	if rendering:
+		if chart.poll_job() == 1:
+			return
+		rendering = false
+		if dirty or not queued_file.is_empty():
+			chart.cancel_job()
+		else:
+			present(chart.take_pixels())
+	if not queued_file.is_empty():
+		loading = chart.begin_load(queued_file)
+		queued_file = PackedByteArray()
+		if not loading:
+			error = chart.last_error()
 		queue_redraw()
 		return
+	if not dirty:
+		return
+	dirty = false
+	if background:
+		rendering = chart.begin_render()
+		if rendering:
+			return
+	present(chart.render())
+
+func present(data:PackedByteArray):
+	if data.is_empty():
+		error = "图像绘制失败  " + chart.last_error()
+		queue_redraw()
+		return
+	pan_preview = Vector2.ZERO
+	info = JSON.parse_string(chart.info())
 	var img := Image.create_from_data(int(info.width),int(info.height),false,Image.FORMAT_RGBA8,data)
 	if texture and Vector2i(texture.get_size()) == img.get_size():
 		texture.update(img)
@@ -200,7 +254,11 @@ func _draw():
 	accent=Color("087c76") if night else Color("00776d")
 	buttons.clear()
 	draw_rect(Rect2(Vector2.ZERO,screen),paper)
-	draw_texture_rect(texture,viewport,false)
+	var displayed := Rect2(viewport.position+pan_preview,viewport.size)
+	var clipped := viewport.intersection(displayed)
+	if clipped.has_area():
+		var scale_px := texture.get_size()/viewport.size
+		draw_texture_rect_region(texture,clipped,Rect2((clipped.position-displayed.position)*scale_px,clipped.size*scale_px))
 	var x:=screen.x
 	var y:=screen.y
 	var mid:=viewport.position.y*0.5
@@ -303,7 +361,10 @@ func _draw():
 				var row:=floori(i/2.0)
 				button(str(i),Rect2(19+(i%2)*(pw/2-6),104+row*39,pw/2-16,34),LAYERS[i],bool(layers&(1<<i)))
 			button("demo",Rect2(19,222,pw-22,36),"载入演示海图")
-	if not error.is_empty():
+	if loading or not queued_file.is_empty():
+		box(Rect2(sx,viewport.position.y+18,163,40),paper,8,border,true)
+		label("正在解析海图…",sx+16,viewport.position.y+44,14,accent,true)
+	elif not error.is_empty():
 		var w:=minf(viewport.size.x-40,475)
 		box(Rect2(sx,viewport.position.y+18,w,46),Color("9e422e"),8)
 		label(error,sx+12,viewport.position.y+47,14,Color.WHITE,false,w-25)
@@ -337,7 +398,10 @@ func action(id:String):
 			sheet=not sheet
 			queue_redraw()
 			return
-		"demo": chart.demo(); sheet=false
+		"demo":
+			queued_file = PackedByteArray()
+			chart.demo()
+			sheet=false
 		"night": night=not night
 		"previous","next": chart.set_time(clampi(int(info.grid.active)+(1 if id=="next" else -1),0,int(info.grid.count)-1))
 		"fit": chart.fit()
@@ -365,6 +429,7 @@ func press(p:Vector2):
 func drag(p:Vector2):
 	if dragging and (moved or p.distance_to(mouse_start)>3):
 		moved=true
+		pan_preview += p-last
 		chart.pan((p-last)*ratio)
 		last=p
 		changed()

@@ -33,6 +33,25 @@ export class ChartSDK {
   setTime(index) { this.check(this.api.snd_set_time(this.view,index)); }
   json(p) { this.check(p); return JSON.parse(this.read(p)); }
   capabilities() { return this.json(this.api.snd_capabilities(this.view)); }
+  metrics() { return this.json(this.api.snd_metrics(this.view)); }
+  configureCache(tiles=64,grid=48) { this.check(this.api.snd_configure_cache(this.view,tiles,grid,0,0,0,0)); }
+  clearCache() { this.check(this.api.snd_clear_cache(this.view,0)); }
+  layers() { return this.json(this.api.snd_layers(this.view)); }
+  addLayer(bytes) {
+    this.reserve(bytes.byteLength);
+    new Uint8Array(this.api.memory.buffer,this.buffer,bytes.byteLength).set(new Uint8Array(bytes));
+    const id=this.api.snd_layer_add(this.view,this.buffer,bytes.byteLength);
+    this.check(id); return id;
+  }
+  setLayer(id,visible,opacity,z) { this.check(this.api.snd_layer_set(this.view,id,+visible,opacity,z)); }
+  layerTime(id,index) { this.check(this.api.snd_layer_time(this.view,id,index)); }
+  removeLayer(id) { this.check(this.api.snd_layer_remove(this.view,id)); }
+  annotate(marks) {
+    const bytes=new TextEncoder().encode(JSON.stringify(marks));
+    this.reserve(bytes.length);
+    new Uint8Array(this.api.memory.buffer,this.buffer,bytes.length).set(bytes);
+    this.check(this.api.snd_annotations(this.view,this.buffer,bytes.length));
+  }
   diagnostics() { return this.json(this.api.snd_diagnostics(this.view)); }
   catalogue(product,section) { return this.json(this.api.snd_catalogue(this.view,product,section)); }
   feature(index) { return this.json(this.api.snd_feature_json(this.view,index)); }

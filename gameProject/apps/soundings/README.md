@@ -1,8 +1,8 @@
-# 潮图 · Soundings 0.2.0
+# 潮图 · Soundings 0.3.0
 
 Rust 海图 SDK 与 Godot 4 查看器。支持未加密 S-57、S-101 ENC 和部分 S-102、S-104、S-111、S-124 数据。程序默认显示虚构的 Silver Bay 演示图。**仅供软件开发和数据检查，禁止用于航行。**
 
-[产品支持矩阵和验收记录](docs/products.md) · [C ABI 1.1 接入手册](docs/abi.md) · [40 个 C 接口](sdk/include/soundings.h)
+[产品支持矩阵和验收记录](docs/products.md) · [C ABI 1.2 接入手册](docs/abi.md) · [64 个原生 C 接口](sdk/include/soundings.h)
 
 ![Godot 查看器](docs/screenshots/desktop.png)
 
@@ -15,17 +15,25 @@ Rust 海图 SDK 与 Godot 4 查看器。支持未加密 S-57、S-101 ENC 和部�
 - 更新时先打开 .000，再逐个选择 .001、.002 等连续更新文件。Godot 选择“全部文件”可查看更新文件。S-104 和 S-111 多时次数据可用箭头或浏览器滑块切换。点击“详情”查看最多 64 个同位置候选及属性。
 - 新图加载失败时保留旧图。输入文件上限 64 MiB，视口最大边长 8192 且最多 16777216 像素。大文件还受拓扑展开、记录数和可用内存限制。
 
+## 渲染和缓存
+
+默认使用 CPU，原生端每批最多 8 个瓦片工作线程。可见区域使用 STR R 树查询。平移复用同尺度的瓦片，文字和符号在视口内统一避让。S-102/104/111 按时次和窗口解码。默认内存瓦片 64 MiB，每个栅格图层 48 MiB，启用 GPU 时纹理缓存 64 MiB。磁盘缓存默认关闭。
+
+Linux 发布包已编入 wgpu。用 `./Soundings.x86_64 -- --gpu --disk-cache` 试用 GPU 合成并启用 256 MiB 用户目录缓存。两个开关可独立使用。GPU 初始化失败时查看器保留 CPU。Windows、Android、iOS 预构建库使用 CPU。浏览器使用单个 Worker，支持内存缓存。
+
+[实测结果和架构](docs/architecture.md) · [异步、图层、局部刷新 C 示例](tests/runtime.c)
+
 ## 交付范围
 
 | 部分 | 实现与限制 |
 |---|---|
 | Rust 核心 | ISO 8211 记录、S-57 节点和有向边、S-101 类型表与复合曲线、面环、二维与三维水深、常用属性、空间索引、墨卡托、视口、点选 |
-| 绘制 | 共享 tiny-skia CPU 绘制，整帧 RGBA8。含面积填充、等深线、简化航标、标注避让和经纬网。总览会抽稀图标和文字，查询可返回被抽稀的要素。主界面支持中文，图内嵌入字体仅覆盖部分文字 |
-| Godot | GDExtension 使用 C ABI 静态链接 Rust，Godot 只接收纹理和查询结果。桌面和手机使用同一工程。原生读图和重绘在调用线程执行 |
+| 绘制 | 256 × 256 世界坐标瓦片、多级细节、并行 CPU 绘制、可选 wgpu 纹理合成。支持整帧、局部 RGBA8 和瓦片回调。含面积填充、等深线、简化航标、标注避让和经纬网。总览会抽稀图标和文字，查询可返回被抽稀的要素。主界面支持中文，图内嵌入字体仅覆盖部分文字 |
+| Godot | GDExtension 使用 C ABI 静态链接 Rust，Godot 只接收纹理和查询结果。桌面和手机使用同一工程。交互式开图解析和重绘使用后台任务，平移时移动上帧纹理做预览。读文件、更新、命令行加载与截图保留同步流程 |
 | Qt 和 C# | Qt Widgets 样例可显示、缩放、平移、点选和输出 PNG。C# SafeHandle 封装和 RGBA 缓冲示例，供上层控件接入 |
 | Web | JavaScript 模块和 TypeScript 类型声明，Worker 直接调用 WASM 导出的 C ABI。独立 HTML 可离线打开，不需要安装 Godot |
 | 产品扩展 | 部分 ENC 更新与撤销、单实例 HDF5 规则网格、S-124 基础航警、时次切换、物标目录与显示诊断 |
-| 尚未实现 | 多图幅拼接、全部更新操作、加密鉴权、完整 S-52 和 S-101 描绘目录、S-98 联合显示、GPU 后端 |
+| 尚未实现 | 多图幅拼接、全部更新操作、加密鉴权、完整 S-52 和 S-101 描绘目录、S-98 联合显示、GPU 原生矢量栅格化及跨引擎零拷贝纹理共享 |
 
 S-100 是一套标准体系。这里只对列明的产品子集做过样本验证。图幅物标计数包括空间元数据，“略过”统计缺少几何或无法构造几何的记录。绘制诊断由 snd_diagnostics 单独提供。详情见 [架构和扩展方向](docs/architecture.md)。
 
@@ -35,13 +43,15 @@ S-100 是一套标准体系。这里只对列明的产品子集做过样本验�
 
 ```bash
 cargo build --release --locked
-cargo test --release --locked
+cargo test --workspace --release --locked
 cmake -S . -B build -G Ninja -DSND_GODOT=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 4
 ctest --test-dir build --output-on-failure
 godot --headless --path godot --editor --import
 godot --path godot
 ```
+
+可选 GPU 构建使用 `cargo build --release --locked --features gpu` 或给 CMake 增加 `-DSND_GPU=ON`。只构建 SDK 时无需 Godot。
 
 原生 SDK 头文件见 [soundings.h](sdk/include/soundings.h)。Cargo 构建会生成当前平台的动态库、静态库和 Rust 库。CMake 可增加 -DSND_QT=ON 编译 Qt 5.15 或 Qt 6 示例。SDK 不依赖 Qt 或 Godot。
 
@@ -83,7 +93,12 @@ cmake --build build -j 4
 ctest --test-dir build --output-on-failure
 cargo run --release --example inspect -- build/samples/*.000
 cargo run --release --example bench -- build/samples/*.000
+cargo test --release --features gpu --test engine -- --include-ignored
+SND_GPU=1 cargo run --release --features gpu --example bench -- build/samples/*.000
 godot --headless --path godot --script "$PWD/tests/godot.gd" -- "$PWD"/build/samples/*.000
+godot --headless --path godot --script "$PWD/tests/async.gd" -- "$PWD"/build/samples/101AA00DS0011.000 --async
+python3 tools/web.py
+node tests/web-sdk.mjs
 python3 tests/web.py "$PWD"/build/samples/*.000
 ```
 

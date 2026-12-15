@@ -517,6 +517,9 @@ fn header<'a>(b: &mut Bytes<'a>) -> Result<Header> {
     Header::read(Record::read(b)?)
 }
 pub fn read(series: &[&[u8]]) -> Result<Chart> {
+    read_with_progress(series, &|_| Ok(()))
+}
+pub fn read_with_progress(series: &[&[u8]], progress: &dyn Fn(u32) -> Result<()>) -> Result<Chart> {
     let base = header(&mut &series[0][..])?;
     if base.delta || base.edition == 0 {
         return Err("Open a valid base cell first");
@@ -561,7 +564,14 @@ pub fn read(series: &[&[u8]]) -> Result<Chart> {
                 h.scale = scale;
             }
         }
+        let mut records = 0usize;
         while !b.is_empty() {
+            if records.is_multiple_of(256) {
+                progress(
+                    10 + ((mut_bytes.len() - b.len()) as u64 * 55 / mut_bytes.len() as u64) as u32,
+                )?;
+            }
+            records += 1;
             let r = Record::read(&mut b)?;
             let d = r.get(b"DSPM");
             if !d.is_empty() && !h.modern {
@@ -683,7 +693,11 @@ pub fn read(series: &[&[u8]]) -> Result<Chart> {
     }
     let mut items = vec![];
     let mut omitted = vec![];
-    for (id, entry) in pending {
+    let total = pending.len();
+    for (i, (id, entry)) in pending.into_iter().enumerate() {
+        if i.is_multiple_of(256) {
+            progress(65 + (i * 20 / total) as u32)?;
+        }
         let Some((mut f, refs)) = entry else {
             skipped += 1;
             omitted.push(json!({"id":id,"reason":"nonSpatialOrUnsupportedPrimitive"}));
@@ -713,6 +727,7 @@ pub fn read(series: &[&[u8]]) -> Result<Chart> {
             omitted.push(json!({"id":id,"type":f.kind,"reason":"incompleteGeometry"}));
         }
     }
+    progress(85)?;
     let mut chart = Chart::make(
         base.name,
         if base.modern { "S-101" } else { "S-57" },
@@ -725,8 +740,7 @@ pub fn read(series: &[&[u8]]) -> Result<Chart> {
     chart.omitted = omitted;
     if withdrawn {
         chart.items.clear();
-        chart.index.ids.clear();
-        chart.index.children = None;
+        chart.index.tree = Default::default();
     }
     chart.series = series.iter().map(|b| b.to_vec()).collect();
     Ok(chart)
