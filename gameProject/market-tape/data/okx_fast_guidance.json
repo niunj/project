@@ -1,0 +1,124 @@
+{
+  "schema": 1,
+  "kind": "executable_touch_net",
+  "symbol": "NVDA-USDT-SWAP",
+  "version": "nvda-direct-touch-v1-0155e8220f91",
+  "features": [
+    "ret_30s_bp",
+    "ret_60s_bp",
+    "ret_300s_bp",
+    "ret_900s_bp",
+    "bbo_imbalance",
+    "spread_bp",
+    "depth_log",
+    "flow_60s",
+    "flow_300s"
+  ],
+  "profiles": {
+    "5": {
+      "horizon_ms": 300000,
+      "decision_ms": 30000,
+      "fee_bp": 5.0,
+      "quantity": 1.0,
+      "entry_latency_ms": 5000,
+      "exit_latency_ms": 5000,
+      "max_quote_age_ms": 2000,
+      "guard_funding_hour": true,
+      "min_net_bp": 10.0,
+      "max_spread_bp": 1.0,
+      "model": {
+        "long": {
+          "intercept_bp": -29.207936196194495,
+          "weights": {
+            "ret_30s_bp": 0.07581910492123699,
+            "ret_60s_bp": -0.009625123063002457,
+            "ret_300s_bp": -0.023392724278238835,
+            "ret_900s_bp": 0.029473699983265027,
+            "bbo_imbalance": -0.9143732834670583,
+            "spread_bp": -0.9535412118401402,
+            "depth_log": 3.407999678460768,
+            "flow_60s": 2.2279412016484215,
+            "flow_300s": -7.365341137659708
+          }
+        },
+        "short": {
+          "intercept_bp": 9.174972163686514,
+          "weights": {
+            "ret_30s_bp": -0.07581910492123699,
+            "ret_60s_bp": 0.009625123063002457,
+            "ret_300s_bp": 0.023392724278238835,
+            "ret_900s_bp": -0.029473699983265027,
+            "bbo_imbalance": 0.9143732834670583,
+            "spread_bp": -0.9535412118401402,
+            "depth_log": -3.4133829438116505,
+            "flow_60s": -2.2279412016484215,
+            "flow_300s": 7.365341137659708
+          }
+        }
+      },
+      "validation_status": "failed",
+      "validation_count": 0,
+      "validation_accuracy": 0.0,
+      "validation_win_rate": 0.0,
+      "validation_net_bp": 0.0,
+      "validation_days": 1,
+      "validation_sample_days": 1,
+      "validation_sample_hours": 24,
+      "validation_cohort": "primary_untouched",
+      "stress_net_usdt": 0.0
+    },
+    "10": {
+      "horizon_ms": 600000,
+      "decision_ms": 30000,
+      "fee_bp": 5.0,
+      "quantity": 1.0,
+      "entry_latency_ms": 5000,
+      "exit_latency_ms": 5000,
+      "max_quote_age_ms": 2000,
+      "guard_funding_hour": true,
+      "min_net_bp": 2.0,
+      "max_spread_bp": 1.0,
+      "model": {
+        "long": {
+          "intercept_bp": -55.6637317809688,
+          "weights": {
+            "ret_30s_bp": 0.07286595873041612,
+            "ret_60s_bp": -0.19016213254328962,
+            "ret_300s_bp": 0.07213869311632522,
+            "ret_900s_bp": 0.09390482478450327,
+            "bbo_imbalance": -0.7735755389639852,
+            "spread_bp": -0.8793120404722485,
+            "depth_log": 8.651750698028659,
+            "flow_60s": -0.5267995523820529,
+            "flow_300s": -14.139739607205346
+          }
+        },
+        "short": {
+          "intercept_bp": 35.5565535630145,
+          "weights": {
+            "ret_30s_bp": -0.07286595873041612,
+            "ret_60s_bp": 0.19016213254328962,
+            "ret_300s_bp": -0.07213869311632522,
+            "ret_900s_bp": -0.09390482478450327,
+            "bbo_imbalance": 0.7735755389639852,
+            "spread_bp": -0.8793120404722485,
+            "depth_log": -8.661261176308633,
+            "flow_60s": 0.5267995523820529,
+            "flow_300s": 14.139739607205346
+          }
+        }
+      },
+      "validation_status": "failed",
+      "validation_count": 49,
+      "validation_accuracy": 0.4897959183673469,
+      "validation_win_rate": 0.2857142857142857,
+      "validation_net_bp": -11.35500681823437,
+      "validation_days": 1,
+      "validation_sample_days": 1,
+      "validation_sample_hours": 24,
+      "validation_cohort": "primary_untouched",
+      "stress_net_usdt": -8.72928000000005
+    }
+  },
+  "profile_sha256": "0155e8220f91a3d6b37d40b3abfbfbc1c924e3fafadd59bf1941e79e66552a7f"
+}

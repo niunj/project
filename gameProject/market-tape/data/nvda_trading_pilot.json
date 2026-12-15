@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "version": "nvda-ridge-v1-2026-12-04",
+  "symbol": "NVDA-USDT-SWAP",
+  "horizon_ms": 900000,
+  "decision_ms": 60000,
+  "fee_bp": 5.0,
+  "quantity": 1.0,
+  "entry_latency_ms": 5000,
+  "exit_latency_ms": 5000,
+  "max_quote_age_ms": 2000,
+  "guard_funding_hour": true,
+  "min_net_bp": 0.0,
+  "max_spread_bp": 2.0,
+  "intercept_bp": -12.923329264521627,
+  "weights": {
+    "ret_60s_bp": -0.021406347928370466,
+    "ret_300s_bp": 0.03700275019505322,
+    "ret_900s_bp": -0.007150375325172718,
+    "bbo_imbalance": 1.7530681705225746,
+    "spread_bp": 11.59289762184369,
+    "flow_300s": -3.8095710905018443
+  },
+  "validation_status": "failed",
+  "validation_count": 2,
+  "validation_net_bp": 5.730893037619395
+}
