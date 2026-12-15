@@ -1,0 +1,8 @@
+The S-57 table is derived from the GDAL S-57 driver data files.
+See GDAL.txt for attribution and licensing.
+The S-101 code table uses the IHO S-101 Feature Catalogue 2.0.0 from the
+IHO S-164 Sub-Group test repository. Abbreviated names, codes, bindings and
+listed values are extracted for inspection. No portrayal catalogue, official
+chart data or authentication material is bundled. The derived index is not
+an official IHO product or endorsement. See tools/sources.json for the
+pinned origins and checksums, and tools/catalog.py for the transformation.

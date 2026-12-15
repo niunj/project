@@ -1,0 +1,8 @@
+build*/
+dist/
+godot/bin/
+godot/.godot/
+*.uid
+__pycache__/
+.env
+/target/

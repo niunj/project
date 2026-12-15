@@ -1,0 +1,1 @@
+{"enabled_classes":["RefCounted","Image","OS","FileAccess","WorkerThreadPool","Engine","ClassDB","ProjectSettings","ResourceLoader","ResourceSaver","XMLParser","Semaphore","Mutex","Thread"]}

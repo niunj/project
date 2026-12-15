@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>潮图 · Soundings</title>
+<style>
+*{box-sizing:border-box}body{margin:0;--ink:#193640;--paper:white;--light:#dce7e7;--sub:#5b737d;--accent:#00776d;display:grid;grid-template:68px 1fr 36px/242px 1fr;height:100vh;height:100dvh;background:var(--paper);color:var(--ink);font:14px system-ui,sans-serif;overflow:hidden}
+body.dark{--ink:#e2edf2;--paper:#172a38;--light:#355260;--sub:#a3bac4;color-scheme:dark}
+header,footer{grid-column:1/-1;display:flex;align-items:center;gap:12px;padding:0 20px;border-bottom:1px solid var(--light)}
+header svg{width:36px}header strong{font-size:20px}header b{font-size:13px;color:var(--sub);letter-spacing:1px}
+small{color:var(--sub);line-height:1.8;font-size:13px}.space{flex:1}
+button,.open{cursor:pointer;font:inherit;font-weight:600;color:inherit;background:var(--paper);border:1px solid var(--light);border-radius:9px;min-height:40px;padding:0 15px;display:grid;place-items:center}
+button:hover{border-color:var(--accent)}.open{background:var(--accent);color:white;border:0}aside{padding:22px 20px;overflow:auto;border-right:1px solid var(--light)}
+h2{font-size:17px;overflow-wrap:anywhere;margin:6px 0}hr{border:0;border-top:1px solid var(--light);margin:20px 0}
+#layers label{display:flex;align-items:center;gap:12px;cursor:pointer;height:42px}
+#layers label i{width:10px;height:10px;border-radius:50%}
+input[type=checkbox]{appearance:none;cursor:pointer;margin-left:auto;width:35px;height:21px;border-radius:18px;background:#b6c5cc;padding:3px}
+input:checked{background:var(--accent)}input:before{content:"";display:block;background:white;width:15px;height:15px;border-radius:50%}input:checked:before{margin-left:14px}
+#demo{margin:24px 0 16px;width:100%}main{min-width:0;min-height:0;position:relative;overflow:hidden;background:#dfeef3}
+canvas{width:100%;height:100%;touch-action:none;cursor:grab;display:block}canvas:active{cursor:grabbing}
+nav{position:absolute;bottom:18px;right:18px;display:grid;gap:5px}nav button{font-size:22px;width:44px;height:44px;padding:0;box-shadow:0 2px 6px #17374412}#fit{font-size:14px;margin-top:6px}
+#north,#scale,#hit,#error{position:absolute;background:var(--paper);border-radius:9px;padding:10px 14px;box-shadow:0 2px 8px #14344214}
+#north{right:18px;top:24px;width:44px;height:44px;border-radius:50%;text-align:center;font:bold 12px monospace;padding:6px}#north:after{content:"";display:block;margin:3px auto 0;width:15px;height:13px;background:#e56e52;clip-path:polygon(50% 0%,100% 100%,50% 74%,0% 100%)}
+#scale{bottom:16px;left:16px;font:12px monospace}#bar{height:6px;border:solid currentColor;border-width:0 1px 2px;margin-top:5px}
+#hit{bottom:77px;left:16px;max-height:60%;width:min(340px,calc(100% - 96px));overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;line-height:1.8}
+#close{float:right;min-height:28px;padding:0 7px}#error{top:18px;left:16px;max-width:75%;background:#9e422e;color:white}
+footer{font-size:12px;border-top:1px solid var(--light);border-bottom:none;color:var(--sub)}footer b{color:#cc6a31}#toggle,#mobile{display:none}
+@media(max-width:800px),(max-height:540px){
+body{grid-template:60px 1fr 34px/1fr}header,footer{padding:0 10px;gap:6px}header svg{width:29px}header strong{font-size:17px}header b,header small,#notice{display:none}button,.open{padding:0 10px;font-size:13px}aside{display:none;position:absolute;top:60px;left:0;bottom:34px;width:245px;z-index:2;background:var(--paper);box-shadow:4px 0 20px #19364022}aside.show,#toggle{display:grid}aside.show{display:block}#mobile{display:block;position:absolute;top:15px;left:12px;border-radius:8px;background:var(--paper);padding:7px 10px;max-width:72%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}footer{font-size:11px}}
+#timeline{position:absolute;top:52px;left:14px;background:var(--paper);border-radius:10px;padding:10px 14px;font-size:13px;box-shadow:0 2px 8px #1232}
+#timeline input{display:block;width:196px;accent-color:var(--accent);margin:8px 0 0}
+#hit div{max-height:42vh;overflow:auto;overflow-wrap:anywhere}
+</style>
+<header><svg viewBox="0 0 36 36"><circle cx="18" cy="18" r="18" fill="#00776d"/><path fill="white" d="M24 5 22 27 16 22 7 23Z"/></svg><strong>潮图</strong><b>SOUNDINGS</b><span class="space"></span><small>拖动平移　·　滚轮缩放　·　单击查询</small><span class="space"></span><button id="toggle">图层</button><button id="night">夜间</button><button class="open" id="open">打开海图</button><input id="file" type="file" hidden></header>
+<aside><small>当前图幅</small><h2 id="name">加载中…</h2><small id="meta"></small><hr><b>显示图层</b><div id="layers"></div><div id="legend" hidden><b></b><div style="height:12px;border-radius:4px;margin:12px 0"></div><small>范围外使用端点颜色。点击图面查询原始数值。</small></div><button id="demo">载入演示海图</button><small>未加密 ENC、HDF5 栅格与 GML 航警。按顺序打开更新文件。<br>本地处理 · 简化符号</small></aside>
+<main><canvas></canvas><div id="timeline" hidden><span></span><input type="range" min="0" step="1" aria-label="时次"></div><div id="mobile"></div><div id="north">N</div><nav><button id="plus" aria-label="放大">+</button><button id="minus" aria-label="缩小">−</button><button id="fit">全图</button></nav><div id="scale"><span></span><div id="bar"></div></div><div id="hit" hidden><button id="close">×</button><div></div></div><div id="error" hidden></div></main>
+<footer><b>仅供查看 · 禁止导航</b><span id="notice">WGS 84　/　墨卡托　·　简化显示</span><span class="space"></span><span id="coord"></span></footer>
+<script type="text/plain" id="worker">WORKER_SOURCE</script>
+<script>
+const $=s=>document.querySelector(s), canvas=$("canvas"), ctx=canvas.getContext("2d",{alpha:false});
+const worker=new Worker(URL.createObjectURL(new Blob([$("#worker").textContent],{type:"text/javascript"})));
+let busy=false, queue=[], w=0,h=0,mask=63,night=false;
+function flush(){
+  if(busy||!queue.length)return;
+  busy=true; const messages=queue; queue=[];
+  worker.postMessage(messages,messages.filter(m=>["open","update"].includes(m[0])).map(m=>m[1]));
+}
+function send(...cmd){
+  $("#hit").hidden=true;$("#error").hidden=true;
+  if(cmd[0]==="pan"&&queue.at(-1)?.[0]==="pan"){queue.at(-1)[1]+=cmd[1];queue.at(-1)[2]+=cmd[2];}
+  else queue.push(cmd);
+  flush();
+}
+function fail(msg){$("#error").textContent=msg;$("#error").hidden=false;}
+worker.onerror=e=>fail(e.message);
+worker.onmessage=({data:{info:i,pixels,hit,failure}})=>{
+  busy=false;
+  if(failure) fail(failure);
+  if(pixels){
+    if(canvas.width!==i.width||canvas.height!==i.height){canvas.width=i.width;canvas.height=i.height;}
+    ctx.putImageData(new ImageData(pixels,i.width,i.height),0,0);
+    $("#name").textContent=i.name;$("#meta").textContent=i.format+"　/　"+i.features+" 个要素 · 略过 "+i.skipped;
+    if(i.grid) $("#meta").textContent=i.format+"  /  "+i.grid.columns+" × "+i.grid.rows;
+    [...$("#layers").children].forEach((el,j)=>el.style.display=i.grid&&![1,5].includes(j)?"none":"");
+    $("#layers").children[1].childNodes[1].textContent=i.grid?"产品栅格":"水深区与等深线";
+    $("#legend").hidden=!i.grid;
+    if(i.grid){
+      const [title,colors]={"S-102":["水深  0 至 53.6 m · 对数","#ccf2e4,#0d477a"],"S-104":["水位  −5 至 5 m","#175ca3,#fbbb5f"],"S-111":["流速  0 至 3 kn","#c0efe5,#274691"]}[i.format];
+      $("#legend b").textContent=title;
+      $("#legend div").style.background="linear-gradient(90deg,"+colors+")";
+      $("#legend div").style.filter=i.night?"brightness(.48)":"";
+    }
+    $("#timeline").hidden=!(i.grid?.count>1);
+    if(i.grid?.count>1){
+      $("#timeline span").textContent=i.grid.time+"  ·  "+(i.grid.active+1)+"/"+i.grid.count;
+      $("#timeline input").max=i.grid.count-1;
+      $("#timeline input").value=i.grid.active;
+    }
+    $("#notice").textContent="WGS 84  /  墨卡托  ·  "+(i.edition?"版次 "+i.edition+"  ·  更新 "+i.update:"简化显示");
+    if(i.withdrawn)fail("图幅已撤销，请打开替代图幅");
+    $("#mobile").textContent=i.name+"  ·  "+i.format;
+    $("#coord").textContent=i.lon.toFixed(5)+"°, "+i.lat.toFixed(5)+"°";
+    let d=10**Math.floor(Math.log10(i.mpp*100)); if(d*5<i.mpp*110)d*=5;else if(d*2<i.mpp*110)d*=2;
+    $("#scale span").textContent=d>=1000?d/1000+" km":Number(d.toPrecision(3))+" m";
+    $("#bar").style.width=d/i.mpp+"px";
+  }
+  if(hit&&!queue.length){
+    const f=hit.feature;
+    const groups=(hit.details||[]).map(d=>[d.type+"  #"+d.id,...Object.entries(d.attributes).map(([k,v])=>k+"  "+v),...d.records.filter(r=>r.labels?.length).map(r=>r.name+"  "+r.labels.join(", "))].join("\n"));
+    $("#hit div").textContent=groups.length?[hit.lon.toFixed(6)+"°, "+hit.lat.toFixed(6)+"°",f?.depth!=null?"水深 "+f.depth+" m":"",...groups,hit.hits.length>64?"仅显示前 64 项":""].filter(Boolean).join("\n\n"):[f?f.type+"  #"+f.id:"坐标",hit.lon.toFixed(6)+"°, "+hit.lat.toFixed(6)+"°",f?.depth!=null?"水深 "+f.depth+" m":"",...Object.entries(f?.attributes||{}).map(([k,v])=>k+"  "+v)].filter(Boolean).join("\n");$("#hit").hidden=false;
+  }
+  flush();
+};
+$("#timeline input").onchange=e=>send("setTime",Number(e.target.value));
+new ResizeObserver(()=>{
+  const ratio=Math.min(1,3200/Math.max(canvas.clientWidth,canvas.clientHeight));
+  w=Math.max(1,Math.round(canvas.clientWidth*ratio));h=Math.max(1,Math.round(canvas.clientHeight*ratio));
+  queue.push(["resize",w,h]);send("fit");
+}).observe(canvas);
+["陆地与岸线","水深区与等深线","水深标注","航标与灯光","其他要素","经纬网"].forEach((title,i)=>{
+ const row=document.createElement("label"),dot=document.createElement("i"),check=document.createElement("input");
+ dot.style.background=["#e5ce96","#5bb2c1","#396685","#e47454","#9c83ab","#98adaf"][i];
+ check.type="checkbox";check.checked=true;check.onchange=()=>{mask^=1<<i;send("style",mask,night)};
+ row.append(dot,title,check);$("#layers").append(row);
+});
+$("#toggle").onclick=()=>$("aside").classList.toggle("show");
+$("#night").onclick=()=>{night=!night;document.body.classList.toggle("dark",night);$("#night").textContent=night?"日间":"夜间";send("style",mask,night)};
+$("#plus").onclick=()=>send("zoom",1.5,w/2,h/2);$("#minus").onclick=()=>send("zoom",1/1.5,w/2,h/2);
+$("#fit").onclick=()=>send("fit");$("#close").onclick=()=>$("#hit").hidden=true;
+$("#demo").onclick=()=>{$("aside").classList.remove("show");send("demo")};
+$("#open").onclick=()=>$("#file").click();
+async function load(file){
+ if(!file)return;
+ $("aside").classList.remove("show");
+ if(file.size>67108864||!file.size)return fail("请选择 64 MiB 以内的文件");
+ try{send(/\.\d{3}$/.test(file.name)&&!file.name.endsWith(".000")?"update":"open",await file.arrayBuffer());}catch(e){fail(e.message)}
+}
+$("#file").onchange=e=>{load(e.target.files[0]);e.target.value=""};
+document.ondragover=e=>e.preventDefault();document.ondrop=e=>{e.preventDefault();load(e.dataTransfer.files[0])};
+const pointers=new Map();
+let moved=false;
+function pos(e){const r=canvas.getBoundingClientRect();return [(e.clientX-r.left)*w/r.width,(e.clientY-r.top)*h/r.height]}
+canvas.onwheel=e=>{e.preventDefault();send("zoom",e.deltaY>0?.8:1.25,...pos(e))};
+canvas.onpointerdown=e=>{
+ $("aside").classList.remove("show");canvas.setPointerCapture(e.pointerId);pointers.set(e.pointerId,pos(e));moved=pointers.size>1;
+};
+canvas.onpointermove=e=>{
+ const prev=pointers.get(e.pointerId);if(!prev)return;
+ const p=pos(e),dx=p[0]-prev[0],dy=p[1]-prev[1];
+ if(!moved&&Math.hypot(dx,dy)<3)return;moved=true;
+ if(pointers.size===2){
+  const other=[...pointers.values()].find(o=>o!==prev);
+  const dist=a=>Math.hypot(a[0]-other[0],a[1]-other[1]);
+  queue.push(["zoom",dist(p)/Math.max(1,dist(prev)),(prev[0]+other[0])/2,(prev[1]+other[1])/2]);
+  send("pan",dx/2,dy/2);
+ }else send("pan",dx,dy);
+ pointers.set(e.pointerId,p);
+};
+canvas.onpointerup=e=>{if(!moved&&pointers.has(e.pointerId))send("pick",...pos(e));pointers.delete(e.pointerId)};
+canvas.onpointercancel=e=>pointers.delete(e.pointerId);
+</script></html>

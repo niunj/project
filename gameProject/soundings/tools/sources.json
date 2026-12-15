@@ -1,0 +1,82 @@
+{
+  "s57attributes.csv": [
+    "f4b6dfe2e82fea5e7ee433e13683292a3fa09bb66750428e4b1578f99a46d2de",
+    "https://raw.githubusercontent.com/OSGeo/gdal/d4937553d74944623dddf51ca052312879819e60/ogr/ogrsf_frmts/s57/data/s57attributes.csv"
+  ],
+  "s57expectedinput.csv": [
+    "d5b09a5c4248f3eb0906a4e3ac68d7380c86f819d70deae3662e736f0597bc6c",
+    "https://raw.githubusercontent.com/OSGeo/gdal/d4937553d74944623dddf51ca052312879819e60/ogr/ogrsf_frmts/s57/data/s57expectedinput.csv"
+  ],
+  "s57objectclasses.csv": [
+    "06acd7c27d8b9cc0e02db9136aff60c9c95cfad2f5c0cbbd9cdf8aa4d07d8716",
+    "https://raw.githubusercontent.com/OSGeo/gdal/d4937553d74944623dddf51ca052312879819e60/ogr/ogrsf_frmts/s57/data/s57objectclasses.csv"
+  ],
+  "test_s102_v3.0_with_QualityOfBathymetryCoverage.h5": [
+    "c6e03cfaeba41530249b0087359250a55de3dfa76a20c2ef5faffc13e29e79c6",
+    "https://raw.githubusercontent.com/OSGeo/gdal/d4937553d74944623dddf51ca052312879819e60/autotest/gdrivers/data/s102/test_s102_v3.0_with_QualityOfBathymetryCoverage.h5"
+  ],
+  "test_s102_v2.1.h5": [
+    "87e8faaf3a942ee2858b0f382ef3764b8befa0a066a09328b0a28a36d056b0be",
+    "https://raw.githubusercontent.com/OSGeo/gdal/d4937553d74944623dddf51ca052312879819e60/autotest/gdrivers/data/s102/test_s102_v2.1.h5"
+  ],
+  "test_s104_v1.1.h5": [
+    "272e60abc3e340cf5189aa8265c85a68f7bcd8fce5341b49830c1f39c15034d7",
+    "https://raw.githubusercontent.com/OSGeo/gdal/d4937553d74944623dddf51ca052312879819e60/autotest/gdrivers/data/s104/test_s104_v1.1.h5"
+  ],
+  "test_s111_v1.2.h5": [
+    "ce074abbf6cf0acd2524d8c0e1983c07083adee6a9866eed4d9246f68c3ab638",
+    "https://raw.githubusercontent.com/OSGeo/gdal/d4937553d74944623dddf51ca052312879819e60/autotest/gdrivers/data/s111/test_s111_v1.2.h5"
+  ],
+  "LICENSE.TXT": [
+    "1dae3468e81d00da56e2936f74d33b8b3ad09d726437f19ce209a5dabea41f77",
+    "https://raw.githubusercontent.com/OSGeo/gdal/d4937553d74944623dddf51ca052312879819e60/LICENSE.TXT"
+  ],
+  "101_Feature_Catalogue_2.0.0.xml": [
+    "7ad76232e2658454150efa8ba5e08f1076f70adee17cf1bff486735d863886df",
+    "https://raw.githubusercontent.com/iho-ohi/S-164-Sub-Group/687498ae344ac1e3497c24acf615ff93ec4cd88c/data/ExchangeSets/S-100/S101Catalogues200/S100_ROOT/S-101/CATALOGUES/101_Feature_Catalogue_2.0.0.xml"
+  ],
+  "10100AA_X01SW.000": [
+    "e5dea337fba7c3c280d3f6830346645d36e01f28d9abb477601dff4dfed9a5de",
+    "https://raw.githubusercontent.com/iho-ohi/S-164-Sub-Group/687498ae344ac1e3497c24acf615ff93ec4cd88c/data/Staging/S-101/v2.0.0/sequentialupdates/10100AA_X01SW.000"
+  ],
+  "10100AA_X01SW.001": [
+    "995f6c9eb83719414d37927114ad2fb18367c80762dad178fedaaeb53ca8584a",
+    "https://raw.githubusercontent.com/iho-ohi/S-164-Sub-Group/687498ae344ac1e3497c24acf615ff93ec4cd88c/data/Staging/S-101/v2.0.0/sequentialupdates/10100AA_X01SW.001"
+  ],
+  "10100AA_X01SW.002": [
+    "3179c1ba97f46796f575b2356f24a81652ba17bcca6c3ee6adf089948f43158d",
+    "https://raw.githubusercontent.com/iho-ohi/S-164-Sub-Group/687498ae344ac1e3497c24acf615ff93ec4cd88c/data/Staging/S-101/v2.0.0/sequentialupdates/10100AA_X01SW.002"
+  ],
+  "10100AA_X01SW.003": [
+    "5243ee71e25ab91fb068e1988d9e8ffaaf27cccff7895b27b18cfc35113941f0",
+    "https://raw.githubusercontent.com/iho-ohi/S-164-Sub-Group/687498ae344ac1e3497c24acf615ff93ec4cd88c/data/Staging/S-101/v2.0.0/sequentialupdates/10100AA_X01SW.003"
+  ],
+  "10100AA_X01SW.004": [
+    "1f82d3d434b2f4bf027348a67c8570310884ceb535aab53e22d736d66fbbb684",
+    "https://raw.githubusercontent.com/iho-ohi/S-164-Sub-Group/687498ae344ac1e3497c24acf615ff93ec4cd88c/data/Staging/S-101/v2.0.0/sequentialupdates/10100AA_X01SW.004"
+  ],
+  "10100AA_X01SW.005": [
+    "5a1782d313242fdff1aee88f2e5c540133b619cdfffe293830ba507cc0df2e92",
+    "https://raw.githubusercontent.com/iho-ohi/S-164-Sub-Group/687498ae344ac1e3497c24acf615ff93ec4cd88c/data/Staging/S-101/v2.0.0/sequentialupdates/10100AA_X01SW.005"
+  ],
+  "102US005MIACB252257.h5": [
+    "b81e426a3f6b40195e34bed669117bc43be156118e3d319f3d00509759af418b",
+    "https://raw.githubusercontent.com/iho-ohi/S-164-Sub-Group/687498ae344ac1e3497c24acf615ff93ec4cd88c/data/Staging/S-102/102US005MIACB252257.h5"
+  ],
+  "104US00_Florida_Ovp_20260101_20260110.h5": [
+    "f0214b33f3286df8e7b7fee22a1e05ec4662dc34a21134805152c930a8a72fd5",
+    "https://raw.githubusercontent.com/iho-ohi/S-164-Sub-Group/687498ae344ac1e3497c24acf615ff93ec4cd88c/data/Staging/S-104/104US00_Florida_Ovp_20260101_20260110.h5"
+  ],
+  "111US00_Florida_Ovp_20260101_20260110.h5": [
+    "d32f9f1c694cfddd732a11590d8952233d16fa9d8ca0d62125e50b353c668d0e",
+    "https://raw.githubusercontent.com/iho-ohi/S-164-Sub-Group/687498ae344ac1e3497c24acf615ff93ec4cd88c/data/Staging/S-111/111US00_Florida_Ovp_20260101_20260110.h5"
+  ],
+  "12400AA164124_NW3_LONLAT.gml": [
+    "3267ed736e7fa9aeb346ea93664c4ef6afa38f153ecb22e0b29d2460a6f8deb3",
+    "https://raw.githubusercontent.com/iho-ohi/S-164-Sub-Group/687498ae344ac1e3497c24acf615ff93ec4cd88c/data/Staging/S-124/NW3/12400AA164124_NW3_LONLAT.gml"
+  ],
+  "1242C00SAMPLES3.GML": [
+    "01df5b79c9b3a994889d19e9784ee598caac763510aa748ac8d462cba29c8483",
+    "https://raw.githubusercontent.com/iho-ohi/S-164-Sub-Group/687498ae344ac1e3497c24acf615ff93ec4cd88c/data/Staging/S-124/NW3/1242C00SAMPLES3.GML"
+  ]
+}
