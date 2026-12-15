@@ -1,9 +1,0 @@
-[gd_resource type="AtlasTexture" load_steps=2 format=3]
-
-[ext_resource type="Texture2D" path="res://assets/buildings/navigation-defense.png" id="1_atlas"]
-
-[resource]
-resource_name = "轨道炮台"
-atlas = ExtResource("1_atlas")
-region = Rect2(1512, 130, 576, 512)
-filter_clip = true

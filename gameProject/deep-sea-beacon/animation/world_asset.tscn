@@ -1,6 +1,0 @@
-[gd_scene format=3]
-
-[ext_resource type="Script" path="res://animation/world_asset.gd" id="1_world_asset"]
-
-[node name="WorldAsset" type="Node2D"]
-script = ExtResource("1_world_asset")

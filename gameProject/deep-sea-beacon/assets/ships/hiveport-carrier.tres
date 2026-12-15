@@ -1,9 +1,0 @@
-[gd_resource type="AtlasTexture" load_steps=2 format=3]
-
-[ext_resource type="Texture2D" path="res://assets/ships/heavy-ships.png" id="1_atlas"]
-
-[resource]
-resource_name = "蜂港母舰"
-atlas = ExtResource("1_atlas")
-region = Rect2(1459, 100, 688, 507)
-filter_clip = true

@@ -1,9 +1,0 @@
-[gd_resource type="AtlasTexture" load_steps=2 format=3]
-
-[ext_resource type="Texture2D" path="res://assets/ships/fleets/corona-fleet/atlas.png" id="1_atlas"]
-
-[resource]
-resource_name = "日帆护卫舰"
-atlas = ExtResource("1_atlas")
-region = Rect2(619, 111, 544, 454)
-filter_clip = true
