@@ -1,0 +1,1 @@
+Only nvEncodeAPI.h from [FFmpeg nv-codec-headers n12.2.72.0](https://github.com/FFmpeg/nv-codec-headers/blob/n12.2.72.0/include/ffnvcodec/nvEncodeAPI.h) is used. Its NVIDIA permissive license is embedded in the header. The encoder implementation is provided at runtime by the NVIDIA driver.

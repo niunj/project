@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "celestial_discs.glsl"
 #include "../earth_atmosphere_optics.glsl"
+#include "../viewport/scene_color.glsl"
 /// sky_dome.frag — 原生平面天空: Rayleigh + Mie + 臭氧单次散射 ray march,
 /// 日盘/月盘 (月相球面明暗 + 地球反照), 程序化星空与银河。
 ///
@@ -213,5 +214,5 @@ void main() {
         scattered+=celestialSky(rayDir,viewTrans,scattered,air,moon.a)+moon.rgb*viewTrans;
     }
 
-    outColor = vec4(acesFilmic(scattered * exposure), 1.0);
+    outColor = vec4(displayRadiance(scattered, exposure), 1.0);
 }

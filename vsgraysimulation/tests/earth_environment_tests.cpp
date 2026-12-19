@@ -1,5 +1,7 @@
+#include <rocky_env/SensorRecorderBridge.h>
+#include <vsgraysim/render/NativeCloudSolver.h>
 #include <rocky_env/EnvApi.h>
-#include <rocky_env/CloudStepClock.h>
+#include <vsgraysim/render/CloudStepClock.h>
 #include <rocky_env/CloudField.h>
 #include <rocky_env/GpuContext.h>
 #include <rocky_env/SceneSource.h>
@@ -21,6 +23,7 @@
 #include <filesystem>
 #include <chrono>
 using namespace rockyenv;
+using vsgraysim::render::CloudStepClock;
 namespace {
 void check(bool value,const char* message){if(!value)throw std::runtime_error(message);}
 std::string function(const std::string& source,const char* name){
@@ -114,7 +117,7 @@ vec3 p=vec3((float(i%17)-8)*180,1100+float((i/17)%17)*50,(float((i/289)%17)-8)*1
 result[i]=cloudDensityField(p,.85,.8,3);})";
     auto stage=vsg::ShaderStage::create(VK_SHADER_STAGE_COMPUTE_BIT,"main",shader);
     auto compiler=vsg::ShaderCompiler::create();vsg::ShaderStages stages{stage};check(compiler&&compiler->compile(stages),"cloud parity shader compile");
-    auto& device=*context.device();HostBuffer output(device,count*sizeof(float),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    auto& device=*recordingDevice(context);HostBuffer output(device,count*sizeof(float),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     auto layout=vsg::DescriptorSetLayout::create(vsg::DescriptorSetLayoutBindings{{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}});
     auto pipelineLayout=vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{layout},vsg::PushConstantRanges{});
     auto descriptor=vsg::DescriptorBuffer::create(vsg::BufferInfoList{vsg::BufferInfo::create(output.buffer,0,count*sizeof(float))},0,0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
@@ -129,7 +132,7 @@ result[i]=cloudDensityField(p,.85,.8,3);})";
 }
 std::vector<float> sensorDensityDispatch(sensor::GpuContext& context,const std::string& shader,vsg::ref_ptr<vsg::floatArray> parameters,uint32_t binding,size_t count){
     auto stage=vsg::ShaderStage::create(VK_SHADER_STAGE_COMPUTE_BIT,"main",shader);vsg::ShaderStages stages{stage};check(vsg::ShaderCompiler::create()->compile(stages),"production sensor density shader compile");
-    auto& device=*context.device();HostBuffer output(device,count*sizeof(float),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    auto& device=*recordingDevice(context);HostBuffer output(device,count*sizeof(float),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     auto layout=vsg::DescriptorSetLayout::create(vsg::DescriptorSetLayoutBindings{{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},{binding,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}});
     auto pipelineLayout=vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{layout},vsg::PushConstantRanges{});
     auto result=vsg::DescriptorBuffer::create(vsg::BufferInfoList{vsg::BufferInfo::create(output.buffer,0,count*sizeof(float))},0,0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
@@ -255,11 +258,37 @@ void sensorCloudGpuParity(sensor::GpuContext& context){
     for(const char* name:{"sensor_vis.frag","band_shade.comp"}){
         const bool visible=std::string(name)=="sensor_vis.frag";std::ifstream file(std::string(SIM_SOURCE_ROOT)+"/shaders/env/"+name);std::ostringstream source;source<<file.rdbuf();const auto production=source.str();
         const auto begin=production.find(visible?"layout(set = 0, binding = 4) uniform VolUbo":"layout(set = 0, binding = 3) uniform BandUbo");check(begin!=std::string::npos,"production cloud UBO block missing");const auto end=production.find(visible?"} vol;":"} bb;",begin);check(end!=std::string::npos,"production cloud UBO block incomplete");
-        std::string declarations="#version 460\nlayout(local_size_x=64)in;layout(set=0,binding=0)buffer Output{float result[];};\n"+production.substr(begin,end+6-begin)+"\n";
+        std::string declarations="#version 460\nlayout(local_size_x=64)in;layout(set=0,binding=0)buffer Output{float result[];};\n";
+        if (!visible) {
+            auto appendType = [&](const char* filename, const char* type) {
+                std::ifstream in(std::filesystem::path(SIM_SOURCE_ROOT)/"shaders/viewport"/filename);
+                std::ostringstream text;
+                text << in.rdbuf();
+                const auto header=text.str();
+                const auto first=header.find(std::string("struct ")+type+" {");
+                const auto last=header.find("};",first);
+                check(first!=std::string::npos && last!=std::string::npos,"missing production UBO type");
+                declarations+=header.substr(first,last+2-first)+"\n";
+            };
+            appendType("native_voxel_exhaust.glsl","OpticalExhaust");
+            const auto dir=std::filesystem::path(SIM_SOURCE_ROOT)/"shaders/viewport";
+            auto readShader=[&](const char* path) {
+                std::ifstream in(dir/path);
+                check(in.good(),"missing production cloud shader");
+                return std::string(std::istreambuf_iterator<char>(in), {});
+            };
+            auto volume=readShader("native_voxel_volume_cloud.glsl");
+            const std::string include="#include \"native_voxel_cloud_types.glsl\"";
+            const auto pos=volume.find(include);
+            check(pos!=std::string::npos,"missing native cloud type include");
+            volume.replace(pos,include.size(),readShader("native_voxel_cloud_types.glsl"));
+            declarations+=volume+"\n";
+        }
+        declarations+=production.substr(begin,end+(visible?6:5)-begin)+"\n";
         for(const char* functionName:{"cHash3","cNoise3","cFbm3","coverageThreshold","continuousCloudDensity","cloudDensityCore","cloudDensity"})declarations+=function(production,functionName);
         float maximum=0;size_t positive=0;
         for(const auto& p:cases){
-            auto values=vsg::floatArray::create(visible?12:96);for(auto& value:*values)value=0;
+            auto values=vsg::floatArray::create(visible?12:3984);for(auto& value:*values)value=0;
             if(visible){(*values)[0]=p.base;(*values)[1]=.7f;(*values)[2]=p.base+p.thickness;(*values)[3]=p.coverage;(*values)[4]=p.density;(*values)[5]=p.speed;(*values)[6]=p.windX;(*values)[7]=p.windZ;(*values)[8]=p.time;(*values)[9]=17.2f;(*values)[10]=3;}
             else {(*values)[6]=p.base;(*values)[7]=.7f;(*values)[8]=p.base+p.thickness;(*values)[9]=p.coverage;(*values)[10]=p.density;(*values)[11]=p.speed;(*values)[12]=p.windX;(*values)[13]=p.windZ;(*values)[14]=p.time;(*values)[15]=17.2f;(*values)[88]=3;}
             const auto main="\nvoid main(){uint i=gl_GlobalInvocationID.x;if(i>=4096)return;vec3 p=vec3((float(i%17)-8)*180,"+std::to_string(p.base)+"+(float((i/17)%17)/16.0)*("+std::to_string(p.thickness)+"+200.0)-100.0,(float((i/289)%17)-8)*170);float distance=float(i%2)*35000.0;result[i]=cloudDensity(p,distance);result[4096+i]=cloudDensityCore(p,distance);}\n";
@@ -284,12 +313,12 @@ std::vector<vsg::vec4> readImage(vsg::Device& device,vsg::ImageView& view){
 void oceanGpuParity(sensor::GpuContext& context){
     constexpr uint32_t N=32;constexpr float patch=256;
     WaveField waves;waves.generate(WaveField::GerstnerSpectral,10,.6,.8,250000,10800,8,2,80);waves.setChoppy(.65f);
-    OceanFFTField ocean;const auto built=ocean.buildOffscreen(*context.device(),N,patch);check(built.ok,built.error);ocean.updateSpectrum(waves,30,.6,.8);
-    auto graph=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(context.device()),uint32_t(context.device()->getPhysicalDevice()->getQueueFamily(VK_QUEUE_GRAPHICS_BIT)));graph->addChild(vsg::ref_ptr<vsg::Commands>(ocean.commands()));context.compile(graph);
+    OceanFFTField ocean;const auto built=ocean.buildOffscreen(*recordingDevice(context),N,patch);check(built.ok,built.error);ocean.updateSpectrum(waves,30,.6,.8);
+    auto graph=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(recordingDevice(context)),uint32_t(context.queueFamily()));graph->addChild(vsg::ref_ptr<vsg::Commands>(ocean.commands()));context.compile(graph);
     float rms=0;
     for(float time:{12.5f,12.75f}){
         ocean.onFrame(time,30,.65f,1);context.execute(graph);
-        const auto displacement=readImage(*context.device(),*ocean.displacementMap()),normal=readImage(*context.device(),*ocean.slopeFoamMap());float maximum=0;
+        const auto displacement=readImage(*recordingDevice(context),*ocean.displacementMap()),normal=readImage(*recordingDevice(context),*ocean.slopeFoamMap());float maximum=0;
         for(uint32_t y=0;y<N;++y)for(uint32_t x=0;x<N;++x){
             const auto index=size_t(y)*N+x;const double ex=(double(x)+.5-N/2.)*patch/N,ez=(double(y)+.5-N/2.)*patch/N;
             const auto sample=ocean.sample(ex,ez,time);const auto& actual=displacement[index];maximum=std::max(maximum,vsg::length(vsg::vec3(actual.x,actual.y,actual.z)-sample.displacement));
@@ -303,17 +332,17 @@ void oceanGpuParity(sensor::GpuContext& context){
 void gpuVoxelCloudDynamics(sensor::GpuContext& context){
     GpuVoxelCloudConfig config;config.width=32;config.height=24;config.depth=32;
     config.voxelSizeMetres=30;config.originMetres={-480,700,-480};config.pressureIterations=8;
-    GpuVoxelCloud cloud;const auto built=cloud.build(*context.device(),config);check(built.ok,built.error);
-    const auto family=uint32_t(context.device()->getPhysicalDevice()->getQueueFamily(VK_QUEUE_GRAPHICS_BIT));
-    auto initialize=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(context.device()),family);
+    GpuVoxelCloud cloud;const auto built=cloud.build(*recordingDevice(context),config);check(built.ok,built.error);
+    const auto family=uint32_t(context.queueFamily());
+    auto initialize=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(recordingDevice(context)),family);
     initialize->addChild(vsg::ref_ptr<vsg::Commands>(cloud.initializationCommands()));
-    auto step=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(context.device()),family);
+    auto step=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(recordingDevice(context)),family);
     step->addChild(vsg::ref_ptr<vsg::Commands>(cloud.stepCommands()));
     context.compile(initialize);context.compile(step);context.execute(initialize);
     GpuVoxelCloudFrame frame;frame.ambientWind={4,0,1};frame.ambientVapourMixingRatio=.010f;
     for(int i=0;i<6;++i){frame.simulationSeconds=i*frame.stepSeconds;cloud.update(frame);context.execute(step);}
-    const auto beforeState=readImage(*context.device(),*cloud.thermodynamicMap());
-    const auto beforeVelocity=readImage(*context.device(),*cloud.velocityMap());
+    const auto beforeState=readImage(*recordingDevice(context),*cloud.thermodynamicMap());
+    const auto beforeVelocity=readImage(*recordingDevice(context),*cloud.velocityMap());
     double liquid=0;float maxVelocity=0;
     for(size_t i=0;i<beforeState.size();++i){
         check(std::isfinite(beforeState[i].y)&&beforeState[i].y>=0,"GPU cloud produced invalid liquid water");
@@ -325,8 +354,8 @@ void gpuVoxelCloudDynamics(sensor::GpuContext& context){
         aircraft.centreMetres={-180.f+i*45.f,900.f,0.f};frame.colliders={aircraft};
         frame.simulationSeconds=(6+i)*frame.stepSeconds;cloud.update(frame);context.execute(step);
     }
-    const auto afterState=readImage(*context.device(),*cloud.thermodynamicMap());
-    const auto afterVelocity=readImage(*context.device(),*cloud.velocityMap());
+    const auto afterState=readImage(*recordingDevice(context),*cloud.thermodynamicMap());
+    const auto afterVelocity=readImage(*recordingDevice(context),*cloud.velocityMap());
     double disturbance=0;float wakeVelocity=0;
     for(size_t i=0;i<afterState.size();++i){
         disturbance+=std::abs(afterState[i].y-beforeState[i].y);
@@ -347,7 +376,7 @@ void gpuVoxelCloudDynamics(sensor::GpuContext& context){
     }
     frame.colliders=swarm;
     for(int i=0;i<4;++i){frame.simulationSeconds=(14+i)*frame.stepSeconds;cloud.update(frame);context.execute(step);}
-    const auto swarmState=readImage(*context.device(),*cloud.thermodynamicMap());
+    const auto swarmState=readImage(*recordingDevice(context),*cloud.thermodynamicMap());
     for(const auto& v:swarmState)
         check(std::isfinite(v.y)&&v.y>=0&&std::isfinite(v.x)&&v.x>=0,"32-collider swarm produced invalid cloud state");
     double swarmLiquid=0;for(const auto& v:swarmState)swarmLiquid+=v.y;
@@ -364,7 +393,7 @@ void gpuRainConservation(sensor::GpuContext& context){
     outputImage->format=VK_FORMAT_R32G32B32A32_SFLOAT;outputImage->extent={side,side,side};
     outputImage->mipLevels=outputImage->arrayLayers=1;outputImage->samples=VK_SAMPLE_COUNT_1_BIT;
     outputImage->usage=VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    auto output=vsg::createImageView(context.device(),outputImage,VK_IMAGE_ASPECT_COLOR_BIT);
+    auto output=vsg::createImageView(recordingDevice(context),outputImage,VK_IMAGE_ASPECT_COLOR_BIT);
     auto parameters=vsg::vec4Array::create(71,vsg::vec4{});
     (*parameters)[0]=vsg::vec4(0,700,0,24);(*parameters)[1]=vsg::vec4(8,8,8,.05f);
     (*parameters)[3]=vsg::vec4(285.15f,90000,9.80665f,.0065f);(*parameters)[4]=vsg::vec4(2.2f,.45f,1,1);
@@ -385,8 +414,8 @@ void gpuRainConservation(sensor::GpuContext& context){
             VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,outputImage,VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1})));
     commands->addChild(vsg::BindComputePipeline::create(vsg::ComputePipeline::create(layout,stage)));
     commands->addChild(vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,set));commands->addChild(vsg::Dispatch::create(2,2,2));
-    auto graph=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(context.device()),uint32_t(context.device()->getPhysicalDevice()->getQueueFamily(VK_QUEUE_GRAPHICS_BIT)));graph->addChild(commands);
-    context.compile(graph);context.execute(graph);const auto result=readImage(*context.device(),*output);
+    auto graph=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(recordingDevice(context)),uint32_t(context.queueFamily()));graph->addChild(commands);
+    context.compile(graph);context.execute(graph);const auto result=readImage(*recordingDevice(context),*output);
     double total=0,moment=0;
     for(size_t i=0;i<result.size();++i){check(result[i].a>=0&&std::isfinite(result[i].a),"rain sedimentation became negative");total+=result[i].a;moment+=result[i].a*((i/side)%side);}
     check(std::abs(total-.002)<1e-8 && moment/total<6.,"rain failed conservative downward transport");
@@ -394,26 +423,37 @@ void gpuRainConservation(sensor::GpuContext& context){
     std::cout<<"PASS: independent rain sedimentation preserves water and descends\n";context.clearGraphs();
 }
 void gpuVoxelCloudBatches(sensor::GpuContext& context){
-    const auto family=uint32_t(context.device()->getPhysicalDevice()->getQueueFamily(VK_QUEUE_GRAPHICS_BIT));
+    const auto family=uint32_t(context.queueFamily());
     for(uint32_t capacity:{1u,8u,16u}) {
         GpuVoxelCloudConfig config;config.width=config.height=config.depth=8;
         config.maxColliders=capacity;config.pressureIterations=4;
         GpuVoxelCloud batch,serial;
-        check(batch.build(*context.device(),config).ok&&serial.build(*context.device(),config).ok,"small collider cloud build");
-        auto initialization=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(context.device()),family);
+        check(batch.build(*recordingDevice(context),config).ok&&serial.build(*recordingDevice(context),config).ok,"small collider cloud build");
+        auto initialization=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(recordingDevice(context)),family);
         initialization->addChild(vsg::ref_ptr<vsg::Commands>(batch.initializationCommands()));
         initialization->addChild(vsg::ref_ptr<vsg::Commands>(serial.initializationCommands()));
-        auto a=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(context.device()),family);
-        auto b=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(context.device()),family);
+        auto a=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(recordingDevice(context)),family);
+        auto b=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(recordingDevice(context)),family);
         a->addChild(vsg::ref_ptr<vsg::Commands>(batch.stepCommands()));b->addChild(vsg::ref_ptr<vsg::Commands>(serial.stepCommands()));
         context.compile(initialization);context.compile(a);context.compile(b);context.execute(initialization);
         GpuVoxelCloudFrame frame;frame.stepSeconds=float(CloudStepClock::stepSeconds);
+        vsgraysim::render::GpuVoxelCloudConfig domain;
+        domain.width=domain.height=domain.depth=8;
+        domain.maxColliders=capacity;
+        domain.pressureIterations=config.pressureIterations;
+        vsgraysim::render::NativeCloudSolver native(domain);
+        vsgraysim::render::GpuVoxelCloudFrame input;
+        input.stepSeconds=frame.stepSeconds;
+        native.advance(input,4);
         batch.update(frame,4);context.execute(a);
         for(int k=0;k<4;++k){serial.update(frame);context.execute(b);}
-        const auto actual=readImage(*context.device(),*batch.thermodynamicMap());
-        const auto expected=readImage(*context.device(),*serial.thermodynamicMap());
+        const auto actual=readImage(*recordingDevice(context),*batch.thermodynamicMap());
+        const auto expected=readImage(*recordingDevice(context),*serial.thermodynamicMap());
+        auto cells=native.readThermodynamics();
+        check(cells.size()==actual.size()&&native.revision()==batch.revision(),"native volume revision");
         float maximum=0;
         for(size_t k=0;k<actual.size();++k)for(int c=0;c<4;++c){
+            check(std::abs(cells[k][c]-actual[k][c])<1e-6f,"native cloud divergence from compatibility solver");
             check(std::isfinite(actual[k][c]),"small collider capacity corrupted cloud state");
             maximum=std::max(maximum,std::abs(actual[k][c]-expected[k][c]));
         }
@@ -428,17 +468,17 @@ void gpuVoxelCloudSeedLifecycle(sensor::GpuContext& context){
     // the pressure solve from the previous converged field.
     GpuVoxelCloudConfig config;config.width=16;config.height=12;config.depth=16;
     config.voxelSizeMetres=30;config.originMetres={-240,700,-240};config.pressureIterations=8;
-    GpuVoxelCloud cloud;const auto built=cloud.build(*context.device(),config);check(built.ok,built.error);
-    const auto family=uint32_t(context.device()->getPhysicalDevice()->getQueueFamily(VK_QUEUE_GRAPHICS_BIT));
-    auto initialize=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(context.device()),family);
+    GpuVoxelCloud cloud;const auto built=cloud.build(*recordingDevice(context),config);check(built.ok,built.error);
+    const auto family=uint32_t(context.queueFamily());
+    auto initialize=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(recordingDevice(context)),family);
     initialize->addChild(vsg::ref_ptr<vsg::Commands>(cloud.initializationCommands()));
-    auto step=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(context.device()),family);
+    auto step=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(recordingDevice(context)),family);
     step->addChild(vsg::ref_ptr<vsg::Commands>(cloud.stepCommands()));
     context.compile(initialize);context.compile(step);context.execute(initialize);
     GpuVoxelCloudFrame frame;frame.ambientWind={4,0,1};frame.ambientVapourMixingRatio=.010f;frame.cloudCover=.5f;
     for(int i=0;i<8;++i){frame.simulationSeconds=i*frame.stepSeconds;cloud.update(frame);context.execute(step);}
-    const auto evolvedState=readImage(*context.device(),*cloud.thermodynamicMap());
-    const auto evolvedVelocity=readImage(*context.device(),*cloud.velocityMap());
+    const auto evolvedState=readImage(*recordingDevice(context),*cloud.thermodynamicMap());
+    const auto evolvedVelocity=readImage(*recordingDevice(context),*cloud.velocityMap());
     double liquid=0;for(const auto& v:evolvedState)liquid+=v.y;
     check(liquid>.0005,"seed lifecycle: initial thermal failed to condense");
     // 1) Seed early-out: a reset=0 step must continue evolving the field.
@@ -446,8 +486,8 @@ void gpuVoxelCloudSeedLifecycle(sensor::GpuContext& context){
     //    reseed jumps it back to the initial pattern. Pre-fix the seed pass
     //    repainted state0/velocity0 every step, so both runs were identical.
     cloud.update(frame);context.execute(step);
-    const auto continueState=readImage(*context.device(),*cloud.thermodynamicMap());
-    const auto continueVelocity=readImage(*context.device(),*cloud.velocityMap());
+    const auto continueState=readImage(*recordingDevice(context),*cloud.thermodynamicMap());
+    const auto continueVelocity=readImage(*recordingDevice(context),*cloud.velocityMap());
     auto stateDelta=[&](const std::vector<vsg::vec4>& a,const std::vector<vsg::vec4>& b){
         double delta=0;for(size_t k=0;k<a.size();++k)
             delta+=std::abs(a[k].x-b[k].x)+std::abs(a[k].y-b[k].y)+std::abs(a[k].z-b[k].z);
@@ -455,7 +495,7 @@ void gpuVoxelCloudSeedLifecycle(sensor::GpuContext& context){
     const double drift=stateDelta(continueState,evolvedState);
     // 2) Pressure warm start: after a steady full step pressure0 holds the
     //    converged field (the host keeps the Jacobi iteration count even).
-    const auto convergedPressure=readImage(*context.device(),*cloud.pressureMap());
+    const auto convergedPressure=readImage(*recordingDevice(context),*cloud.pressureMap());
     double pressureEnergy=0;for(const auto& v:convergedPressure)pressureEnergy+=double(v.x)*v.x;
     check(pressureEnergy>1e-8,"pressure solve produced no field to warm-start from");
     //    Re-run only seed..divergence (the 7th dispatch) and read pressure0:
@@ -471,10 +511,10 @@ void gpuVoxelCloudSeedLifecycle(sensor::GpuContext& context){
     }
     divergencePrefix->addChild(vsg::PipelineBarrier::create(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT,0,vsg::MemoryBarrier::create(VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT)));
-    auto pressureGraph=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(context.device()),family);
+    auto pressureGraph=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(recordingDevice(context)),family);
     pressureGraph->addChild(divergencePrefix);context.compile(pressureGraph);
     cloud.update(frame);context.execute(pressureGraph);
-    const auto warmPressure=readImage(*context.device(),*cloud.pressureMap());
+    const auto warmPressure=readImage(*recordingDevice(context),*cloud.pressureMap());
     for(size_t k=0;k<warmPressure.size();++k){
         const float expected=.8f*convergedPressure[k].x;
         check(std::abs(warmPressure[k].x-expected)<=1e-5f*std::max(1.f,std::abs(expected)),
@@ -482,14 +522,14 @@ void gpuVoxelCloudSeedLifecycle(sensor::GpuContext& context){
     // 3) Explicit reset clears the pressure guess: the divergence pass must
     //    zero both buffers when warmStart=0.
     cloud.reset();cloud.update(frame);context.execute(pressureGraph);
-    const auto coldPressure=readImage(*context.device(),*cloud.pressureMap());
+    const auto coldPressure=readImage(*recordingDevice(context),*cloud.pressureMap());
     for(const auto& v:coldPressure)check(v.x==0.f,"reset failed to clear the pressure warm-start buffer");
     //    Finish the seed early-out check: an explicit reset + full step must
     //    jump the field back to the seed pattern, far more than one step of
     //    drift, and must differ from the continued (reset=0) state.
     cloud.reset();cloud.update(frame);context.execute(step);
-    const auto reseedState=readImage(*context.device(),*cloud.thermodynamicMap());
-    const auto reseedVelocity=readImage(*context.device(),*cloud.velocityMap());
+    const auto reseedState=readImage(*recordingDevice(context),*cloud.thermodynamicMap());
+    const auto reseedVelocity=readImage(*recordingDevice(context),*cloud.velocityMap());
     const double jump=stateDelta(reseedState,evolvedState);
     std::cout<<"seed lifecycle drift="<<drift<<", reseed jump="<<jump<<'\n';
     check(std::memcmp(continueState.data(),reseedState.data(),reseedState.size()*sizeof(vsg::vec4))!=0&&
@@ -504,22 +544,22 @@ void gpuVoxelCloudSeedLifecycle(sensor::GpuContext& context){
     for(int i=0;i<8;++i){frame.simulationSeconds=1000.+i*frame.stepSeconds;cloud.update(frame);context.execute(step);}
     cloud.setOriginMetres({360,700,360});
     frame.simulationSeconds=2000.;cloud.update(frame);context.execute(step);
-    const auto rebaseState=readImage(*context.device(),*cloud.thermodynamicMap());
-    const auto rebaseVelocity=readImage(*context.device(),*cloud.velocityMap());
+    const auto rebaseState=readImage(*recordingDevice(context),*cloud.thermodynamicMap());
+    const auto rebaseVelocity=readImage(*recordingDevice(context),*cloud.velocityMap());
     // The seed pass is world-coordinate invariant, but microphysics and the
     // collider wake use absolute world positions, so compare two runs that
     // evolve from the same reset at the SAME origin: only the clock differs.
-    GpuVoxelCloud fresh;const auto freshBuilt=fresh.build(*context.device(),config);check(freshBuilt.ok,freshBuilt.error);
+    GpuVoxelCloud fresh;const auto freshBuilt=fresh.build(*recordingDevice(context),config);check(freshBuilt.ok,freshBuilt.error);
     fresh.setOriginMetres({360,700,360});
-    auto freshInitialize=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(context.device()),family);
+    auto freshInitialize=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(recordingDevice(context)),family);
     freshInitialize->addChild(vsg::ref_ptr<vsg::Commands>(fresh.initializationCommands()));
-    auto freshStep=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(context.device()),family);
+    auto freshStep=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(recordingDevice(context)),family);
     freshStep->addChild(vsg::ref_ptr<vsg::Commands>(fresh.stepCommands()));
     context.compile(freshInitialize);context.compile(freshStep);context.execute(freshInitialize);
     GpuVoxelCloudFrame freshFrame;freshFrame.ambientWind={4,0,1};freshFrame.ambientVapourMixingRatio=.010f;freshFrame.cloudCover=.5f;
     freshFrame.simulationSeconds=0.;fresh.update(freshFrame);context.execute(freshStep);
-    const auto freshState=readImage(*context.device(),*fresh.thermodynamicMap());
-    const auto freshVelocity=readImage(*context.device(),*fresh.velocityMap());
+    const auto freshState=readImage(*recordingDevice(context),*fresh.thermodynamicMap());
+    const auto freshVelocity=readImage(*recordingDevice(context),*fresh.velocityMap());
     check(std::memcmp(rebaseState.data(),freshState.data(),freshState.size()*sizeof(vsg::vec4))==0,
           "rebase seed depends on the simulation clock instead of the fixed weather seed");
     check(std::memcmp(rebaseVelocity.data(),freshVelocity.data(),freshVelocity.size()*sizeof(vsg::vec4))==0,
@@ -563,4 +603,28 @@ void independentFftPatch(){
     std::cout<<"PASS: headless FFT patch is independent of display extent and preserved by scenario configuration\n";
 }
 }
-int main(){try{cloudClockContracts();sparseWindTransport();graphicsShaderContracts();moduleQueries();independentFftPatch();sensor::GpuContext gpu;gpu.initialize();cloudGpuParity(gpu);sensorCloudGpuParity(gpu);objectCloudParity(gpu);oceanGpuParity(gpu);gpuVoxelCloudDynamics(gpu);gpuVoxelCloudSeedLifecycle(gpu);gpuVoxelCloudBatches(gpu);gpuRainConservation(gpu);std::cout<<"PASS: coherent Earth cloud/ocean production GPU fields\n";return 0;}catch(const std::exception& error){std::cerr<<"FAIL: "<<error.what()<<'\n';return 1;}}
+int main(int argc, char** argv) {
+    try {
+        const std::string group = argc == 1 ? "all" : argv[1];
+        check(argc <= 2 && (group == "all" || group == "environment" || group == "density" ||
+              group == "dynamics" || group == "conservation"), "unknown environment test group");
+        sensor::GpuContext gpu;
+        gpu.initialize();
+        if (group == "all" || group == "environment") {
+            graphicsShaderContracts(); moduleQueries(); independentFftPatch(); oceanGpuParity(gpu);
+        }
+        if (group == "all" || group == "density") {
+            cloudGpuParity(gpu); sensorCloudGpuParity(gpu); objectCloudParity(gpu);
+        }
+        if (group == "all" || group == "dynamics") {
+            cloudClockContracts(); sparseWindTransport(); gpuVoxelCloudDynamics(gpu);
+            gpuVoxelCloudSeedLifecycle(gpu); gpuVoxelCloudBatches(gpu);
+        }
+        if (group == "all" || group == "conservation") gpuRainConservation(gpu);
+        std::cout << "PASS: Earth GPU " << group << '\n';
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << '\n';
+        return 1;
+    }
+}

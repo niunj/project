@@ -1,16 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
 get_filename_component(earth_repo "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+include("${earth_repo}/cmake/NoLegacyGraphics.cmake")
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     project(VoxelEarth LANGUAGES CXX)
     set(earth_standalone TRUE)
-endif()
-if(NOT VSGRAYSIM_EARTH_PRODUCT_ADAPTERS)
-    set(VSGRAYSIM_WITH_ROCKY OFF)
-endif()
-if(NOT TARGET vsg::vsg)
-    set(VSG_SUPPORTS_ShaderCompiler OFF CACHE BOOL "Use build-time Vulkan shaders")
-    set(VSG_SUPPORTS_Windowing OFF CACHE BOOL "Host supplies its own surface")
-    add_subdirectory("${earth_repo}/third_party/vsg" vsg EXCLUDE_FROM_ALL)
 endif()
 if(earth_standalone)
     set(VSGRAYSIM_DEPENDENCY_SOURCE "${earth_repo}/third_party")
@@ -28,7 +21,7 @@ if(NOT BULLET_LIBRARIES)
     include("${earth_repo}/cmake/SourceBullet.cmake")
     include("${earth_repo}/cmake/SourceAssimp.cmake")
 endif()
-if(NOT TARGET vsgraysim_objloader)
+if(NOT TARGET vsgraysim_obj_mesh)
     add_subdirectory("${earth_repo}/lib/objloader" objloader)
 endif()
 if(NOT TARGET vsgraysim_simcore)
@@ -41,12 +34,17 @@ find_program(earth_glslang glslangValidator HINTS "${VULKAN_SDK}/bin" "$ENV{VULK
     set(earth_shaders
     viewport/voxel_globe.vert viewport/voxel_globe.frag
     viewport/surface_cluster_select.comp
+    viewport/scene_screen.vert viewport/scene_motion.frag viewport/scene_temporal.frag viewport/scene_present.frag
+    viewport/scene_depth_reduce.comp viewport/scene_object_motion.vert viewport/scene_object_motion.frag
+    viewport/scene_screen_reflection.comp
+    viewport/sky_lighting.comp viewport/local_irradiance.comp
+    viewport/local_reflection_capture.comp viewport/local_reflection_filter.comp
     viewport/terrain_cloud_shadow.vert viewport/terrain_cloud_shadow.frag
     viewport/voxel_ocean.vert viewport/voxel_ocean.frag viewport/voxel_ocean_foam.vert viewport/voxel_ocean_foam.frag
     viewport/voxel_ocean_plume.frag
     viewport/planet_weather.vert viewport/planet_sea.frag viewport/planet_cloud.frag
     viewport/precipitation.vert viewport/precipitation.frag
-    viewport/cloud_light_field.comp
+    viewport/cloud_light_field.comp viewport/surface_cloud_shadow.comp
     viewport/planet_cloud_cached.frag viewport/planet_cloud_raw_cached.frag viewport/planet_cloud_reflection_cached.frag
     viewport/planet_cloud_raw.vert viewport/planet_cloud_raw.frag viewport/planet_cloud_reflection.vert viewport/planet_cloud_reflection.frag viewport/planet_sky_reflection.frag viewport/cloud_light_cache.comp viewport/cloud_temporal_resolve.comp viewport/cloud_temporal_composite.frag viewport/cloud_fog_sky.frag
     env/sky_dome.vert env/sky_dome.frag env/sky_dome_lut.frag env/moon_disk.frag
@@ -94,6 +92,9 @@ foreach(shader IN LISTS earth_shaders)
     if(name STREQUAL "planet_sky_reflection.frag")
         list(APPEND extra_input "${earth_repo}/shaders/env/sky_weather.glsl")
     endif()
+    if(name MATCHES "^(sky_dome_lut|planet_sky_reflection)\\.frag$")
+        list(APPEND extra_input "${earth_repo}/shaders/env/sky_scattering_table.glsl")
+    endif()
     if(name MATCHES "^(sky_dome.*|planet_cloud|terrain_cloud_shadow)\\.frag$")
         list(APPEND extra_input "${earth_repo}/shaders/earth_atmosphere_optics.glsl")
     endif()
@@ -107,6 +108,9 @@ foreach(shader IN LISTS earth_shaders)
     if(name MATCHES "^(voxel_ocean|terrain_cloud_shadow).*frag$")
         list(APPEND extra_input "${earth_repo}/shaders/viewport/marine_fog.glsl")
     endif()
+    if(name STREQUAL "voxel_ocean.frag" OR name STREQUAL "planet_sea.frag")
+        list(APPEND extra_input "${earth_repo}/shaders/viewport/marine_water_radiance.glsl")
+    endif()
     if(name STREQUAL "voxel_ocean.frag")
         list(APPEND extra_input "${earth_repo}/shaders/viewport/marine_specular.glsl" "${earth_repo}/shaders/viewport/rain_water.glsl")
     endif()
@@ -119,62 +123,141 @@ foreach(shader IN LISTS earth_shaders)
     if(name MATCHES "^(planet_cloud|planet_sky_reflection|cloud_temporal|cloud_fog_sky|planet_sea)")
         list(APPEND extra_input "${earth_repo}/shaders/viewport/weather_reflection.glsl" "${earth_repo}/shaders/viewport/planet_cloud_common.glsl" "${earth_repo}/shaders/viewport/cloud_temporal.glsl" "${earth_repo}/shaders/viewport/marine_fog.glsl" "${earth_repo}/shaders/viewport/planet_shell.glsl" "${earth_repo}/shaders/viewport/planet_light.glsl" "${earth_repo}/shaders/viewport/planet_cloud_shadow.glsl" "${earth_repo}/shaders/earth_atmosphere_optics.glsl")
     endif()
+    set(linear_scene false)
+    if(name MATCHES "^(terrain_cloud_shadow|voxel_globe|voxel_ocean|voxel_ocean_plume|planet_sea|planet_cloud|planet_cloud_cached|cloud_temporal_composite|cloud_fog_sky|precipitation|sky_dome|sky_dome_lut)\\.frag$")
+        set(linear_scene true)
+    endif()
+    if(linear_scene OR name MATCHES "^(voxel_ocean.*|planet_(cloud|sky)_reflection.*|planet_cloud_raw.*|scene_present)\\.(vert|frag)$")
+        list(APPEND extra_input "${earth_repo}/shaders/viewport/scene_color.glsl")
+    endif()
+    if(name STREQUAL "terrain_cloud_shadow.frag")
+        list(APPEND extra_input "${earth_repo}/shaders/viewport/terrain_layers.glsl")
+        list(APPEND extra_input "${earth_repo}/shaders/viewport/directional_shadow.glsl")
+    endif()
+    if(name MATCHES "^(sky_lighting|terrain_cloud_shadow|voxel_ocean|planet_(sea|cloud|sky)).*")
+        list(APPEND extra_input "${earth_repo}/shaders/viewport/sky_lighting.glsl")
+    endif()
+    if(name MATCHES "^(terrain_cloud_shadow|voxel_ocean|planet_sea)\\.frag$")
+        list(APPEND extra_input "${earth_repo}/shaders/viewport/surface_cloud_shadow.glsl")
+    endif()
+    if(name STREQUAL "surface_cloud_shadow.comp")
+        list(APPEND extra_input "${earth_repo}/shaders/viewport/planet_cloud_shadow.glsl")
+    endif()
+    if(name MATCHES "^(terrain_cloud_shadow.frag|local_irradiance.comp)$")
+        list(APPEND extra_input "${earth_repo}/shaders/viewport/local_irradiance.glsl"
+            "${earth_repo}/shaders/viewport/sky_lighting.glsl")
+    endif()
+    if(name MATCHES "^scene_(motion|object_motion|temporal)\\.frag$")
+        list(APPEND extra_input "${earth_repo}/shaders/viewport/scene_visibility.glsl")
+    endif()
+    if(name MATCHES "^(terrain_cloud_shadow.frag|local_reflection_.*comp)$")
+        list(APPEND extra_input "${earth_repo}/shaders/viewport/local_reflection.glsl"
+            "${earth_repo}/shaders/viewport/sky_lighting.glsl")
+    endif()
+    if(name STREQUAL "scene_screen_reflection.comp")
+        list(APPEND extra_input "${earth_repo}/shaders/viewport/scene_depth_trace.glsl")
+    endif()
     add_custom_command(OUTPUT "${header}"
         COMMAND "${earth_glslang}" -V --target-env vulkan1.1 --vn "${id}" -o "${header}" "${source}"
         DEPENDS "${source}" ${extra_input} VERBATIM)
     list(APPEND shader_headers "${header}")
     string(APPEND shader_includes "#include \"${id}.h\"\n")
-    string(APPEND shader_cases "    if (name == \"${name}\") return makeStage(VK_SHADER_STAGE_${stage}_BIT, ${id});\n")
+    string(APPEND shader_cases "    if (name == \"${name}\") return {VK_SHADER_STAGE_${stage}_BIT, ${id}, ${linear_scene}};\n")
 endforeach()
+set(sky_lighting_source "${earth_repo}/shaders/viewport/sky_lighting.glsl")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${sky_lighting_source}")
+file(READ "${sky_lighting_source}" sky_lighting_glsl)
+set(directional_shadow_source "${earth_repo}/shaders/viewport/directional_shadow.glsl")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${directional_shadow_source}")
+file(READ "${directional_shadow_source}" directional_shadow_glsl)
+set(local_irradiance_source "${earth_repo}/shaders/viewport/local_irradiance.glsl")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${local_irradiance_source}")
+file(READ "${local_irradiance_source}" local_irradiance_glsl)
+set(local_reflection_source "${earth_repo}/shaders/viewport/local_reflection.glsl")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${local_reflection_source}")
+file(READ "${local_reflection_source}" local_reflection_glsl)
+set(voxel_glass_source "${earth_repo}/shaders/viewport/voxel_glass.glsl")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${voxel_glass_source}")
+file(READ "${voxel_glass_source}" voxel_glass_glsl)
+set(scene_depth_trace_source "${earth_repo}/shaders/viewport/scene_depth_trace.glsl")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${scene_depth_trace_source}")
+file(READ "${scene_depth_trace_source}" scene_depth_trace_glsl)
 configure_file(src/EarthShader.cpp.in "${shader_dir}/EarthShader.cpp" @ONLY)
+configure_file(src/EarthShaderArchive.cpp.in "${shader_dir}/EarthShaderArchive.cpp" @ONLY)
 
 set(env_src "${earth_repo}/env_modules/src")
-add_library(vsgraysim_earth_shaders STATIC "${shader_dir}/EarthShader.cpp" ${shader_headers})
-target_include_directories(vsgraysim_earth_shaders PRIVATE src)
-target_link_libraries(vsgraysim_earth_shaders PUBLIC vsg::vsg)
-target_compile_features(vsgraysim_earth_shaders PUBLIC cxx_std_17)
+find_package(Vulkan REQUIRED)
+add_subdirectory("${earth_repo}/lib/voxel_vulkan" "${CMAKE_BINARY_DIR}/lib/voxel_vulkan")
+add_library(vsgraysim_earth_shader_archive STATIC "${shader_dir}/EarthShaderArchive.cpp" ${shader_headers})
+target_include_directories(vsgraysim_earth_shader_archive PUBLIC src)
+target_link_libraries(vsgraysim_earth_shader_archive PUBLIC Vulkan::Vulkan)
+target_compile_features(vsgraysim_earth_shader_archive PUBLIC cxx_std_20)
+set_target_properties(vsgraysim_earth_shader_archive PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_library(vsgraysim_spectral_sky STATIC ${env_src}/sensor/SensorBand.cpp ${env_src}/sensor/SensorSky.cpp
+    ${env_src}/sensor/SensorAtmosphere.cpp ${env_src}/PhysicalSky.cpp ${env_src}/EphemerisBridge.cpp)
+target_include_directories(vsgraysim_spectral_sky PUBLIC "${earth_repo}/env_modules/include" "${GLM_INCLUDE_DIR}" PRIVATE "${earth_repo}/include")
+target_link_libraries(vsgraysim_spectral_sky PRIVATE vsgraysim_simcore)
+target_compile_features(vsgraysim_spectral_sky PUBLIC cxx_std_17)
+set_target_properties(vsgraysim_spectral_sky PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-add_library(vsgraysim_earth_environment STATIC
-    ${env_src}/EnvCommon.cpp ${env_src}/MoonTexture.cpp ${env_src}/StarTexture.cpp ${env_src}/EphemerisBridge.cpp ${env_src}/AtmospherePhysics.cpp
-    ${env_src}/AtmosphereLUT.cpp ${env_src}/SkyModule.cpp ${env_src}/EnvStack.cpp
-    ${env_src}/WaveField.cpp ${env_src}/OceanFFTField.cpp ${env_src}/CloudModule.cpp
-    ${env_src}/VoxelWeather.cpp ${env_src}/CloudTemporal.cpp ${env_src}/WeatherReflection.cpp ${env_src}/CloudLightCache.cpp ${env_src}/CloudLightField.cpp ${env_src}/SparseCloudVolume.cpp ${env_src}/VoxelCloudCluster.cpp
-    ${env_src}/GpuVoxelCloud.cpp ${env_src}/Precipitation.cpp
-    ${env_src}/OceanModule.cpp ${env_src}/sensor/SensorBand.cpp)
-target_include_directories(vsgraysim_earth_environment PUBLIC "${earth_repo}/env_modules/include"
-    PRIVATE "${env_src}" src)
-target_link_libraries(vsgraysim_earth_environment PUBLIC vsg::vsg vsgraysim_simcore PRIVATE vsgraysim_earth_shaders)
-target_compile_definitions(vsgraysim_earth_environment PRIVATE VSGRAYSIM_WITH_ROCKY=$<BOOL:${VSGRAYSIM_WITH_ROCKY}>)
-if(VSGRAYSIM_WITH_ROCKY)
-    target_link_libraries(vsgraysim_earth_environment PRIVATE ${VSGRAYSIM_ROCKY_TARGET})
+# NativeEnvironment, NativeEarth and the weather passes live in voxel_vulkan.
+# Keep the CPU spectral reference and Earth data independently usable.
+add_library(vsgraysim_earth_environment INTERFACE)
+target_link_libraries(vsgraysim_earth_environment INTERFACE vsgraysim_spectral_sky vsgraysim_simcore)
+if(NOT earth_standalone)
+    target_link_libraries(vsgraysim_earth_environment INTERFACE vsgraysim_voxel_vulkan)
+endif()
+add_subdirectory("${earth_repo}/lib/voxel_assets" "${CMAKE_BINARY_DIR}/lib/voxel_assets")
+add_subdirectory("${earth_repo}/lib/earth_tiles" "${CMAKE_BINARY_DIR}/lib/earth_tiles")
+# Headless world state: no display nodes, shader compiler, or window dependencies.
+if(NOT TARGET vsgraysim_process_runtime)
+    add_subdirectory("${earth_repo}/lib/process_runtime" "${CMAKE_BINARY_DIR}/lib/process_runtime")
+endif()
+if(NOT TARGET vsgraysim_voxel)
+    add_subdirectory(../voxel "${CMAKE_BINARY_DIR}/lib/voxel")
+endif()
+# Objects enter the domain archive to preserve circular world callbacks, but
+# only adapter translation units see external headers and compile definitions.
+include("${earth_repo}/lib/adapters/Dependencies.cmake")
+add_library(vsgraysim_world_inputs INTERFACE)
+target_include_directories(vsgraysim_world_inputs INTERFACE "${earth_repo}/include" "${earth_repo}/third_party/support/json/include")
+target_link_libraries(vsgraysim_world_inputs INTERFACE vsgraysim::asset_runtime vsgraysim::voxel
+    vsgraysim_earth_tiles vsgraysim_simcore vsgraysim_task_runtime)
+function(world_adapter name)
+    add_library(${name} OBJECT ${ARGN})
+    target_compile_features(${name} PRIVATE cxx_std_20)
+    target_link_libraries(${name} PRIVATE vsgraysim_world_inputs)
+    target_include_directories(${name} PRIVATE src)
+    set_target_properties(${name} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endfunction()
+world_adapter(vsgraysim_world_physics ${earth_repo}/src/earth/VoxelDynamics.cpp
+    ${earth_repo}/src/earth/VoxelBuoyancy.cpp ${earth_repo}/lib/adapters/physics/BulletVersion.cpp)
+voxel_use_adapter(vsgraysim_world_physics bullet)
+world_adapter(vsgraysim_world_raster ${earth_repo}/src/earth/EarthDataService.cpp
+    ${earth_repo}/src/earth/TiledVoxelTerrain.cpp)
+target_compile_definitions(vsgraysim_world_raster PRIVATE VSGRAYSIM_EARTH_RASTER=$<BOOL:${VSGRAYSIM_EARTH_PRODUCT_ADAPTERS}>)
+if(VSGRAYSIM_EARTH_PRODUCT_ADAPTERS)
+    voxel_use_adapter(vsgraysim_world_raster raster)
+endif()
+world_adapter(vsgraysim_world_usd ${earth_repo}/lib/usd_bridge/VoxelUsdEdits.cpp)
+target_compile_definitions(vsgraysim_world_usd PRIVATE VSGRAYSIM_HAVE_USD=$<BOOL:${VSGRAYSIM_ENABLE_USD}>)
+if(VSGRAYSIM_ENABLE_USD)
+    voxel_use_adapter(vsgraysim_world_usd usd)
 endif()
 
-add_library(vsgraysim_earth_globe STATIC src/OrbitalGlobe.cpp)
-target_include_directories(vsgraysim_earth_globe PUBLIC "${earth_repo}/include")
-target_link_libraries(vsgraysim_earth_globe PUBLIC vsg::vsg vsgraysim_earth_environment
-    PRIVATE vsgraysim_simcore vsgraysim_earth_shaders)
-add_library(vsgraysim_voxel_earth STATIC
-    src/EnvironmentTerrain.cpp src/TerrainCloudShadow.cpp src/VoxelOceanDisplay.cpp src/SurfaceClusters.cpp
-    ${earth_repo}/src/earth/EarthDataService.cpp
-    ${earth_repo}/src/earth/TiledVoxelTerrain.cpp ${earth_repo}/src/earth/VoxelTerrain.cpp
-    ${earth_repo}/src/earth/VoxelTerrainPhysics.cpp
+add_library(vsgraysim_voxel_domain STATIC
+    ${earth_repo}/src/earth/VoxelTerrain.cpp ${earth_repo}/src/earth/VoxelTerrainPhysics.cpp
     ${earth_repo}/src/earth/TiledVoxelTerrainPhysics.cpp
-    ${earth_repo}/src/earth/VoxelModelVoxelizer.cpp ${earth_repo}/src/earth/AssimpVoxelImport.cpp
+    ${earth_repo}/src/earth/VoxelModelVoxelizer.cpp ${earth_repo}/src/earth/LegacyMeshLoader.cpp
     ${earth_repo}/src/earth/VoxelVolumeCodec.cpp ${earth_repo}/src/earth/VoxelScene.cpp
     ${earth_repo}/src/earth/VoxelScenePackage.cpp ${earth_repo}/src/earth/VoxelTerrainPages.cpp
-    ${earth_repo}/src/earth/SceneWeather.cpp
-    ${earth_repo}/src/earth/VoxelSculpt.cpp
-    ${earth_repo}/src/earth/VoxelFracture.cpp ${earth_repo}/src/earth/VoxelCrush.cpp ${earth_repo}/src/earth/VoxelDynamics.cpp
-    ${earth_repo}/src/earth/VoxelSceneSensors.cpp ${earth_repo}/src/earth/VoxelSensorMaterials.cpp
-    ${earth_repo}/src/earth/VoxelEarthPatch.cpp ${earth_repo}/src/earth/VoxelOcean.cpp ${earth_repo}/src/earth/VoxelBuoyancy.cpp ${earth_repo}/src/earth/VoxelOceanOptics.cpp
-    ${earth_repo}/src/earth/SurfaceMesh.cpp
-    ${earth_repo}/lib/usd_bridge/VoxelUsdEdits.cpp)
-
-if(VSGRAYSIM_ENABLE_USD)
-    target_sources(vsgraysim_voxel_earth PRIVATE "${earth_repo}/lib/usd_bridge/UsdVoxelImport.cpp")
-    target_compile_definitions(vsgraysim_voxel_earth PRIVATE VSGRAYSIM_HAVE_USD=1)
-    target_link_libraries(vsgraysim_voxel_earth PRIVATE ${VSGRAYSIM_PXR_LIBS})
-endif()
+    ${earth_repo}/src/earth/SceneWeather.cpp ${earth_repo}/src/earth/VoxelSculpt.cpp
+    ${earth_repo}/src/earth/VoxelFracture.cpp ${earth_repo}/src/earth/VoxelCrush.cpp
+    ${earth_repo}/src/earth/VoxelSensorMaterials.cpp
+    ${earth_repo}/src/earth/VoxelEarthPatch.cpp ${earth_repo}/src/earth/VoxelOcean.cpp
+    ${earth_repo}/src/earth/VoxelOceanOptics.cpp)
+target_link_libraries(vsgraysim_voxel_domain PUBLIC vsgraysim_world_inputs
+    PRIVATE vsgraysim_world_physics vsgraysim_world_raster vsgraysim_world_usd)
 
 add_library(vsgraysim_meshoptimizer STATIC
     "${earth_repo}/third_party/support/meshoptimizer/allocator.cpp"
@@ -182,12 +265,24 @@ add_library(vsgraysim_meshoptimizer STATIC
     "${earth_repo}/third_party/support/meshoptimizer/spatialorder.cpp")
 target_include_directories(vsgraysim_meshoptimizer PUBLIC "${earth_repo}/third_party/support/meshoptimizer")
 set_target_properties(vsgraysim_meshoptimizer PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(vsgraysim_voxel_earth PUBLIC "${earth_repo}/include" "${earth_repo}/third_party/support/json/include")
-target_link_libraries(vsgraysim_voxel_earth PUBLIC vsgraysim_earth_globe vsgraysim_earth_environment
-    PRIVATE assimp::assimp vsgraysim_objloader vsgraysim_meshoptimizer vsgraysim_earth_shaders ${BULLET_LIBRARIES} ZLIB::ZLIB)
-target_include_directories(vsgraysim_voxel_earth PRIVATE ${BULLET_INCLUDE_DIRS} "${env_src}" "${earth_repo}/third_party/vsgXchange/src/stbi")
+target_compile_features(vsgraysim_voxel_domain PRIVATE cxx_std_20)
+set_target_properties(vsgraysim_voxel_domain PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(vsgraysim_voxel_domain PRIVATE vsgraysim_model_bake vsgraysim_asset_stream vsgraysim_obj_mesh vsgraysim_meshoptimizer ZLIB::ZLIB)
+target_include_directories(vsgraysim_voxel_domain PRIVATE src
+    "${earth_repo}/third_party/assimp/contrib/stb")
+# Both headless measurements and the viewport consume this immutable snapshot.
+add_library(vsgraysim_sensor_scene STATIC ${earth_repo}/src/earth/VoxelSceneSensors.cpp)
+target_include_directories(vsgraysim_sensor_scene PUBLIC "${earth_repo}/env_modules/include"
+    PRIVATE src)
+target_link_libraries(vsgraysim_sensor_scene PUBLIC vsgraysim_voxel_domain)
+target_compile_features(vsgraysim_sensor_scene PRIVATE cxx_std_20)
+set_target_properties(vsgraysim_sensor_scene PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_library(vsgraysim_voxel_earth INTERFACE)
+target_link_libraries(vsgraysim_voxel_earth INTERFACE vsgraysim_sensor_scene vsgraysim_earth_tiles vsgraysim_earth_environment)
+if(NOT earth_standalone)
+    target_link_libraries(vsgraysim_voxel_earth INTERFACE vsgraysim_native_publication)
+endif()
 if(NOT VSGRAYSIM_EARTH_PRODUCT_ADAPTERS)
-    target_compile_definitions(vsgraysim_voxel_earth PRIVATE VSGRAYSIM_EARTH_RASTER=0)
     if(earth_standalone)
         include(CTest)
     endif()
@@ -197,10 +292,12 @@ if(NOT VSGRAYSIM_EARTH_PRODUCT_ADAPTERS)
         target_link_libraries(voxel_earth_scene_contracts PRIVATE vsgraysim_voxel_earth)
         add_test(NAME voxel_earth_unified_scene COMMAND voxel_earth_scene_contracts)
         add_executable(voxel_scene "${earth_repo}/tools/voxel_scene.cpp")
-        target_link_libraries(voxel_scene PRIVATE vsgraysim_voxel_earth)
-        add_executable(voxel_asset_import_contracts "${earth_repo}/tests/voxel_asset_import_tests.cpp")
-        target_link_libraries(voxel_asset_import_contracts PRIVATE vsgraysim_voxel_earth)
-        add_test(NAME voxel_vsg_asset_contracts COMMAND voxel_asset_import_contracts)
+        target_link_libraries(voxel_scene PRIVATE vsgraysim_voxel_domain)
+        if(TARGET voxel_node_fixture)
+            add_executable(voxel_asset_import_contracts "${earth_repo}/tests/voxel_asset_import_tests.cpp")
+            target_link_libraries(voxel_asset_import_contracts PRIVATE voxel_node_fixture vsgraysim_objloader)
+            add_test(NAME voxel_vsg_asset_contracts COMMAND voxel_asset_import_contracts)
+        endif()
         add_executable(assimp_voxel_import_contracts "${earth_repo}/tests/assimp_voxel_import_tests.cpp")
         target_link_libraries(assimp_voxel_import_contracts PRIVATE vsgraysim_voxel_earth)
         add_test(NAME voxel_model_format_import COMMAND assimp_voxel_import_contracts)
@@ -215,10 +312,5 @@ if(NOT VSGRAYSIM_EARTH_PRODUCT_ADAPTERS)
         target_link_libraries(voxel_earth_smoke PRIVATE vsgraysim_voxel_earth)
         add_test(NAME voxel_earth_native_scene COMMAND voxel_earth_smoke "${earth_repo}/config/earth/native-volume.scene.json")
     endif()
-else()
-    target_compile_definitions(vsgraysim_voxel_earth PRIVATE VSGRAYSIM_EARTH_RASTER=1)
-    target_include_directories(vsgraysim_voxel_earth PRIVATE "${SIM_GDAL_INCLUDE}")
-    target_link_libraries(vsgraysim_voxel_earth PRIVATE "${SIM_GDAL_LIBRARY}")
 endif()
-target_link_libraries(vsgraysim_voxel_earth PRIVATE ${CMAKE_DL_LIBS})
-set_target_properties(vsgraysim_earth_shaders vsgraysim_earth_globe vsgraysim_voxel_earth vsgraysim_earth_environment PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(vsgraysim_voxel_domain PRIVATE vsgraysim::process_runtime ${CMAKE_DL_LIBS})

@@ -1,16 +1,21 @@
+#include <vsgraysim/engine/VideoInterop.h>
+#include <vsgraysim/engine/GpuViewGroup.h>
+#include <vsgraysim/engine/Project.h>
 #include "WebWorkspace.h"
 #include "ModelLibrary.h"
 #include <Deployment.h>
-#include <simcore/GeoFrame.h>
-#include <vsgraysim/broker/VoxelEquipmentSource.h>
+#include <simcore/NativeGeodesy.h>
+#include <vsgraysim/model_sdk/ModelExperiment.h>
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QLockFile>
-#include <QProcess>
+#include <vsgraysim/process/Mailbox.h>
+#include <QSocketNotifier>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QUuid>
@@ -24,9 +29,11 @@ using Json = WebWorkspace::Json;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
-Json read(const QString& path) {
+constexpr qint64 layoutByteLimit = 1024*1024;
+
+Json read(const QString& path, qint64 limit = layoutByteLimit) {
     QFile file(path);
-    if (!file.open(QIODevice::ReadOnly) || file.size() > 1024 * 1024) return nullptr;
+    if (!file.open(QIODevice::ReadOnly) || file.size() > limit) return nullptr;
     const auto bytes = file.readAll();
     return Json::parse(bytes.begin(), bytes.end(), nullptr, false);
 }
@@ -38,7 +45,135 @@ void saveFile(const QString& path, const Json& json) {
         throw WorkspaceError{503, "workspace_storage", "工作区写入失败"};
 }
 
-Json validatedCamera(const Json& camera) {
+Json readStored(const QString& path) {
+    if (!QFileInfo::exists(path)) return nullptr;
+    auto result = read(path,2*layoutByteLimit);
+    if (!result.is_object())
+        throw WorkspaceError{503,"workspace_storage","工作区记录无法读取或校验"};
+    return result;
+}
+
+Json emptyLayout() {
+    return {{"revision",uint64_t{0}},{"collaboration_base",uint64_t{0}},
+            {"field_versions",Json::object()},{"last_edit",nullptr},
+            {"positions",Json::object()},{"model_bindings",Json::object()},{"deployments",Json::array()}};
+}
+
+Json overlay(const Json& state) {
+    return {{"positions",state.at("positions")},{"model_bindings",state.value("model_bindings",Json::object())},
+            {"deployments",state.value("deployments",Json::array())}};
+}
+
+Json persistentLayout(const Json& state) {
+    auto result = overlay(state);
+    result.update({{"revision",state.at("revision")},{"collaboration_base",state.at("collaboration_base")},
+                   {"field_versions",state.at("field_versions")},{"last_edit",state.at("last_edit")}});
+    return result;
+}
+
+Json readonlyLayout(Json layout) {
+    layout["editable"] = false;
+    for (auto& object : layout.at("objects")) object["editable"] = false;
+    return layout;
+}
+
+QString historyPath(const QString& head, uint64_t revision) {
+    return QDir(head + ".history").filePath(QString::number(qulonglong(revision)) + ".json");
+}
+
+std::string digest(const Json& value) {
+    return QCryptographicHash::hash(QByteArray::fromStdString(value.dump()),QCryptographicHash::Sha256)
+        .toHex().toStdString();
+}
+
+std::string fileDigest(const QString& path) {
+    QFile file(path);
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    if (!file.open(QIODevice::ReadOnly) || !hash.addData(&file))
+        throw WorkspaceError{503,"publication_source","发布基底资源无法读取"};
+    return hash.result().toHex().toStdString();
+}
+
+Json baseFingerprint(const QString& topic, const QString& root, const Json& authored) {
+    const auto source = engine::projects().open(topic.toStdString());
+    Json result = {{"topic",fileDigest(topic)},
+                   {"earth_map",fileDigest(QString::fromStdString(source.mapPath))},
+                   {"equipment",digest(source.equipmentDocument)}};
+    if (source.scenePath != source.path)
+        result["scene"] = fileDigest(QString::fromStdString(source.scenePath));
+    if (!authored.at("deployments").empty()) {
+        const auto catalogPath = QDir(root).filePath("config/deployment/catalog.json");
+        const auto catalog = read(catalogPath);
+        if (!catalog.is_object())
+            throw WorkspaceError{503,"publication_source","部署目录无法读取"};
+        result["deployment_catalog"] = fileDigest(catalogPath);
+        auto& assets = result["deployment_assets"] = Json::object();
+        for (const auto& action : authored.at("deployments")) {
+            const auto model = action.at("model").get<std::string>();
+            if (assets.contains(model)) continue;
+            const auto path = catalog.at("models").at(model).at("source").at("path").get<std::string>();
+            assets[model] = fileDigest(QDir(root).filePath(QString::fromStdString(path)));
+        }
+    }
+    return result;
+}
+
+bool validDigest(const std::string& value) {
+    return value.size() == 64 && std::all_of(value.begin(),value.end(),[](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+constexpr const char* publicationFormat = "vsgraysim-layout-publication-v1";
+
+Json readPublication(const QString& path,const std::string& id,const std::string& project,const std::string& revision) {
+    auto record=readStored(path);
+    if (record.is_null()) throw WorkspaceError{404,"publication_not_found","场景发布版本不存在"};
+    try {
+        const auto& payload=record.at("payload");
+        if (record.at("snapshot_id")==id && payload.at("format")==publicationFormat &&
+            payload.at("project_id")==project && payload.at("base_revision_id")==revision &&
+            record.at("published_at").is_string() && record.at("author").is_string() && digest(payload)==id)
+            return record;
+    } catch (const Json::exception&) {
+        throw WorkspaceError{503,"publication_integrity","场景发布快照校验失败"};
+    }
+    throw WorkspaceError{503,"publication_integrity","场景发布快照校验失败"};
+}
+
+Json publicPublication(const Json& record) {
+    const auto& payload=record.at("payload");
+    return {{"snapshot_id",record.at("snapshot_id")},{"project_id",payload.at("project_id")},
+            {"base_revision_id",payload.at("base_revision_id")},{"layout_revision",payload.at("layout").at("revision")},
+            {"published_at",record.at("published_at")},{"author",record.at("author")},
+            {"base_fingerprint",payload.at("base_fingerprint")}};
+}
+
+std::set<std::string> changedFields(const Json& current,const Json& restored) {
+    std::set<std::string> fields;
+    const auto compare = [&](const Json& a,const Json& b,const auto& mark) {
+        for (const auto& [id,value] : a.items())
+            if (!b.contains(id) || b.at(id)!=value) mark(id);
+        for (const auto& [id,value] : b.items())
+            if (!a.contains(id)) mark(id);
+    };
+    compare(current.at("positions"),restored.at("positions"),
+            [&](const std::string& id){fields.insert("placement/"+id+"/position");});
+    compare(current.at("model_bindings"),restored.at("model_bindings"),
+            [&](const std::string& id){fields.insert("materials/"+id);});
+    const auto byId=[](const Json& actions) {
+        auto result=Json::object();
+        for (const auto& action:actions) result[action.at("id").get<std::string>()]=action;
+        return result;
+    };
+    compare(byId(current.at("deployments")),byId(restored.at("deployments")),[&](const std::string& id) {
+        fields.insert("placement/"+id+"/definition");
+        fields.insert("placement/"+id+"/position");
+    });
+    return fields;
+}
+
+Json validatedCamera(const Json& camera, bool modelView) {
     if (!camera.is_object()) throw WorkspaceError{400, "invalid_camera", "无效的视口相机"};
     const auto mode = camera.value("preset", "tb");
     const double yaw = camera.value("yaw_deg", 0.);
@@ -59,7 +194,83 @@ Json validatedCamera(const Json& camera) {
             throw WorkspaceError{400,"invalid_camera","无效的相机输入版本"};
         result["input_revision"] = revision;
     }
-    if (workspace && camera.contains("focus_m")) {
+    if(camera.contains("lighting_visible")) {
+        if(!camera.at("lighting_visible").is_boolean())
+            throw WorkspaceError{400,"invalid_camera","无效的视口可见性"};
+        result["lighting_visible"]=camera.at("lighting_visible");
+    }
+    if(camera.contains("lighting_priority")) {
+        const auto& priority=camera.at("lighting_priority");
+        if(!priority.is_number_unsigned()||priority.get<uint64_t>()>2)
+            throw WorkspaceError{400,"invalid_camera","无效的视口刷新优先级"};
+        result["lighting_priority"]=priority;
+    }
+    if(!modelView&&camera.contains("scene_overlays")) {
+        const auto& overlays=camera.at("scene_overlays");
+        if(!overlays.is_object()||overlays.size()>3||
+           std::any_of(overlays.begin(),overlays.end(),[](const auto& mode){return !mode.is_boolean();})||
+           (overlays.size()!=size_t(overlays.contains("reference_grid"))+size_t(overlays.contains("pose_tracks"))+
+                size_t(overlays.contains("observed_tracks"))))
+            throw WorkspaceError{400,"invalid_scene_overlays","场景叠层开关无效"};
+        result["scene_overlays"]=overlays;
+    }
+    if(!modelView&&camera.contains("section")) {
+        const auto& section=camera.at("section");
+        if(!section.is_object()||!section.contains("axis")||!section.at("axis").is_number_unsigned()||
+           section.at("axis").get<uint64_t>()>2||!section.contains("position")||!section.at("position").is_number()||
+           !std::isfinite(section.at("position").get<double>())||section.at("position").get<double>()<0.||
+           section.at("position").get<double>()>1.||!section.contains("reverse")||!section.at("reverse").is_boolean()||
+           !section.contains("object")||!section.at("object").is_string()||
+           section.at("object").get_ref<const std::string&>().size()>128)
+            throw WorkspaceError{400,"invalid_voxel_section","体素剖切参数无效"};
+        result["section"]={{"axis",section.at("axis")},{"position",section.at("position")},
+            {"reverse",section.at("reverse")},{"object",section.at("object")}};
+    }
+    if(!modelView&&camera.contains("section_pick")) {
+        const auto& pick=camera.at("section_pick");
+        const auto counter=[&](const char* key) {
+            return pick.contains(key)&&pick.at(key).is_number_unsigned()&&
+                pick.at(key).get<uint64_t>()<=9007199254740991ULL;
+        };
+        const auto fraction=[&](const char* key) {
+            return pick.contains(key)&&pick.at(key).is_number()&&std::isfinite(pick.at(key).get<double>())&&
+                pick.at(key).get<double>()>=0.&&pick.at(key).get<double>()<=1.;
+        };
+        if(!pick.is_object()||!counter("seq")||!counter("frame_serial")||!fraction("x")||!fraction("y"))
+            throw WorkspaceError{400,"invalid_voxel_section_pick","体素剖切拾取位置或帧号无效"};
+        result["section_pick"]={{"seq",pick.at("seq")},{"frame_serial",pick.at("frame_serial")},
+            {"x",pick.at("x")},{"y",pick.at("y")}};
+    }
+    if (modelView && camera.contains("model_rotation_deg")) {
+        const auto& angle = camera.at("model_rotation_deg");
+        if (!angle.is_array() || angle.size()!=3 || !std::all_of(angle.begin(),angle.end(),[](const Json& component) {
+            return component.is_number() && std::abs(component.get<double>()) <= 180.;
+        })) throw WorkspaceError{400,"invalid_model_pose","模型姿态须为 −180° 至 180° 的三个角度"};
+        result["model_rotation_deg"] = angle;
+    }
+    if (modelView && camera.contains("radar_rays")) {
+        if (!camera.at("radar_rays").is_boolean())
+            throw WorkspaceError{400,"invalid_model_overlay","雷达射线开关无效"};
+        result["radar_rays"] = camera.at("radar_rays");
+    }
+    if (modelView && camera.contains("model_experiment")) {
+        const auto experiment=model_sdk::validateModelExperiment(camera.at("model_experiment"));
+        if (!experiment) throw WorkspaceError{400,"invalid_model_experiment","模型实验参数无效"};
+        result["model_experiment"]=*experiment;
+    }
+    if (modelView && camera.contains("pick_cell")) {
+        const auto& pick=camera.at("pick_cell");
+        if (!pick.is_object() || !pick.contains("seq") || !pick.at("seq").is_number_unsigned() ||
+            pick.at("seq").get<uint64_t>()>9007199254740991ULL)
+            throw WorkspaceError{400,"invalid_cell_pick","体素拾取序号无效"};
+        for (const auto* axis : {"x","y"}) {
+            if (!pick.contains(axis) || !pick.at(axis).is_number() || !std::isfinite(pick.at(axis).get<double>()) ||
+                pick.at(axis).get<double>()<0. || pick.at(axis).get<double>()>1.)
+                throw WorkspaceError{400,"invalid_cell_pick","体素拾取位置超出视口"};
+        }
+        result["pick_cell"]={{"seq",pick.at("seq")},{"x",pick.at("x")},{"y",pick.at("y")}};
+    }
+    if ((workspace || mode == "tb" || mode == "scene") && camera.contains("focus_m")) {
         const auto& focus = camera.at("focus_m");
         if (!focus.is_array() || focus.size() != 3 ||
             !std::all_of(focus.begin(),focus.end(),[](const Json& value) {
@@ -98,7 +309,7 @@ Json localPosition(const Json& position, const Json& anchor) {
         const auto& point = position.at("wgs84");
         const simcore::geo::GeoAnchor origin{anchor.at("lat").get<double>(),anchor.at("lon").get<double>(),
             anchor.at("alt").get<double>(),anchor.value("heading_deg",0.)};
-        const auto local = simcore::geo::ecefToLocal(origin,simcore::geo::geodeticToECEF(
+        const auto local = simcore::geo::nativegeo::ecefToLocal(origin,simcore::geo::nativegeo::geodeticToECEF(
             point[0].get<double>(),point[1].get<double>(),point[2].get<double>()));
         return Json::array({local.x,local.y,local.z});
     }
@@ -116,43 +327,117 @@ void recordEdit(Json& layout, const Json& expected, const std::set<std::string>&
         if (versions.value(field,uint64_t(0)) > base)
             throw WorkspaceError{409,"field_conflict","该对象的同一属性已被其他编辑更新，请重新预检"};
     for (const auto& field : fields) versions[field] = current + 1;
-    layout["last_edit"] = {{"author",author},{"base_revision",base},{"revision",current + 1},{"fields",fields}};
+    layout["last_edit"] = {{"author",author},{"base_revision",base},{"revision",current + 1},{"fields",fields},
+                           {"edited_at",QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs).toStdString()}};
 }
+}
+
+namespace {
+// One owner for compatible scene publications. Each encoder receives only
+// the descriptor pair for its own slot, never another client's inputs.
+struct GpuGroup {
+    struct Channel {
+        process::Mailbox requests{engine::stream::maxViewRequest};
+        process::Mailbox pixels{engine::stream::rawCapacity};
+        engine::stream::VideoLink video;
+        bool used=false;
+    };
+    std::array<Channel,engine::stream::groupSlots> slots;
+    process::Mailbox heartbeat{1024};
+    scheduling::Ticket ticket;
+    process::ProcessPool::Worker worker;
+    std::unique_ptr<QSocketNotifier> notify;
+    std::string key;
+    GpuGroup(std::string identity,scheduling::Ticket budget,const QString& renderer,const QString& root)
+        : ticket(std::move(budget)),key(std::move(identity)){
+        auto& spec=worker.spec;
+        spec.executable=renderer.toStdString();
+        spec.arguments={".","--gpu-owner"};
+        spec.workingDirectory=root.toStdString();
+        spec.pass=heartbeat.descriptors();
+        for(auto& channel:slots){
+            for(int fd:channel.requests.descriptors())spec.pass.push_back(fd);
+            for(int fd:channel.pixels.descriptors())spec.pass.push_back(fd);
+        }
+        for(auto& channel:slots)spec.pass.push_back(channel.video.fd[0]);
+        notify=std::make_unique<QSocketNotifier>(heartbeat.notification(),QSocketNotifier::Read);
+        QObject::connect(notify.get(),&QSocketNotifier::activated,notify.get(),[this]{
+            heartbeat.acknowledge();
+            worker.pulse(Clock::now());
+        });
+        worker.replace(Clock::now());
+        ticket->pid=worker.child.pid();
+    }
+    ~GpuGroup(){worker.close();worker.child.stop(800);}
+};
 }
 
 struct WebWorkspace::View {
+    std::shared_ptr<GpuGroup> group;
+    unsigned index=0;
+    ~View(){
+        if(group){
+            auto& slot=group->slots[index];
+            try {slot.requests.publish("close","1");} catch(const std::exception&){}
+            slot.used=false;
+        }
+    }
     std::string id;
     QString directory, topic, statusPath;
-    Json state;
-    QProcess process;
-    Clock::time_point restartRequested{};
-    bool restarting = false;
+    Json state=Json::object();
+    scheduling::Ticket ticket;
+    process::Mailbox mailbox{engine::stream::maxMetadata+engine::stream::maxPayload};
+    process::Mailbox requests{engine::stream::maxViewRequest};
+    process::Mailbox::Record latest;
+    process::ProcessPool::Handle worker;
+    std::unique_ptr<QSocketNotifier> ready;
+    Json stamp;
+    QByteArray payload;
     Clock::time_point used = Clock::now();
 };
 
-WebWorkspace::WebWorkspace(QString projectRoot, QString scratch, const ModelLibrary& models)
+WebWorkspace::WebWorkspace(QString projectRoot, QString scratch, const ModelLibrary& models, scheduling::ResourceScheduler& scheduler)
     : root_(std::move(projectRoot)), scratch_(std::move(scratch)),
       renderer_(QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("../app/vsgraysim_web_view")),
-      drafts_(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/layouts"), models_(models) {}
+      drafts_(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/layouts"), models_(models), scheduler_(scheduler) {}
 
 WebWorkspace::~WebWorkspace() {
-    for (auto& [owner, view] : views_) {
-        view->restarting = false;
-        view->process.closeWriteChannel();
-    }
-    for (auto& [owner, view] : views_) {
-        if (view->process.state() != QProcess::NotRunning && !view->process.waitForFinished(1500)) {
-            view->process.kill();
-            view->process.waitForFinished(1000);
-        }
-    }
+    for(auto& [key,v]:views_){v->ready.reset();v->worker->close();}
+    for(auto& [key,v]:views_)v->worker->child.stop(1500);
 }
 
 bool WebWorkspace::available() const { return QFileInfo(renderer_).isExecutable(); }
 
-void WebWorkspace::setFrameNotification(std::function<void()> notify) {
-    QObject::connect(&viewWatcher_, &QFileSystemWatcher::directoryChanged, &viewWatcher_,
-                     [notify = std::move(notify)](const QString&) { notify(); });
+void WebWorkspace::setFrameNotification(std::function<void()> notify) {notify_=std::move(notify);}
+
+WebWorkspace::Json WebWorkspace::workerStatus() const {
+    Json jobs=Json::array();
+    for(auto& [key,v]:views_){
+        const auto& t=*v->ticket;
+        const auto& proc=*v->worker;
+        jobs.push_back({{"pid",proc.child.pid()},{"transport","memfd"},{"generation",proc.child.generation()},
+            {"restarts",proc.recovery.attempts()},{"error",proc.error},{"parked",t.parked},{"loading",t.loading},
+            {"role",t.role==scheduling::Role::Render?"render":"measurement_view"},
+            {"cpu_percent",t.usage.cpuPercent},{"threads",t.usage.threads},{"rss_bytes",t.usage.rss},
+            {"peak_rss_bytes",t.usage.peakRss},{"gpu_bytes",t.gpuBytes?Json(*t.gpuBytes):Json(nullptr)},
+            {"gpu_ms_ewma",t.gpuMs},{"frame_interval_ms",t.frameMs}});
+        if(v->stamp.is_object()&&v->stamp.contains("native_voxel"))
+            jobs.back()["residency"]=v->stamp.at("native_voxel");
+        if(v->group){
+            const auto& owner=*v->group;
+            const auto& gpu=*owner.ticket;
+            jobs.back()["gpu_owner"]={{"pid",gpu.pid},{"generation",owner.worker.child.generation()},
+                {"slot",v->index},{"in_flight",v->stamp.is_object()?v->stamp.value("in_flight",0u):0u},
+                {"gpu_bytes",gpu.gpuBytes?Json(*gpu.gpuBytes):Json(nullptr)},
+                {"rss_bytes",gpu.usage.rss},{"cpu_percent",gpu.usage.cpuPercent},
+                {"shared_scene_output",v->stamp.is_object()&&v->stamp.value("shared_scene_output",false)},
+                {"submissions",v->stamp.is_object()?v->stamp.value("gpu_submission",uint64_t{}):0}};
+
+            for(const auto* field:{"cpu_stages","gpu_stages"})
+                if(v->stamp.is_object()&&v->stamp.contains(field))jobs.back()[field]=v->stamp.at(field);
+        }
+    }
+    return jobs;
 }
 
 QString WebWorkspace::layoutPath(const std::string& project, const std::string& revision) const {
@@ -161,42 +446,56 @@ QString WebWorkspace::layoutPath(const std::string& project, const std::string& 
 }
 
 WebWorkspace::Json WebWorkspace::layout(const QString& topic, const std::string& project, const std::string& revision) const {
-    const auto source = VoxelSceneProject::open(topic.toStdString());
-    auto scene = source.packageManifest.is_object() ? source.packageManifest.at("checkpoint")
+    const auto stored = readStored(layoutPath(project,revision));
+    return composeLayout(topic,project,revision,stored.is_object()?stored:emptyLayout());
+}
+
+WebWorkspace::Json WebWorkspace::composeLayout(const QString& topic, const std::string& project,
+                                              const std::string& revision, const Json& stored) const {
+    const auto source = engine::projects().open(topic.toStdString());
+    const bool packaged = source.packageManifest.is_object();
+    const auto scene = packaged ? source.packageManifest.at("checkpoint")
         : source.document.contains("checkpoint") ? source.document.at("checkpoint") : read(QString::fromStdString(source.scenePath));
-    const bool editable = source.packageManifest.is_null() && !source.document.contains("checkpoint") &&
+    const bool editableBaseObjects = !packaged && !source.document.contains("checkpoint") &&
         scene.is_object() && scene.value("format", "") == std::string("voxel-scene-v1");
     auto items = Json::array();
     const auto canonicalScene = QFileInfo(QString::fromStdString(source.scenePath)).canonicalFilePath();
-    if (scene.is_object()) {
+    if (packaged) {
+        // A package describes immutable base assets. Its index exposes their
+        // identities without materializing a full physical scene in the service.
+        for (const auto& entry:source.packageManifest.at("objects")) {
+            const auto& pose=entry.at("grid").at("base_pose");
+            items.push_back({{"id",entry.at("id")},{"role",entry.at("role")},{"editable",false},
+                             {"position_m",Json::array({pose.at(12),pose.at(13),pose.at(14)})}});
+        }
+    } else if (scene.is_object()) {
         for (const auto& entry : scene.value("objects", Json::array())) {
             const auto role = entry.value("role", "target");
             Json item = {{"id",entry.at("id")},{"role",role},
                 {"position_m",entry.value("position_m",Json::array({0,0,0}))},
-                {"editable",editable && role=="target" && !entry.contains("pose_track") &&
+                {"editable",editableBaseObjects && role=="target" && !entry.contains("pose_track") &&
                     !entry.contains("rotor_drive") && !entry.contains("parent")}};
-            if (editable && role == "target") {
+            if (editableBaseObjects && (role=="target" || role=="terrain")) {
                 const auto model = models_.matchingModel(canonicalScene, entry.at("id"));
                 if (!model.empty()) item["model_id"] = model;
             }
             items.push_back(std::move(item));
         }
     }
-    const auto stored = read(layoutPath(project, revision));
-    const auto deployments = stored.is_object() ? stored.value("deployments",Json::array()) : Json::array();
-    const auto current = stored.is_object() ? stored.at("revision").get<uint64_t>() : 0;
+    const auto deployments = stored.value("deployments",Json::array());
+    const auto current = stored.at("revision").get<uint64_t>();
     const auto platforms = source.equipmentDocument.is_object()
         ? source.equipmentDocument.value("platforms",Json::array()).size() : size_t(0);
     for (const auto& action : deployments) appendDeployedObject(items,action);
-    return {{"project_id",project},{"published_revision_id",revision},{"editable",editable},
+    return {{"project_id",project},{"published_revision_id",revision},{"editable",packaged || editableBaseObjects},
             {"revision",current},
-            {"collaboration_base",stored.is_object()?stored.value("collaboration_base",current):current},
-            {"field_versions",stored.is_object()?stored.value("field_versions",Json::object()):Json::object()},
-            {"last_edit",stored.is_object()?stored.value("last_edit",Json(nullptr)):Json(nullptr)},
+            {"collaboration_base",stored.value("collaboration_base",current)},
+            {"field_versions",stored.value("field_versions",Json::object())},
+            {"last_edit",stored.value("last_edit",Json(nullptr))},
             {"added_target_budget",64 - std::min(size_t(64),platforms)},
             {"environment",{{"ocean",scene.is_object() && scene.contains("ocean")}}},
-            {"positions",stored.is_object()?stored.at("positions"):Json::object()},
-            {"model_bindings",stored.is_object()?stored.value("model_bindings",Json::object()):Json::object()},
+            {"positions",stored.at("positions")},
+            {"model_bindings",stored.value("model_bindings",Json::object())},
             {"deployments",deployments},
             {"objects",items},{"geo_anchor",scene.is_object()?scene.value("geo_anchor",Json::object()):Json::object()}};
 }
@@ -219,6 +518,24 @@ WebWorkspace::Json WebWorkspace::save(const QString& topic, const std::string& p
                 fields.insert("placement/" + id + "/position");
             } else fields.insert("placement/" + action.at("object").get<std::string>() + "/position");
         }
+    } else if (data.contains("position_updates")) {
+        if (data.contains("positions"))
+            throw WorkspaceError{400,"invalid_layout","请提交坐标变更或完整坐标表"};
+        const auto& updates=data.at("position_updates");
+        if (!updates.is_object() || updates.empty())
+            throw WorkspaceError{400,"invalid_layout","坐标变更必须以对象 ID 为键"};
+        auto& positions=result.at("positions");
+        for (const auto& [id,value]:updates.items()) {
+            if (value.is_null()) {
+                const auto& items=result.at("objects");
+                if (std::none_of(items.begin(),items.end(),[&](const Json& item) {
+                    return item.at("id")==id && item.at("editable")==true;
+                })) throw WorkspaceError{400,"invalid_layout","目标不支持位置编辑"};
+                positions.erase(id);
+            } else positions[id]=value;
+            fields.insert("placement/"+id+"/position");
+        }
+        validatePositions(result.at("objects"),positions);
     } else {
         if (data.at("expected_revision") != result.at("revision"))
             throw WorkspaceError{409,"layout_conflict","工程已更新，请刷新后重试"};
@@ -232,6 +549,120 @@ WebWorkspace::Json WebWorkspace::save(const QString& topic, const std::string& p
     recordEdit(result,data.at("expected_revision"),fields,author);
     saveLayout(project, revision, result);
     publishLayout(topic,result);
+    return result;
+}
+
+WebWorkspace::Json WebWorkspace::readHistory(const std::string& project,const std::string& revision,
+                                             const Json& head,uint64_t requested) const {
+    const auto current=head.at("revision").get<uint64_t>();
+    if (requested < head.value("history_start",current) || requested > current)
+        throw WorkspaceError{404,"layout_history_not_found","草稿历史版本不存在"};
+    if (requested==current) return head;
+    const auto old=readStored(historyPath(layoutPath(project,revision),requested));
+    if (!old.is_object() || old.at("revision")!=requested)
+        throw WorkspaceError{503,"layout_history_missing","草稿历史记录缺失"};
+    return old;
+}
+
+WebWorkspace::Json WebWorkspace::history(const QString& topic,const std::string& project,
+                                         const std::string& revision,std::optional<uint64_t> before) const {
+    // Validate the registered project even if it has no shared edits yet.
+    (void)engine::projects().open(topic.toStdString());
+    auto head=readStored(layoutPath(project,revision));
+    if (!head.is_object()) head=emptyLayout();
+    const auto current=head.at("revision").get<uint64_t>();
+    const auto earliest=head.value("history_start",current);
+    auto entries=Json::array();
+    auto cursor=before ? std::min(*before,current+1) : current+1;
+    while (cursor>earliest && entries.size()<32) {
+        const auto state=readHistory(project,revision,head,--cursor);
+        entries.push_back({{"revision",cursor},{"last_edit",state.at("last_edit")}});
+    }
+    return {{"project_id",project},{"base_revision_id",revision},{"current_revision",current},
+            {"earliest_revision",earliest},{"next_before",cursor>earliest?Json(cursor):Json(nullptr)},
+            {"entries",std::move(entries)}};
+}
+
+WebWorkspace::Json WebWorkspace::historicalLayout(const QString& topic,const std::string& project,
+                                                  const std::string& revision,uint64_t requested) const {
+    auto head=readStored(layoutPath(project,revision));
+    if (!head.is_object()) head=emptyLayout();
+    return readonlyLayout(composeLayout(topic,project,revision,readHistory(project,revision,head,requested)));
+}
+
+WebWorkspace::Json WebWorkspace::restoreLayout(const QString& topic,const std::string& project,
+                                               const std::string& revision,const Json& data,const std::string& author) {
+    if (!QDir().mkpath(drafts_)) throw WorkspaceError{503,"workspace_storage","无法创建草稿目录"};
+    const auto path=layoutPath(project,revision);
+    QLockFile lock(path+".lock");
+    if (!lock.tryLock()) throw WorkspaceError{409,"layout_busy","工程正在提交，请重试"};
+    auto head=readStored(path);
+    if (!head.is_object()) head=emptyLayout();
+    const auto current=composeLayout(topic,project,revision,head);
+    if (!current.at("editable").get<bool>()) throw WorkspaceError{409,"layout_read_only","该版本仅可浏览"};
+    if (!data.at("expected_revision").is_number_unsigned() || data.at("expected_revision")!=head.at("revision"))
+        throw WorkspaceError{409,"layout_conflict","工程已更新，请刷新后重试"};
+    if (!data.at("target_revision").is_number_unsigned())
+        throw WorkspaceError{400,"invalid_layout_revision","草稿修订号无效"};
+    const auto target=data.at("target_revision").get<uint64_t>();
+    auto result=composeLayout(topic,project,revision,readHistory(project,revision,head,target));
+    const auto fields=changedFields(current,result);
+    if (fields.empty()) return current;
+    for (const auto* key:{"revision","collaboration_base","field_versions","last_edit"})
+        result[key]=current.at(key);
+    recordEdit(result,data.at("expected_revision"),fields,author);
+    result["last_edit"].update({{"operation","restore"},{"restored_revision",target}});
+    saveLayout(project,revision,result);
+    publishLayout(topic,result);
+    return result;
+}
+
+WebWorkspace::Json WebWorkspace::publishSnapshot(const QString& topic,const std::string& project,
+                                                 const std::string& revision,const Json& data,const std::string& author) {
+    if (!QDir().mkpath(drafts_)) throw WorkspaceError{503,"workspace_storage","无法创建草稿目录"};
+    const auto head=layoutPath(project,revision);
+    QLockFile lock(head+".lock");
+    if (!lock.tryLock()) throw WorkspaceError{409,"layout_busy","工程正在提交，请重试"};
+    const auto state=layout(topic,project,revision);
+    if (!data.at("expected_revision").is_number_unsigned() || data.at("expected_revision")!=state.at("revision"))
+        throw WorkspaceError{409,"layout_conflict","工程已更新，请刷新后重试"};
+    const auto persisted=persistentLayout(state);
+    const Json payload={{"format",publicationFormat},{"project_id",project},{"base_revision_id",revision},
+                        {"base_fingerprint",baseFingerprint(topic,root_,persisted)},{"layout",persisted}};
+    const auto id=digest(payload);
+    const QDir folder(head+".publications");
+    if (!QDir().mkpath(folder.absolutePath())) throw WorkspaceError{503,"workspace_storage","无法创建发布目录"};
+    const auto path=folder.filePath(QString::fromStdString(id)+".json");
+    if (QFileInfo::exists(path)) return publicPublication(readPublication(path,id,project,revision));
+    const Json record={{"snapshot_id",id},{"payload",payload},{"author",author},
+                       {"published_at",QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs).toStdString()}};
+    saveFile(path,record);
+    return publicPublication(record);
+}
+
+WebWorkspace::Json WebWorkspace::publications(const QString& topic,const std::string& project,
+                                              const std::string& revision) const {
+    (void)engine::projects().open(topic.toStdString());
+    const QDir folder(layoutPath(project,revision)+".publications");
+    auto entries=Json::array();
+    for (const auto& file:folder.entryInfoList({"*.json"},QDir::Files|QDir::NoSymLinks,QDir::Time)) {
+        const auto id=file.completeBaseName().toStdString();
+        if (validDigest(id)) entries.push_back(publicPublication(readPublication(file.absoluteFilePath(),id,project,revision)));
+    }
+    return {{"project_id",project},{"base_revision_id",revision},{"entries",std::move(entries)}};
+}
+
+WebWorkspace::Json WebWorkspace::publishedLayout(const QString& topic,const std::string& project,
+                                                 const std::string& revision,const std::string& id) const {
+    if (!validDigest(id)) throw WorkspaceError{400,"invalid_publication","场景发布编号无效"};
+    const QDir folder(layoutPath(project,revision)+".publications");
+    const auto record=readPublication(folder.filePath(QString::fromStdString(id)+".json"),id,project,revision);
+    const auto& payload=record.at("payload");
+    const auto& stored=payload.at("layout");
+    if (baseFingerprint(topic,root_,stored)!=payload.at("base_fingerprint"))
+        throw WorkspaceError{409,"publication_base_changed","发布使用的基底已更改，请恢复该基底版本再启动"};
+    auto result=readonlyLayout(composeLayout(topic,project,revision,stored));
+    result["snapshot_id"]=id;
     return result;
 }
 
@@ -306,56 +737,121 @@ WebWorkspace::Json WebWorkspace::bindModel(const QString& topic, const std::stri
 }
 
 void WebWorkspace::saveLayout(const std::string& project, const std::string& revision, Json& result) {
-    result["revision"] = result.at("revision").get<uint64_t>() + 1;
+    const auto current=result.at("revision").get<uint64_t>();
+    if (current>=9007199254740991ULL)
+        throw WorkspaceError{409,"layout_revision_limit","场景草稿修订号超出客户端表示范围"};
     if (!QDir().mkpath(drafts_)) throw WorkspaceError{503, "workspace_storage", "无法创建草稿目录"};
-    saveFile(layoutPath(project, revision), {{"positions", result.at("positions")},{"revision", result.at("revision")},
-        {"model_bindings",result.at("model_bindings")},{"deployments",result.at("deployments")},
-        {"collaboration_base",result.at("collaboration_base")},{"field_versions",result.at("field_versions")},
-        {"last_edit",result.at("last_edit")}});
+    const auto head=layoutPath(project,revision);
+    auto previous=readStored(head);
+    if (!previous.is_object()) previous=emptyLayout();
+    if (previous.at("revision")!=current)
+        throw WorkspaceError{409,"layout_conflict","工程已更新，请刷新后重试"};
+    if (!QDir().mkpath(head+".history"))
+        throw WorkspaceError{503,"workspace_storage","无法创建草稿历史目录"};
+    result["revision"]=current+1;
+    auto next=persistentLayout(result);
+    next["history_start"]=previous.value("history_start",current);
+    if (next.dump().size()>size_t(layoutByteLimit))
+        throw WorkspaceError{413,"layout_too_large","场景草稿超过存储上限"};
+
+    // Stage an immutable copy of the old head before advancing the live head.
+    // A failed head commit can leave that copy, but history cannot advance
+    // beyond the revision already visible to readers.
+    const auto archived=historyPath(head,current);
+    if (!QFileInfo::exists(archived)) saveFile(archived,previous);
+    saveFile(head,next);
 }
 
 WebWorkspace::Json WebWorkspace::open(const std::string& owner, const QString& topic,
                                      const QString& statusPath, const Json& camera, const Json& positions, const Json& model,
-                                     const Json& bindings, const Json& deployment, const Json& sharedLayout) {
-    if (!available()) throw WorkspaceError{503, "renderer_unavailable", "请构建 VSG 浏览器视口进程"};
-    if (qEnvironmentVariableIsEmpty("DISPLAY"))
-        throw WorkspaceError{503, "renderer_display", "Vulkan 渲染进程需要本机 X11 显示"};
-    auto found = views_.find(owner);
-    if (found == views_.end()) {
-        if (views_.size() >= 3) throw WorkspaceError{429, "view_limit", "渲染工作进程已满，请稍后重试"};
-        found = views_.emplace(owner, std::make_unique<View>()).first;
-        auto& view = *found->second;
-        view.directory = scratch_ + "/web-" + QUuid::createUuid().toString(QUuid::WithoutBraces).left(12);
-        if (!QDir().mkpath(view.directory)) {
-            views_.erase(found);
-            throw WorkspaceError{503, "workspace_storage", "无法创建视口目录"};
-        }
-        viewWatcher_.addPath(view.directory);
-        view.process.setProgram(renderer_);
-        view.process.setArguments({view.directory});
-        view.process.setWorkingDirectory(root_);
-        view.process.setProcessChannelMode(QProcess::ForwardedChannels);
-        QObject::connect(&view.process, qOverload<int,QProcess::ExitStatus>(&QProcess::finished),
-                         &view.process, [&view](int, QProcess::ExitStatus) {
-            if (!view.restarting) return;
-            view.restarting = false;
-            view.process.start();
-        });
-    }
-    auto& view = *found->second;
-    view.used = Clock::now();
-    const auto next = validatedCamera(camera);
+                                     const Json& bindings, const Json& deployment, const Json& sharedLayout, bool measurement, bool video) {
+    if (!available()) throw WorkspaceError{503, "renderer_unavailable", "请构建原生浏览器视口进程"};
+    const auto next = validatedCamera(camera,model.is_object());
     const bool shared = sharedLayout.is_object();
     if (shared != (next.at("preset") == "workspace"))
         throw WorkspaceError{400,"invalid_camera","协作视口需要选择场景工程"};
     const auto project = shared ? sharedLayout.at("project_id") : Json(nullptr);
     const auto revision = shared ? sharedLayout.at("published_revision_id") : Json(nullptr);
-    const bool changed = view.id.empty() || view.topic != topic || view.statusPath != statusPath ||
+    const auto pinned = shared ? sharedLayout.value("snapshot_id",Json(nullptr)) : Json(nullptr);
+    const auto slot = measurement ? owner + "/measurement" : owner;
+    std::string identity;
+    if(!measurement&&model.is_null()&&scheduler_.limits().total.cpu>=2&&!qEnvironmentVariableIsSet("VSGRAYSIM_ISOLATED_VIEW_GPU")){
+        // Distinct runs and authored edits must not alias even at equal ticks.
+        const auto key=Json::array({topic.toStdString(),statusPath.toStdString(),project,revision,pinned,shared,
+            shared?Json(nullptr):positions,shared?Json(nullptr):bindings,shared?Json(nullptr):deployment,
+            QFileInfo(topic).lastModified().toMSecsSinceEpoch()});
+        identity=QCryptographicHash::hash(QByteArray::fromStdString(key.dump()),QCryptographicHash::Sha256).toHex().toStdString();
+    }
+    auto found=views_.find(slot);
+    if(found!=views_.end()&&(found->second->group?found->second->group->key:std::string{})!=identity){
+        const auto directory=found->second->directory;
+        views_.erase(found);
+        QDir(directory).removeRecursively();
+        found=views_.end();
+    }
+    if (found == views_.end()) {
+        std::shared_ptr<GpuGroup> group;
+        unsigned index=0;
+        if(!identity.empty()){
+            for(auto& [name,other]:views_)
+                if(other->group&&other->group->key==identity){group=other->group;break;}
+            if(!group){
+                auto budget=scheduler_.request(scheduling::Role::GpuOwner,{1,2816,1152});
+                if(!budget)throw WorkspaceError{429,"gpu_limit","GPU 渲染资源不足"};
+                group=std::make_shared<GpuGroup>(identity,std::move(budget),renderer_,root_);
+            }
+            while(index<group->slots.size()&&group->slots[index].used)++index;
+            if(index==group->slots.size())throw WorkspaceError{429,"view_limit","共享视口已满"};
+        }
+        const scheduling::Cost cost=group?scheduling::Cost{1,384,256}:
+            scheduling::Cost{std::min(2u,scheduler_.limits().total.cpu),3072,1280};
+        auto ticket=scheduler_.request(measurement?scheduling::Role::Measurement:scheduling::Role::Render,cost);
+        if(!ticket)throw WorkspaceError{429,"view_limit","视口资源不足，请稍后重试"};
+        found = views_.emplace(slot, std::make_unique<View>()).first;
+        auto& view = *found->second;
+        view.ticket=std::move(ticket);
+        view.worker=pool_.acquire(slot);
+        view.directory = scratch_ + "/web-" + QUuid::createUuid().toString(QUuid::WithoutBraces).left(12);
+        if (!QDir().mkpath(view.directory)) {
+            views_.erase(found);
+            throw WorkspaceError{503, "workspace_storage", "无法创建视口目录"};
+        }
+        auto& spec=view.worker->spec;
+        spec.executable=renderer_.toStdString();
+        spec.workingDirectory=root_.toStdString();
+        spec.arguments={view.directory.toStdString(),group?"--encode-ipc":"--frame-ipc"};
+        spec.pass=view.mailbox.descriptors();
+        if(group){
+            view.group=group;
+            view.index=index;
+            group->slots[index].used=true;
+            for(int fd:group->slots[index].pixels.descriptors())spec.pass.push_back(fd);
+            spec.pass.push_back(group->slots[index].video.fd[1]);
+        }else for(int fd:view.requests.descriptors())spec.pass.push_back(fd);
+        view.ready=std::make_unique<QSocketNotifier>(view.mailbox.notification(),QSocketNotifier::Read);
+        QObject::connect(view.ready.get(),&QSocketNotifier::activated,view.ready.get(),[this,&view] {
+            view.mailbox.acknowledge();
+            view.worker->pulse(Clock::now());
+            if(notify_)notify_();
+        });
+    }
+    auto& view = *found->second;
+    view.ticket->parked=false;
+    view.used = Clock::now();
+    const bool different = view.topic != topic || view.statusPath != statusPath ||
         view.state.value("project_id",Json(nullptr)) != project || view.state.value("published_revision_id",Json(nullptr)) != revision ||
+        view.state.value("layout_snapshot_id",Json(nullptr)) != pinned ||
         view.state.value("shared_earth",false) != shared || view.state.value("model", Json(nullptr)) != model ||
         (!shared && (view.state.value("positions", Json::object()) != positions ||
         view.state.value("model_bindings", Json::object()) != bindings || view.state.value("deployment",Json(nullptr)) != deployment));
-    if (changed || view.process.state() == QProcess::NotRunning) {
+    const bool resume=view.worker->active()&&!view.state.value("stopping",false)&&
+        !different&&view.id.empty()&&view.state.value("parked",false)&&
+        view.state.value("layout_revision",Json(-1))==(shared?sharedLayout.at("revision"):Json(-1));
+    if (different || view.id.empty() || view.state.value("video",false)!=video || !view.worker->active()) {
+        const bool reuse=view.worker->active()&&
+            !model.is_object()&&view.state.value("model",Json(nullptr)).is_null()&&!view.state.value("stopping",false);
+        const auto previous=view.state.value("epoch",std::string{});
+
         view.id = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
         view.topic = topic;
         view.statusPath = statusPath;
@@ -363,18 +859,24 @@ WebWorkspace::Json WebWorkspace::open(const std::string& owner, const QString& t
                       {"camera",next},{"camera_revision",0},{"positions",positions},{"model",model},
                       {"model_bindings",bindings},{"deployment",deployment},
                       {"shared_earth",shared},{"layout_revision",shared ? sharedLayout.at("revision") : Json(-1)},
-                      {"project_id",project},{"published_revision_id",revision}};
-        restart(view);
+                      {"project_id",project},{"published_revision_id",revision},{"layout_snapshot_id",pinned}};
+        view.state["video"]=video;
+        if(reuse) {
+            view.state["epoch"]=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+            if(resume)view.state["resume_from"]=previous;
+            write(view);
+        } else restart(view);
     } else if (view.state.at("camera") != next) {
         this->camera(owner, view.id, next);
     }
     updateFrameIntervals();
-    return {{"view_id",view.id}};
+    return {{"view_id",view.id},{"resumed",resume},{"video",video}};
 }
 
 void WebWorkspace::publishLayout(const QString& topic, const Json& layout) {
     for (auto& [owner,view] : views_) {
         if (view->topic != topic || !view->state.value("shared_earth",false) || !view->statusPath.isEmpty() ||
+            !view->state.value("layout_snapshot_id",Json(nullptr)).is_null() ||
             view->state.at("project_id") != layout.at("project_id") ||
             view->state.at("published_revision_id") != layout.at("published_revision_id")) continue;
         view->state["positions"] = layout.at("positions");
@@ -383,25 +885,36 @@ void WebWorkspace::publishLayout(const QString& topic, const Json& layout) {
         view->state["layout_revision"] = layout.at("revision");
         try { write(*view); } catch (const WorkspaceError&) {
             // The committed draft is durable. Reopening the view rehydrates it.
-            view->process.closeWriteChannel();
+            view->worker->close();
         }
     }
 }
 
 WebWorkspace::View& WebWorkspace::view(const std::string& owner, const std::string& id) {
-    const auto found = views_.find(owner);
-    if (found == views_.end() || found->second->id != id)
-        throw WorkspaceError{404, "view_expired", "视口已切换或已过期"};
-    found->second->used = Clock::now();
-    return *found->second;
+    for (const auto& slot : {owner, owner + "/measurement"}) {
+        const auto found = views_.find(slot);
+        if (found == views_.end() || found->second->id != id) continue;
+        found->second->used = Clock::now();
+        return *found->second;
+    }
+    throw WorkspaceError{404, "view_expired", "视口已切换或已过期"};
 }
 
-void WebWorkspace::write(View& view) { saveFile(view.directory + "/request.json", view.state); }
+void WebWorkspace::write(View& view) {
+    // A full snapshot is replayable across a worker restart. Commands that
+    // mutate the simulation always stay on its sequenced control channel.
+    try {
+        auto& channel=view.group?view.group->slots[view.index].requests:view.requests;
+        channel.publish("view-v1",view.state.dump());
+    }
+    catch(const std::length_error&){throw WorkspaceError{413,"view_size","视口配置超出共享内存容量"};}
+    catch(const std::system_error&){throw WorkspaceError{503,"view_ipc","视口通信暂时不可用"};}
+}
 
 void WebWorkspace::updateFrameIntervals() {
-    const int interval = views_.size() >= 3 ? 80 : 33;
     for (auto& [owner, view] : views_) {
-        if (view->state.value("frame_interval_ms",33) == interval) continue;
+        const int interval=view->ticket->frameMs;
+        if (view->id.empty() || view->state.value("frame_interval_ms",33)==interval) continue;
         auto old = view->state;
         view->state["frame_interval_ms"] = interval;
         try {
@@ -415,28 +928,21 @@ void WebWorkspace::updateFrameIntervals() {
 void WebWorkspace::restart(View& view) {
     view.state["epoch"] = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
     write(view);
-    if (view.process.state() == QProcess::NotRunning) {
-        view.restarting = false;
-        view.process.start();
-        return;
-    }
-    if (!view.restarting) {
-        view.restarting = true;
-        view.restartRequested = Clock::now();
-        view.process.closeWriteChannel();
-    }
+    view.worker->replace(Clock::now());
+    view.ticket->pid=view.worker->child.pid();
+    view.ticket->loading=true;
 }
 
 void WebWorkspace::camera(const std::string& owner, const std::string& id, const Json& data) {
     auto& current = view(owner, id);
-    const auto next = validatedCamera(data);
+    const auto next = validatedCamera(data,current.state.at("model").is_object());
     const auto& previous = current.state.at("camera");
     if (current.state.value("shared_earth",false) != (next.at("preset")=="workspace"))
         throw WorkspaceError{400,"invalid_camera","此视口使用当前工程的地球相机"};
     if (previous.contains("input_revision") && next.contains("input_revision") &&
         next.at("input_revision") <= previous.at("input_revision")) return;
     if (previous == next) return;
-    const bool changeRange = (previous.at("preset") == "globe") != (next.at("preset") == "globe");
+    const bool changeRange = current.state.at("model").is_object() && (previous.at("preset") == "globe") != (next.at("preset") == "globe");
     current.state["camera"] = next;
     current.state["camera_revision"] = current.state.at("camera_revision").get<uint64_t>() + 1;
     if (changeRange) restart(current);
@@ -445,48 +951,99 @@ void WebWorkspace::camera(const std::string& owner, const std::string& id, const
 
 WebWorkspace::Frame WebWorkspace::frame(const std::string& owner, const std::string& id, const QByteArray& after) {
     auto& current = view(owner, id);
-    if (current.restarting) return {};
-    if (current.process.state() == QProcess::NotRunning)
-        throw WorkspaceError{503, "renderer_exited", "三维渲染进程已退出"};
-    QFile file(current.directory + "/latest.frame");
-    if (!file.open(QIODevice::ReadOnly) || file.size() > 4 * 1024 * 1024) return {};
-    const auto line = file.readLine(2048);
-    auto stamp = Json::parse(line.begin(), line.end(), nullptr, false);
-    if (!stamp.is_object() || stamp.value("view_id", "") != id || stamp.at("epoch") != current.state.at("epoch")) return {};
-    const auto token = stamp.at("epoch").get<std::string>() + "/" + stamp.at("sequence").get<std::string>();
-    if (token == after.toStdString()) return {};
-    stamp["token"] = token;
-    return {file.readAll(),std::move(stamp)};
+    if(current.group&&!current.group->worker.active()){
+        if(current.group->worker.state==process::ProcessPool::Worker::State::Failed)
+            throw WorkspaceError{503,"gpu_owner_exited","共享渲染进程重试已达上限"};
+        return {};
+    }
+    if(!current.worker->active()){
+        if(current.worker->state==process::ProcessPool::Worker::State::Failed)
+            throw WorkspaceError{503,"renderer_exited","三维渲染进程重试已达上限"};
+        return {};
+    }
+    if(current.mailbox.read(current.latest)){
+        const auto& message=current.latest;
+        if(!engine::stream::validRecord(message.header.size(),message.payload.size()))return {};
+        auto stamp=Json::parse(message.header,nullptr,false);
+        if(!stamp.is_object()||stamp.value("view_id","")!=id||stamp.value("epoch","")!=current.state.at("epoch"))return {};
+        stamp["token"]=stamp.at("epoch").get<std::string>()+"/"+stamp.at("sequence").get<std::string>();
+        current.ticket->observeFrame(stamp.value("gpu_ms",0.));
+        current.stamp=std::move(stamp);
+        current.payload=QByteArray::fromStdString(message.payload);
+    }
+    if(!current.stamp.is_object()||current.stamp.value("view_id","")!=id||
+       current.stamp.at("epoch")!=current.state.at("epoch")||
+       current.stamp.at("token")==after.toStdString())return {};
+    return {current.payload,current.stamp};
 }
 
 void WebWorkspace::close(const std::string& owner) {
-    const auto it = views_.find(owner);
-    if (it == views_.end()) return;
-    auto& view = *it->second;
-    view.used = Clock::now() - 15s;
-    view.restarting = false;
-    view.process.closeWriteChannel();
+    for (const auto& slot : {owner, owner + "/measurement"}) {
+        const auto it = views_.find(slot);
+        if (it == views_.end()) continue;
+        auto& view = *it->second;
+        view.id.clear();
+        view.state["stopping"]=true;
+        view.used = Clock::now() - 15s;
+        view.worker->close();
+    }
+}
+
+void WebWorkspace::close(const std::string& owner,const std::string& id) {
+    auto& current=view(owner,id);
+    current.id.clear();
+    if(current.state.at("model").is_null()&&current.worker->active()) {
+        current.used=Clock::now();
+        current.ticket->parked=true;
+        current.state["parked"]=true;
+        write(current);
+        updateFrameIntervals();
+        return;
+    }
+    current.used=Clock::now()-15s;
+    current.worker->close();
 }
 
 void WebWorkspace::sweep() {
     const auto now = Clock::now();
-    const auto viewCount = views_.size();
+
+    std::set<GpuGroup*> checked;
+    for(auto& [key,v]:views_)if(auto* group=v->group.get();group&&checked.insert(group).second){
+        group->worker.poll(now,[&]{
+            for(auto& [name,member]:views_)if(member->group.get()==group){
+                member->state["epoch"]=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+                member->state.erase("resume_from");
+                member->ticket->loading=true;
+                member->stamp=nullptr;
+                member->payload.clear();
+                write(*member);
+            }
+        });
+        group->ticket->pid=group->worker.child.pid();
+    }
     for (auto it = views_.begin(); it != views_.end();) {
         auto& view = *it->second;
-        if (view.restarting && now - view.restartRequested > 4s && view.process.state() != QProcess::NotRunning)
-            view.process.kill();
-        if (now - view.used < 15s) { ++it; continue; }
-        view.restarting = false;
-        if (view.process.state() != QProcess::NotRunning) {
-            if (now - view.used > 20s) view.process.kill();
-            else view.process.closeWriteChannel();
-            ++it;
-            continue;
+        if(now-view.used<15s){
+            if(!view.id.empty())view.worker->poll(now,[&]{
+                view.state["epoch"]=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+                view.state.erase("resume_from");
+                view.ticket->loading=true;
+                view.stamp=nullptr;view.payload.clear();
+                write(view);
+            });
+            view.ticket->pid=view.worker->child.pid();
+            ++it;continue;
         }
-        viewWatcher_.removePath(view.directory);
+        view.worker->close();
+        view.state["stopping"]=true;
+        if(view.worker->child.running()){
+            if(now-view.used>20s)view.worker->child.kill();
+            ++it;continue;
+        }
+        view.ready.reset();
         QDir(view.directory).removeRecursively();
         it = views_.erase(it);
     }
-    if (viewCount != views_.size()) updateFrameIntervals();
+    updateFrameIntervals();
 }
 }

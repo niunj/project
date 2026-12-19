@@ -226,9 +226,12 @@ double EnvAnswer::transmittance(double sigma_per_km, double range_m) {
 
 EnvAnswer clearSkyEnv(const BandSpec& band, bool night) {
     EnvAnswer e;
-    BandRadianceLut lut;
-    lut.build(band);
-    auto sky = [&](double T, double eps) { return eps * lut.exitance(float(T)) / M_PI; };
+    // Visible and SWIR scattering do not need a thermal exitance table.
+    auto sky = [&](double T, double eps) {
+        BandRadianceLut lut;
+        lut.build(band);
+        return eps * lut.exitance(float(T)) / M_PI;
+    };
     switch (band.type) {
         case BandType::TV:
             e.sigma_per_km = 0.05;

@@ -1,8 +1,8 @@
 #include "SharedSceneWorkspace.h"
 #include "ModelLibraryDialog.h"
 
-#include <vsg/maths/common.h>
-#include <simcore/GeoNavigation.h>
+
+#include <simcore/NativeNavigation.h>
 
 #include <QApplication>
 #include <QDateTime>
@@ -10,6 +10,7 @@
 #include <QFile>
 #include <QHBoxLayout>
 #include <QHostAddress>
+#include <QInputDialog>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QMainWindow>
@@ -20,7 +21,7 @@
 #include <QNetworkRequest>
 #include <QPainter>
 #include <QPlainTextEdit>
-#include <QProcess>
+#include "base/DesktopApplication.h"
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSignalBlocker>
@@ -37,6 +38,7 @@
 #include <functional>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <vector>
 
 namespace vsgraysim::gui {
 namespace {
@@ -56,7 +58,7 @@ public:
     }
     void image(QPixmap next) { frame_ = std::move(next); update(); }
     std::function<void()> changed;
-    simcore::geo::EarthNavigation navigation;
+    simcore::geo::nativegeo::EarthNavigation navigation;
     std::optional<Json> target;
 
     Json camera() const {
@@ -99,7 +101,7 @@ protected:
         const auto step = event->position() - last_;
         last_ = event->position();
         if (button_ == Qt::RightButton)
-            dolly(std::exp(step.y() * simcore::geo::EarthNavigation::dollyPerPixel));
+            dolly(std::exp(step.y() * simcore::geo::nativegeo::EarthNavigation::dollyPerPixel));
         else {
             if (pan_) navigation.pan(step.x(),step.y());
             else navigation.orbit(step.x(),step.y());
@@ -109,7 +111,7 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent*) override { focus(1.); }
     void wheelEvent(QWheelEvent* event) override {
         const auto steps = event->angleDelta().y() / 120.;
-        dolly(std::pow(simcore::geo::EarthNavigation::zoomPerNotch,steps));
+        dolly(std::pow(simcore::geo::nativegeo::EarthNavigation::zoomPerNotch,steps));
         event->accept();
     }
     void keyPressEvent(QKeyEvent* event) override {
@@ -120,8 +122,8 @@ protected:
         case Qt::Key_Right: navigation.orbit(12,0); break;
         case Qt::Key_Up: navigation.orbit(0,12); break;
         case Qt::Key_Down: navigation.orbit(0,-12); break;
-        case Qt::Key_Plus: case Qt::Key_Equal: dolly(simcore::geo::EarthNavigation::zoomPerNotch); return;
-        case Qt::Key_Minus: dolly(1. / simcore::geo::EarthNavigation::zoomPerNotch); return;
+        case Qt::Key_Plus: case Qt::Key_Equal: dolly(simcore::geo::nativegeo::EarthNavigation::zoomPerNotch); return;
+        case Qt::Key_Minus: dolly(1. / simcore::geo::nativegeo::EarthNavigation::zoomPerNotch); return;
         default: QWidget::keyPressEvent(event); return;
         }
         changed();
@@ -225,34 +227,30 @@ private:
         auto* top = new QHBoxLayout;
         auto* back = new QPushButton(tr("← 场景列表"),editorPage_);
         auto* models = new QPushButton(tr("模型工作台"),editorPage_);
-        auto* simulate = new QPushButton(tr("启动场景仿真"),editorPage_);
+        runDraft_ = new QPushButton(tr("启动场景仿真"),editorPage_);
+        publish_ = new QPushButton(tr("发布草稿"),editorPage_);
+        history_ = new QPushButton(tr("版本历史"),editorPage_);
+        runPublished_ = new QPushButton(tr("运行发布版"),editorPage_);
+        runPublished_->hide();
         title_ = new QLabel(editorPage_);
         revision_ = new QLabel(editorPage_);
-        top->addWidget(back); top->addWidget(title_,1); top->addWidget(revision_); top->addWidget(models); top->addWidget(simulate);
+        top->addWidget(back); top->addWidget(title_,1); top->addWidget(revision_);
+        top->addWidget(models); top->addWidget(history_); top->addWidget(publish_);
+        top->addWidget(runDraft_); top->addWidget(runPublished_);
         layout->addLayout(top);
         connect(back,&QPushButton::clicked,this,[this]{
-            ++scope_; project_ = nullptr; layout_ = nullptr; viewId_.clear();
+            ++scope_; project_ = nullptr; layout_ = nullptr; publication_ = nullptr; viewId_.clear();
             earth_->image({}); pages_->setCurrentWidget(catalogPage_);
         });
         connect(models,&QPushButton::clicked,this,[this]{
-            auto* dialog = new ModelLibraryDialog(this);
+            auto* dialog = new ModelLibraryDialog(this,endpoint_,selectedModel());
             dialog->setAttribute(Qt::WA_DeleteOnClose);
             dialog->show();
         });
-        connect(simulate,&QPushButton::clicked,this,[this,simulate] {
-            if (!layout_.is_object()) return;
-            simulate->setEnabled(false);
-            api("POST","/runs",{{"project_id",project_.at("project_id")},
-                {"published_revision_id",project_.at("published_revision_id")},{"layout_revision",layout_.at("revision")}},
-                [this,simulate](const Json& value,int status) {
-                    simulate->setEnabled(true);
-                    if (status != 202) { feedback_->setText(text(value,"message")); return; }
-                    const auto run = text(value,"run_id");
-                    feedback_->setText(tr("已启动仿真会话 %1").arg(run));
-                    const auto app = QApplication::applicationDirPath() + "/vsgraysim_sim_control";
-                    QProcess::startDetached(app,{"--service-run",run,endpoint_.toString()});
-                });
-        });
+        connect(runDraft_,&QPushButton::clicked,this,[this]{startSimulation(false);});
+        connect(runPublished_,&QPushButton::clicked,this,[this]{startSimulation(true);});
+        connect(publish_,&QPushButton::clicked,this,[this]{publishDraft();});
+        connect(history_,&QPushButton::clicked,this,[this]{showHistory();});
         auto* split = new QSplitter(Qt::Horizontal,editorPage_);
         earth_ = new EarthScreen(split);
         earth_->setObjectName("sharedEarthScreen");
@@ -270,9 +268,17 @@ private:
         treeLayout->addWidget(selectedInfo_);
         auto* locate = new QPushButton(tr("定位对象"),sceneTree);
         treeLayout->addWidget(locate);
+        bindModel_=new QPushButton(tr("应用模型传感档案"),sceneTree);
+        bindModel_->setObjectName("sharedBindModelSensorProfile");
+        clearModel_=new QPushButton(tr("清除档案绑定"),sceneTree);
+        treeLayout->addWidget(bindModel_);
+        treeLayout->addWidget(clearModel_);
+        connect(bindModel_,&QPushButton::clicked,this,[this]{bindModel(false);});
+        connect(clearModel_,&QPushButton::clicked,this,[this]{bindModel(true);});
         connect(tree_,&QTreeWidget::currentItemChanged,this,[this](QTreeWidgetItem* item) {
             selected_ = item ? item->data(0,Qt::UserRole).toString() : QString();
             showSelection();
+            buttons();
         });
         connect(locate,&QPushButton::clicked,this,[this] {
             if (auto position = selectedPosition()) earth_->focus(.009,*position);
@@ -356,7 +362,7 @@ private:
     void openProject(const Json& project) {
         ++scope_;
         project_ = project;
-        layout_ = plan_ = nullptr;
+        layout_ = plan_ = publication_ = nullptr;
         selected_.clear(); viewId_.clear(); frameToken_.clear();
         frameRevision_ = -1;
         tree_->clear(); input_->clear(); earth_->image({}); earth_->focus(1.);
@@ -367,6 +373,13 @@ private:
         pages_->setCurrentWidget(editorPage_);
         nextLayout_ = 0;
         buttons();
+        const auto scope=scope_;
+        api("GET",path("layout-publications"),nullptr,[this,scope](const Json& result,int status) {
+            if(scope!=scope_ || status!=200 || publication_.is_object())return;
+            const auto versions=result.value("entries",Json::array());
+            if(!versions.empty())publication_=versions.front();
+            buttons();
+        });
     }
     void applyLayout(const Json& incoming) {
         if (layout_.is_object() && incoming.at("revision") < layout_.at("revision")) return;
@@ -405,17 +418,151 @@ private:
         }
         return {};
     }
+    QString selectedModel() const {
+        if (selected_.isEmpty() || !layout_.is_object()) return {};
+        for (const auto& object : layout_.at("objects"))
+            if (text(object,"id")==selected_ && object.value("editable",false) && object.contains("model_id"))
+                return text(object,"model_id");
+        return {};
+    }
+    bool hasModelBinding() const {
+        return layout_.is_object() && layout_.value("model_bindings",Json::object()).contains(selected_.toStdString());
+    }
     void showSelection() {
         const auto position = selectedPosition();
         if (!position) { selectedInfo_->clear(); return; }
         selectedInfo_->setText(tr("东 %1 m · 上 %2 m · 南 %3 m")
             .arg((*position)[0].get<double>(),0,'f',1).arg((*position)[1].get<double>(),0,'f',1)
             .arg((*position)[2].get<double>(),0,'f',1));
+        if (hasModelBinding()) {
+            const auto revision=layout_.at("model_bindings").at(selected_.toStdString()).at("revision").get<uint64_t>();
+            selectedInfo_->setText(selectedInfo_->text()+tr("\n传感档案 r%1").arg(revision));
+        }
     }
     void buttons() {
         const bool editable = layout_.is_object() && layout_.value("editable",false) && !writing_;
+        const bool available = layout_.is_object() && !writing_;
         preflight_->setEnabled(editable && !input_->toPlainText().trimmed().isEmpty());
         apply_->setEnabled(editable && plan_.is_object());
+        bindModel_->setEnabled(editable && !selectedModel().isEmpty());
+        clearModel_->setEnabled(editable && hasModelBinding());
+        runDraft_->setEnabled(available);
+        publish_->setEnabled(available);
+        history_->setEnabled(available);
+        runPublished_->setVisible(publication_.is_object());
+        runPublished_->setEnabled(available && publication_.is_object());
+        if(publication_.is_object())
+            runPublished_->setText(tr("运行发布版 r%1").arg(publication_.at("layout_revision").get<qulonglong>()));
+    }
+    void publishDraft() {
+        if(!layout_.is_object() || writing_)return;
+        const auto scope=scope_;
+        writing_=true;
+        buttons();
+        api("POST",path("layout-publications"),{{"expected_revision",layout_.at("revision")}},
+            [this,scope](const Json& value,int status) {
+                writing_=false;
+                if(scope==scope_) {
+                    if(status==201) {
+                        publication_=value;
+                        feedback_->setText(tr("草稿 r%1 已发布 · %2")
+                            .arg(value.at("layout_revision").get<qulonglong>()).arg(text(value,"snapshot_id").left(12)));
+                    } else feedback_->setText(text(value,"message"));
+                }
+                buttons();
+            });
+    }
+    void showHistory() {
+        if(!layout_.is_object() || writing_)return;
+        const auto scope=scope_;
+        writing_=true;
+        buttons();
+        api("GET",path("layout-history"),nullptr,[this,scope](const Json& value,int status) {
+            writing_=false;
+            buttons();
+            if(scope!=scope_)return;
+            if(status!=200) { feedback_->setText(text(value,"message")); return; }
+            QStringList labels;
+            std::vector<uint64_t> revisions;
+            for(const auto& entry:value.value("entries",Json::array())) {
+                const auto revision=entry.at("revision").get<uint64_t>();
+                if(revision==layout_.at("revision"))continue;
+                revisions.push_back(revision);
+                const auto edit=entry.value("last_edit",Json(nullptr));
+                labels.push_back(tr("r%1 · %2").arg(revision).arg(text(edit,"author")));
+            }
+            if(labels.empty()) { feedback_->setText(tr("当前草稿暂无可恢复的历史版本")); return; }
+            const auto expected=layout_.at("revision");
+            bool accepted=false;
+            const auto chosen=QInputDialog::getItem(this,tr("草稿历史"),tr("选择要恢复的修订"),
+                                                   labels,0,false,&accepted);
+            if(!accepted || scope!=scope_)return;
+            const auto index=labels.indexOf(chosen);
+            if(index<0)return;
+            writing_=true;
+            buttons();
+            api("POST",path("layout-restore"),{{"expected_revision",expected},{"target_revision",revisions.at(index)}},
+                [this,scope](const Json& result,int code) {
+                    writing_=false;
+                    if(scope==scope_) {
+                        if(code==200) {
+                            plan_=nullptr;
+                            applyLayout(result);
+                            feedback_->setText(tr("历史内容已恢复为新的草稿修订"));
+                        } else feedback_->setText(text(result,"message"));
+                    }
+                    buttons();
+                });
+        });
+    }
+    void startSimulation(bool published) {
+        if(!layout_.is_object() || writing_ || (published && !publication_.is_object()))return;
+        const auto scope=scope_;
+        writing_=true;
+        buttons();
+        Json request={{"project_id",project_.at("project_id")},{"published_revision_id",project_.at("published_revision_id")}};
+        if(published)request["layout_snapshot_id"]=publication_.at("snapshot_id");
+        else request["layout_revision"]=layout_.at("revision");
+        api("POST","/runs",request,[this,scope](const Json& value,int status) {
+            writing_=false;
+            buttons();
+            if(scope!=scope_)return;
+            if(status!=202) { feedback_->setText(text(value,"message")); return; }
+            const auto run=text(value,"run_id");
+            feedback_->setText(tr("已提交仿真会话 %1").arg(run));
+            if (!::vsgraysim::ui::openDesktopApplication(
+                    QApplication::applicationDirPath()+"/vsgraysim_sim_control",
+                    {"--service-run",run,endpoint_.toString()}))
+                feedback_->setText(tr("仿真会话 %1 已提交，无法打开主控").arg(run));
+        });
+    }
+    void bindModel(bool clear) {
+        const auto model=selectedModel();
+        if (model.isEmpty() || writing_) return;
+        const auto scope=scope_;
+        const auto selection=selected_;
+        const auto revision=layout_.at("revision");
+        const auto targetPath=path("model-binding");
+        writing_=true;
+        buttons();
+        const auto commit=[this,scope,selection,revision,targetPath](const Json& profileRevision) {
+            api("PUT",targetPath,{{"expected_revision",revision},{"object",selection.toStdString()},
+                                  {"model_revision",profileRevision}},[this,scope](const Json& result,int status){
+                writing_=false;
+                if (scope==scope_) {
+                    if (status==200) applyLayout(result);
+                    feedback_->setText(status==200?tr("场景传感档案绑定已更新"):text(result,"message"));
+                }
+                buttons();
+            });
+        };
+        if (clear) { commit(nullptr); return; }
+        api("GET","/models/"+model,nullptr,[this,scope,commit](const Json& profile,int status){
+            if (scope==scope_ && status==200) { commit(profile.at("revision")); return; }
+            writing_=false;
+            if (scope==scope_) feedback_->setText(text(profile,"message"));
+            buttons();
+        });
     }
     void preflight() {
         if (!layout_.is_object() || writing_) return;
@@ -540,6 +687,11 @@ private:
                 frameRevision_ = reply->rawHeader("X-Layout-Revision").toLongLong();
                 earth_->image(std::move(pixels));
                 frameStatus_->setText(tr("Vulkan 视口 · 共享工程 r%1").arg(frameRevision_));
+#ifdef VSGRAYSIM_FORMAL_VALIDATION
+                frameStatus_->setProperty("nativeSolidInstances",reply->rawHeader("X-Native-Solid-Instances").toInt());
+                frameStatus_->setProperty("nativeSolidFallback",reply->rawHeader("X-Native-Solid-Fallback").toInt());
+                frameStatus_->setProperty("earthTiles",reply->rawHeader("X-Earth-Tiles").toInt());
+#endif
             } else if (status == 401 || status == 404 || status == 503) {
                 if (status == 401) session_.clear();
                 viewId_.clear(); frameToken_.clear(); viewRetry_ = QDateTime::currentMSecsSinceEpoch() + 1100;
@@ -555,7 +707,7 @@ private:
     qint64 nextCatalog_ = 0, nextLayout_ = 0, retry_ = 0, viewRetry_ = 0, frameRevision_ = -1;
     uint64_t scope_ = 0, cameraVersion_ = 0, sentCamera_ = 0;
     bool sessionPending_ = false, layoutPending_ = false, viewPending_ = false, writing_ = false;
-    Json project_, layout_, plan_, projects_;
+    Json project_, layout_, plan_, projects_, publication_;
     QStackedWidget* pages_;
     QWidget *catalogPage_, *editorPage_;
     QHBoxLayout* cards_;
@@ -563,7 +715,8 @@ private:
     QTreeWidget* tree_;
     QPlainTextEdit* input_;
     QLabel *catalogStatus_, *title_, *revision_, *frameStatus_, *selectedInfo_, *feedback_;
-    QPushButton *preflight_, *apply_;
+    QPushButton *preflight_, *apply_, *bindModel_, *clearModel_;
+    QPushButton *publish_, *history_, *runDraft_, *runPublished_;
 };
 }
 
@@ -571,6 +724,26 @@ int runSharedSceneWorkspace(QApplication& app, const QString& endpoint) {
     SharedScene window(endpoint);
     window.show();
 #ifdef VSGRAYSIM_FORMAL_VALIDATION
+    const auto districtScreenshot=qEnvironmentVariable("VSGRAYSIM_SHARED_DISTRICT_SCREENSHOT");
+    if(!districtScreenshot.isEmpty()) {
+        const auto districtMinTiles=std::max(1,qEnvironmentVariableIntValue("VSGRAYSIM_SHARED_DISTRICT_MIN_TILES"));
+        auto* probe=new QTimer(&window);
+        QObject::connect(probe,&QTimer::timeout,&window,[&window,&app,districtScreenshot,districtMinTiles,opened=false]() mutable {
+            if(!opened) {
+                auto* open=window.findChild<QPushButton*>("open-taipei-nangang-1km");
+                if(open && open->isVisible()) { open->click(); opened=true; }
+                return;
+            }
+            auto* status=window.findChild<QLabel*>("sharedFrameStatus");
+            if(status && status->text().contains(QStringLiteral("工程 r")) &&
+                status->property("nativeSolidInstances").toInt()>=236 &&
+                status->property("nativeSolidFallback").toInt()==0 &&
+                status->property("earthTiles").toInt()>=districtMinTiles)
+                app.exit(window.grab().save(districtScreenshot) ? 0 : 2);
+        });
+        probe->start(150);
+        QTimer::singleShot(185000,&app,[&app]{app.exit(3);});
+    }
     if (const auto directory = qEnvironmentVariable("VSGRAYSIM_SHARED_SCENE_PROBE"); !directory.isEmpty()) {
         const QDir files(directory);
         auto* probe = new QTimer(&window);

@@ -2,7 +2,7 @@
 #include "ViewportContext.h"
 #include "VoxelSceneFeature.h"
 #include "../../src/earth/VoxelTerrain.h"
-#include <simcore/GeoFrame.h>
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -44,9 +44,9 @@ SceneEffectFrame SceneEffectsAdapter::collect(ViewportContext& ctx,std::vector<A
             !(*window)[0].is_number()||!(*window)[1].is_number())continue;
         const double start=(*window)[0].get<double>(),end=(*window)[1].get<double>();
         if(!(end>start&&sceneTime>=start&&sceneTime<end))continue;
-        const auto root=toContent*object.pose(state->tick,state->fixedStep);
+        const auto root=toContent*simcore::toScene(object.pose(state->tick,state->fixedStep));
         const auto axis=root*vsg::dvec4(0.,1.,0.,0.);
-        const auto velocity=toContent*vsg::dvec4(object.velocity,0.);
+        const auto velocity=toContent*vsg::dvec4(simcore::toScene(object.velocity),0.);
         const auto bounds=object.localBounds();
         const float radius=float(std::clamp((bounds.max.x-bounds.min.x)*.38,.12,2.8));
         const float strength=float(std::clamp(std::min(sceneTime-start,end-sceneTime)/.17,0.,1.));
@@ -97,7 +97,7 @@ SceneEffectFrame SceneEffectsAdapter::collect(ViewportContext& ctx,std::vector<A
             const auto& p=*coordinates;
             vsg::dvec3 point{p.at(0).get<double>(),p.at(1).get<double>(),p.at(2).get<double>()};
             if(event.value("space",kind=="fracture"?std::string("object"):std::string("scene"))=="object")
-                point=obj->second.pose(state->tick,state->fixedStep)*point;
+                point=simcore::toScene(obj->second.pose(state->tick,state->fixedStep))*point;
             frame.fractureFlashes.emplace_back(toContent*point);
         }
     }
@@ -129,9 +129,9 @@ SceneEffectFrame SceneEffectsAdapter::collect(ViewportContext& ctx,std::vector<A
         auto& socket=debrisSockets_[o.id];
         if(socket.shape.lock().get()!=o.volume.get()) {
             const auto n=o.volume->dimensions();
-            const auto origin=o.volume->gridOrigin();
+            const auto origin=simcore::toScene(o.volume->gridOrigin());
             const double cell=o.volume->resolution_m;
-            const auto com=o.localCentreOfMass();
+            const auto com=simcore::toScene(o.localCentreOfMass());
             // Choose the occupied cell nearest the projected upper surface.
             // It remains the same local material point as the fragment rolls.
             const auto aim=com+vsg::dvec3(0,(o.localBounds().max.y-com.y)*.87,0);
@@ -145,11 +145,11 @@ SceneEffectFrame SceneEffectsAdapter::collect(ViewportContext& ctx,std::vector<A
             }
             socket.shape=o.volume;
         }
-        const auto pose=o.pose(state->tick,state->fixedStep);
+        const auto pose=simcore::toScene(o.pose(state->tick,state->fixedStep));
         const auto point=pose*socket.local, origin=pose*vsg::dvec3{};
-        const auto velocity=o.velocity+vsg::cross(o.angularVelocity,point-origin);
+        const auto velocity=simcore::toScene(o.velocity)+vsg::cross(simcore::toScene(o.angularVelocity),point-origin);
         const auto vector=toContent*vsg::dvec4(velocity.x,velocity.y,velocity.z,0);
-        const float radius=float(std::clamp(vsg::length(o.localBounds().max-o.localBounds().min)*.14,.26,1.3));
+        const float radius=float(std::clamp(glm::length(o.localBounds().max-o.localBounds().min)*.14,.26,1.3));
         const float strength=float(std::clamp((burnLifeSeconds-p.age)/10.,0.,1.))*(o.parentId.empty()?.91f:.69f);
         if(strength<=.01f)continue;
         sources.push_back({"fragment:"+o.id,vsg::vec3(toContent*point),{0,1,0},

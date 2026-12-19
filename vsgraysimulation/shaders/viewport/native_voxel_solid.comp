@@ -1,0 +1,168 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#ifdef NATIVE_RAY_PACKET
+#extension GL_KHR_shader_subgroup_vote : require
+#endif
+#include "native_voxel_solid_hit.glsl"
+#define NATIVE_QUERY_SET 0
+#define NATIVE_QUERY_VIEW_BINDING 0
+#define NATIVE_QUERY_DIRECTORY_BINDING 1
+#define NATIVE_QUERY_CELLS_BINDING 2
+// Only primary visibility is camera limited. Probes, shadows and
+// off-screen reflections must retain access to the entire resident set.
+layout(std430,set=0,binding=4) readonly buffer SpatialDemand {uint cameraCoverage[];};
+#define NATIVE_PRIMARY_SPATIAL
+#include "native_voxel_query.glsl"
+
+layout(local_size_x=8,local_size_y=8) in;
+layout(push_constant) uniform PrimaryRegion {uvec2 origin; uint summaries; uint flags; vec4 ceiling;} region;
+shared uint coverageFlags;
+// The staging directory may reside on the other side of PCIe. Merge
+// votes locally so that one tile sends one atomic per touched mask word.
+shared uint chartDemand[64];
+layout(std430,set=0,binding=3) writeonly buffer SolidResults { NativePackedSolidHit hits[]; } result;
+
+// Decode only the four neighbours of the final visible terrain sample.
+// Keep geometric derivatives for intersection, offsets and shadow rays.
+vec2 adjacentSlope(SolidInstance object,ivec3 cell,vec2 uv,vec2 fallback) {
+    ivec3 dims=ivec3(object.dimensions.xyz);
+    if(!inside(cell,dims))return fallback;
+    ivec3 brick=cell/brickSide;
+    uint base=nativeVoxelBrickOffset(object.dimensions.w,(dims+brickSide-1)/brickSide,brick);
+    uint address=nativeVoxelCellAddress(base,nativeVoxelCellOffset(cell-brick*brickSide));
+    if(address==vacantBrick)return fallback;
+    SolidCell neighbour=nativeReadSolidCell(address);
+    if(((neighbour.surface>>24u)&heightPatch)==0u)return fallback;
+    vec4 h=nativeHeightCoefficients(neighbour);
+    return h.yz+h.w*uv.yx;
+}
+
+vec3 columnNormal(SolidInstance object,NativeVoxelQueryHit hit,vec3 point) {
+    vec3 local=((object.inversePose*vec4(point,1)).xyz-object.originCell.xyz)/object.originCell.w;
+    ivec3 cell=clamp(ivec3(floor(local)),ivec3(0),ivec3(object.dimensions.xyz)-1);
+    vec2 uv=clamp(local.xz-vec2(cell.xz),0.,1.);
+    vec4 h=nativeHeightCoefficients(hit.cell);
+    vec2 centre=h.yz+h.w*uv.yx;
+    vec2 slope=vec2(mix(adjacentSlope(object,cell-ivec3(1,0,0),uv,centre).x,
+                        adjacentSlope(object,cell+ivec3(1,0,0),uv,centre).x,uv.x),
+                    mix(adjacentSlope(object,cell-ivec3(0,0,1),uv,centre).y,
+                        adjacentSlope(object,cell+ivec3(0,0,1),uv,centre).y,uv.y));
+    slope=(centre+slope)*.5;
+    return vec3(-slope.x,1.,-slope.y);
+}
+
+NativePackedSolidHit describeHit(NativeVoxelQueryHit hit,Ray ray,vec2 uv) {
+    NativePackedSolidHit invalid = NativePackedSolidHit(0,0,0,0,0,0,0,0,0,0);
+    if (hit.instance==queryInvalidInstance) return invalid;
+    SolidInstance object = view.instances[hit.instance];
+    vec3 point = fma(ray.direction,vec3(hit.distance),ray.origin);
+    vec4 clip = view.clip*vec4(point,1);
+    if (clip.w<=0.0 || clip.z<0.0 || clip.z>clip.w) return invalid;
+    vec3 geometric = nativeVoxelWorldNormal(hit);
+    vec3 shading = ((hit.cell.surface>>24u)&(heightPatch|nativeSolidCap))==heightPatch?columnNormal(object,hit,point):
+        unitOr(unpackSnorm4x8(hit.cell.shadingNormal).xyz,hit.localNormal);
+    if (dot(shading,hit.localNormal)<0.0) shading = -shading;
+    shading = unitOr(transpose(mat3(object.inversePose))*shading,geometric);
+    vec4 oldClip = object.previousClip*(object.inversePose*vec4(point,1));
+    vec3 velocity = vec3(0);
+    if (oldClip.w>0.0 && oldClip.z>=0.0 && oldClip.z<=oldClip.w &&
+        all(lessThanEqual(abs(oldClip.xy),vec2(oldClip.w)))) {
+        vec3 oldNdc = oldClip.xyz/oldClip.w;
+        velocity = vec3(oldNdc.xy*.5+.5-uv,oldNdc.z);
+    }
+    return NativePackedSolidHit(hit.distance,clip.z/clip.w,
+        nativeEncodeSolidNormal(shading),nativeEncodeSolidNormal(geometric),
+        hit.cellIndex,hit.cell.surface,hit.instance+1u,velocity.x,velocity.y,velocity.z);
+}
+
+uint tracePixel(uvec2 pixel) {
+    if (any(greaterThanEqual(pixel,view.frame.xy))) return 0u;
+    vec2 uv = (vec2(pixel)+.5)/vec2(view.frame.xy);
+    vec2 ndc = uv*2.0-1.0;
+    Ray ray = Ray(view.eye.xyz,nativeSolidCameraDirection(uv,view.inverseClip,view.eye.xyz));
+    vec4 nearPoint = view.inverseClip*vec4(ndc,1,1);
+    float minimum = max(0.0,dot(nearPoint.xyz/nearPoint.w-ray.origin,ray.direction));
+    vec4 farPoint = view.inverseClip*vec4(ndc,0,1);
+    float maximum = farPoint.w>1.e-15 ? dot(farPoint.xyz/farPoint.w-ray.origin,ray.direction) : rayInfinity;
+    NativeVoxelQueryHit solid = nativeVoxelMiss(maximum), glass = nativeVoxelMiss(maximum);
+    bool section = view.sectionState.x!=0u;
+    bool opaqueOnly=nativeSolidSingleHit();
+    uint interfaces=opaqueOnly?queryOpaque:queryOpaque|queryGlass;
+    nativeVoxelTraceScene(ray,minimum,maximum,interfaces,section,true,false,solid,glass);
+    uint index=pixel.y*view.frame.x+pixel.x;
+    uint offset=opaqueOnly?index:2u*index;
+    NativePackedSolidHit hit=describeHit(solid,ray,uv);
+    result.hits[offset]=hit;
+    // A 256-byte, per-frame feedback mailbox follows the packed page map.
+    // Only visible chart hits vote. No readback of individual pixels.
+    if((region.flags&2u)!=0u&&hit.instancePlusOne!=0u&&(solid.cell.surface&solidColorPatch)!=0u) {
+        uint first=view.instances[solid.instance].flags.z;
+        if((first&0x80000000u)!=0u&&solid.cell.emission!=0u) {
+            uint slot=nativeTerrainSlot(first,solid.cell.emission-1u);
+            if(slot<2048u)atomicOr(chartDemand[slot>>5u],1u<<(slot&31u));
+        }
+    }
+    if(!opaqueOnly) {
+        if(solid.distance<glass.distance)glass.instance=queryInvalidInstance;
+        result.hits[offset+1u]=describeHit(glass,ray,uv);
+    }
+    // Bits 2/3 classify the material actually hit, including mixed tiles
+    // at silhouettes. Keep the low occupancy and water bits unchanged.
+    uint flags=0u;
+    if(hit.instancePlusOne!=0u)
+        flags=1u|(view.instances[hit.instancePlusOne-1u].flags.y!=0u?4u:8u);
+    if((region.flags&1u)!=0u) {
+        // The curved datum never rises above its chart tangent. Reject only
+        // if both ends of the visible ray lie above the crest envelope.
+        float above=region.ceiling.x;
+        float slope=ray.direction.y-dot(region.ceiling.yz,ray.direction.xz);
+        float end=flags!=0u?hit.distance:2.e7;
+        if(!(above>2. && (slope>.0001 || above+slope*end>2.+.0001*end)))flags|=2u;
+    }
+    return flags;
+}
+
+// Four side planes from the actual projection, including asymmetric views.
+// A sphere intersecting the near plane is retained. A one-pixel guard
+// covers reconstruction jitter and the last partial workgroup.
+uint tileLightMask() {
+    vec2 lo=2.*(vec2(gl_WorkGroupID.xy*8u)-1.)/vec2(view.frame.xy)-1.;
+    vec2 hi=2.*(vec2(gl_WorkGroupID.xy*8u)+9.)/vec2(view.frame.xy)-1.;
+    mat4 rows=transpose(view.clip);
+    vec4 l=rows[0]-lo.x*rows[3],r=hi.x*rows[3]-rows[0];
+    vec4 b=rows[1]-lo.y*rows[3],t=hi.y*rows[3]-rows[1];
+    vec4 scales=vec4(length(l.xyz),length(r.xyz),length(b.xyz),length(t.xyz));
+    uint mask=0u;
+    for(uint i=0u;i<view.frame.w;++i) {
+        vec4 p=vec4(view.lights[i].positionRadius.xyz,1.);
+        vec4 d=vec4(dot(l,p),dot(r,p),dot(b,p),dot(t,p));
+        float radius=view.lights[i].intensityRange.w+.001+length(p.xyz)*2.e-6;
+        if(!any(lessThan(d,-radius*scales)))mask|=1u<<i;
+    }
+    return mask;
+}
+
+void main() {
+    uvec2 p=region.origin+gl_GlobalInvocationID.xy;
+    bool feedback=(region.flags&2u)!=0u;
+    if(region.summaries==0u&&!feedback){tracePixel(p);return;}
+    if(feedback)chartDemand[gl_LocalInvocationIndex]=0u;
+    if(gl_LocalInvocationIndex==0u)coverageFlags=0u;
+    barrier();
+    uint mask=tracePixel(p);
+    if(region.summaries!=0u&&mask!=0u)atomicOr(coverageFlags,mask);
+    barrier();
+    if(feedback) {
+        uint bits=chartDemand[gl_LocalInvocationIndex];
+        if(bits!=0u)atomicOr(bricks.entries[uint(bricks.entries.length())-64u+gl_LocalInvocationIndex],bits);
+    }
+    if(region.summaries==0u)return;
+    // One spare record per group. Prefix addressing for ray hits is unchanged.
+    if(gl_LocalInvocationIndex==0u) {
+        uint at=region.summaries+gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+        result.hits[at].surface=coverageFlags;
+        // Only the opaque resolve consumes this mask. Glass has separate
+        // coverage and continues to use its own per-hit light test.
+        if(view.frame.w>0u)result.hits[at].cellIndex=(coverageFlags&1u)!=0u?tileLightMask():0u;
+    }
+}

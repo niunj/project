@@ -17,7 +17,7 @@
 #include <memory>
 #include "vsgraysim/core/GeoUnitPhysParams.h"
 #include "vsgraysim/core/SensorTypes.h"
-#include <vsg/maths/vec3.h>
+#include <glm/glm.hpp>
 #include <nlohmann/json.hpp>
 
 namespace vsgraysim {
@@ -45,9 +45,9 @@ struct ObjectPhysConfig {
 
     // ---- Rigid-body physics (optional; mass==0 => static) ----
     bool        physics_enabled      = false;
-    vsg::dvec3  initial_position     {0.0, 0.0, 0.0};
-    vsg::dvec3  initial_rotation_deg {0.0, 0.0, 0.0};
-    vsg::dvec3  initial_velocity     {0.0, 0.0, 0.0};
+    glm::dvec3  initial_position     {0.0, 0.0, 0.0};
+    glm::dvec3  initial_rotation_deg {0.0, 0.0, 0.0};
+    glm::dvec3  initial_velocity     {0.0, 0.0, 0.0};
     float       mass                 = 0.0f;
     float       restitution          = 0.1f;
     float       friction             = 0.5f;

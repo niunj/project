@@ -7,7 +7,7 @@ namespace vsgraysim::earth {
 VoxelEarthPatch::Sculpt VoxelEarthPatch::sculpt(std::shared_ptr<const VoxelTerrain> volume,
                                                 const nlohmann::json &brush) const {
     if (volume->dimensions() != std::array<int, 3>{nx_, ny_, nz_} ||
-        volume->gridOrigin() != vsg::dvec3(x_, bottom_, z_) || volume->resolution_m != cell_)
+        volume->gridOrigin() != glm::dvec3(x_, bottom_, z_) || volume->resolution_m != cell_)
         throw std::invalid_argument("sculpt requires the original complete Earth working grid");
     const auto center = brush.at("center_m");
     if (!center.is_array() || center.size() != 3)
@@ -26,9 +26,15 @@ VoxelEarthPatch::Sculpt VoxelEarthPatch::sculpt(std::shared_ptr<const VoxelTerra
         throw std::invalid_argument("invalid terrain flatten height");
     auto patch = std::shared_ptr<VoxelEarthPatch>(new VoxelEarthPatch(*this));
     const int pitch = nx_ * sub_ + 1, rows = nz_ * sub_ + 1;
-    bool changed = false;
-    for (int z = 0; z < rows; ++z)
-        for (int x = 0; x < pitch; ++x) {
+    int minX=pitch,maxX=-1,minZ=rows,maxZ=-1;
+    // A one-vertex halo guards against rounding at the brush boundary.
+    const auto bound=[&](double delta,int limit) {
+        return int(std::clamp(std::floor(delta/cell_*sub_),0.,double(limit)));
+    };
+    const int beginX=std::max(0,bound(cx-x_-radius,pitch)-1),endX=std::min(pitch,bound(cx-x_+radius,pitch)+2);
+    const int beginZ=std::max(0,bound(cz-z_-radius,rows)-1),endZ=std::min(rows,bound(cz-z_+radius,rows)+2);
+    for (int z = beginZ; z < endZ; ++z)
+        for (int x = beginX; x < endX; ++x) {
             const double d = std::hypot(x_ + x * cell_ / sub_ - cx, z_ + z * cell_ / sub_ - cz) / radius;
             if (d >= 1)
                 continue;
@@ -57,14 +63,17 @@ VoxelEarthPatch::Sculpt VoxelEarthPatch::sculpt(std::shared_ptr<const VoxelTerra
             if (requested <= bottom_ || requested > bottom_ + ny_ * cell_)
                 throw std::invalid_argument("terrain brush exceeds the prepared vertical working grid; "
                                             "expand the source working set without coarsening cells");
-            changed = changed || requested != heights_[i];
+            if(requested==heights_[i])continue;
+            minX=std::min(minX,x);maxX=std::max(maxX,x);
+            minZ=std::min(minZ,z);maxZ=std::max(maxZ,z);
             patch->heights_[i] = requested;
         }
-    if (!changed)
+    if (maxX<0)
         throw std::invalid_argument("terrain brush did not intersect/change this working set");
-    auto occupied = volume->occupancy();
-    for (int z = 0; z < nz_; ++z)
-        for (int x = 0; x < nx_; ++x) {
+    auto occupied=volume->cells();
+    // A sample on a shared edge belongs to both incident columns.
+    for(int z=std::max(0,(minZ-1)/sub_);z<=std::min(nz_-1,maxZ/sub_);++z)
+        for(int x=std::max(0,(minX-1)/sub_);x<=std::min(nx_-1,maxX/sub_);++x) {
             double before = bottom_, after = bottom_, beforeLand = -1e30, afterLand = -1e30;
             for (int dz = 0; dz <= sub_; ++dz)
                 for (int dx = 0; dx <= sub_; ++dx) {
@@ -82,14 +91,13 @@ VoxelEarthPatch::Sculpt VoxelEarthPatch::sculpt(std::shared_ptr<const VoxelTerra
                            newSolid = (seaReference_.empty() || afterLand > seaMaskEpsilon_) &&
                                       bottom_ + y * cell_ < after - 1e-10;
                 if (oldSolid != newSolid)
-                    occupied[(size_t(z) * ny_ + y) * nx_ + x] =
-                        newSolid; // preserve existing damage wherever the authored base is unchanged
+                    occupied.set((size_t(z)*ny_+y)*nx_+x,newSolid); // preserve existing damage wherever the authored base is unchanged
             }
         }
     patch->validate();
     patch->provenance_["authored_height_edits"] = true;
     patch->provenance_["height_edit_source"] = "user";
     patch->provenance_["last_height_brush"] = brush;
-    return {patch, VoxelTerrain::fromOccupancy({x_, bottom_, z_}, cell_, nx_, ny_, nz_, occupied, false)};
+    return {patch, VoxelTerrain::fromPages(volume->grid(),std::move(occupied))};
 }
 } // namespace vsgraysim::earth

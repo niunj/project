@@ -1,3 +1,4 @@
+#include <rocky_env/SensorRecorderBridge.h>
 #pragma once
 #include <vsgraysim/Simulation.h>
 #include <vsgraysim/earth/EarthDataService.h>
@@ -30,7 +31,7 @@ inline void run(const fs::path& root,vsg::Device* device=nullptr,earth::PrepareS
         {"signal_params",{{"image_width",64},{"image_height",48},{"frame_interval_s",.02}}},
         {"aperture",{{"position_offset",{0,5000,0}},{"direction",{0,-1,0}},{"fov_horizontal",10}}}}};
     const auto path=root/"camera.json";std::ofstream(path)<<doc;
-    Simulation sim;sim.setSensorDevice(device);
+    Simulation sim;sim.setSensorDevice(rockyenv::sensor::SensorRecorderBridge::share(device));
     sim.setEarthViewPreparation(std::move(prepare));
     check(sim.initFromScenario(path.string()) && sim.gpuSensorBackendActive(),"real GPU benchmark initialization");
     sim.physics()->setGravity({0,0,0});
@@ -94,7 +95,7 @@ inline void run(const fs::path& root,vsg::Device* device=nullptr,earth::PrepareS
             (lodChanged ? lodTimes : tileTimes).push_back(elapsed);
             const auto pos=sim.physics()->snapshot()->bodies.at("survey").position;
             const auto sample=surface->sampleLocal(pos.x,pos.z);
-            double height;vsg::dvec3 normal;
+            double height;glm::dvec3 normal;
             check(sample.status!=earth::SurfaceStatus::NoData && sim.physics()->groundAt(pos.x,pos.z,height,normal),
                   "missing collision under the moving platform");
             maxCollisionError=std::max(maxCollisionError,std::abs(height-sample.height));

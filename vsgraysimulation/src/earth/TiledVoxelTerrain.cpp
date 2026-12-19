@@ -1,16 +1,27 @@
+#include "EarthTileData.h"
 #include "TiledVoxelTerrain.h"
+#include "EarthRasterDrivers.h"
 #include <vsgraysim/earth/EarthDataService.h>
+#include <vsgraysim/earth/EarthTileSource.h>
 #if VSGRAYSIM_EARTH_RASTER
 #include <gdal.h>
 #endif
-#include <vsg/maths/transform.h>
+#include <vsgraysim/earth/VoxelSpatialMath.h>
 #include <algorithm>
+#include <bit>
+#include <chrono>
+#include <condition_variable>
+#include <set>
 #include <cmath>
 #include <filesystem>
 #include <limits>
 #include <list>
+#include <map>
 #include <mutex>
+#include <numbers>
 #include <fstream>
+#include <future>
+#include <atomic>
 #include <stdexcept>
 #if defined(__linux__)
 #include <sys/stat.h>
@@ -18,280 +29,7 @@
 
 namespace vsgraysim::earth {
 namespace {
-using json=nlohmann::json;
-namespace fs=std::filesystem;
-using Key=std::array<int,3>;
-constexpr double inf=std::numeric_limits<double>::infinity();
-int integer(const json& j,int lo,int hi,const char* name) {
-    if(!j.is_number_integer() || j.get<double>()<lo || j.get<double>()>hi)
-        throw std::invalid_argument(std::string("invalid tiled terrain ")+name);
-    return j.get<int>();
-}
-void replace(std::string& s,const std::string& token,int n) {
-    auto p=s.find(token);
-    if(p!=s.npos) s.replace(p,token.size(),std::to_string(n));
-}
-uint64_t digest(std::string_view bytes) {
-    uint64_t value=14695981039346656037ULL;
-    for(unsigned char byte:bytes) {value^=byte;value*=1099511628211ULL;}
-    return value;
-}
-std::string tileName(const Key& k) {
-    return std::to_string(k[0])+"/"+std::to_string(k[1])+"/"+std::to_string(k[2]);
-}
-struct Source {
-    std::string uri;
-    int level;
-    explicit Source(const json& j,const std::string& path):
-        uri(EarthDataService::resolveUri(j.at("uri"),path)),level(integer(j.at("max_level"),0,22,"source LOD")) {
-        if(uri.find("{z}")==uri.npos || uri.find("{x}")==uri.npos ||
-           ((uri.find("{y}")==uri.npos)==(uri.find("{-y}")==uri.npos)))
-            throw std::invalid_argument("global-geodetic source requires z, x and one y placeholder");
-    }
-};
-// mtime alone cannot distinguish replacement with a timestamp-preserving copy.
-struct FileVersion {
-    uintmax_t size=0,inode=0;
-    int64_t time=0,ns=0;
-    auto key() const {return std::make_tuple(size,inode,time,ns);}
-    bool operator==(const FileVersion& other) const {return key()==other.key();}
-    static FileVersion read(const std::string& path) {
-#if defined(__linux__)
-        struct stat st{};
-        if(::stat(path.c_str(),&st)!=0) return {};
-        return {uintmax_t(st.st_size),st.st_ino,st.st_ctim.tv_sec,st.st_ctim.tv_nsec};
-#else
-        if(!fs::is_regular_file(path)) return {};
-        return {fs::file_size(path),0,fs::last_write_time(path).time_since_epoch().count(),0};
-#endif
-    }
-};
-struct RasterTile {
-    std::string path;
-    std::array<FileVersion,3> versions;
-    std::array<FileVersion,3> fingerprint() const {
-        return {FileVersion::read(path),FileVersion::read(path+".msk"),FileVersion::read(path+".aux.xml")};
-    }
-    std::optional<uint64_t> expected;
-    int divisor,x,y;
-    RasterTile(const Source& source,Key key,const json* catalog=nullptr) {
-        for(int z=std::min(source.level,key[0]);z>=0;--z) {
-            divisor=1<<(key[0]-z);
-            x=key[1]%divisor; y=key[2]%divisor;
-            if(catalog) {
-                const auto it=catalog->find(tileName({z,key[1]/divisor,key[2]/divisor}));
-                if(it==catalog->end()) continue;
-                expected=it->get<uint64_t>();
-            }
-            path=source.uri;
-            replace(path,"{z}",z); replace(path,"{x}",key[1]/divisor);
-            replace(path,"{y}",key[2]/divisor); replace(path,"{-y}",(1<<z)-1-key[2]/divisor);
-            if(fs::is_regular_file(path)) {
-                versions=fingerprint(); return;
-            }
-            if(expected) throw std::runtime_error("missing catalogued volume tile: "+path);
-        }
-        throw std::runtime_error("missing tiled terrain coverage: "+path);
-    }
-    bool stable() const {return versions==fingerprint();}
-    auto identity() const {return std::tie(path,versions,divisor,x,y);}
-};
-// Only decode the source window containing the requested child, with an extra
-// sample for bilinear elevation interpolation. Imagery is sampled at pixel centres.
-#if VSGRAYSIM_EARTH_RASTER
-std::vector<float> readBand(GDALRasterBandH band,const RasterTile& tile,int n,bool nodes) {
-    if(!band) throw std::runtime_error("raster band missing: "+tile.path);
-    const int sx=GDALGetRasterBandXSize(band),sy=GDALGetRasterBandYSize(band);
-    if(sx<2 || sy<2 || sx>4096 || sy>4096) throw std::runtime_error("unsupported TMS tile size");
-    auto coordinate=[&](int i,int sub,int size) {
-        double u=(sub+(i+.5)/n)/tile.divisor;
-        return std::clamp(nodes ? u*(size-1) : u*size-.5,0.,double(size-1));
-    };
-    int x0=int(coordinate(0,tile.x,sx)),y0=int(coordinate(0,tile.y,sy));
-    int w=int(std::ceil(coordinate(n-1,tile.x,sx)))-x0+1,h=int(std::ceil(coordinate(n-1,tile.y,sy)))-y0+1;
-    std::vector<float> pixels(size_t(w)*h),result(n*n);
-    if(GDALRasterIO(band,GF_Read,x0,y0,w,h,pixels.data(),w,h,GDT_Float32,0,0)!=CE_None)
-        throw std::runtime_error("failed to read raster window: "+tile.path);
-    std::vector<uint8_t> mask;
-    if(GDALGetMaskFlags(band)!=GMF_ALL_VALID) {
-        mask.resize(pixels.size());
-        if(GDALRasterIO(GDALGetMaskBand(band),GF_Read,x0,y0,w,h,mask.data(),w,h,GDT_Byte,0,0)!=CE_None)
-            throw std::runtime_error("unreadable terrain validity mask");
-    }
-    int scaled=0,offsetted=0;
-    const double scale=GDALGetRasterScale(band,&scaled),offset=GDALGetRasterOffset(band,&offsetted);
-    for(int j=0;j<n;++j) for(int i=0;i<n;++i) {
-        double x=coordinate(i,tile.x,sx)-x0,y=coordinate(j,tile.y,sy)-y0;
-        int a=int(x),b=int(y);
-        double v=0;
-        for(int dy=0;dy<=1;++dy) for(int dx=0;dx<=1;++dx) {
-            double weight=(dx?x-a:1-(x-a))*(dy?y-b:1-(y-b));
-            if(weight==0) continue;
-            int k=std::min(b+dy,h-1)*w+std::min(a+dx,w-1);
-            if(!std::isfinite(pixels[k]) || (!mask.empty()&&!mask[k]))
-                throw std::runtime_error("NoData in requested terrain tile: "+tile.path);
-            v+=pixels[k]*weight;
-        }
-        result[j*n+i]=v*(scaled?scale:1)+(offsetted?offset:0);
-    }
-    return result;
-}
-struct Dataset {
-    GDALDatasetH handle;
-    explicit Dataset(const std::string& path):handle(GDALOpen(path.c_str(),GA_ReadOnly)) {
-        if(!handle) throw std::runtime_error("cannot open "+path);
-    }
-    ~Dataset(){GDALClose(handle);}
-};
-struct Block {
-    RasterTile dem,image;
-    int cells,texels,dem_pixels,image_pixels;
-    std::vector<float> heights;
-    std::vector<uint8_t> rgba;
-    Block(RasterTile d,RasterTile im,int n,int t):dem(std::move(d)),image(std::move(im)),cells(n),texels(t) {
-        Dataset elevation(dem.path),rgb(image.path);
-        dem_pixels=std::min(GDALGetRasterXSize(elevation.handle),GDALGetRasterYSize(elevation.handle))-1;
-        image_pixels=std::min(GDALGetRasterXSize(rgb.handle),GDALGetRasterYSize(rgb.handle));
-        heights=readBand(GDALGetRasterBand(elevation.handle,1),dem,n,true);
-        rgba.assign(4*t*t,255);
-        if(GDALGetRasterCount(rgb.handle)<3) throw std::runtime_error("terrain imagery requires RGB bands");
-        for(int c=0;c<3;++c) {
-            auto band=GDALGetRasterBand(rgb.handle,c+1);
-            if(GDALGetRasterDataType(band)!=GDT_Byte) throw std::runtime_error("terrain imagery requires 8-bit RGB");
-            auto values=readBand(band,image,t,false);
-            for(size_t i=0;i<values.size();++i) rgba[4*i+c]=uint8_t(std::clamp(std::lround(values[i]),0L,255L));
-        }
-    }
-};
-std::shared_ptr<const Block> block(const Source& dem,const Source& image,Key key,int n,int tex,size_t& hits) {
-    RasterTile d(dem,key),im(image,key);
-    static std::mutex mutex;
-    static std::list<std::shared_ptr<const Block>> cache;
-    auto findCached=[&]() -> std::shared_ptr<const Block> {
-        for(auto it=cache.begin();it!=cache.end();++it) {
-            const auto& value=**it;
-            if(value.cells==n && value.texels==tex && value.dem.identity()==d.identity() && value.image.identity()==im.identity()) {
-                auto result=*it;
-                cache.splice(cache.begin(),cache,it);
-                ++hits;
-                return result;
-            }
-        }
-        return {};
-    };
-    {
-        std::lock_guard lock(mutex);
-        if(auto result=findCached()) return result;
-    }
-    auto value=std::make_shared<Block>(d,im,n,tex);
-    if(!d.stable()||!im.stable()) throw std::runtime_error("terrain raster changed during decoding");
-    std::lock_guard lock(mutex);
-    if(auto result=findCached()) return result;
-    cache.push_front(value);
-    if(cache.size()>64) cache.pop_back();
-    return value;
-}
-#endif
-// A palette entry owns the occupied half-open radial intervals and surface colour
-// of a column. Tile payloads and the decoded cache are independent of the anchor.
-struct VolumeTile {
-    using Column=std::vector<std::array<int,2>>;
-    struct Profile {
-        Column runs;
-        std::array<uint8_t,3> rgb;
-    };
-    int side,texture_side=0;
-    double dem_spacing=0,image_spacing=0;
-    std::vector<uint8_t> texture;
-    std::vector<Profile> palette;
-    std::vector<int> columns;
-
-    VolumeTile(const RasterTile& file,const Key& key,double quantum) {
-        if(file.versions[0].size>4*1024*1024) throw std::runtime_error("oversized volume tile: "+file.path);
-        std::ifstream stream(file.path,std::ios::binary);
-        std::string bytes((std::istreambuf_iterator<char>(stream)),{});
-        if(file.expected && digest(bytes)!=*file.expected) throw std::runtime_error("volume tile differs from published catalog: "+file.path);
-        json tile=json::parse(bytes);
-        int sourceLevel=key[0];
-        for(int scale=file.divisor;scale>1;scale/=2) --sourceLevel;
-        if(tile.at("tile")!=Key{sourceLevel,key[1]/file.divisor,key[2]/file.divisor})
-            throw std::runtime_error("misaddressed volume tile: "+file.path);
-        side=integer(tile.at("side"),1,256,"volume tile side");
-        dem_spacing=tile.value("dem_spacing_m",0.);
-        image_spacing=tile.value("imagery_spacing_m",0.);
-        if(!std::isfinite(dem_spacing) || dem_spacing<0 || !std::isfinite(image_spacing) || image_spacing<0)
-            throw std::invalid_argument("invalid native tile sampling metadata");
-        if(tile.contains("texture_rgb") || tile.contains("texture_side")) {
-            texture_side=integer(tile.at("texture_side"),1,256,"texture side");
-            const auto& bytes=tile.at("texture_rgb").get_ref<const std::string&>();
-            if(bytes.size()!=size_t(texture_side*texture_side*6)) throw std::invalid_argument("incorrect native RGB payload length");
-            auto digit=[](char c) {
-                if(c>='0' && c<='9') return c-'0';
-                if(c>='a' && c<='f') return c-'a'+10;
-                throw std::invalid_argument("invalid hex RGB payload");
-            };
-            for(size_t i=0;i<bytes.size();i+=2) texture.push_back(uint8_t(16*digit(bytes[i])+digit(bytes[i+1])));
-        }
-        const auto& profiles=tile.at("profiles");
-        if(!profiles.is_array() || profiles.empty() || profiles.size()>65536) throw std::invalid_argument("invalid voxel profiles");
-        for(const auto& entry:profiles) {
-            Profile profile;
-            const auto& rgb=entry.at("rgb");
-            if(!rgb.is_array() || rgb.size()!=3) throw std::invalid_argument("invalid voxel RGB");
-            for(int c=0;c<3;++c) profile.rgb[c]=uint8_t(integer(rgb[c],0,255,"colour"));
-            const auto& runs=entry.at("runs");
-            if(!runs.is_array() || runs.size()>32) throw std::invalid_argument("invalid voxel runs");
-            for(const auto& run:runs) {
-                if(!run.is_array() || run.size()!=2) throw std::invalid_argument("expected voxel [bottom,top) interval");
-                const int lo=integer(run[0],-100000000,100000000,"bottom"),hi=integer(run[1],-100000000,100000000,"top");
-                if(lo>=hi || (!profile.runs.empty() && lo<=profile.runs.back()[1]) ||
-                   std::abs(lo*quantum)>100000 || std::abs(hi*quantum)>100000)
-                    throw std::invalid_argument("noncanonical or out of range voxel runs");
-                profile.runs.push_back({lo,hi});
-            }
-            palette.push_back(std::move(profile));
-        }
-        const auto& indices=tile.at("columns");
-        if(!indices.is_array() || indices.size()!=size_t(side*side)) throw std::invalid_argument("wrong voxel column count");
-        for(const auto& id:indices) columns.push_back(integer(id,0,int(palette.size())-1,"profile index"));
-        if(!file.stable()) throw std::runtime_error("volume tile changed during loading: "+file.path);
-    }
-    static size_t offset(const RasterTile& file,int x,int y,int n,int side) {
-        const auto coord=[&](int sub,int i) {
-            return int(((int64_t(sub)*2*n+2*i+1)*side)/(int64_t(file.divisor)*2*n));
-        };
-        return coord(file.y,y)*side+coord(file.x,x);
-    }
-    const Profile& sample(const RasterTile& file,int x,int y,int n) const {
-        return palette[columns[offset(file,x,y,n,side)]];
-    }
-    const uint8_t* color(const RasterTile& file,int x,int y,int n) const {
-        if(texture.empty()) return sample(file,x,y,n).rgb.data();
-        return texture.data()+3*offset(file,x,y,n,texture_side);
-    }
-
-};
-std::shared_ptr<const VolumeTile> volumeTile(const RasterTile& file,const Key& key,double quantum,size_t& hits) {
-    using CacheKey=std::tuple<std::string,FileVersion,Key,double,std::optional<uint64_t>>;
-    const Key parent{key[0]-int(std::log2(file.divisor)),key[1]/file.divisor,key[2]/file.divisor};
-    const CacheKey identity{file.path,file.versions[0],parent,quantum,file.expected};
-    static std::mutex mutex;
-    static std::list<std::pair<CacheKey,std::shared_ptr<const VolumeTile>>> cache;
-    auto find=[&]() -> std::shared_ptr<const VolumeTile> {
-        for(auto it=cache.begin();it!=cache.end();++it) if(it->first==identity) {
-            auto value=it->second;cache.splice(cache.begin(),cache,it);++hits;return value;
-        }
-        return {};
-    };
-    { std::lock_guard lock(mutex); if(auto cached=find()) return cached; }
-    auto tile=std::make_shared<VolumeTile>(file,key,quantum);
-    std::lock_guard lock(mutex);
-    if(auto cached=find()) return cached;
-    cache.emplace_front(identity,tile);
-    if(cache.size()>64) cache.pop_back();
-    return tile;
-}
-
+using namespace tiles;
 #if VSGRAYSIM_EARTH_RASTER
 // Use the two level-zero roots of the same catalog for an orbital presentation.
 // These samples are independent of the regional physics tile window.
@@ -372,7 +110,7 @@ void EarthDataService::bakeVolume(const std::string& input,const std::string& ou
     const int bottom=int(std::floor(bottomMetres/quantum));
     if(std::abs(bottom*quantum)>100000) throw std::invalid_argument("quantized bottom outside supported height domain");
     // Register raster drivers only for import. All generated paths are relative.
-    GDALAllRegister();
+    detail::registerEarthRasterDrivers();
     fs::create_directories(destination.parent_path());
     const auto temp=destination.string()+".building";
     if(!fs::create_directory(temp)) throw std::runtime_error("voxel output staging directory already exists: "+temp);
@@ -448,13 +186,47 @@ void EarthDataService::bakeVolume(const std::string& input,const std::string& ou
 #endif
 }
 
-std::array<int,3> EarthDataService::tileKey(double lat,double lon,int z) {
+EarthTileAddress EarthTileAddress::at(double lat,double lon,int z) {
     if(!std::isfinite(lat)||std::abs(lat)>90||!std::isfinite(lon)||z<0||z>22)
         throw std::invalid_argument("invalid geographic terrain focus or LOD");
     const int ny=1<<z;
     double wrap=std::fmod(lon,360.); if(wrap< -180) wrap+=360.; if(wrap>=180) wrap-=360.;
     return {z,std::min(2*ny-1,int((wrap+180)/180*ny)),std::min(ny-1,int((90-lat)/180*ny))};
 }
+
+EarthTileAddress EarthTileAddress::parent() const {
+    return level>0?EarthTileAddress{level-1,x/2,y/2}:*this;
+}
+
+std::array<int,3> EarthDataService::tileKey(double lat,double lon,int z) {
+    return EarthTileAddress::at(lat,lon,z).key();
+}
+
+namespace {
+class VoxelEarthTileSource final : public EarthTileSource {
+public:
+    EarthSurfaceSnapshotPtr select(const EarthSurfaceSnapshotPtr& published,EarthTileAddress focus,
+                                   EarthTileWindow window) const override {
+        if(focus.level<0||focus.level>22)throw std::invalid_argument("invalid globe tile level");
+        const auto side=1<<focus.level;
+        if(focus.x<0||focus.x>=2*side||focus.y<0||focus.y>=side)
+            throw std::invalid_argument("invalid globe tile address");
+        const double span=std::ldexp(180.,-focus.level);
+        const double lat=90.-(focus.y+.5)*span,lon=-180.+(focus.x+.5)*span;
+        return window==EarthTileWindow::Observer
+            ?EarthDataService::observerTiles(published,lat,lon,focus.level)
+            :EarthDataService::selectTiles(published,lat,lon,focus.level);
+    }
+};
+
+
+}
+
+const EarthTileSource& voxelEarthTileSource() {
+    static const VoxelEarthTileSource source;
+    return source;
+}
+
 EarthSurfaceSnapshotPtr EarthDataService::selectTiles(const EarthSurfaceSnapshotPtr& current,
         double lat,double lon,int level) {
     if(!current || !current->resident_tiles) throw std::invalid_argument("current surface is not a global tile set");
@@ -591,23 +363,23 @@ std::shared_ptr<TiledVoxelTerrain> TiledVoxelTerrain::load(const json& map,json&
     result->resolution_m=span/n*111320.;
     result->min_x=result->min_z=result->min_height=inf;
     result->max_x=result->max_z=result->max_height=-inf;
-    const auto frame=simcore::geo::makeEnuToWorldMatrix(anchor);
-    const auto inverse=vsg::inverse(frame);
-    struct Corner {vsg::dvec3 base,up;};
+    const auto frame=simcore::geo::nativegeo::makeEnuToWorldMatrix(anchor);
+    const auto inverse=glm::inverse(frame);
+    struct Corner {glm::dvec3 base,up;};
     std::vector<Corner> corners((cols+1)*(rows+1));
     for(int j=0;j<=rows;++j) for(int i=0;i<=cols;++i) {
         double lat=90.-(north+double(j)/n)*span,lon=-180.+(west+double(i)/n)*span;
-        auto normal=simcore::geo::geoUp(lat,lon);
-        if(vsg::dot(normal,simcore::geo::geoUp(anchor.lat_deg,anchor.lon_deg))<.9)
+        auto normal=simcore::geo::nativegeo::geoUp(lat,lon);
+        if(glm::dot(normal,simcore::geo::nativegeo::geoUp(anchor.lat_deg,anchor.lon_deg))<.9)
             throw std::invalid_argument("tile focus exceeds the local physics frame; open a scene with a nearer anchor");
-        auto b=inverse*vsg::dvec4(simcore::geo::geodeticToECEF(lat,lon,0),1.);
-        auto u=inverse*vsg::dvec4(normal,0.);
+        auto b=inverse*glm::dvec4(simcore::geo::nativegeo::geodeticToECEF(lat,lon,0),1.);
+        auto u=inverse*glm::dvec4(normal,0.);
         corners[j*(cols+1)+i]={{b.x,b.y,b.z},{u.x,u.y,u.z}};
     }
     auto vertex=[&](int id,double h) {
         const auto& corner=corners[id];
         // Round once to the positions VSG and Bullet actually consume.
-        vsg::dvec3 p(vsg::vec3(corner.base+corner.up*h));
+        glm::dvec3 p(glm::vec3(corner.base+corner.up*h));
         if(volume && result->vertices_.size()>=2000000) throw std::runtime_error("volume mesh exceeds working-set vertex limit");
         auto index=uint32_t(result->vertices_.size());
         result->vertices_.push_back(p);
@@ -619,7 +391,7 @@ std::shared_ptr<TiledVoxelTerrain> TiledVoxelTerrain::load(const json& map,json&
     };
     auto triangle=[&](uint32_t a,uint32_t b,uint32_t c,int step) {
         const auto& vs=result->vertices_;
-        if(vsg::length(vsg::cross(vs[b]-vs[a],vs[c]-vs[a]))<1e-8) return;
+        if(glm::length(glm::cross(vs[b]-vs[a],vs[c]-vs[a]))<1e-8) return;
         result->indices_.insert(result->indices_.end(),{a,b,c});
         result->triangle_stride_.push_back(step);
     };
@@ -764,7 +536,7 @@ SurfaceSample TiledVoxelTerrain::waterBedLocal(double x,double z,double waterLev
         const int stride=triangle_stride_[idx/3];
         boundary.resolution_m=std::max(dem_spacing_m,resolution_m*stride);
         boundary.status=(provenance_assumed || stride>1 || dem_spacing_m>resolution_m)?SurfaceStatus::Coarse:SurfaceStatus::Ready;
-        boundary.normal=vsg::normalize(vsg::cross(e,f)); boundary.height=height;
+        boundary.normal=glm::normalize(glm::cross(e,f)); boundary.height=height;
     }
     // The last crossing below the plane is an underside when the plane
     // intersects solid rock. In that case report its lid so the wet mask is dry.
@@ -796,14 +568,15 @@ std::optional<TiledVoxelTerrain::DamageWindow> TiledVoxelTerrain::extractDamageW
     window.originalRuns.assign(size_t(nx)*nz,{});
     window.sourceColumns.assign(size_t(nx)*nz,volume_.size());
     window.heightOffsets.assign(size_t(nx)*nz,0.);window.heightScales.assign(size_t(nx)*nz,1.);
-    const auto focus=simcore::geo::ecefToLocal(anchor,simcore::geo::geodeticToECEF(lat,lon,0));
+    const spatial::LocalFrame chart(anchor);
+    const auto focus=chart.toLocal(simcore::geo::nativegeo::geodeticToECEF(lat,lon,0));
     window.min={focus.x-.5*nx*cell,bottomMetres,focus.z-.5*nz*cell};
     for(int j=0;j<nz;++j) for(int i=0;i<nx;++i) {
         // Sample and commit the same ENU cell centres; an independent
         // latitude/longitude interpolation would address different columns.
-        const auto p=simcore::geo::localToECEF(anchor,
+        const auto p=chart.toECEF(
             {window.min.x+(i+.5)*cell,0.,window.min.z+(j+.5)*cell});
-        const auto coordinate=simcore::geo::ecefToGeodetic(p.x,p.y,p.z);
+        const auto coordinate=simcore::geo::nativegeo::ecefToGeodetic(p.x,p.y,p.z);
         const double clat=coordinate.x,clon=coordinate.y;
         const Column* runs=columnAt(clat,clon);
         const size_t column=size_t(j)*nx+i;
@@ -817,7 +590,7 @@ std::optional<TiledVoxelTerrain::DamageWindow> TiledVoxelTerrain::extractDamageW
         const int cj=std::clamp(int(((90.-clat)/span-tile[2])*n),0,n-1);
         window.sourceColumns[column]=size_t((ty*n+cj)*3*n+tx*n+ci);
         window.heightOffsets[column]=coordinate.z;
-        window.heightScales[column]=vsg::dot(simcore::geo::geoUp(clat,clon),simcore::geo::geoUp(anchor.lat_deg,anchor.lon_deg));
+        window.heightScales[column]=glm::dot(simcore::geo::nativegeo::geoUp(clat,clon),simcore::geo::nativegeo::geoUp(anchor.lat_deg,anchor.lon_deg));
         for(const auto& run:*runs) {
             window.originalRuns[column].push_back({run[0]*quantum_,run[1]*quantum_});
             for(int y=0;y<window.ny;++y) {
@@ -834,7 +607,7 @@ std::optional<TiledVoxelTerrain::DamageWindow> TiledVoxelTerrain::extractDamageW
 std::size_t TiledVoxelTerrain::applyDamage(const DamageWindow& window,
         const std::vector<std::vector<std::array<double,2>>>& runs) {
     if(volume_.empty() || window.nx<=0 || window.nz<=0 ||
-       !std::isfinite(window.cell)||window.cell<=0||!std::isfinite(vsg::length(window.min))||
+       !std::isfinite(window.cell)||window.cell<=0||!std::isfinite(glm::length(window.min))||
        runs.size()!=size_t(window.nx)*window.nz) return 0;
     for(const auto& column:runs)for(const auto& run:column)
         if(!std::isfinite(run[0])||!std::isfinite(run[1])||
@@ -843,14 +616,15 @@ std::size_t TiledVoxelTerrain::applyDamage(const DamageWindow& window,
     if(!damage_.unique())damage_=std::make_shared<std::map<size_t,Column>>(*damage_);
     std::size_t changed=0;
     const double cell=window.cell;
+    const spatial::LocalFrame chart(anchor);
     for(int j=0;j<window.nz;++j) for(int i=0;i<window.nx;++i) {
         const size_t column=size_t(j)*window.nx+i;
         if(window.originalRuns.size()==runs.size() && runs[column]==window.originalRuns[column])continue;
         // Locate the geodetic cell this window column maps to.
         const double dx=(double(i)+.5)/window.nx, dz=(double(j)+.5)/window.nz;
-        const auto p=simcore::geo::localToECEF(anchor,
+        const auto p=chart.toECEF(
             {window.min.x+dx*window.nx*cell,0,window.min.z+dz*window.nz*cell});
-        const auto geo=simcore::geo::ecefToGeodetic(p.x,p.y,p.z);
+        const auto geo=simcore::geo::nativegeo::ecefToGeodetic(p.x,p.y,p.z);
         // Find the volume column index by replaying columnAt's addressing.
         const auto tile=EarthDataService::tileKey(geo.x,geo.y,volume_level_);
         const int ny=1<<volume_level_,nxx=2*ny,n=cells_per_tile_;
@@ -893,12 +667,12 @@ void TiledVoxelTerrain::rebuildVolumeMesh() {
     invalidateRayIndex();
     const int n=cells_per_tile_,cols=3*n,rows=int(volume_.size())/cols,pitch=cols+1;
     const double span=180./(1<<volume_level_);
-    const auto inverse=vsg::inverse(simcore::geo::makeEnuToWorldMatrix(anchor));
-    struct Corner{vsg::dvec3 base,up;};std::vector<Corner> corners(size_t(pitch)*(rows+1));
+    const auto inverse=glm::inverse(simcore::geo::nativegeo::makeEnuToWorldMatrix(anchor));
+    struct Corner{glm::dvec3 base,up;};std::vector<Corner> corners(size_t(pitch)*(rows+1));
     for(int j=0;j<=rows;++j)for(int i=0;i<=cols;++i) {
         const double lat=90.-(north_tile_+double(j)/n)*span,lon=-180.+(west_tile_+double(i)/n)*span;
-        const auto base=inverse*vsg::dvec4(simcore::geo::geodeticToECEF(lat,lon,0),1.);
-        const auto up=inverse*vsg::dvec4(simcore::geo::geoUp(lat,lon),0.);
+        const auto base=inverse*glm::dvec4(simcore::geo::nativegeo::geodeticToECEF(lat,lon,0),1.);
+        const auto up=inverse*glm::dvec4(simcore::geo::nativegeo::geoUp(lat,lon),0.);
         corners[j*pitch+i]={{base.x,base.y,base.z},{up.x,up.y,up.z}};
     }
     vertices_.clear();indices_.clear();imagery_uv.clear();triangle_stride_.clear();
@@ -910,7 +684,7 @@ void TiledVoxelTerrain::rebuildVolumeMesh() {
     };
     auto vertex=[&](int id,int height) {
         if(vertices_.size()>=2'000'000)throw std::runtime_error("damaged volume mesh exceeds working-set vertex limit");
-        const auto& c=corners[id];const vsg::dvec3 p(vsg::vec3(c.base+c.up*(height*quantum_)));
+        const auto& c=corners[id];const glm::dvec3 p(glm::vec3(c.base+c.up*(height*quantum_)));
         const auto index=uint32_t(vertices_.size());vertices_.push_back(p);
         imagery_uv.emplace_back(float(id%pitch)/cols,float(id/pitch)/rows);
         min_x=std::min(min_x,p.x);max_x=std::max(max_x,p.x);min_z=std::min(min_z,p.z);max_z=std::max(max_z,p.z);
@@ -918,7 +692,7 @@ void TiledVoxelTerrain::rebuildVolumeMesh() {
     };
     auto quad=[&](std::array<uint32_t,4> v) {
         for(auto tri:std::array<std::array<uint32_t,3>,2>{{{v[0],v[1],v[2]},{v[0],v[2],v[3]}}}) {
-            if(vsg::length(vsg::cross(vertices_[tri[1]]-vertices_[tri[0]],vertices_[tri[2]]-vertices_[tri[0]]))<1e-8)continue;
+            if(glm::length(glm::cross(vertices_[tri[1]]-vertices_[tri[0]],vertices_[tri[2]]-vertices_[tri[0]]))<1e-8)continue;
             indices_.insert(indices_.end(),tri.begin(),tri.end());triangle_stride_.push_back(1);
         }
     };

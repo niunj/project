@@ -1,0 +1,25 @@
+{
+  "format": "vsgraysim-terrain-region-v1",
+  "name": "凯库拉海岸",
+  "center_lon_lat": [173.69580595561078, -42.41410529561751],
+  "span_m": 1200,
+  "authoring_bounds_xz_m": [-600, -400, 400, 600],
+  "cell_size_m": 5,
+  "utc": "2026-12-08T00:00:00Z",
+  "water": "coastal",
+  "sea_level_m": -0.4,
+  "water_cut_m": 0.12,
+  "source_receipt": "../kaikoura-wide-source.json",
+  "elevation": {
+    "type": "dtm",
+    "spacing_m": 1,
+    "vertical_reference": "orthometric",
+    "geoid": "nz_linz_nzgeoid2016.tif",
+    "files": ["kaD2193/BT27_10000_0505.tiff"]
+  },
+  "imagery": {
+    "acquisition": "2023",
+    "spacing_m": 0.05,
+    "globs": ["ka5/*.tiff"]
+  }
+}

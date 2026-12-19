@@ -2,8 +2,6 @@
 
 #include "vsgraysim/project/ProjectSerializer.h"
 
-#include <vsg/utils/Builder.h>
-#include <vsg/state/DepthStencilState.h>
 
 #include <spdlog/spdlog.h>
 
@@ -17,7 +15,7 @@ TerrainSubsystem::~TerrainSubsystem() {
 
 bool TerrainSubsystem::initialize(const nlohmann::json& config) {
     if (config.contains("chunk")) {
-        spdlog::error("TerrainSubsystem: independent chunk rendering is retired; use the shared Rocky earth base");
+        spdlog::error("TerrainSubsystem: independent chunk rendering is retired; use the shared voxel Earth view");
         return false;
     }
     // Parse config
@@ -200,10 +198,6 @@ bool TerrainSubsystem::exportHeightmap(const std::string& path,
 bool TerrainSubsystem::exportMesh(const std::string& path,
                                MeshExportFormat fmt, int max_lod) const {
     return product_ ? product_->exportMesh(path, fmt, max_lod) : false;
-}
-
-vsg::ref_ptr<vsg::Group> TerrainSubsystem::getRootNode() const {
-    return {};
 }
 
 } // namespace vsgraysim

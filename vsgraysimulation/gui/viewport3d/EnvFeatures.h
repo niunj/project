@@ -8,10 +8,12 @@
 #define VSGRAYSIM_VIEWPORT3D_ENVFEATURES_H
 
 #include "IViewportFeature.h"
+#include "EnvironmentLightingFrame.h"
 
 #include <rocky_env/EnvApi.h>
 
 #include <memory>
+#include <optional>
 #include <vsg/nodes/Switch.h>
 
 namespace vsgraysim { namespace viewport3d {
@@ -23,15 +25,13 @@ public:
     void onFrame(ViewportContext& ctx, const FrameTick& tick) override;
     void configure(const nlohmann::json& params) override;
     void setEnabled(bool on) override;
+    virtual void setAtmosphereParams(const nlohmann::json& params);
 
 protected:
     /// 读取共用气象参数 (sun_el/sun_az/wind_speed/wind_az/cover)。
     void readCommonParams(const nlohmann::json& params);
-    /// W2: 细粒度大气参数实时下发 (GUI 面板 → rocky_env Control 接口)。
-    /// 仅当对应模块 Control 已就绪时生效; 参数键见各 Feature::configure。
-    virtual void setAtmosphereParams(const nlohmann::json& params);
     /// 组装本帧环境参数 (相机矩阵/ENU 变换/太阳/风)。
-    rockyenv::EnvFrame makeFrame(ViewportContext& ctx, const FrameTick& tick) const;
+    rockyenv::EnvFrame makeFrame(ViewportContext& ctx, const FrameTick& tick, bool skyInput = false) const;
     /// 挂载模块根 (to_world=true 挂世界根[天空], 否则挂锚点 ENU 内容根[云/海])。
     void attachNode(ViewportContext& ctx, bool to_world);
 
@@ -66,6 +66,7 @@ public:
     static constexpr const char* kId = "rocky_sky";
     const char* id() const override { return kId; }
     void onAttach(ViewportContext& ctx) override;
+    void onFrame(ViewportContext& ctx, const FrameTick& tick) override;
     void configure(const nlohmann::json& params) override;
     void setAtmosphereParams(const nlohmann::json& params) override;  // W2: 曝光/浊度实时下发
 
@@ -93,11 +94,17 @@ public:
     double clockSeconds() const { return sim_seconds_; }
     void currentDateTime(const FrameTick& tick,
                          int& year, int& month, int& day, double& hoursUtc);
+    const EnvironmentLightingFrame* lightingFrame(ViewportContext& ctx, const FrameTick& tick);
+    const EnvironmentLightingFrame* currentLightingFrame() const {
+        return lightingFrame_ ? &*lightingFrame_ : nullptr;
+    }
 
 private:
     rockyenv::SkyParams sky_;
     uint64_t clock_frame_ = 0;     ///< 上次推进时钟的帧号 (帧内幂等)
     double   sim_seconds_ = 0.0;   ///< 基准时刻起累计的仿真秒
+    std::optional<uint64_t> preparedLightingFrame_;
+    std::optional<EnvironmentLightingFrame> lightingFrame_;
 };
 
 class CloudFeature : public EnvFeatureBase {

@@ -96,9 +96,9 @@ void PhysParamManager::loadObjectConfigFromJson(const json& j) {
     if (j.contains("physics")) {
         const auto& ph = j.at("physics");
         cfg.physics_enabled = true;
-        auto read_vec3 = [](const json& a, vsg::dvec3& out) {
+        auto read_vec3 = [](const json& a, glm::dvec3& out) {
             if (a.is_array() && a.size() >= 3) {
-                out = vsg::dvec3(a[0].get<double>(), a[1].get<double>(), a[2].get<double>());
+                out = glm::dvec3(a[0].get<double>(), a[1].get<double>(), a[2].get<double>());
             }
         };
         read_vec3(ph.value("initial_position", json::array({0,0,0})), cfg.initial_position);

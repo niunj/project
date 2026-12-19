@@ -1,3 +1,4 @@
+#include <vsgraysim/earth/VoxelSceneDisplay.h>
 #include "../src/earth/VoxelModelVoxelizer.h"
 #include "../src/earth/VoxelTerrain.h"
 #include "../src/earth/VoxelDynamics.h"
@@ -60,6 +61,7 @@ def Material "Paint" {
   def Shader "PBR" {
     uniform token info:id = "UsdPreviewSurface"
     color3f inputs:diffuseColor.connect = </Paint/Image.outputs:rgb>
+    color3f inputs:emissiveColor.connect = </Paint/Emission.outputs:rgb>
     float inputs:metallic = 0.25
     float inputs:roughness = 0.70
     token outputs:surface
@@ -67,6 +69,13 @@ def Material "Paint" {
   def Shader "Image" {
     uniform token info:id = "UsdUVTexture"
     asset inputs:file = @paint.ppm@
+    float2 inputs:st.connect = </Paint/UV.outputs:result>
+    float3 outputs:rgb
+  }
+  def Shader "Emission" {
+    uniform token info:id = "UsdUVTexture"
+    asset inputs:file = @paint.ppm@
+    token inputs:sourceColorSpace = "raw"
     float2 inputs:st.connect = </Paint/UV.outputs:result>
     float3 outputs:rgb
   }
@@ -222,7 +231,7 @@ void checkPublication(VoxelScene& scene, const std::string& id) {
     const auto sensor = std::find_if(sensors.instances.begin(), sensors.instances.end(),
                                      [&](const auto& item) { return item.id == id; });
     require(sensor != sensors.instances.end() && sensor->geometry && sensor->transform == pose &&
-            sensor->geometry->indexCount == surface.indices().size() && !sensors.textures.layers.empty(),
+            sensor->geometry->indices.size() == surface.indices().size() && !sensors.textures.layers.empty(),
             "published sensor geometry, transform or albedo differs from the visual surface");
 
     const auto origin = object.volume->gridOrigin();
@@ -271,7 +280,7 @@ int main(int argc, char** argv) {
         settings.margin = 0;
         settings.sourceSurface = true;
         const auto model = voxelizeFile((dir.path / "cube.usda").string(), settings);
-        require(model.origin == vsg::dvec3(2, 3, -1), "USD stage units, up axis or Xform were ignored");
+        require(model.origin == glm::dvec3(2, 3, -1), "USD stage units, up axis or Xform were ignored");
         require(model.cellSize == .125 && model.nx == 8 && model.ny == 8 && model.nz == 8, "USD changed voxel spacing");
         bool red = false, blue = false, material = false;
         for (size_t i = 0; i < model.terrain->imagery_rgba.size(); i += 4) {
@@ -285,6 +294,13 @@ int main(int argc, char** argv) {
         }
         require(red && blue && material && model.terrain->appearance()->detailed(),
                 "USD texture, indexed UVs, surface patches or material scalars were lost");
+        const auto& emission = model.terrain->emissive_rgba;
+        require(!emission.empty() && *std::max_element(emission.begin(),emission.end())==255,
+                "USD emissive texture was discarded");
+        bool rawEmission = false;
+        for (size_t i=0;i<emission.size();i+=4)
+            rawEmission |= emission[i]>=235 && emission[i+2]<24;
+        require(rawEmission,"USD raw emissive color was incorrectly decoded as sRGB");
 
         const auto source = nlohmann::json{{"type","mesh"},{"path",(dir.path/"cube.usda").string()},
             {"voxel_size_m",.125},{"margin_m",0},{"surface_detail","source_clipped"}};

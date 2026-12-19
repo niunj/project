@@ -1,6 +1,6 @@
 #include "VsgQtWidget.h"
-#include <rocky_env/SwapchainReadback.h>
-#include <simcore/GeoNavigation.h>
+#include <vsgraysim/scene_adapter/GeoNavigation.h>
+#include <vsgraysim/render/VulkanPlatform.h>
 
 #include <QApplication>
 #include <QGuiApplication>
@@ -14,6 +14,7 @@
 #include <QMouseEvent>
 #include <QWheelEvent>
 #include <QKeyEvent>
+#include <QScopedValueRollback>
 
 #include <spdlog/spdlog.h>
 
@@ -24,19 +25,9 @@
 #include <chrono>
 
 #include <vsg/app/Window.h>
-#include <vsg/app/WindowTraits.h>
-#include <rocky_env/GpuContext.h>
-#include <rocky_env/RockyGraphicsFeatures.h>
-#if VSGRAYSIM_WITH_ROCKY
-#include <rocky/vsg/ViewDependentState.h>
-#endif
-#include <vsg/app/Viewer.h>
 #include <vsg/app/RenderGraph.h>
 #include <vsg/app/CommandGraph.h>
-#include <vsg/app/CompileManager.h>
-#include <vsgImGui/RenderImGui.h>
-#include <vsgImGui/imgui.h>
-#include <vsgImGui/implot.h>
+#include <vsgraysim/render/PreviewUiCommand.h>
 
 #include "ViewportKit.h"
 
@@ -44,8 +35,12 @@
 #include <vsg/app/View.h>
 #include <vsg/state/ViewDependentState.h>
 #include <vsg/app/Camera.h>
+#include <vsg/app/ProjectionMatrix.h>
+#include <vsg/app/ViewMatrix.h>
+#include <vsg/state/ViewportState.h>
 #include <vsg/app/CloseHandler.h>
 #include <vsg/nodes/Group.h>
+#include <vsg/nodes/Layer.h>
 #include <vsg/nodes/MatrixTransform.h>
 #include <vsg/nodes/StateGroup.h>
 #include <vsg/nodes/VertexIndexDraw.h>
@@ -55,11 +50,7 @@
 #include <vsg/io/Options.h>
 #include <vsg/io/read.h>
 #include <vsg/utils/ComputeBounds.h>
-#include <vsg/vk/Instance.h>
 #include <vsg/vk/Device.h>
-#include <vsg/core/observer_ptr.h>
-#include <vsg/vk/Surface.h>
-#include <vsgXchange/all.h>
 
 // Qt6 platform native interface (for xcb_connection_t* extraction).
 #include <qpa/qplatformnativeinterface.h>
@@ -68,65 +59,27 @@
 #include <xcb/xcb.h>
 
 // Vulkan Xcb surface extension - used to call vkCreateXcbSurfaceKHR
-// directly via the function pointer obtained from vsg::Instance.
+// directly via the renderer-owned Vulkan instance.
 #include <vulkan/vulkan_xcb.h>
 
 namespace vsgraysim { namespace gui {
 namespace {
-// GUI-thread cache: multiple existing console viewports use the same logical
-// device/instance. Some deployed VSG builds support only deviceID 0. An observer
-// does not keep an otherwise closed viewer/device alive.
-vsg::observer_ptr<vsg::Device>& viewportDevice(){static vsg::observer_ptr<vsg::Device> device;return device;}
+// Borrow only from live Qt windows. A process-static observer could outlive
+// the compatibility library allocator during shutdown.
+vsg::ref_ptr<vsg::Device> viewportDevice() {
+    for(auto* widget:QApplication::allWidgets()) {
+        auto* view=qobject_cast<VsgQtWidget*>(widget);
+        if(view&&view->window())if(auto device=view->window()->getDevice())return device;
+    }
+    return {};
+}
+VkExtent2D drawableExtent(const QWidget& widget) {
+    const double scale=widget.devicePixelRatioF();
+    return {uint32_t(std::max(1,qRound(widget.width()*scale))),
+            uint32_t(std::max(1,qRound(widget.height()*scale)))};
+}
 
-struct ImGuiScope {
-    ImGuiContext* previous=ImGui::GetCurrentContext();
-    ImPlotContext* previousPlot=ImPlot::GetCurrentContext();
-    ImGuiScope(ImGuiContext* context,ImPlotContext* plot) {
-        ImGui::SetCurrentContext(context);ImPlot::SetCurrentContext(plot);
-    }
-    ~ImGuiScope(){ImGui::SetCurrentContext(previous);ImPlot::SetCurrentContext(previousPlot);}
-};
 
-// vsgImGui initializes and destroys the contexts active during its own calls.
-// Keep each render graph's renderer/backend attached to its own contexts.
-class ViewportImGui final : public vsg::Inherit<vsg::Group,ViewportImGui> {
-public:
-    explicit ViewportImGui(vsg::Window* window):window_(window) {
-        ImGuiScope scope(nullptr,nullptr);
-        context_=ImGui::CreateContext();
-        auto& io=ImGui::GetIO();
-        const auto font=ViewportKit::resolveAssetPath("fonts/NotoSansCJKSC.ttf");
-        if(std::filesystem::exists(font))io.Fonts->AddFontFromFileTTF(font.c_str(),17.f,nullptr,io.Fonts->GetGlyphRangesChineseFull());
-        ImGui::StyleColorsDark();
-        auto& style=ImGui::GetStyle();
-        style.WindowRounding=8;style.FrameRounding=5;style.GrabRounding=4;
-        style.WindowPadding={10,8};style.FramePadding={8,4};style.ItemSpacing={8,6};
-        style.Colors[ImGuiCol_WindowBg]={.055f,.067f,.094f,.90f};
-        style.Colors[ImGuiCol_Border]={.35f,.43f,.55f,.45f};
-        auto renderer=vsgImGui::RenderImGui::create(window_);
-        plot_=ImPlot::GetCurrentContext();
-        renderer_=renderer.get();
-        addChild(renderer);
-    }
-    vsgImGui::RenderImGui* renderer()const{return renderer_;}
-    void accept(vsg::RecordTraversal& rt)const override {
-        ImGuiScope scope(context_,plot_);
-        const auto extent=window_->extent2D();
-        ImGui::GetIO().DisplaySize={float(extent.width),float(extent.height)};
-        renderer_->accept(rt);
-    }
-private:
-    ~ViewportImGui()override {
-        ImGuiScope scope(context_,plot_);
-        if(scope.previous==context_)scope.previous=nullptr;
-        if(scope.previousPlot==plot_)scope.previousPlot=nullptr;
-        children.clear();
-    }
-    vsg::ref_ptr<vsg::Window> window_;
-    ImGuiContext* context_=nullptr;
-    ImPlotContext* plot_=nullptr;
-    vsgImGui::RenderImGui* renderer_=nullptr;
-};
 }
 
 // ---------------------------------------------------------------------------
@@ -134,30 +87,6 @@ private:
 // ---------------------------------------------------------------------------
 // Embedding strategy (revised: direct native-window approach)
 // ---------------------------------------------------------------------
-// Previous approach used QWindow + createWindowContainer, which was fragile:
-// the QWindow's surface didn't always render visibly inside the container.
-//
-// New approach:
-// 1.  Make this QWidget a native window (WA_NativeWindow) so it has a
-//     real xcb_window_t accessible via winId().
-// 2.  Extract the xcb_window_t + xcb_connection_t* from Qt's platform
-//     native interface.
-// 3.  Build a vsg::Instance ourselves (with VK_KHR_surface +
-//     VK_KHR_xcb_surface extensions).
-// 4.  Resolve vkCreateXcbSurfaceKHR and call it directly with our
-//     vsg::Instance's VkInstance + the QWidget's native xcb window +
-//     xcb connection, producing a VkSurfaceKHR bound to *this* widget.
-// 5.  Wrap the VkSurfaceKHR in vsg::Surface and inject into a
-//     vsg::Window via setInstance()/setSurface() before any
-//     getOrCreateDevice() call.
-// 6.  releaseWindow()/releaseConnection() so VSG doesn't destroy the
-//     Qt-owned xcb window on close.
-//
-// This is simpler and more reliable than the QWindow approach because
-// the xcb_window_t we render to is the *same* window Qt paints - there
-// is no intermediate QWindow/container layer.
-// ---------------------------------------------------------------------------
-
 VsgQtWidget::VsgQtWidget(QWidget* parent)
     : QWidget(parent)
 {
@@ -175,29 +104,20 @@ VsgQtWidget::VsgQtWidget(QWidget* parent)
     // only useful for QWindow-based Vulkan rendering.  Since we render
     // directly to this QWidget's native xcb_window via a VkSurfaceKHR
     // that we create ourselves (in initVsg()), QVulkanInstance is not
-    // needed.  VSG creates its own vsg::Instance/VkInstance.
+    // needed. The native renderer owns the Vulkan instance and device.
 
     // Defer VSG init until the native window has been realised (showEvent).
 }
 
-VsgQtWidget::~VsgQtWidget() {
-    if (viewer_) {
-        try { viewer_->close(); } catch (...) {}
-    }
-    // The xcb_window_t and xcb_connection_t are owned by Qt.  Release them
-    // from VSG's Xcb_Window so its destructor neither destroys Qt's native
-    // window nor calls xcb_disconnect() on Qt's connection - the latter
-    // kills the whole application ("The X11 connection broke").
-    if (window_) {
-        try {
-            window_->releaseWindow();
-            window_->releaseConnection();
-        } catch (...) {}
-    }
-}
+VsgQtWidget::~VsgQtWidget() { renderer_.reset(); }
 
 void VsgQtWidget::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
+    // X11 can preserve the native extent across an unmap while the
+    // compositor invalidates the previous generation of presentable images.
+    // Rebuild on the first visible frame, including a same-size restore.
+    if(renderer_&&!renderer_->offscreen())renderer_->requestWindowResize(drawableExtent(*this));
+    emit lightingActivityChanged();
     if (!init_attempted_) {
         init_attempted_ = true;
         // 无头冒烟开关: 设置 VSGRAYSIM_NO_VIEWPORT 时跳过 Vulkan 渲染初始化,
@@ -209,297 +129,168 @@ void VsgQtWidget::showEvent(QShowEvent* event) {
         // Defer a few event-loop ticks so the native window handle is
         // fully realised and has a valid size before we hand it to VSG.
         QTimer::singleShot(50, this, [this]() {
-            if (!vsg_inited_) initVsg();
+            if(vsg_inited_)return;
+            if(!defer_renderer_) {initVsg();return;}
+            // The compatibility input adapter owns only CPU state. No VSG viewer,
+            // Vulkan device, swapchain, draw graph, shadow maps or upload pool.
+            const auto size=drawableExtent(*this);
+            input_camera_=vsg::Camera::create(
+                vsg::Perspective::create(60.,double(size.width)/std::max(1u,size.height),1.,50000.),
+                vsg::LookAt::create(vsg::dvec3(0.,50.,100.),vsg::dvec3{},vsg::dvec3(0.,1.,0.)),
+                vsg::ViewportState::create(size));
+            input_root_=vsg::Group::create();
+            camera_=input_camera_.get();
+            root_=input_root_.get();
+            options_=vsg::Options::create();
+            options_->paths={"models","config","../config","../models"};
+            vsg_inited_=true;
+            setProperty("renderOutput",QStringLiteral("native_input"));
+            emit vsgReady();
         });
     }
 }
 
+void VsgQtWidget::hideEvent(QHideEvent* event) {
+    QWidget::hideEvent(event);
+    emit lightingActivityChanged();
+}
+
+void VsgQtWidget::setOffscreenLightingActivity(bool visible,uint32_t priority) {
+    if(offscreenLightingVisible_==visible&&offscreenLightingPriority_==priority)return;
+    offscreenLightingVisible_=visible;
+    offscreenLightingPriority_=priority;
+    emit lightingActivityChanged();
+}
+
+bool VsgQtWidget::lightingVisible() const {
+    return renderer_&&renderer_->offscreen()?offscreenLightingVisible_:isVisible()&&!QWidget::window()->isMinimized();
+}
+
+uint32_t VsgQtWidget::lightingPriority() const {
+    if(renderer_&&renderer_->offscreen())return offscreenLightingPriority_;
+    return isActiveWindow()?2:1;
+}
+
 void VsgQtWidget::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
-    // VSG's Window::resize() reads the native window's size, so we just
-    // need to trigger it.  The xcb_window_t we render to is this widget's
-    // own native window, which Qt has already resized for us.
-    if (window_) {
-        try { window_->resize(); } catch (...) {}
+    if(renderer_)renderer_->requestWindowResize(drawableExtent(*this));
+    else if(input_camera_) {
+        const auto size=drawableExtent(*this);
+        if(auto perspective=input_camera_->projectionMatrix.cast<vsg::Perspective>())
+            perspective->aspectRatio=double(size.width)/std::max(1u,size.height);
+        input_camera_->viewportState=vsg::ViewportState::create(size);
     }
 }
 
-bool VsgQtWidget::initVsg() try {
-    if (vsg_inited_) return true;
+void VsgQtWidget::requestSceneHdr(bool enabled) {
+    scene_hdr_requested_=enabled;
+    if (renderer_) renderer_->invalidateHistory();
+}
 
-    // ---- 1. Resolve the native Xcb window handle & connection ------
-    // Force a native window to be created if it hasn't been already.
-    WId wid = winId();
-    if (wid == 0) {
-        spdlog::error("VsgQtWidget: winId() returned 0 - cannot embed VSG");
-        return false;
+bool VsgQtWidget::hdrRequested() const
+{
+    const auto* setting = std::getenv("VSGRAYSIM_SCENE_HDR");
+    return scene_hdr_requested_ && (!setting || std::string_view(setting) == "1");
+}
+
+bool VsgQtWidget::startOffscreen(VkExtent2D extent) try
+{
+    if (renderer_) return renderer_->offscreen();
+    init_attempted_ = true;
+    renderer_ = std::make_unique<render::VulkanSceneRenderer>(
+        render::VulkanSceneRenderer::createOffscreenDevice(), extent, hdrRequested());
+    finishRendererSetup();
+    return true;
+} catch (const vsg::Exception& error) {
+    emit initializationFailed(QString::fromStdString(error.message));
+    return false;
+} catch (const std::exception& error) {
+    emit initializationFailed(QString::fromUtf8(error.what()));
+    return false;
+}
+
+void VsgQtWidget::finishRendererSetup()
+{
+    const bool upgrade=bool(input_camera_);
+    camera_ = renderer_->camera();
+    root_ = renderer_->root();
+    if(upgrade) {
+        camera_->viewMatrix=input_camera_->viewMatrix;
+        camera_->projectionMatrix=input_camera_->projectionMatrix;
+        root_->addChild(input_root_);
     }
-
-    xcb_connection_t* conn = nullptr;
-    auto* native_iface = QGuiApplication::platformNativeInterface();
-    if (native_iface) {
-        // For a QWidget (not QWindow), we need to get the connection
-        // via the platform-native interface.  The "connection" resource
-        // is global (same for all widgets on the same display).
-        void* raw = native_iface->nativeResourceForIntegration("connection");
-        conn = reinterpret_cast<xcb_connection_t*>(raw);
-    }
-    if (!conn) {
-        spdlog::error("VsgQtWidget: could not obtain xcb_connection_t via "
-                     "platformNativeInterface - cannot create VkSurfaceKHR");
-        return false;
-    }
-
-    xcb_window_t xcb_win = static_cast<xcb_window_t>(wid);
-    spdlog::info("VsgQtWidget: native xcb_window=0x{:x} conn={} widget size={}x{}",
-                static_cast<unsigned long>(xcb_win),
-                reinterpret_cast<void*>(conn),
-                width(), height());
-
-    // ---- 2. Build vsg::Instance + VkSurfaceKHR for Qt widget ------
-    // We create our own VkInstance and VkSurfaceKHR bound to the Qt
-    // widget's native xcb_window.  We do NOT use vsg::Window::create()
-    // because that would create its own xcb_window_t, which would render
-    // to a hidden window instead of our Qt widget.
-    vsg::Names instanceExtensions = {
-        VK_KHR_SURFACE_EXTENSION_NAME,
-        VK_KHR_XCB_SURFACE_EXTENSION_NAME,
-    };
-    vsg::Names layers;
-    auto sharedDevice=viewportDevice().ref_ptr();
-    auto vsg_instance = sharedDevice?vsg::ref_ptr<vsg::Instance>(sharedDevice->getInstance()):
-        vsg::Instance::create(instanceExtensions,layers,VK_API_VERSION_1_2);
-    if (!vsg_instance || !vsg_instance->vk()) {
-        spdlog::error("VsgQtWidget: vsg::Instance::create failed - "
-                     "no Vulkan ICD available (check VK_ICD_FILE_LIST)");
-        return false;
-    }
-    spdlog::info("VsgQtWidget: vsg::Instance created (VkInstance={})",
-                reinterpret_cast<void*>(vsg_instance->vk()));
-
-    // Pin the first instance for the process lifetime.  The Vulkan loader
-    // heap-corrupts when dlclose()ing the NVIDIA ICD after the last
-    // VkInstance is destroyed (loader_unload_preloaded_icds -> malloc
-    // corruption on exit / graceful window close).  Keeping one instance
-    // alive prevents the loader from unloading ICD shared objects.
-    // Deliberately leaked on the heap so it outlives static destructors.
-    static auto* s_pinned_instance =
-        new vsg::ref_ptr<vsg::Instance>(vsg_instance);
-    (void)s_pinned_instance;
-
-    // Resolve vkCreateXcbSurfaceKHR and create a VkSurfaceKHR on *this
-    // widget's native xcb_window.
-    PFN_vkCreateXcbSurfaceKHR vkCreateXcbSurfaceKHR = nullptr;
-    vsg_instance->getProcAddr(vkCreateXcbSurfaceKHR, "vkCreateXcbSurfaceKHR");
-    if (!vkCreateXcbSurfaceKHR) {
-        spdlog::error("VsgQtWidget: vkCreateXcbSurfaceKHR not available");
-        return false;
-    }
-
-    VkXcbSurfaceCreateInfoKHR surf_ci{};
-    surf_ci.sType      = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR;
-    surf_ci.connection = conn;
-    surf_ci.window     = xcb_win;
-    VkSurfaceKHR vk_surface = VK_NULL_HANDLE;
-    VkResult vr = vkCreateXcbSurfaceKHR(vsg_instance->vk(), &surf_ci,
-                                        vsg_instance->getAllocationCallbacks(),
-                                        &vk_surface);
-    if (vr != VK_SUCCESS || vk_surface == VK_NULL_HANDLE) {
-        spdlog::error("VsgQtWidget: vkCreateXcbSurfaceKHR failed (VkResult={})",
-                    static_cast<int>(vr));
-        return false;
-    }
-    spdlog::info("VsgQtWidget: VkSurfaceKHR created for Qt widget ({})",
-                reinterpret_cast<void*>(vk_surface));
-
-    // Wrap the VkSurfaceKHR in vsg::Surface.
-    auto vsg_surface = vsg::Surface::create(vk_surface, vsg_instance);
-
-    // ---- 3. Build VSG WindowTraits with native window injection ------
-    // We still create a WindowTraits, but we pass the Qt widget's native
-    // window so VSG's Xcb_Window uses it instead of creating its own.
-    auto traits = vsg::WindowTraits::create();
-    traits->device=sharedDevice;
-    traits->windowTitle = "vsgraysim - VSG 3D Scene";
-    // This is an existing Qt native child, not a new top-level VSG window.
-    // Forcing 640x360 resizes the child beyond a narrow dock's geometry.
-    int w = std::max(1, width());
-    int h = std::max(1, height());
-    traits->width  = static_cast<uint32_t>(w);
-    traits->height = static_cast<uint32_t>(h);
-    traits->debugLayer  = false;
-    traits->apiDumpLayer = false;
-    traits->decoration = false;
-    // 4x MSAA: smooths the thin grid lines / terrain silhouette.
-    traits->samples = VK_SAMPLE_COUNT_4_BIT;
-
-    // Present without vsync throttling.  The default FIFO mode stalled
-    // vkQueuePresentKHR ~300 ms/frame against this Qt-owned native child
-    // window (the queue appears occluded by the parent's backing-store
-    // updates), which froze the GUI-thread render loop and starved mouse
-    // input.  vsg::selectSwapPresentMode() falls back to MAILBOX and then
-    // FIFO when IMMEDIATE is unsupported, so this is safe everywhere.
-    traits->swapchainPreferences.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-
-    // CRITICAL: Pass the Qt widget's native window + connection so VSG's
-    // Xcb_Window uses them instead of creating its own xcb_window_t.
-    traits->nativeWindow    = std::any(xcb_win);
-    traits->systemConnection = std::any(conn);
-    traits->instanceExtensionNames.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
-    traits->instanceExtensionNames.push_back(VK_KHR_XCB_SURFACE_EXTENSION_NAME);
-
-    // ---- 4. Construct the VSG Window (Xcb_Window) ----------------
-    // With nativeWindow set, Xcb_Window should use our xcb_window_t.
-    try {
-        window_ = vsg::Window::create(traits);
-    } catch (const std::exception& e) {
-        spdlog::error("VsgQtWidget: vsg::Window::create failed: {}", e.what());
-        return false;
-    } catch (...) {
-        spdlog::error("VsgQtWidget: vsg::Window::create failed (unknown)");
-        return false;
-    }
-    if (!window_) {
-        spdlog::error("VsgQtWidget: vsg::Window is null after create");
-        return false;
-    }
-
-    // Inject our pre-built instance + surface so VSG uses them.
-    try {
-        window_->setInstance(vsg_instance);
-        window_->setSurface(vsg_surface);
-        if(sharedDevice)window_->setDevice(sharedDevice);
-        VkSurfaceCapabilitiesKHR capabilities{};
-        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(*window_->getOrCreatePhysicalDevice(), vk_surface, &capabilities) == VK_SUCCESS &&
-            (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
-            traits->swapchainPreferences.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        }
-        // Preserve host graphics capabilities when adding sensor extensions.
-        if(!traits->deviceFeatures) {
-            traits->deviceFeatures=vsg::DeviceFeatures::create();
-            traits->deviceFeatures->get()=window_->getOrCreatePhysicalDevice()->getFeatures();
-        }
-#if VSGRAYSIM_WITH_ROCKY
-        rockyenv::configureRockyGraphicsFeatures(*window_->getOrCreatePhysicalDevice(),traits->deviceExtensionNames,traits->deviceFeatures);
-#endif
-        rockyenv::sensor::GpuContext::configureDevice(*window_->getOrCreatePhysicalDevice(),traits->deviceExtensionNames,traits->deviceFeatures);
-    } catch (const vsg::Exception& e) {
-        spdlog::error("VsgQtWidget: setInstance/setSurface failed: {} (VkResult={})",
-                     e.message, e.result);
-        return false;
-    } catch (const std::exception& e) {
-        spdlog::error("VsgQtWidget: setInstance/setSurface failed: {}", e.what());
-        return false;
-    }
-
-    // NOTE: We do NOT call releaseWindow()/releaseConnection() here.
-    // Those methods set _window and _connection to 0, which makes valid()
-    // return false and prevents rendering. Instead, we'll call them in
-    // the destructor to prevent VSG from destroying Qt's window.
-
-    // ---- 5. Build the VSG viewer + camera + view ------------------
-    viewer_ = vsg::Viewer::create();
-    viewer_->addWindow(window_);
-
-    int actual_w = 800, actual_h = 600;
-    try {
-        actual_w = static_cast<int>(window_->extent2D().width);
-        actual_h = static_cast<int>(window_->extent2D().height);
-    } catch (const vsg::Exception& e) {
-        spdlog::error("VsgQtWidget: window extent2D() failed: {} (VkResult={})",
-                     e.message, e.result);
-        throw;
-    } catch (const std::exception& e) {
-        spdlog::error("VsgQtWidget: window extent2D() failed: {}", e.what());
-        return false;
-    }
-
-    // Camera positioned closer to see diagnostic objects clearly.
-    // Camera at (0, 50, 100) looking at origin (0, 0, 0) so the
-    // diagnostic box at (-25, 5, -50) and cylinder at (-10, 5, 50)
-    // are both visible in the view.
-    auto lookAt = vsg::LookAt::create(
-        vsg::dvec3(0.0, 50.0, 100.0),
-        vsg::dvec3(0.0,  0.0,   0.0),
-        vsg::dvec3(0.0,   1.0,   0.0));
-    // 近/远平面放宽: far 提升到 50000 使缩小(远离)时地形不被 far 平面裁掉,
-    // near 保持 1.0 提供足够放大细节且避免 z-fighting。
-    auto persp = vsg::Perspective::create(60.0, double(actual_w)/double(actual_h),
-                                          1.0, 50000.0);
-    camera_ = vsg::Camera::create(persp, lookAt);
-
-    view_   = vsg::View::create(camera_);
-    // Rocky terrain pipelines use extended view descriptors (render/frustum/
-    // decal parameters). A stock VSG VDS leaves that layout unresolved.
-#if VSGRAYSIM_WITH_ROCKY
-    view_->viewDependentState=rocky::ViewDependentStateEx::create(view_,window_->getOrCreateDevice());
-#endif
-    view_->viewDependentState->maxShadowDistance=12000.;
-    view_->viewDependentState->shadowMapBias=.00005;
-    root_   = vsg::Group::create();
-    overlay_ = vsg::Group::create();
-    view_->addChild(root_);
-    view_->addChild(overlay_);
-
-    // Command graph - triggers device/swapchain creation.
-    auto cg = vsg::CommandGraph::create(window_);
-    pre_render_=vsg::Group::create();
-    cg->addChild(pre_render_);
-    auto rg = vsg::RenderGraph::create(window_, view_);
-    rg->setClearValues({{0.10f, 0.11f, 0.13f, 1.0f}});
-    cg->addChild(rg);
-    if (traits->swapchainPreferences.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) {
-        readback_ = rockyenv::SwapchainReadback::create();
-        readback_->window = window_;
-        readback_->request = &capture_requested_;
-        cg->addChild(readback_);
-    }
-    viewer_->assignRecordAndSubmitTaskAndPresentation({cg});
-    const auto& queueFamilies=window_->getOrCreatePhysicalDevice()->getQueueFamilyProperties();
-    supports_clustered_draws_=cg->queueFamily>=0&&(queueFamilies.at(size_t(cg->queueFamily)).queueFlags&VK_QUEUE_COMPUTE_BIT);
-
-    if (imgui_enabled_) {
-        auto overlay=ViewportImGui::create(window_.get());
-        imgui_=overlay->renderer();
-        rg->addChild(overlay);
-        spdlog::info("VsgQtWidget: ImGui overlay enabled");
-    }
-
-    // Options with vsgXchange readers (for asset loading).
     options_ = vsg::Options::create();
-    options_->paths = { "models", "config", "../config", "../models",
-                         "../build/models", "build/models" };
-    if (auto ax = vsgXchange::all::create()) {
-        options_->readerWriters = { ax };
-        spdlog::info("VsgQtWidget: vsgXchange::all readers registered");
-    } else {
-        spdlog::warn("VsgQtWidget: vsgXchange::all::create() returned null - "
-                    "only built-in loaders will be used");
-    }
-
-    // NOTE: We do NOT compile the viewer here. The viewer will be compiled
-    // after models are loaded in MainWindow::loadDefaultModels() to ensure
-    // all scene nodes are properly included in the initial compile.
-
-    viewportDevice()=window_->getDevice();
+    options_->paths = {"models", "config", "../config", "../models", "../build/models", "build/models"};
+    setProperty("sceneHdr", renderer_->hdr());
+    setProperty("renderOutput", renderer_->offscreen() ? QStringLiteral("offscreen") : QStringLiteral("window"));
+    const auto extent = renderer_->sceneContext()->extent2D();
+    spdlog::info("Vulkan viewport initialized ({}x{}, {})",
+                 extent.width, extent.height, renderer_->offscreen() ? "offscreen" : "window");
     vsg_inited_ = true;
-
-    // Never let Qt flush its backing-store region onto the native window we
-    // render to.  With WA_PaintOnScreen the widget's paint/flush goes
-    // straight to the xcb window, so an uninitialised (black) backing store
-    // was being blitted over the presented Vulkan frames ("all black"
-    // viewport + "QWidget::paintEngine: Should no longer be called").
-    // Disabling updates keeps the widget permanently clean, exposing the
-    // Vulkan content; input events are unaffected.
-    setUpdatesEnabled(false);
-
     render_clock_.start();
     last_present_ms_ = 0;
+    if(!upgrade)emit vsgReady();
+}
 
-    spdlog::info("VsgQtWidget: VSG rendering initialised on native widget ({}x{})",
-                actual_w, actual_h);
+void VsgQtWidget::setScenePresentation(float exposure,double simulationTime) {
+    scene_input_.exposure=exposure;
+    scene_input_.simulationTime=simulationTime;
+}
 
-    emit vsgReady();
+void VsgQtWidget::setMaterialDiagnostic(bool enabled) {
+    if (scene_input_.materialDiagnostic==enabled) return;
+    scene_input_.materialDiagnostic=enabled;
+    if (renderer_) renderer_->invalidateHistory();
+}
+
+bool VsgQtWidget::startCompatibilityRenderer() {
+    if(renderer_)return true;
+    if(!inputOnly())return false;
+    if(initVsg())return true;
+    renderer_.reset();
+    window_=nullptr;
+    camera_=input_camera_.get();
+    root_=input_root_.get();
+    vsg_inited_=true;
+    return false;
+}
+
+bool VsgQtWidget::initVsg() try {
+    if(renderer_)return true;
+
+    const WId wid=winId();
+    if(!wid)throw std::runtime_error("Qt did not expose a native XCB window");
+    auto* interface=QGuiApplication::platformNativeInterface();
+    auto* connection=interface?static_cast<xcb_connection_t*>(interface->nativeResourceForIntegration("connection")):nullptr;
+    if(!connection)throw std::runtime_error("Qt did not expose the XCB connection");
+    auto instance=render::VulkanSceneRenderer::windowInstance();
+    const auto createSurface=reinterpret_cast<PFN_vkCreateXcbSurfaceKHR>(
+        vkGetInstanceProcAddr(instance->vk(),"vkCreateXcbSurfaceKHR"));
+    if(!createSurface)throw std::runtime_error("Vulkan XCB surface extension is unavailable");
+    VkXcbSurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR};
+    info.connection=connection;
+    info.window=static_cast<xcb_window_t>(wid);
+    VkSurfaceKHR handle=VK_NULL_HANDLE;
+    const auto result=createSurface(instance->vk(),&info,nullptr,&handle);
+    if(result!=VK_SUCCESS)throw vsg::Exception{"create Qt Vulkan surface",result};
+    std::shared_ptr<render::VulkanSurface> surface;
+    try {
+        surface=std::make_shared<render::VulkanSurface>(instance,handle);
+    } catch(...) {
+        vkDestroySurfaceKHR(instance->vk(),handle,nullptr);
+        throw;
+    }
+    renderer_=std::make_unique<render::VulkanSceneRenderer>(
+        std::move(instance),std::move(surface),viewportDevice(),drawableExtent(*this),hdrRequested());
+    window_=renderer_->sceneContext();
+    if(imgui_enabled_) {
+        auto overlay=render::PreviewUiCommand::create(window_,renderer_->graphicsQueueFamily(),
+                renderer_->minimumPresentationImages(),ViewportKit::resolveAssetPath("fonts/NotoSansCJKSC.ttf"));
+        imgui_=overlay.get();
+        renderer_->addOutputOverlay(overlay);
+    }
+    setUpdatesEnabled(false);
+    finishRendererSetup();
     return true;
 }catch(const vsg::Exception& error) {
     vsg_inited_=false;const auto message=QString::fromStdString(error.message)+QString(" (VkResult=%1)").arg(int(error.result));
@@ -516,134 +307,111 @@ void VsgQtWidget::setScene(vsg::ref_ptr<vsg::Node> root) {
 }
 
 void VsgQtWidget::addToOverlay(vsg::ref_ptr<vsg::Node> node) {
-    if (!overlay_ || !node) return;
-    overlay_->addChild(node);
+    if (renderer_ && node) renderer_->sceneOverlay()->addChild(node);
 }
 
 void VsgQtWidget::addImGuiDraw(const std::function<bool()>& draw)
 {
-    auto* render_imgui = imgui_;
-    if (!render_imgui || !draw) return;
-    // 透传内层返回值: 回调失效时返回 false (老版本 RenderImGui 若支持
-    // false 自动移除则顺势清退; 不支持则仅为每帧一次 bool 判断, 无害)。
-    render_imgui->add([draw]() -> bool { return draw(); });
+    if(imgui_)imgui_->add(draw);
 }
 
-bool VsgQtWidget::frame() {
-    static int frame_count = 0;
-    frame_count++;
+bool VsgQtWidget::frame() { return frameImpl(nullptr); }
 
-    if (!vsg_inited_ || !viewer_ || !window_) {
+void VsgQtWidget::refreshCameraClip() {
+    if(!camera_||(!camera_override_&&!orbital_navigation_))return;
+    auto* look=dynamic_cast<vsg::LookAt*>(camera_->viewMatrix.get());
+    auto* perspective=dynamic_cast<vsg::Perspective*>(camera_->projectionMatrix.get());
+    if(!look||!perspective)return;
+    const auto clip=simcore::geo::cameraClip({look->eye,look->center,look->up});
+    perspective->nearDistance=std::isfinite(near_clip_override_)&&near_clip_override_>0.
+        ?near_clip_override_:clip.first;
+    perspective->farDistance=clip.second;
+}
+
+bool VsgQtWidget::frameImpl(render::FramePixels* capture)
+{
+    if (!vsg_inited_ || !renderer_ || frame_active_ || (!renderer_->offscreen() && !lightingVisible()))
         return false;
-    }
-    if (!window_->valid()) {
-        return false;
-    }
+    const auto now = render_clock_.elapsed();
+    if (!capture && last_present_ms_ > 0 && now - last_present_ms_ < 16) return true;
 
-    const int64_t now_ms = render_clock_.elapsed();
-    if (!capture_requested_ && last_present_ms_ > 0 && (now_ms - last_present_ms_) < 16) {
-        return true;
-    }
-
+    QScopedValueRollback<bool> frameGuard(frame_active_, true);
     try {
-        // Compile on the render tick instead of immediately from the GUI thread.
-        // This avoids blocking input and frame delivery when scene updates arrive
-        // in bursts.
-        if (compile_requested_ || (!viewer_compiled_ && root_ && !root_->children.empty())) {
-            try {
-                // Full graph recompilation can replace descriptor pools and
-                // transfer lists. Complete outgoing submissions before mutation.
-                if(viewer_compiled_) viewer_->deviceWaitIdle();
-                const auto res = viewer_->compile();
-                if(!res) {
-                    spdlog::error("VsgQtWidget: compile failed: {}",res.message);
-                    return false;
-                }
-                // Paging compiles against the actual initialized Views. Never
-                // append device-only Contexts: their VDS layout is unresolved.
-                if(!viewer_->compileManager)
-                    viewer_->compileManager=vsg::CompileManager::create(*viewer_,vsg::ref_ptr<vsg::ResourceHints>{});
-                viewer_compiled_ = true;
-                compile_requested_ = false;
-                setProperty("graphCompilationCount",property("graphCompilationCount").toULongLong()+qulonglong(1));
-                spdlog::info("VsgQtWidget: compile() result={} ('{}')",
-                             int(res.result), res.message);
-            } catch (const vsg::Exception& e) {
-                // vsg::Exception 不继承 std::exception, 必须单独捕获,
-                // 否则 swapchain/资源失败会直接 terminate。
-                spdlog::error("VsgQtWidget: compile() failed: {} (VkResult={})",
-                              e.message, e.result);
-                return false;
-            } catch (const std::exception& e) {
-                spdlog::error("VsgQtWidget: compile() failed: {}", e.what());
-                return false;
-            }
+        refreshCameraClip();
+        const auto serial = renderer_->stats().serial;
+        const bool active = renderer_->frame(scene_input_, std::getenv("VSGRAYSIM_BENCHMARK_FENCES"), capture,
+                                             [this] { emit beforeSceneRecord(); });
+        const auto& stats = renderer_->stats();
+        setProperty("graphPreparationMs", stats.graphPreparationMs);
+        setProperty("graphPreparationTotalMs", stats.graphPreparationTotalMs);
+        setProperty("graphFenceWaitMs", stats.graphFenceWaitMs);
+        setProperty("graphCompilationCount", qulonglong(stats.graphCompilations));
+        setProperty("swapchainResizeMs", stats.outputResizeMs);
+        setProperty("swapchainResizeCount", qulonglong(stats.outputResizes));
+        setProperty("readbackAllocationCount", qulonglong(stats.readbackAllocations));
+        setProperty("outputAttachments",QVariantMap{
+            {"allocated_sets",qulonglong(stats.outputAttachmentSetsAllocated)},
+            {"reused_frames",qulonglong(stats.outputAttachmentFramesReused)},
+            {"retired_sets",qulonglong(stats.outputAttachmentSetsRetired)},
+            {"released_sets",qulonglong(stats.outputAttachmentSetsReleased)},
+            {"last_retired_serial",qulonglong(stats.outputAttachmentLastRetiredSerial)},
+            {"completed_serial",qulonglong(stats.completedSerial)},
+            {"active_bytes",qulonglong(stats.outputAttachmentBytes)},
+            {"active_images",stats.outputAttachmentImages}});
+        setProperty("readbackCpuMs", stats.readbackCpuMs);
+        setProperty("sceneTaaHistory", stats.temporalHistory);
+        setProperty("sceneReflectionHistory", stats.reflectionHistory);
+        setProperty("opaqueExportGpuMs", stats.opaqueExportGpuMs);
+        setProperty("screenReflectionGpuMs", stats.screenReflectionGpuMs);
+        setProperty("transparentGpuMs", stats.transparentGpuMs);
+        setProperty("objectMotionGpuMs", stats.motionGpuMs);
+        setProperty("temporalResolveGpuMs", stats.temporalGpuMs);
+        if(render::voxelOpaqueDrawsEnabled()) {
+            const auto& opaque=stats.voxelOpaque;
+            setProperty("voxelOpaque",QVariantMap{
+                {"terrain_objects",opaque.terrainObjects},{"target_objects",opaque.targetObjects},
+                {"fallback_objects",opaque.fallbackObjects},{"draws",opaque.draws},{"indirect_draws",opaque.indirectDraws},
+                {"recorded_draws",opaque.recordedDraws},
+                {"transparent_draws",opaque.transparentDraws},
+                {"shadow_draws",opaque.shadowDraws},
+                {"state_revision",qulonglong(opaque.revision)},{"content_revision",qulonglong(opaque.contentRevision)},
+                {"tick",qulonglong(opaque.tick)}});
         }
-
-        if (!viewer_compiled_) {
-            return true;
-        }
-
-        if (camera_override_) {
-            auto* look = dynamic_cast<vsg::LookAt*>(camera_->viewMatrix.get());
-            auto* perspective = dynamic_cast<vsg::Perspective*>(camera_->projectionMatrix.get());
-            if (look && perspective) {
-                const auto clip = simcore::geo::cameraClip({look->eye,look->center,look->up});
-                perspective->nearDistance = std::isfinite(near_clip_override_)&&near_clip_override_>0?near_clip_override_:clip.first;
-                perspective->farDistance = clip.second;
-            }
-        }
-
-        const auto renderBegin=std::chrono::steady_clock::now();
-        if (!viewer_->advanceToNextFrame()) {
-            return false;
-        }
-
-        viewer_->handleEvents();
-        emit beforeSceneRecord();
-        viewer_->update();
-        viewer_->recordAndSubmit();
-        viewer_->present();
-        const bool fenced=std::getenv("VSGRAYSIM_BENCHMARK_FENCES")!=nullptr;
-        if(fenced&&viewer_->waitForFences(0,UINT64_MAX)!=VK_SUCCESS)throw std::runtime_error("render benchmark fence failed");
-        setProperty("renderFrameMs",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-renderBegin).count());
-        setProperty("renderFrameFenced",fenced);
-        setProperty("renderFrameSerial",property("renderFrameSerial").toULongLong()+qulonglong(1));
-
-        // Limit start-to-start cadence; rendering itself already consumes
-        // frame budget. Waiting again after present halves effective throughput.
-        last_present_ms_ = now_ms;
-        // 一次性调试转储 (VSGRAYSIM_DUMP_GRAPH=<帧号>)
-        static int  dump_at   = [] {
-            const char* e = std::getenv("VSGRAYSIM_DUMP_GRAPH");
-            return e ? std::atoi(e) : 0;
-        }();
-        static bool dump_done = false;
-        if (!dump_done && dump_at > 0 && frame_count >= dump_at) {
-            dump_done = true;
-            debugDumpGraph();
-        }
-        const bool active = viewer_->active();
-        if (!active) {
-            spdlog::warn("VsgQtWidget::frame() #{} - viewer no longer active", frame_count);
+        setProperty("frameSlotWaitMs", stats.frameSlotWaitMs);
+        setProperty("frameCompletionWaitMs", stats.frameCompletionWaitMs);
+        setProperty("retiredSceneResources", qulonglong(stats.retiredResources));
+        setProperty("releasedSceneResources", qulonglong(stats.releasedResources));
+        setProperty("lightingAttachmentRetirement",QVariantMap{
+            {"retired",qulonglong(stats.lightingGenerationsRetired)},
+            {"released",qulonglong(stats.lightingGenerationsReleased)},
+            {"retired_revision",qulonglong(stats.lastLightingRetiredRevision)},
+            {"retired_serial",qulonglong(stats.lastLightingRetiredSerial)},
+            {"released_revision",qulonglong(stats.lastLightingReleasedRevision)},
+            {"released_serial",qulonglong(stats.lastLightingReleasedSerial)},
+            {"completed_serial",qulonglong(stats.completedSerial)}});
+        if (stats.serial != serial) {
+            setProperty("renderFrameMs", stats.renderMs);
+            setProperty("renderFrameFenced", stats.fenced);
+            setProperty("renderFrameSerial", qulonglong(stats.serial));
+            last_present_ms_ = now;
+            static const int dumpAt = [] {
+                const auto* value = std::getenv("VSGRAYSIM_DUMP_GRAPH");
+                return value ? std::atoi(value) : 0;
+            }();
+            if (dumpAt > 0 && stats.serial == uint64_t(dumpAt)) debugDumpGraph();
         }
         return active;
-    } catch (const vsg::Exception& e) {
-        // vsg::Exception 不继承 std::exception (vsg/core/Exception.h 是裸 struct),
-        // swapchain/present 失败若漏出会直接 terminate 整个进程。
-        // 记录后停止本帧, 连续失败由上层节流失效 (窗口重建后自动恢复)。
-        spdlog::error("VsgQtWidget: frame() #{} vsg::Exception: {} (VkResult={})",
-                      frame_count, e.message, e.result);
-        return false;
-    } catch (const std::exception& e) {
-        spdlog::error("VsgQtWidget: frame() #{} exception: {}", frame_count, e.what());
-        return false;
+    } catch (const vsg::Exception& error) {
+        spdlog::error("Vulkan viewport frame failed: {} (VkResult={})", error.message, error.result);
+    } catch (const std::exception& error) {
+        spdlog::error("Vulkan viewport frame failed: {}", error.what());
     }
+    return false;
 }
 
-void VsgQtWidget::requestCompile() {
-    if (!viewer_ || !vsg_inited_) return;
-    compile_requested_ = true;
+void VsgQtWidget::requestCompile()
+{
+    if (renderer_) renderer_->requestCompile();
 }
 
 // ---------------------------------------------------------------------------
@@ -713,56 +481,42 @@ void VsgQtWidget::debugDumpGraph() {
     spdlog::info("DUMP ===== scene graph end (budget left {}) =====", budget);
 }
 
-QImage VsgQtWidget::grabFrame() {
-    auto unavailable=[&](const QString& reason){setProperty("frameCaptureStatus",reason);return QImage{};};
-    if (!vsg_inited_ || !isVisible() || !window_ || !window_->valid()) {
-        return unavailable(QStringLiteral("widget or native surface is not visible/ready"));
-    }
+vsg::ref_ptr<vsg::ImageView> VsgQtWidget::sceneRadiance() const {
+    return renderer_?renderer_->sceneRadiance():nullptr;
+}
 
-    // An explicit readback schedules its own fenced frame. A continuously
-    // rendering viewport must not starve screenshots behind a 32 ms gate.
+render::SceneFrameImages VsgQtWidget::sceneFrameImages() const {
+    return renderer_?renderer_->frameImages():render::SceneFrameImages{};
+}
 
-    if (!readback_) return unavailable(QStringLiteral("no swapchain readback command"));
-    if (capture_requested_) return unavailable(QStringLiteral("a frame capture is already active"));
-    try {
-        // A model preview can capture before the viewer has drawn its first frame.
-        if (!window_->getOrCreateSwapchain()) return unavailable(QStringLiteral("no swapchain"));
-    } catch (const vsg::Exception& error) {
-        return unavailable(QString::fromStdString(error.message));
+render::FramePlan VsgQtWidget::sceneFramePlan() const {
+    return renderer_?renderer_->lastFramePlan():render::FramePlan{};
+}
+
+
+vsg::ref_ptr<vsg::Node> VsgQtWidget::sceneTransparent(vsg::ref_ptr<vsg::Node> node,int bin) const {
+    if(!node||!renderer_||!renderer_->hdr())return node;
+    auto layer=vsg::Layer::create(bin,0.,std::move(node));
+    layer->mask=~vsg::Mask(1);
+    return layer;
+}
+
+QImage VsgQtWidget::grabFrame()
+{
+    auto pixels = std::make_unique<render::FramePixels>();
+    if (!frameImpl(pixels.get()) || pixels->bytes.empty()) {
+        setProperty("frameCaptureStatus", QStringLiteral("Vulkan frame readback unavailable"));
+        return {};
     }
-    const auto format = window_->surfaceFormat().format;
+    const auto format = pixels->format;
     const bool bgra = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
-    if (!bgra && format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB) return unavailable(QStringLiteral("unsupported swapchain format"));
-    auto device = window_->getDevice();
-    const auto extent = window_->extent2D();
-    const auto size = VkDeviceSize(extent.width) * extent.height * 4;
-    if (!size) return unavailable(QStringLiteral("empty swapchain extent"));
-    auto& buffer = readback_->dstBuffer;
-    if (!buffer || buffer->size < size) {
-        auto allocation = vsg::createBufferAndMemory(device, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_SHARING_MODE_EXCLUSIVE, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (!allocation) return unavailable(QStringLiteral("readback allocation failed"));
-        buffer = std::move(allocation);
-    }
-    readback_->recordedExtent = {};
-    capture_requested_ = true;
-    const bool active = frame();
-    // Keep both request and destination alive until all recording/submission
-    // work and the GPU copy are complete, including threaded viewer setups.
-    const auto result = viewer_->waitForFences(0, UINT64_MAX);
-    capture_requested_ = false;
-    const auto captured = readback_->recordedExtent;
-    if (!captured.width || !captured.height) return unavailable(QStringLiteral("copy not recorded; native visible=%1, active=%2").arg(window_->visible()).arg(active));
-    if (!active || result != VK_SUCCESS) return unavailable(QStringLiteral("readback fence failed: %1").arg(int(result)));
-    auto memory = buffer->getDeviceMemory(device->deviceID);
-    void* bytes = nullptr;
-    if (memory->map(buffer->getMemoryOffset(device->deviceID), size, 0, &bytes) != VK_SUCCESS) return unavailable(QStringLiteral("readback host mapping failed"));
-    QImage image(static_cast<const uchar*>(bytes), int(captured.width), int(captured.height), int(captured.width * 4),
-                 bgra ? QImage::Format_ARGB32 : QImage::Format_RGBA8888);
-    QImage pixels = image.copy();
-    memory->unmap();
-    setProperty("frameCaptureStatus",QStringLiteral("captured"));
-    return pixels;
+    const auto extent = pixels->extent;
+    auto* storage = pixels.release();
+    QImage image(static_cast<const uchar*>(storage->bytes.data()), int(extent.width), int(extent.height),
+                 qsizetype(extent.width) * 4, bgra ? QImage::Format_ARGB32 : QImage::Format_RGBA8888,
+                 [](void* handle) { delete static_cast<render::FramePixels*>(handle); }, storage);
+    setProperty("frameCaptureStatus", QStringLiteral("captured"));
+    return image;
 }
 
 void VsgQtWidget::setWorkspaceEarth(const simcore::geo::GeoAnchor& anchor, bool globe) {
@@ -816,7 +570,7 @@ void VsgQtWidget::resetCamera() {
     workspace_camera_ = {};
     if (applyWorkspaceCamera()) return;
     // 地球底座 (rocky_map) 自定义相机: 命中则跳过局部包围盒自适应。
-    if (camera_override_ && camera_override_(camera_.get())) return;
+    if (camera_override_ && camera_override_(camera_)) return;
     auto lookAt = dynamic_cast<vsg::LookAt*>(camera_->viewMatrix.get());
     if (!lookAt) return;
 
@@ -877,16 +631,21 @@ bool VsgQtWidget::mouseRay(const QPoint& pos, vsg::dvec3& origin,
 {
     if (!camera_ || !camera_->viewMatrix || !camera_->projectionMatrix)
         return false;
-    if (width() <= 0 || height() <= 0) return false;
+    const bool externalExtent=!interaction_extent_.isEmpty();
+    const QSize extent=externalExtent?interaction_extent_:size();
+    if(extent.isEmpty())return false;
 
-    const double ndc_x = 2.0 * double(pos.x()) / double(width()) - 1.0;
-    const double ndc_y = 1.0 - 2.0 * double(pos.y()) / double(height());
-
-    const vsg::dmat4 inv_proj = camera_->projectionMatrix->inverse();
+    const double ndc_x=2.*double(pos.x())/extent.width()-1.;
+    const double ndc_y=2.*double(pos.y())/extent.height()-1.;
+    auto inv_proj=camera_->projectionMatrix->inverse();
+    if(externalExtent)if(const auto* perspective=dynamic_cast<const vsg::Perspective*>(camera_->projectionMatrix.get()))
+        inv_proj=vsg::inverse(vsg::perspective(vsg::radians(perspective->fieldOfViewY),
+            double(extent.width())/extent.height(),perspective->nearDistance,perspective->farDistance));
     const vsg::dmat4 inv_view = camera_->viewMatrix->inverse();
 
-    const vsg::dvec4 pn = inv_proj * vsg::dvec4(ndc_x, ndc_y, -1.0, 1.0);
-    const vsg::dvec4 pf = inv_proj * vsg::dvec4(ndc_x, ndc_y,  1.0, 1.0);
+    // Vulkan uses downwards window Y and reverse depth (near 1, far 0).
+    const vsg::dvec4 pn=inv_proj*vsg::dvec4(ndc_x,ndc_y,1.,1.);
+    const vsg::dvec4 pf=inv_proj*vsg::dvec4(ndc_x,ndc_y,0.,1.);
     if (std::abs(pn.w) < 1e-12 || std::abs(pf.w) < 1e-12) return false;
 
     const vsg::dvec3 wn(pn.x / pn.w, pn.y / pn.w, pn.z / pn.w);
@@ -935,14 +694,13 @@ void VsgQtWidget::mousePressEvent(QMouseEvent* event) {
 }
 
 void VsgQtWidget::mouseReleaseEvent(QMouseEvent* event) {
-    if (brush_drag_active_ && last_mouse_button_ == Qt::LeftButton) {
-        last_mouse_button_ = Qt::NoButton;
-        event->accept();
-        return;
-    }
-    last_mouse_button_ = Qt::NoButton;
-    drag_modifiers_    = Qt::NoModifier;
+    cancelPointerInteraction();
     event->accept();
+}
+
+void VsgQtWidget::cancelPointerInteraction() {
+    last_mouse_button_=Qt::NoButton;
+    drag_modifiers_=Qt::NoModifier;
 }
 
 // ---------------------------------------------------------------------------
@@ -1076,7 +834,7 @@ void VsgQtWidget::mouseMoveEvent(QMouseEvent* event) {
     }
     // Right drag: vertical = zoom (kept for convenience).
     else if (last_mouse_button_ == Qt::RightButton) {
-        zoomLookAt(lookAt, 1.0 + delta.y() * 0.0035, projectionFar(camera_.get()));
+        zoomLookAt(lookAt, 1.0 + delta.y() * 0.0035, projectionFar(camera_));
     }
 
     event->accept();
@@ -1102,7 +860,7 @@ void VsgQtWidget::wheelEvent(QWheelEvent* event) {
         event->accept();
         return;
     }
-    zoomLookAt(lookAt, std::pow(0.82, steps), projectionFar(camera_.get()));
+    zoomLookAt(lookAt, std::pow(0.82, steps), projectionFar(camera_));
 
     event->accept();
 }

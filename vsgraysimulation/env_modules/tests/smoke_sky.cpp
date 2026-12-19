@@ -1,6 +1,5 @@
-/// smoke_sky.cpp —— rocky_env Sky 链路冒烟 (无窗口, Rocky 单后端):
-///   1) rocky VSGContext (裸 vsg::Viewer, GPU 工作推迟到 compile 阶段);
-///   2) createSkyModule (rocky_context 注入, ECEF 世界根);
+/// 自研天空链路冒烟测试 (无窗口)。
+///   1) createSkyModule 与 ECEF 世界根;
 ///   3) ISunProvider 星历真值 (锚点经 EnvFrame::model 的 ENU→ECEF 决定);
 ///   4) IAtmosphereQuery 视线透过率/路径辐射;
 ///   5) ILightingProvider AtmosphereState (暮光染色验证);
@@ -8,13 +7,8 @@
 #include <rocky_env/EnvApi.h>
 #include <rocky_env/RuntimePaths.h>
 
-#if VSGRAYSIM_WITH_ROCKY
-#include <rocky/vsg/VSGContext.h>
-#endif
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 
-#include <simcore/GeoFrame.h>
-
-#include <vsg/app/Viewer.h>
 #include <vsg/core/ref_ptr.h>
 #include <vsg/maths/mat4.h>
 #include <vsg/maths/vec3.h>
@@ -35,35 +29,15 @@ static int g_fail = 0;
     else { std::printf("  [FAIL] %s\n", msg); ++g_fail; } } while (0)
 
 int main() {
-    // ---- 0. rocky 数据路径兜底 (与 gui RockyMapFeature::ensureEnvironment 同款) ----
-    // PROJ 找不到 proj.db 会使 SRS::ECEF 无效 → SkyNode 不创建太阳光,
-    // setDateTime 解引用空指针段错误; ROCKY_FILE_PATH 供 rocky 定位自带 shader。
     rockyenv::runtime::configureDefaults();
 
-    // ---- 1. rocky VSGContext (无窗口: 裸 Viewer, SkyNode 创建不触发 GPU 编译) ----
-#if VSGRAYSIM_WITH_ROCKY
-    auto viewer = vsg::Viewer::create();
-    auto singleton = rocky::VSGContextFactory::create(viewer);   // 按值, 持有于 main 作用域
-    void* ctx = singleton.get();
-    CHECK(ctx != nullptr, "VSGContextFactory::create(裸 viewer) 成功");
-
-#else
-    void* ctx=nullptr;
-#endif
-    SkyParams p_no_ctx;
-#if VSGRAYSIM_WITH_ROCKY
-    CHECK(createSkyModule(p_no_ctx) == nullptr, "legacy sky requires the map context");
-#else
-    CHECK(createSkyModule(p_no_ctx) != nullptr, "standalone VSG sky is the default in voxel builds");
-#endif
-
     SkyParams p;
-    p.rocky_context = ctx; p.voxel_earth=!ctx;
     p.year = 2026; p.month = 9; p.day = 16; p.hours_utc = 4.0;  // 台北正午
     auto mod = createSkyModule(p);
-    CHECK(mod != nullptr, "createSkyModule(Rocky) 成功");
+    CHECK(mod != nullptr, "创建自研天空模块");
+    if (!mod) return 1;
     CHECK(mod->rootNode() != nullptr, "rootNode 非空");
-    CHECK(mod->mountInWorldRoot() == true, "Rocky 后端挂 ECEF 世界根");
+    CHECK(mod->mountInWorldRoot() == true, "自研天空挂 ECEF 世界根");
 
     auto* sun = dynamic_cast<ISunProvider*>(mod.get());
     auto* light = dynamic_cast<ILightingProvider*>(mod.get());
@@ -196,7 +170,6 @@ int main() {
     // ---- 11. EnvStack 聚合栈 (sky+cloud+ocean 一站式) ----
     {
         EnvironmentStackParams sp;
-        sp.sky.rocky_context = ctx; sp.sky.voxel_earth=!ctx;
         auto stack = createEnvironmentStack(sp);
         CHECK(stack != nullptr, "createEnvironmentStack 成功");
         CHECK(stack->worldRoot() != nullptr && stack->contentRoot() != nullptr,

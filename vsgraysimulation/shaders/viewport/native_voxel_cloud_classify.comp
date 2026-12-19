@@ -1,0 +1,45 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_voxel.glsl"
+#include "native_voxel_cloud_temporal_depth.glsl"
+layout(set=0,binding=1) uniform sampler2D opaqueDepth;
+layout(set=0,binding=2) uniform sampler2D guideRadiance;
+layout(set=0,binding=3) uniform sampler2D guideMotion;
+#define NATIVE_CLOUD_TEST_LAYER_FLOOR
+#include "native_voxel_cloud_interpolation.glsl"
+#include "native_voxel_cloud_queue.glsl"
+
+layout(local_size_x=8,local_size_y=8) in;
+shared uint requested;
+shared uint start;
+void main() {
+    if(gl_LocalInvocationIndex==0u)requested=0u;
+    barrier();
+    ivec2 size=textureSize(opaqueDepth,0);
+    ivec2 pixel=ivec2(gl_GlobalInvocationID.xy);
+    if(voxelFrame.cloudHistorySampling.x!=0u)
+        pixel.x=2*pixel.x+int((uint(pixel.y)^voxelFrame.cloudHistorySampling.y)&1u);
+    uint offset=0u;
+    bool needRay=false;
+    if(all(lessThan(pixel,size))) {
+        vec4 color,motion;
+        if(nativeCloudGuide(pixel,size,color,motion)) {
+            imageStore(rawRadiance,traceAddress(pixel),color);
+            imageStore(rawMotion,traceAddress(pixel),motion);
+        } else {
+            if(queue.profile!=0u)atomicAdd(queue.causes[reason],1u);
+            offset=atomicAdd(requested,1u);
+            needRay=true;
+        }
+    }
+    // Reserve one contiguous range per tile. Partial tiles participate in
+    // both barriers, but out-of-bounds lanes never append or write images.
+    barrier();
+    if(gl_LocalInvocationIndex==0u && requested!=0u) {
+        start=atomicAdd(queue.count,requested);
+        uint pitch=64u*queue.groupsY;
+        atomicMax(queue.groupsX,(start+requested+pitch-1u)/pitch);
+    }
+    barrier();
+    if(needRay)queue.pixels[start+offset]=uint(pixel.y)*uint(size.x)+uint(pixel.x);
+}

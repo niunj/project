@@ -7,7 +7,7 @@
 #include "ViewportContext.h"
 #include "VsgQtWidget.h"
 
-#include <vsgImGui/imgui.h>
+#include <imgui.h>
 
 namespace vsgraysim { namespace viewport3d {
 
@@ -55,15 +55,11 @@ void ImGuiToolbarFeature::onDetach(ViewportContext& ctx)
     ctx_ = nullptr;
 }
 
-void ImGuiToolbarFeature::draw()
+QRectF ImGuiToolbarFeature::draw()
 {
-    if (!ctx_) return;
-
-    // ---- 定位/尺寸: 首帧定位到左上角 (只定位一次, 用户可拖动) ----
-    if (!placed_) {
-        ImGui::SetNextWindowPos(ImVec2(14.0f, 14.0f));
-        placed_ = true;
-    }
+    gridControl_={};
+    if (!ctx_||!enabled())return {};
+    ImGui::SetNextWindowPos(ImVec2(14.f,54.f),ImGuiCond_Once);
     ImGui::SetNextWindowBgAlpha(0.90f);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 5.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(7.0f, 4.0f));
@@ -104,12 +100,18 @@ void ImGuiToolbarFeature::draw()
             if (ImGui::Selectable(tg.label.c_str(), false,
                                   ImGuiSelectableFlags_SpanAllColumns))
                 f->setEnabled(!on);          // 运行时显隐切换
+            if(tg.id=="reference_grid"){
+                const auto lo=ImGui::GetItemRectMin(), hi=ImGui::GetItemRectMax();
+                gridControl_={lo.x,lo.y,hi.x-lo.x,hi.y-lo.y};
+            }
             ImGui::PopStyleColor(2);
         }
     }
+    const auto pos=ImGui::GetWindowPos(), size=ImGui::GetWindowSize();
     ImGui::End();
     ImGui::PopStyleVar(2);
     open_ = open;
+    return {pos.x,pos.y,size.x,size.y};
 }
 
 VSGVP_REGISTER_FEATURE(ImGuiToolbarFeature);

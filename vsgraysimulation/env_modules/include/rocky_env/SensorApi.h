@@ -14,8 +14,10 @@
 #include <complex>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
+#include <rocky_env/VisibleCameraModel.h>
 
 namespace rockyenv {
 namespace sensor {
@@ -230,6 +232,7 @@ struct SensorProfile {
     SensorDetector detector{};
     SensorElectronics electronics{};
     std::string name = "ir01";
+    std::optional<VisibleCameraModel> visibleCamera;
 };
 
 /// 探测器噪声等效: NETD(mK) → 目标温差噪声 → 辐亮度噪声 (W/m²/sr)

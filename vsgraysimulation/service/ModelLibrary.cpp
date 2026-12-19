@@ -1,16 +1,22 @@
 #include "ModelLibrary.h"
 #include "WebWorkspace.h"
 
+#include <QCryptographicHash>
+#include <QDebug>
 #include <QDir>
+#include <QDirIterator>
+#include <QMap>
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QStandardPaths>
 #include <QtEndian>
 #include <QUuid>
 #include <cmath>
 #include <filesystem>
+#include <stdexcept>
 
 namespace vsgraysim::service {
 namespace {
@@ -38,19 +44,90 @@ bool modelId(const std::string& id) {
     return id.size() <= 64 && !id.empty() && id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == id.npos;
 }
 
+void finiteNumber(const Json& value, double low, double high) {
+    if (!value.is_number() || !std::isfinite(value.get<double>()) ||
+        value.get<double>() < low || value.get<double>() > high)
+        throw WorkspaceError{400,"model_sensor_properties","传感材质参数超出范围"};
+}
+
+Json rotation(const Json& angles) {
+    if (!angles.is_array() || angles.size()!=3)
+        throw WorkspaceError{400,"model_profile","请输入有效的姿态"};
+    for (const auto& angle : angles) finiteNumber(angle,-180,180);
+    return angles;
+}
+
 Json sensorProperties(const Json& input) {
     if (!input.is_object()) throw WorkspaceError{400,"model_sensor_properties","传感材质必须是对象"};
     for (const auto& [field, value] : input.items()) {
         double min = 0., max = 1.;
         if (field == "temperature_k") { min = 1.; max = 5000.; }
-        else if (field == "rcs_scale") max = 1e8;
-        else if (field != "rho_tv" && field != "eps_mwir" && field != "eps_lwir")
+        else if (field == "rcs_scale" || field == "dielectric_imag") max = 1e8;
+        else if (field == "dielectric_real") { min = 1.; max = 1e8; }
+        else if (field == "sigma0_db") { min = -120.; max = 120.; }
+        else if (field == "dielectric_model" && value.is_number_integer()) max = 3.;
+        else if (field != "rho_tv" && field != "rho_swir" && field != "eps_mwir" &&
+                 field != "eps_lwir" && field != "surface_rough")
             throw WorkspaceError{400,"model_sensor_properties","未知的传感材质字段"};
-        if (!value.is_number() || !std::isfinite(value.get<double>()) ||
-            value.get<double>() < min || value.get<double>() > max)
-            throw WorkspaceError{400,"model_sensor_properties","传感材质参数超出范围"};
+        finiteNumber(value,min,max);
     }
     return input;
+}
+
+Json sensorRegions(const Json& input) {
+    if (!input.is_array() || input.size()>1024)
+        throw WorkspaceError{400,"model_sensor_regions","每份档案最多支持 1024 条区域或单体素赋值"};
+    for (const auto& item : input) {
+        if (!item.is_object() || !item.contains("name") || !item.contains("properties") || !item.at("name").is_string() ||
+            text(item,"name").trimmed().isEmpty() || text(item,"name").size()>64)
+            throw WorkspaceError{400,"model_sensor_regions","请输入局部区域的名称和边界"};
+        if (item.contains("cell")) {
+            const auto& cell=item.at("cell");
+            if (item.size()!=3 || !cell.is_array() || cell.size()!=3)
+                throw WorkspaceError{400,"model_sensor_regions","请输入三个体素索引"};
+            for (const auto& axis : cell) {
+                if (!axis.is_number_integer()) throw WorkspaceError{400,"model_sensor_regions","体素索引必须是整数"};
+                finiteNumber(axis,0,3999999);
+            }
+        } else {
+            if (item.size()!=4 || !item.contains("min_m") || !item.contains("max_m"))
+                throw WorkspaceError{400,"model_sensor_regions","请输入局部区域边界"};
+            const auto& low=item.at("min_m");
+            const auto& high=item.at("max_m");
+            if (!low.is_array() || !high.is_array() || low.size()!=3 || high.size()!=3)
+                throw WorkspaceError{400,"model_sensor_regions","局部区域需要三个坐标轴的最小值和最大值"};
+            for (size_t axis=0;axis<3;++axis) {
+                finiteNumber(low[axis],-100000,100000);
+                finiteNumber(high[axis],-100000,100000);
+                if (low[axis].get<double>()>=high[axis].get<double>())
+                    throw WorkspaceError{400,"model_sensor_regions","局部区域每轴的最大值必须大于最小值"};
+            }
+        }
+        if (sensorProperties(item.at("properties")).empty())
+            throw WorkspaceError{400,"model_sensor_regions","局部区域至少需要一项传感材质参数"};
+    }
+    return input;
+}
+
+Json materialPatch(const Json& flat) {
+    Json result=flat;
+    for (const auto* key : {"rcs_scale","dielectric_real","dielectric_imag","dielectric_model","sigma0_db","surface_rough"}) {
+        if (!flat.contains(key)) continue;
+        result["radar"][key]=flat.at(key);
+        result.erase(key);
+    }
+    return result;
+}
+
+Json modelMaterial(const Json& properties,const Json& regions) {
+    Json patches=Json::array();
+    for (auto item : sensorRegions(regions)) {
+        item["material"]=materialPatch(item.at("properties"));
+        item.erase("properties");
+        item.erase("name");
+        patches.push_back(std::move(item));
+    }
+    return {{"material",materialPatch(sensorProperties(properties))},{"regions",std::move(patches)}};
 }
 
 void requireEmbeddedGlb(const QByteArray& bytes) {
@@ -73,41 +150,136 @@ void requireEmbeddedGlb(const QByteArray& bytes) {
 }
 
 ModelLibrary::ModelLibrary(QString root) : root_(std::move(root)),
-    directory_(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/model-library") {}
+    models_(QDir(QDir(root_).filePath("models")).canonicalPath()),
+    profiles_(QDir(models_).filePath(".profiles")), imports_(QDir(models_).filePath("Imports")) {
+    if (models_.isEmpty()) throw std::runtime_error("missing repository models directory");
+    migrateLegacy(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/model-library");
+}
+
+QString ModelLibrary::assetPath(const QString& relative) const {
+    const QFileInfo file(QDir(models_).filePath(relative));
+    const auto path=file.canonicalFilePath();
+    return file.isFile() && path.startsWith(models_ + "/") ? path : QString{};
+}
+
+void ModelLibrary::migrateLegacy(const QString& directory) {
+    const QDir legacy(directory);
+    if (!legacy.exists()) return;
+    const auto move=[&](const QString& oldPath,const QString& newPath) {
+        if (QFileInfo(oldPath).isSymLink() || QFileInfo::exists(newPath)) return;
+        if (!QDir().mkpath(QFileInfo(newPath).path()) || !QDir().rename(oldPath,newPath))
+            qWarning() << "Could not move legacy model file" << oldPath << "to" << newPath;
+    };
+    const QDir saved(legacy.filePath("profiles"));
+    for (const auto& file : saved.entryList({"*.json"},QDir::Files|QDir::NoSymLinks)) {
+        if (!modelId(QFileInfo(file).completeBaseName().toStdString())) continue;
+        move(saved.filePath(file),QDir(profiles_).filePath(file));
+    }
+    for (const auto& folder : legacy.entryList({"import-*"},QDir::Dirs|QDir::NoSymLinks)) {
+        if (!modelId(folder.toStdString()) || !QFileInfo(legacy.filePath(folder+"/asset.glb")).isFile()) continue;
+        move(legacy.filePath(folder),QDir(imports_).filePath(folder));
+    }
+}
+
+ModelLibrary::Json ModelLibrary::catalog() const {
+    const auto manifest=read(QDir(models_).filePath("library.json"));
+    const auto curated=manifest.is_object()?manifest.value("models",Json::array()):Json::array();
+    QSet<QString> primary;
+    QSet<QString> packages;
+    const auto family=[](const QString& path) {
+        const QFileInfo file(path);
+        return (file.path()+"/"+file.completeBaseName()).toCaseFolded();
+    };
+    auto items=Json::array();
+    for (const auto& model : curated) {
+        if (model.contains("asset")) {
+            if (assetPath(text(model,"asset")).isEmpty()) continue;
+            primary.insert(family(text(model,"asset")));
+            if (model.value("package",false)) packages.insert(QFileInfo(text(model,"asset")).path()+"/");
+        }
+        items.push_back(model);
+    }
+
+    const QDir imports(imports_);
+    for (const auto& folder : imports.entryList({"import-*"},QDir::Dirs|QDir::NoSymLinks)) {
+        if (!modelId(folder.toStdString())) continue;
+        auto item=read(imports.filePath(folder+"/model.json"));
+        const auto asset="Imports/"+folder+"/asset.glb";
+        if (!item.is_object() || item.value("id",std::string())!=folder.toStdString() || assetPath(asset).isEmpty()) continue;
+        item["asset"]=asset.toStdString();
+        items.push_back(std::move(item));
+    }
+
+    const QStringList formats{"glb","gltf","usd","usdc","usda","obj","dae","fbx","stl","ply","vsgb","vsgt","ive","osgb","osg","vsgterrain"};
+    QMap<QString,std::pair<int,QString>> assets;
+    QDirIterator iterator(models_,QDir::Files|QDir::NoSymLinks,QDirIterator::Subdirectories);
+    while (iterator.hasNext()) {
+        const auto path=QDir(models_).relativeFilePath(iterator.next());
+        if (path.startsWith("Imports/") || path.contains("/source/",Qt::CaseInsensitive)) continue;
+        if (std::any_of(packages.cbegin(),packages.cend(),[&](const auto& prefix){return path.startsWith(prefix);}))
+            continue;
+        const QFileInfo asset(path);
+        const int priority=formats.indexOf(asset.suffix().toLower());
+        if (priority<0 || asset.fileName().endsWith(".obj.vsgb",Qt::CaseInsensitive)) continue;
+        const auto key=family(path);
+        if (primary.contains(key)) continue;
+        if (!assets.contains(key) || std::pair{priority,path}<assets[key]) assets[key]={priority,path};
+    }
+    for (auto it=assets.cbegin();it!=assets.cend();++it) {
+        const auto& path=it.value().second;
+        const auto name=QFileInfo(path).completeBaseName();
+        const auto hash=QCryptographicHash::hash(it.key().toUtf8(),QCryptographicHash::Sha256).toHex().left(16);
+        const bool heightmap=path.endsWith(".vsgterrain",Qt::CaseInsensitive);
+        if (heightmap) {
+            const auto descriptor=read(QDir(models_).filePath(path));
+            if (!descriptor.is_object() || descriptor.value("format",std::string())!="vsgterrain-project" ||
+                !descriptor.contains("extent") || !descriptor.contains("heightmap") ||
+                assetPath(QFileInfo(path).path()+"/"+text(descriptor,"heightmap")).isEmpty()) continue;
+        }
+        const bool terrain=heightmap || path.startsWith("Terrain/",Qt::CaseInsensitive) || path.startsWith("地形库/");
+        items.push_back({{"id",("asset-"+hash).toStdString()},{"name",name.toStdString()},{"heightmap",heightmap},
+            {"asset",path.toStdString()},{"terrain",terrain},{"up_axis","y"},
+            {"category",terrain?"地形":"本地模型"},{"description",("models/"+path).toStdString()}});
+    }
+    return items;
+}
 
 ModelLibrary::Json ModelLibrary::entry(const std::string& id) const {
-    if (!modelId(id)) throw WorkspaceError{404,"model_not_found","找不到模型"};
-    const auto builtins = read(QDir(root_).filePath("config/service/model-library.json"));
-    for (const auto& item : builtins.value("models", Json::array()))
-        if (item.at("id") == id) return item;
-    if (id.rfind("import-",0)==0) {
-        auto imported = read(QDir(directory_).filePath(QString::fromStdString(id) + "/model.json"));
-        if (imported.is_object()) return imported;
-    }
-    throw WorkspaceError{404,"model_not_found","找不到模型"};
+    if (modelId(id)) for (const auto& item : catalog()) if (item.at("id")==id) return item;
+    throw WorkspaceError{404,"model_not_found","找不到库中资产"};
+}
+
+QString ModelLibrary::thumbnail(const std::string& id) const {
+    const auto item=entry(id);
+    if (!item.contains("thumbnail")) return {};
+    const auto path=assetPath(text(item,"thumbnail"));
+    const auto suffix=QFileInfo(path).suffix().toLower();
+    return suffix=="jpg" || suffix=="jpeg" || suffix=="png" ? path : QString{};
 }
 
 ModelLibrary::Json ModelLibrary::publicEntry(const Json& entry) const {
     auto result = entry;
-    result["format"] = QFileInfo(text(entry,"asset")).suffix().toUpper().toStdString();
-    result["has_voxel"] = entry.contains("voxel_scene");
+    const auto asset=entry.contains("asset")?assetPath(text(entry,"asset")):QString{};
+    result["format"]=asset.isEmpty()?"地形体素":QFileInfo(asset).suffix().toUpper().toStdString();
+    result["library_path"]=asset.isEmpty()?"models/library.json":("models/"+QDir(models_).relativeFilePath(asset)).toStdString();
+    result["mesh_terrain"]=entry.value("terrain",false) && !asset.isEmpty() && !entry.value("heightmap",false);
+    result["large_asset"]=!asset.isEmpty() && QFileInfo(asset).size()>=64*1024*1024;
+    if (entry.contains("thumbnail") && !assetPath(text(entry,"thumbnail")).isEmpty())
+        result["thumbnail_url"]="/model-thumbnails/"+entry.at("id").get<std::string>();
+    result["has_voxel"] = entry.contains("voxel_scene") || entry.value("heightmap",false);
     result["rotation_deg"] = {0.,0.,0.};
     result["revision"] = 0;
     result["sensor_properties"] = Json::object();
-    for (const auto* field : {"asset","up_axis","voxel_scene","voxel_object"}) result.erase(field);
-    const auto profile = read(QDir(directory_).filePath("profiles/" + text(entry,"id") + ".json"));
+    result["sensor_regions"] = Json::array();
+    for (const auto* field : {"asset","up_axis","voxel_scene","voxel_object","thumbnail","heightmap","package"}) result.erase(field);
+    const auto profile = read(QDir(profiles_).filePath(text(entry,"id") + ".json"));
     if (profile.is_object()) result.update(profile);
     return result;
 }
 
 ModelLibrary::Json ModelLibrary::list() const {
-    const auto config = read(QDir(root_).filePath("config/service/model-library.json"));
-    auto results = Json::array();
-    if (config.is_object()) for (const auto& item : config.at("models")) results.push_back(publicEntry(item));
-    for (const auto& dir : QDir(directory_).entryList({"import-*"}, QDir::Dirs | QDir::NoDotAndDotDot)) {
-        const auto imported = read(QDir(directory_).filePath(dir + "/model.json"));
-        if (imported.is_object()) results.push_back(publicEntry(imported));
-    }
+    auto results=Json::array();
+    for (const auto& item : catalog()) results.push_back(publicEntry(item));
     return results;
 }
 
@@ -118,17 +290,14 @@ ModelLibrary::Json ModelLibrary::update(const std::string& id, const Json& reque
     if (request.at("expected_revision") != current.at("revision"))
         throw WorkspaceError{409,"model_conflict","模型档案有新版本，请重新打开"};
     const auto name = text(request,"name").trimmed();
-    const auto rotation = request.at("rotation_deg");
-    if (name.isEmpty() || name.size() > 64 || name.contains(QRegularExpression("[\\x00-\\x1f]")) ||
-        !rotation.is_array() || rotation.size() != 3)
+    const auto angles = rotation(request.at("rotation_deg"));
+    if (name.isEmpty() || name.size() > 64 || name.contains(QRegularExpression("[\\x00-\\x1f]")))
         throw WorkspaceError{400,"model_profile","请输入有效的名称和姿态"};
-    for (const auto& angle : rotation)
-        if (!angle.is_number() || !std::isfinite(angle.get<double>()) || std::abs(angle.get<double>()) > 180)
-            throw WorkspaceError{400,"model_profile","角度范围为 −180° 至 180°"};
-    Json profile = {{"name",name.toStdString()},{"rotation_deg",rotation},
+    Json profile = {{"name",name.toStdString()},{"rotation_deg",angles},
                     {"revision",current.at("revision").get<uint64_t>()+1},
-                    {"sensor_properties",sensorProperties(request.value("sensor_properties",current.at("sensor_properties")))}};
-    const auto folder = QDir(directory_).filePath("profiles");
+                    {"sensor_properties",sensorProperties(request.value("sensor_properties",current.at("sensor_properties")))},
+                    {"sensor_regions",sensorRegions(request.value("sensor_regions",current.at("sensor_regions")))}};
+    const auto& folder = profiles_;
     if (!QDir().mkpath(folder)) throw WorkspaceError{503,"model_storage","无法创建模型档案目录"};
     write(QDir(folder).filePath(QString::fromStdString(id)+".json"), QByteArray::fromStdString(profile.dump()));
     current.update(profile);
@@ -136,9 +305,9 @@ ModelLibrary::Json ModelLibrary::update(const std::string& id, const Json& reque
 }
 
 std::string ModelLibrary::matchingModel(const QString& scene, const Json& object) const {
-    const auto builtins = read(QDir(root_).filePath("config/service/model-library.json"));
-    if (!builtins.is_object()) return {};
-    for (const auto& item : builtins.at("models")) {
+    const auto manifest=read(QDir(models_).filePath("library.json"));
+    if (!manifest.is_object()) return {};
+    for (const auto& item : manifest.at("models")) {
         if (!item.contains("voxel_scene") || item.at("voxel_object") != object) continue;
         if (QFileInfo(QDir(root_).filePath(text(item,"voxel_scene"))).canonicalFilePath() == scene)
             return item.at("id").get<std::string>();
@@ -150,18 +319,17 @@ ModelLibrary::Json ModelLibrary::sensorBinding(const std::string& id, const Json
     const auto profile = get(id);
     if (profile.at("revision") != expectedRevision)
         throw WorkspaceError{409,"model_conflict","模型档案有新版本，请重试"};
-    auto material = sensorProperties(profile.at("sensor_properties"));
-    if (material.empty()) throw WorkspaceError{409,"model_sensor_empty","请先在模型工作台填写传感材质"};
-    if (material.contains("rcs_scale")) {
-        material["radar"] = {{"rcs_scale", material.at("rcs_scale")}};
-        material.erase("rcs_scale");
-    }
-    return {{"model_id",id},{"revision",expectedRevision},{"material",material}};
+    auto binding=modelMaterial(profile.at("sensor_properties"),profile.at("sensor_regions"));
+    if (binding.at("material").empty() && binding.at("regions").empty())
+        throw WorkspaceError{409,"model_sensor_empty","请先在模型工作台填写传感材质"};
+    binding["model_id"]=id;
+    binding["revision"]=expectedRevision;
+    return binding;
 }
 
 ModelLibrary::Json ModelLibrary::importGlb(const QByteArray& data) {
     requireEmbeddedGlb(data);
-    QDir store(directory_);
+    QDir store(imports_);
     if (store.entryList({"import-*"},QDir::Dirs | QDir::NoDotAndDotDot).size() >= 32)
         throw WorkspaceError{409,"model_limit","本机导入模型已达 32 个"};
     const auto id = QString("import-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -171,7 +339,7 @@ ModelLibrary::Json ModelLibrary::importGlb(const QByteArray& data) {
         const auto path = QDir(folder).filePath("asset.glb");
         write(path,data);
         Json model = {{"id",id.toStdString()},{"name","导入模型"},{"category","本机导入"},
-            {"description","自包含 GLB · 原模型预览"},{"asset",path.toStdString()},{"up_axis","y"}};
+            {"description","自包含 GLB · 原模型预览"},{"asset",("Imports/"+id+"/asset.glb").toStdString()},{"up_axis","y"}};
         write(QDir(folder).filePath("model.json"), QByteArray::fromStdString(model.dump()));
         return publicEntry(model);
     } catch (...) {
@@ -180,31 +348,79 @@ ModelLibrary::Json ModelLibrary::importGlb(const QByteArray& data) {
     }
 }
 
-ModelLibrary::Json ModelLibrary::renderSpec(const std::string& id, const std::string& representation) const {
+ModelLibrary::Json ModelLibrary::renderSpec(const std::string& id, const std::string& representation,
+                                           const Json& sensorPreview, const Json& visualRotation) const {
     const auto asset = entry(id);
     const auto profile = publicEntry(asset);
+    const bool terrain=asset.value("terrain",false);
     Json spec = {{"representation",representation},{"rotation_deg",profile.at("rotation_deg")},
                  {"up_axis",asset.at("up_axis")}};
-    if (representation == "original") {
-        const auto path = QFileInfo(QDir(root_).filePath(text(asset,"asset"))).canonicalFilePath();
+    const bool spectral=representation=="sensor";
+    if (!spectral && representation!="voxel" && representation!="original")
+        throw WorkspaceError{400,"model_representation","模型显示模式无效"};
+    if (terrain && representation=="original" && !profile.at("mesh_terrain").get<bool>())
+        throw WorkspaceError{400,"model_representation","地形档案使用地形表面"};
+    spec["terrain"]=terrain;
+    if (!visualRotation.is_null()) spec["rotation_deg"]=rotation(visualRotation);
+    if (spectral) {
+        if (!sensorPreview.is_object())
+            throw WorkspaceError{400,"model_sensor_view","请选择测量波段"};
+        const auto band=sensorPreview.at("band").get<std::string>();
+        const bool radar=band=="S" || band=="C" || band=="X" || band=="Ku";
+        const bool infrared=band=="SWIR" || band=="MWIR" || band=="LWIR";
+        const auto product=sensorPreview.value("product",radar?"rcs":band=="TV"?"optical":"infrared");
+        if (!((radar && (product=="echo" || product=="rcs")) || (infrared && product=="infrared") ||
+              (band=="TV" && product=="optical")))
+            throw WorkspaceError{400,"model_sensor_view","结果类型与传感波段不匹配"};
+        spec["sensor_preview"]={{"band",band},{"product",product},{"binding",modelMaterial(
+            sensorPreview.value("sensor_properties",profile.at("sensor_properties")),
+            sensorPreview.value("sensor_regions",profile.at("sensor_regions")))}};
+        spec["rotation_deg"]=rotation(sensorPreview.value("rotation_deg",profile.at("rotation_deg")));
+        spec["sensor_preview"]["temporary_voxels"]=!asset.contains("voxel_scene");
+    }
+    if (representation == "original" || !asset.contains("voxel_scene")) {
+        const auto path=assetPath(text(asset,"asset"));
         if (path.isEmpty()) throw WorkspaceError{404,"model_missing","模型原件不可用"};
-        spec["path"] = path.toStdString();
+        if (representation != "original") {
+            Json source={{"type","mesh"},{"path",path.toStdString()},{"up_axis",asset.at("up_axis")},
+                         {"max_dimension",96},{"fill_interior",false}};
+            if (asset.value("heightmap",false)) {
+                const auto descriptor=read(path);
+                source={{"type","earth"},{"map",path.toStdString()},{"cell_size_m",descriptor.at("extent").get<double>()/64.},
+                        {"bottom_m",-128.},{"hd_subdivisions",2},{"mode","hd"},{"earth",{{"strict",false}}}};
+            }
+            spec["definition"]={{"format","voxel-scene-v1"},{"objects",Json::array(
+                {{{"id","preview"},{"role",terrain?"terrain":"target"},{"source",source},{"rotation_deg",spec.at("rotation_deg")},
+                  {"physics",{{"motion","static"}}}}})}};
+        } else spec["path"] = path.toStdString();
         return spec;
     }
-    if (representation != "voxel" || !asset.contains("voxel_scene"))
-        throw WorkspaceError{400,"model_representation","该模型没有已登记的体素版本"};
     const auto scenePath = QDir(root_).filePath(text(asset,"voxel_scene"));
     const auto definition = read(scenePath);
     for (auto object : definition.at("objects")) {
         if (object.at("id") != asset.at("voxel_object")) continue;
         auto& source = object.at("source");
-        source["path"] = QFileInfo(QFileInfo(scenePath).dir().filePath(text(source,"path"))).canonicalFilePath().toStdString();
+        const auto* key=terrain?"map":"path";
+        const auto path=QFileInfo(QFileInfo(scenePath).dir().filePath(text(source,key))).canonicalFilePath();
+        if (path.isEmpty()) throw WorkspaceError{404,"model_missing","体素材源不可用"};
+        source[key] = path.toStdString();
+        if (terrain) {
+            source["earth"]["strict"]=false; // Isolated specimen preview admits rays beyond the tile.
+            if (source.contains("sea_surface_mask")) {
+                auto& mask=source["sea_surface_mask"];
+                mask["map"]=QFileInfo(scenePath).dir().absoluteFilePath(text(mask,"map")).toStdString();
+            }
+        }
         object["id"]="preview";
         object["position_m"]={0.,0.,0.};
         object["velocity_mps"]={0.,0.,0.};
+        object.erase("pose_track");
+        object.erase("rotor_drive");
+        object["rotation_deg"]=spec.at("rotation_deg");
         object["physics"]={{"motion","static"}};
         spec["definition"]={{"format","voxel-scene-v1"},{"geo_anchor",definition.at("geo_anchor")},
                             {"objects",Json::array({object})}};
+        if (definition.contains("utc_origin")) spec["definition"]["utc_origin"]=definition.at("utc_origin");
         return spec;
     }
     throw WorkspaceError{404,"model_missing","体素版本不可用"};

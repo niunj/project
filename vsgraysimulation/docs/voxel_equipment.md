@@ -124,7 +124,7 @@ Save As 先解析源场景、地图与装备引用再保存，防止换目录后
 
 `rcs_scale` 通过 `sigma0_db + 10 log10(scale)` 接入现有着色器；零值使用零菲涅尔反射条件。当前回波合成是距离单元内线性分配的短脉冲等效模型；这一入口要求 `pulse_width_s = 1/sample_rate_hz`，使匹配滤波参考为单样本。原后端没有生成长脉冲调频波形，不能直接给脉冲回波施加长 chirp 匹配滤波，否则会产生错误展宽和环绕峰；此类配置会明确拒绝。
 
-它不是以 m² 标定的整机绝对 RCS，不提供实测角度表、极化、完整电磁绕射或多径求解。没有把尚未工作的 RCS LUT 接口当成已实现功能。
+材料强度以相对量输入。整机 RCS 的 m² 标定需要实测数据和独立的校准流程。
 
 可在每个对象上配置局部材料：
 
@@ -168,6 +168,51 @@ Save As 先解析源场景、地图与装备引用再保存，防止换目录后
 
 现有雷达后端使用连续 CPI，设备周期必须等于 `cpi_pulses/prf_hz`（配置不一致会拒绝），FFT 长度为 2 的幂，距离门必须落在物理快时间样本覆盖范围内。关闭或取消订阅的设备跳过 GPU 采集，其他通道继续；重新启用不会补发停用期间的数据。
 
+### 雷达直达传播与地形剖面
+
+在单台设备的 `radar` 下可选用 `propagation`。省略该项时使用原有的相对幅度模型。台北地物雷达配置已启用以下模式。
+
+```json
+{
+  "propagation": {
+    "model": "coherent_surface",
+    "one_way_loss_db_per_km": 0,
+    "receiver_voltage_gain": 40000
+  }
+}
+```
+
+GPU 按脉冲视角与当前体素场景的规范表面求交，近处不透明表面遮挡后方的直达路径。每个可见命中点用实际入射角计算标量 s 极化菲涅尔系数，按该射线覆盖的投影面积加权。回波再乘上双程电压扩散项 `1/(4πR²)`、双程介质衰减与收发波束权重，以往返时延 `2R/c` 和传播相位 `−4πR/λ` 写入复数 IQ。PPI 地物散射沿用同一扩散和衰减权重。
+
+`one_way_loss_db_per_km` 是设备显式指定的均匀单程功率损耗，`0` 表示只考虑几何扩散。`receiver_voltage_gain` 调整相对 IQ 的接收尺度。该模型适用于不透明表面的单站直达回波，精度受射线采样、几何及材料输入限制。距离上限为 100 km，远距离相位仍受浮点距离精度约束。
+
+`voxel_scene radar-profile SCENE LINK.json` 沿两点之间的垂直剖面采样同一规范地形，输出几何视线状态、主导障碍采样点以及单刀刃近似的单程与互易双程损耗。输入坐标沿用场景的局部米制坐标。 [ITU-R P.526](https://www.itu.int/rec/R-REC-P.526-16-202511-I)
+
+```json
+{
+  "from_m": [-1400, 1800, 0],
+  "to_m": [1400, 1800, 0],
+  "lambda_m": 0.03,
+  "step_m": 30
+}
+```
+
+剖面分析要求两端位于地形之上，并报告实际步长和覆盖采样数。数据覆盖不完整，或剖面采样漏掉几何射线检出的障碍时，省略损耗结果。单刀刃损耗用于链路诊断，现有 IQ 合成尚无绕射次级路径、地面多径与大气折射求解。
+
+### 单程电波传播对照
+
+`voxel_scene radio-study SCENE REQUEST.json` 对同一个体素快照输出带模型编号、标准条款、状态码、损耗和功率比的 JSON。浏览器报告可以切换链路、传播模型和剖面图层，导出当前结果。报告生成后可直接离线打开。
+
+```bash
+cmake --build build --target voxel_scene
+export VSGRAYSIM_TAIPEI_DATA_ROOT=/home/mte/EarthData/Taipei80km
+python3 tools/radio_study.py --output build/radio-study/taipei-radio.html
+```
+
+请求示例是 `config/earth/taipei-radio-study.json`。坐标采用场景局部米制坐标，同一链路的几何和频率随模型切换保持一致。自由空间报告实施 P.525-5 式 (5)。地形选项使用 P.526-16 §4.1 单刀刃近似，附加损耗来自剖面中最强遮挡样点。真实山地可能需要多障碍模型。云雾选项用 P.840-9 附件 1 §§1–2 的液态水比衰减，沿输入的均匀水平水层求路径积分。台北地形来自实测地形数据，演示水层为设定参数。 [P.525-5](https://www.itu.int/rec/R-REC-P.525-5-202411-I/en) · [P.526-16](https://www.itu.int/rec/R-REC-P.526-16-202511-I/en) · [P.840-9](https://www.itu.int/rec/R-REC-P.840/en)
+
+该工具输出各向同性单程功率损耗。自由空间结果标作基准。地形缺采样、直达路径被挡、频率或角度越界、缺少物理输入时，受影响的模型返回状态码和空值。斜距与几何时延仅描述直达参考线。气体、雨与云的计算可分别查看，也可沿通视路径合计。后台批量接口、C++ 接入和算例见[电波传播模型库](radio_propagation_library.md)。
+
 几何、材质、纹理和传感器资源在发布前共同准备；失败则回滚场景。曝光/CPI 跨破坏版本会丢弃并计数，绝不拼接新旧几何。显控按场景版本拒收旧数据。新数据源启动时清空同 ID 的旧缓存。
 
 打开 `config/topics/taipei-receiver-suite.vtopic.json` 可并排检查两台不同视场和光学配置的可见光相机、两台不同波段红外、两台不同采样率和脉冲数的脉冲雷达，以及一路 SAR 回波。成像设备输出 P4，雷达和 SAR 输出 P0 并跳过源端距离–多普勒生成。多装备仍沿用租约启动 GPU 工作进程，操控台与各装备的显示进程沿用原有链接流程。
@@ -205,36 +250,51 @@ ctest --test-dir build -R 'voxel_formal_project_link|voxel_equipment_channels|si
 
 ## 装备型号与三维视场
 
-装备实例由原有的 `id`、`platform_id` 和在线装备注册定位。三维显示由实例的 `visual.model_id` 选择。型号名称与在线实例编号互相独立，因此一个型号可以安装多套，使用各自的挂点和显示参数。缺少 `visual` 的旧专题照常加载。
+装备实例由原有的 `id`、`platform_id` 和在线装备注册定位。雷达、可见光和红外装备按型号提供默认三维样式，也可通过 `visual.model_id` 选择。型号名称与实例编号独立，同型号的多套装备可以使用各自的挂点和显示参数。
 
-- `include/vsgraysim/model_sdk/EquipmentVisual.h` 定义纯 C++ 的三维显示接口。型号返回视场尺寸、配色和仿真时刻对应的显示角度。公共视口负责 VSG 几何、缓存和世界坐标变换。
+- `include/vsgraysim/model_sdk/EquipmentVisual.h` 定义纯 C++ 的三维显示接口。型号返回配色、尺寸以及主瓣或视锥的形状。公共视口负责 VSG 几何、缓存和世界坐标变换。
 - `include/vsgraysim/model_packages/equipment/` 按装备族存放型号实现。同族可以复用实现，使用独立型号 ID。当前注册 `maritime-radar-1`、`maritime-radar-2`、`optical-camera-1`、`optical-camera-2`。新增型号时实现接口并在 `VisualRegistry.h` 登记。型号后续可配套 Qt 面板和协议适配器，分别依赖各自的公共接口，在线建链仍由现有软件负责。
-- 正式仿真把三维数据放入地球上下文 `voxel_scene.equipment_visuals`。挂点基准与装备运行时共享位置和姿态计算，轮询端按照同一 tick 和体素内容修订绑定。视口复用几何，只更新挂点及波束变换。场景设计器从已保存专题读取同一配置进行本地预览。
+- 正式仿真把三维数据放入地球上下文 `voxel_scene.equipment_visuals`。Qt 和 B/S 按快照 tick、时间和版本绑定。波束和视锥使用该 tick 的孔径，雷达采集按各脉冲的时刻求值，光电成像和雷达帧头按各自采样窗的中点求值。视口复用几何，只更新位置和方向。场景设计器从专题读取同一配置进行本地预览。
 
-在已有装备配置的条目中添加 `visual`，并通过 `aperture.mount_object` 绑定场景对象。挂点、朝向使用平台自身坐标。
+在已有装备配置的条目中，通过 `aperture.mount_id` 选择平台挂点。也可以直接用 `aperture.mount_object` 绑定一个已动画化的体素天线部件，其局部方向跟随部件姿态。挂点和轴使用各自的局部坐标。
 
 ```json
 {
+  "aperture": {
+    "mount_id": "mast_upper",
+    "position_m": [0, 0, 0],
+    "look_at_m": [0, 0, -1],
+    "scan": { "mode": "circular", "period_seconds": 4, "phase_deg": -15 }
+  },
   "visual": {
     "model_id": "maritime-radar-1",
-    "display_range_m": 25,
-    "display_horizontal_deg": 10,
-    "display_vertical_deg": 8,
-    "preview_period_seconds": 4,
-    "phase_deg": -15
+    "display_range_m": 28,
+    "antenna_span_m": 1.8
   }
 }
 ```
 
-光学视锥默认采用装备水平视场角，垂直视场角由传感器画幅计算。雷达的 `preview_period_seconds` 和 `phase_deg` 控制三维扫掠，`display_range_m` 控制画面尺寸。雷达回波仍按现有设备采样链路计算，三维扫掠相位没有写入回波采样。型号预览参数属于可视化示例。
+圆周扫描匀速旋转。往复扫描设置 `mode: "sector"` 和总扫角 `extent_deg`，周期为一个完整往返。两种模式的 `axis` 默认是局部 Y 轴。旧专题中的预览周期仍用于 `visual_only` 主题。光电视锥默认采用装备的水平视场角，垂直视场角由画幅计算。示意天线跨度可独立设置。
 
-在场景设计器打开 `config/topics/taipei-ship-visual-preview.vtopic.json` 可看台北近海的四组示例。该专题设置 `equipment.visual_only: true`，也可在正式仿真主控打开。显控显示「地球态势」时点击「连接所选」获取世界租约，再由仿真主控播放或单步。此模式发布平台、挂点和三维状态，测量进程保持关闭。使用地球测试程序可以在同一机位截图、核对仿真单步、暂停和几何缓存。
+飞机航迹从场景或正式仿真发布的机位采样。透明条带垂直投影到当前体素地形或水面，缺少地表的区段只显示空中线。暂停时航迹、波束和视锥停在同一时刻，单步按新的场景状态更新。「台北近海 · 固定翼巡查与船载测深」专题包含飞机航迹示例。
+
+装备可用 `visual.enabled: false` 隐藏该实例的三维效果。平台条目可用 `visual.flight_trail` 开关航迹，并用 `visual.trail_mount_id` 指向该平台 `mounts` 中的尾部挂点。实例设置会随仿真快照发布，Qt 与 B/S 使用同一安装点。B/S 的运行近景默认显示后端 Vulkan 画面。
+
+在场景设计器或仿真主控打开 `config/topics/taipei-ship-visual-preview.vtopic.json`，可在台北近海查看 CG-57 的 SPS-49 旋转天线、绿色半透明主瓣和舰桥的两组彩色视锥。指定 `aperture.mount_object: "sps49-antenna"` 让雷达直接读取独立体素部件姿态。此专题采用 `equipment.visual_only: true`，发布平台、挂点和三维状态。显控连接「地球态势」取得世界租约后可运行或单步。地球测试程序可采集同机位截图并核对暂停、单步和几何缓存。
+
+雷达体积显示回波链的距离门与方向图。近端和远端为到孔径等距的球面，标注单位是斜距。填充区采用方向图半功率内的角域，并受实际散射采样视场裁切。标注的 HPBW 是裁切前从一个半功率点跨到对侧半功率点的全角。当前余弦幂方向图在轴外单调衰减，副瓣未建模。距离门描述仿真采样区间，实际目标可探测性还受材料、遮挡、接收噪声和处理门限影响。专题数据用于仿真展示。
+
+波束填充用同一体素快照上的 9 × 9 个角向几何射线裁切。每条射线在首个相交面停止，渲染在相邻采样的可见度间做平滑过渡，线框继续标出配置的距离门。运行中的雷达若发布地物散射，可显示最近有效 CPI 中最强已发布地物样点的斜距。该读数和方位、相对功率、帧号随 `radar_observation` 一起发布。三维十字放在当时的波束轴上作为距离参考，原始样点没有俯仰角。离线衍射剖面可独立检查地形阻挡后的损耗，现有回波链尚未加入衍射、折射与云层散射。
+
+`visual.display_range_m` 与两个显示开角可继续配置光电视锥。雷达沿用采集配置中的 `range_min_m`、`range_max_m`、`beam_width_rad` 与散射采样视场。使用 `VSGRAYSIM_EQUIPMENT_SWEEP_CAPTURE=1` 可导出一圈 25 fps 原生画面和逐帧方位。
 
 ```bash
 QT_QPA_PLATFORM=xcb VSGRAYSIM_EQUIPMENT_VISUAL_CHECK=1 \
-  build/source-refresh/gui/sim_earth_gui_tests --scene-ocean-capture \
+  build/gui/sim_earth_gui_tests --scene-ocean-capture \
   build/equipment-model-visual/native
 ```
+
+把环境变量换为 `VSGRAYSIM_RADAR_GROUND_VISUAL_CHECK=1` 可在台北地物雷达专题核对地形截断和实际 GPU 回波斜距。
 
 平台和装备可各自声明 `model_id`。旧专题从平台类别或传感器波段解析默认型号。装备孔径可继续用 `mount_object`，也可用 `mount_id` 选择所属平台 `mounts` 中的命名坐标系。挂点的 `position_m`、`forward` 和 `up` 使用平台局部坐标，孔径的姿态再偏移一次。正式数据使用同一变换计算三维波束和传感器的实际采样孔径。
 

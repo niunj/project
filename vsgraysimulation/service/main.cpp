@@ -29,13 +29,16 @@ int main(int argc, char** argv) {
     options.addHelpOption();
     options.addOption({QStringLiteral("port"), "HTTP port (0 picks an available port)", "port", "8765"});
     options.addOption({QStringLiteral("project-root"), "Repository/install data root", "directory", QDir::currentPath()});
+    options.addOption({QStringLiteral("catalog"), "Published project catalog relative to project root",
+                       "file", "config/service/projects.json"});
     options.addOption({QStringLiteral("web-dir"), "Built browser console directory", "directory", "web/sim-console/dist"});
     options.process(app);
     bool ok = false;
     const auto port = options.value("port").toUShort(&ok);
-    if (!ok || !QDir(options.value("project-root")).exists("config/service/projects.json"))
+    if (!ok)
         options.showHelp(2);
-    SimulationService service(QDir(options.value("project-root")).absolutePath(), options.value("web-dir"));
+    SimulationService service(QDir(options.value("project-root")).absolutePath(), options.value("web-dir"),
+                              options.value("catalog"));
     if (const auto actual = service.listen(port)) {
         std::signal(SIGTERM, requestTermination);
         std::signal(SIGINT, requestTermination);

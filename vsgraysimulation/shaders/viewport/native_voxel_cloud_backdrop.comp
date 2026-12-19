@@ -1,0 +1,69 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_voxel.glsl"
+#define NATIVE_ATMOSPHERE_NO_TEXTURES
+#include "native_voxel_atmosphere.glsl"
+#define NATIVE_CLOUD_GLOBAL_BUFFER voxelFrame.clouds
+#define NATIVE_CLOUD_GLOBAL_BLOCKERS voxelFrame.cloudLightBlockers
+#include "native_voxel_volume_cloud.glsl"
+#include "native_voxel_published_cloud.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=1,rgba16f) uniform writeonly image2D regionalSegments;
+layout(set=0,binding=2) uniform sampler2D surfaceDepth;
+
+vec3 axes(vec3 v) {
+    return vec3(dot(v,voxelFrame.cloudEast.xyz),dot(v,voxelFrame.cloudUp.xyz),dot(v,voxelFrame.cloudNorth.xyz));
+}
+vec3 cameraRay(vec2 ndc) {
+    vec4 farPoint=voxelFrame.inverseClip*vec4(ndc,0,1);
+    return normalize(farPoint.xyz-voxelFrame.eye.xyz*farPoint.w);
+}
+void main() {
+    ivec2 node=ivec2(gl_GlobalInvocationID.xy),size=imageSize(regionalSegments);
+    size.y/=3;
+    if(any(greaterThanEqual(node,size)))return;
+    ivec2 screen=textureSize(surfaceDepth,0);
+    ivec2 pixel=(node*(screen-1)+(size-1)/2)/(size-1);
+    vec2 ndc=(vec2(pixel)+.5)*2.*voxelFrame.metrics.xy-1.;
+    vec3 worldRay=cameraRay(ndc),ray=axes(worldRay);
+    float angular=max(length(worldRay-cameraRay(ndc+vec2(2.*voxelFrame.metrics.x,0))),
+                      length(worldRay-cameraRay(ndc+vec2(0,2.*voxelFrame.metrics.y))));
+    vec3 origin=axes(voxelFrame.eye.xyz-voxelFrame.cloudOrigin.xyz);
+    float surface=texelFetch(surfaceDepth,pixel,0).r;
+    float limit=160000.;
+    if(surface>0.) {
+        vec4 hit=voxelFrame.inverseClip*vec4(ndc,surface,1);
+        if(hit.w>1.e-9)limit=min(limit,length(hit.xyz/hit.w-voxelFrame.eye.xyz));
+    }
+    vec2 span=publishedCloudSpan(origin,ray,limit);
+    bool local=span.y>span.x;
+    vec3 light,direct; nativeCloudIlluminant(light,direct);
+    vec3 sun=axes(light),sky=voxelFrame.skyRadiance.rgb,ground=nativeCloudGroundBounce();
+    ivec2 tile=(2*pixel+1)*ivec2(32,18)/(2*screen);
+    uvec2 mask=voxelFrame.cloudScreenColumns[tile.x]&voxelFrame.cloudScreenRows[tile.y];
+    NativeCloudVolume front=nativeMarchClouds(origin,ray,local?span.x:limit,0.,voxelFrame.options.w,
+        sun,direct,sky,ground,angular,mask);
+    NativeCloudVolume back=NativeCloudVolume(vec3(0),1.,0.,0xffffffffu,0.);
+    // Integrate the authoritative local field only on the sparse backdrop
+    // lattice.  The full-resolution pass reuses this layer when its four
+    // neighbours agree, and falls back to the exact per-pixel integral at
+    // silhouettes and thin filaments.  This preserves edge detail while
+    // moving the expensive column work from every pixel to the regional grid.
+    if(local&&front.transmittance>.002) {
+        NativeCloudVolume published=NativeCloudVolume(vec3(0),1.,0.,0xffffffffu,0.);
+        integratePublishedCloud(published,span,origin,ray,sun,direct,sky,angular);
+        float frontTrans=front.transmittance;
+        front.radiance+=frontTrans*published.radiance;
+        front.weightedDistance+=frontTrans*(published.weightedDistance+
+            span.x*(1.-published.transmittance));
+        front.transmittance=frontTrans*published.transmittance;
+    }
+    if(local&&front.transmittance>.002)
+        back=nativeMarchClouds(origin+span.y*ray,ray,limit-span.y,0.,voxelFrame.options.w,
+            sun,direct,sky,ground,angular,mask);
+    imageStore(regionalSegments,node,vec4(front.radiance,front.transmittance));
+    imageStore(regionalSegments,node+ivec2(0,size.y),vec4(back.radiance,back.transmittance));
+    imageStore(regionalSegments,node+ivec2(0,2*size.y),vec4(front.weightedDistance*.001,
+        (back.weightedDistance+span.y*(1.-back.transmittance))*.001,log2(1.+limit),
+        local?log2(1.+span.y-span.x):-1.));
+}

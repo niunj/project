@@ -1,4 +1,7 @@
+#include <vsgraysim/asset_runtime/File.h>
+#include "EarthSourcePaths.h"
 #include "vsgraysim/earth/EarthDataService.h"
+#include "EarthRasterDrivers.h"
 #include "VoxelTerrain.h"
 #include "TiledVoxelTerrain.h"
 #if VSGRAYSIM_EARTH_RASTER
@@ -19,6 +22,7 @@
 #include <stdexcept>
 #include <list>
 #include <numeric>
+#include <unordered_map>
 
 namespace vsgraysim::earth {
 namespace {
@@ -34,7 +38,7 @@ json readJson(const std::string& path) {
     std::ifstream in(path); if(!in)throw std::runtime_error("cannot open Earth data document: "+path);
     json j;in>>j;if(!j.is_object())throw std::invalid_argument("Earth data document must be an object");return j;
 }
-bool finite(const vsg::dvec3& p){return std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z);}
+bool finite(const glm::dvec3& p){return std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z);}
 uint64_t hashBytes(uint64_t h,const void* p,std::size_t n){const auto* b=static_cast<const unsigned char*>(p);for(std::size_t i=0;i<n;++i){h^=b[i];h*=1099511628211ull;}return h;}
 void replaceAll(std::string& s,const std::string& from,const std::string& to){std::size_t p=0;while((p=s.find(from,p))!=std::string::npos){s.replace(p,from.size(),to);p+=to.size();}}
 json canonicalMaterials(const json& config) {
@@ -79,43 +83,121 @@ struct Raster {
     std::unique_ptr<OGRCoordinateTransformation,decltype(&OCTDestroyCoordinateTransformation)> transform{nullptr,OCTDestroyCoordinateTransformation};
     std::array<double,6> inverse{};int width=0,height=0;double nodata=0,pixel_x=0,pixel_y=0;bool has_nodata=false,geographic=false;
     Fingerprint fingerprint;std::string path;
-    struct ColorBlock {int width=0,height=0,count=0;std::vector<uint8_t> pixels,valid;uint64_t used=0;};
-    mutable std::map<std::pair<int,int>,ColorBlock> colorBlocks;
+    asset::File generation;
+    bool sharePixels=false;
+    // Keep the source samples in double precision. One extra row and
+    // column preserve the original four taps across each block boundary.
+    struct HeightBlock {
+        int width=0;
+        std::vector<double> values;
+        std::vector<uint8_t> valid;
+    };
+    static constexpr int heightSide=64;
+    struct HeightSlot {int x=-1,y=-1;std::shared_ptr<const HeightBlock> block;};
+    mutable std::array<HeightSlot,16> heights;
+    double multiplier=1,addend=0;
+    bool heightTaps(int ix,int iy,double (&out)[4]) const {
+        const int bx=ix/heightSide,by=iy/heightSide;
+        auto& slot=heights[(bx+5u*by)%heights.size()];
+        if(slot.x!=bx||slot.y!=by) {
+            auto decode=[&]{
+                auto data=std::make_shared<HeightBlock>();
+                const int left=bx*heightSide,top=by*heightSide;
+                const int w=std::min(heightSide+1,width-left),h=std::min(heightSide+1,height-top);
+                data->width=w;
+                data->values.resize(size_t(w)*h);
+                if(GDALRasterIO(band,GF_Read,left,top,w,h,data->values.data(),w,h,GDT_Float64,0,0)!=CE_None)
+                    throw BlockReadFailure{};
+                auto mask=GDALGetMaskBand(band);
+                if(mask&&GDALGetMaskFlags(band)!=GMF_ALL_VALID) {
+                    data->valid.resize(size_t(w)*h);
+                    if(GDALRasterIO(mask,GF_Read,left,top,w,h,data->valid.data(),w,h,GDT_Byte,0,0)!=CE_None)
+                        throw BlockReadFailure{};
+                }
+                return data;
+            };
+            try {
+                const auto chunk=(uint64_t(by)<<32)|uint32_t(bx);
+                auto data=sharePixels?asset::Cache::shared().load<HeightBlock>(
+                    generation.key(asset::Kind::Terrain,"gdal/elevation-f64-mask/64+1",chunk),decode,
+                    [](const HeightBlock& b){return sizeof(b)+b.values.capacity()*sizeof(double)+b.valid.capacity();}):decode();
+                slot={bx,by,std::move(data)};
+            } catch(const BlockReadFailure&) {
+                // A damaged neighbouring source tile must not invalidate
+                // otherwise readable samples.
+                if(GDALRasterIO(band,GF_Read,ix,iy,2,2,out,2,2,GDT_Float64,0,0)!=CE_None)return false;
+                auto mask=GDALGetMaskBand(band);
+                if(mask&&GDALGetMaskFlags(band)!=GMF_ALL_VALID) {
+                    unsigned char valid[4];
+                    if(GDALRasterIO(mask,GF_Read,ix,iy,2,2,valid,2,2,GDT_Byte,0,0)!=CE_None)return false;
+                    for(auto n:valid)if(!n)return false;
+                }
+                return true;
+            }
+        }
+        const auto& b=*slot.block;
+        const int offset=(iy%heightSide)*b.width+ix%heightSide;
+        for(int i=0;i<4;++i) {
+            const int j=offset+(i&1)+(i>>1)*b.width;
+            if(!b.valid.empty()&&!b.valid[j])return false;
+            out[i]=b.values[j];
+        }
+        return true;
+    }
+    struct BlockReadFailure {};
+    struct ColorBlock {int width=0,height=0,count=0;std::vector<uint8_t> pixels,valid;};
+    struct LocalBlock {std::shared_ptr<const ColorBlock> data;uint64_t used;};
+    mutable std::map<std::pair<int,int>,LocalBlock> colorBlocks;
     mutable uint64_t colorUse=0;
     const ColorBlock& colorBlock(int ix,int iy)const {
         constexpr int side=128;
         const auto key=std::make_pair(ix/side,iy/side);
-        if(auto it=colorBlocks.find(key);it!=colorBlocks.end()){it->second.used=++colorUse;return it->second;}
+        if(auto it=colorBlocks.find(key);it!=colorBlocks.end()){it->second.used=++colorUse;return *it->second.data;}
         // A bounded, loader-local cache removes millions of tiny GDAL calls.
         // The extra row/column retains exact 2x2 interpolation at block edges.
         if(colorBlocks.size()>=128) {
             auto oldest=colorBlocks.begin();for(auto it=colorBlocks.begin();it!=colorBlocks.end();++it)if(it->second.used<oldest->second.used)oldest=it;
             colorBlocks.erase(oldest);
         }
-        ColorBlock b;const int left=key.first*side,top=key.second*side;
-        b.width=std::min(side+1,width-left);b.height=std::min(side+1,height-top);b.count=GDALGetRasterCount(dataset);b.used=++colorUse;
-        if(b.count!=1&&b.count!=3&&b.count!=4)throw std::runtime_error("Earth imagery must be Byte gray, RGB or RGBA: "+path);
-        const size_t area=size_t(b.width)*b.height;b.pixels.resize(area*b.count);b.valid.assign(area,255);
-        for(int c=0;c<b.count;++c) {
-            const auto channel=GDALGetRasterBand(dataset,c+1);
-            if(GDALGetRasterDataType(channel)!=GDT_Byte||GDALGetRasterColorInterpretation(channel)==GCI_PaletteIndex)
-                throw std::runtime_error("Earth imagery requires unpacked Byte color bands: "+path);
-            auto* pixels=b.pixels.data()+area*c;
-            if(GDALRasterIO(channel,GF_Read,left,top,b.width,b.height,pixels,b.width,b.height,GDT_Byte,0,0)!=CE_None)throw std::runtime_error("Earth imagery block read failed: "+path);
-            int hasNo=0;const double no=GDALGetRasterNoDataValue(channel,&hasNo);
-            if(GDALGetMaskFlags(channel)!=GMF_ALL_VALID) {
-                std::vector<uint8_t> mask(area);
-                if(GDALRasterIO(GDALGetMaskBand(channel),GF_Read,left,top,b.width,b.height,mask.data(),b.width,b.height,GDT_Byte,0,0)!=CE_None)throw std::runtime_error("Earth imagery mask read failed: "+path);
-                for(size_t i=0;i<area;++i)if(!mask[i])b.valid[i]=0;
+        auto decode=[&]{
+            ColorBlock b;const int left=key.first*side,top=key.second*side;
+            b.width=std::min(side+1,width-left);b.height=std::min(side+1,height-top);b.count=GDALGetRasterCount(dataset);
+            if(b.count!=1&&b.count!=3&&b.count!=4)throw std::runtime_error("Earth imagery must be Byte gray, RGB or RGBA: "+path);
+            const size_t area=size_t(b.width)*b.height;b.pixels.resize(area*b.count);b.valid.assign(area,255);
+            for(int c=0;c<b.count;++c) {
+                const auto channel=GDALGetRasterBand(dataset,c+1);
+                if(GDALGetRasterDataType(channel)!=GDT_Byte||GDALGetRasterColorInterpretation(channel)==GCI_PaletteIndex)
+                    throw std::runtime_error("Earth imagery requires unpacked Byte color bands: "+path);
+                auto* pixels=b.pixels.data()+area*c;
+                if(GDALRasterIO(channel,GF_Read,left,top,b.width,b.height,pixels,b.width,b.height,GDT_Byte,0,0)!=CE_None)throw std::runtime_error("Earth imagery block read failed: "+path);
+                int hasNo=0;const double no=GDALGetRasterNoDataValue(channel,&hasNo);
+                if(GDALGetMaskFlags(channel)!=GMF_ALL_VALID) {
+                    std::vector<uint8_t> mask(area);
+                    if(GDALRasterIO(GDALGetMaskBand(channel),GF_Read,left,top,b.width,b.height,mask.data(),b.width,b.height,GDT_Byte,0,0)!=CE_None)throw std::runtime_error("Earth imagery mask read failed: "+path);
+                    for(size_t i=0;i<area;++i)if(!mask[i])b.valid[i]=0;
+                }
+                for(size_t i=0;i<area;++i)if((hasNo&&pixels[i]==no)||(c==3&&pixels[i]!=255))b.valid[i]=0;
             }
-            for(size_t i=0;i<area;++i)if((hasNo&&pixels[i]==no)||(c==3&&pixels[i]!=255))b.valid[i]=0;
-        }
-        return colorBlocks.emplace(key,std::move(b)).first->second;
+            return std::make_shared<const ColorBlock>(std::move(b));
+        };
+        // The hot interpolation loop stays lock-free in this loader. Only
+        // misses consult the shared cache. A GDAL handle never crosses threads.
+        const auto chunk=(uint64_t(key.second)<<32)|uint32_t(key.first);
+        auto data=sharePixels?asset::Cache::shared().load<ColorBlock>(
+            generation.key(asset::Kind::Terrain,"gdal/rgba-mask/128+1",chunk),decode,
+            [](const ColorBlock& b){return sizeof(b)+b.pixels.capacity()+b.valid.capacity();}):decode();
+        return *colorBlocks.emplace(key,LocalBlock{std::move(data),++colorUse}).first->second.data;
     }
-    explicit Raster(const std::string& p,const TileReference* tile=nullptr):fingerprint(p),path(p) {
+    explicit Raster(const std::string& p,const TileReference* tile=nullptr):fingerprint(p),path(p),generation(p) {
         dataset=GDALOpenEx(p.c_str(),GDAL_OF_RASTER|GDAL_OF_READONLY,nullptr,nullptr,nullptr);
         if(!dataset)throw std::runtime_error("cannot open elevation raster: "+p);
         try {
+            // A VRT or external mask has more dependencies than the main file.
+            if(std::string(GDALGetDriverShortName(GDALGetDatasetDriver(dataset)))=="GTiff") {
+                char** names=GDALGetFileList(dataset);
+                sharePixels=names&&names[0]&&!names[1];
+                CSLDestroy(names);
+            }
             width=GDALGetRasterXSize(dataset);height=GDALGetRasterYSize(dataset);band=GDALGetRasterBand(dataset,1);
             double gt[6];if(!band||width<2||height<2)throw std::runtime_error("elevation raster has invalid dimensions: "+p);
             OGRSpatialReference src,target;src.SetWellKnownGeogCS("WGS84");src.SetAxisMappingStrategy(OAMS_TRADITIONAL_GIS_ORDER);
@@ -140,6 +222,10 @@ struct Raster {
             pixel_x=std::hypot(gt[1],gt[4])*units;pixel_y=std::hypot(gt[2],gt[5])*units;
             transform.reset(OGRCreateCoordinateTransformation(&src,&target));if(!transform)throw std::runtime_error("cannot transform elevation CRS: "+p);
             int valid=0;nodata=GDALGetRasterNoDataValue(band,&valid);has_nodata=valid!=0;
+            const auto scale=GDALGetRasterScale(band,&valid);
+            if(valid)multiplier=scale;
+            const auto offset=GDALGetRasterOffset(band,&valid);
+            if(valid)addend=offset;
         } catch(...){GDALClose(dataset);dataset=nullptr;throw;}
     }
     ~Raster(){if(dataset)GDALClose(dataset);}
@@ -151,12 +237,9 @@ struct Raster {
         if(x<-.500001||y<-.500001||x>width-.5+.000001||y>height-.5+.000001)return false;
         const int ix=std::clamp(int(std::floor(x)),0,width-2),iy=std::clamp(int(std::floor(y)),0,height-2);
         const double u=std::clamp(x-ix,0.,1.),v=std::clamp(y-iy,0.,1.);double values[4];
-        if(GDALRasterIO(band,GF_Read,ix,iy,2,2,values,2,2,GDT_Float64,0,0)!=CE_None)return false;
+        if(!heightTaps(ix,iy,values))return false;
         for(double n:values)if(!std::isfinite(n)||(has_nodata&&(std::isnan(nodata)?std::isnan(n):n==nodata)))return false;
-        // The mask is part of validity, not a zero-elevation fallback.
-        auto mask=GDALGetMaskBand(band);if(mask&&GDALGetMaskFlags(band)!=GMF_ALL_VALID){unsigned char valid[4];if(GDALRasterIO(mask,GF_Read,ix,iy,2,2,valid,2,2,GDT_Byte,0,0)!=CE_None)return false;for(auto n:valid)if(!n)return false;}
-        int has_scale=0,has_offset=0;const double scale=GDALGetRasterScale(band,&has_scale),offset=GDALGetRasterOffset(band,&has_offset);
-        elevation=((1-u)*(1-v)*values[0]+u*(1-v)*values[1]+(1-u)*v*values[2]+u*v*values[3])*(has_scale?scale:1)+(has_offset?offset:0);
+        elevation=((1-u)*(1-v)*values[0]+u*(1-v)*values[1]+(1-u)*v*values[2]+u*v*values[3])*multiplier+addend;
         // Estimate source sampling in meters by transforming adjacent pixels.
         resolution=std::max(pixel_x*(geographic?std::max(.01,std::cos(lat*pi/180.)):1),pixel_y);
         return std::isfinite(elevation);
@@ -227,7 +310,7 @@ void loadImagery(EarthSurfaceSnapshot& surface,const json& map,const json& confi
     for(int z=0;z<size;++z)for(int x=0;x<size;++x) {
         const double ex=surface.min_x+(x+.5)*(surface.max_x-surface.min_x)/size,ez=surface.min_z+(z+.5)*(surface.max_z-surface.min_z)/size;
         const auto sample=surface.sampleLocal(ex,ez);if(sample.status==SurfaceStatus::NoData)continue;
-        const auto ecef=simcore::geo::localToECEF(surface.anchor,{ex,sample.height,ez});const auto llh=simcore::geo::ecefToGeodetic(ecef.x,ecef.y,ecef.z);
+        const auto ecef=simcore::geo::nativegeo::localToECEF(surface.anchor,{ex,sample.height,ez});const auto llh=simcore::geo::nativegeo::ecefToGeodetic(ecef.x,ecef.y,ecef.z);
         std::array<uint8_t,4> color{};double resolution=0;bool found=false;
         for(auto it=images.layers.rbegin();it!=images.layers.rend()&&!found;++it) {
             if(it->type=="GDALImage") {if(auto* raster=images.raster(it->uri))found=raster->color(llh.y,llh.x,color,resolution);}
@@ -243,25 +326,18 @@ void loadImagery(EarthSurfaceSnapshot& surface,const json& map,const json& confi
         if(!found)throw std::runtime_error("Earth imagery is missing or transparent within the active elevation working set");
         std::copy(color.begin(),color.end(),surface.imagery_rgba.begin()+4*(size_t(z)*size+x));surface.imagery_spacing_m=std::max(surface.imagery_spacing_m,resolution);
     }
-    for(const auto& [path,raster]:images.rasters)if(!raster->fingerprint.unchanged(path))throw std::runtime_error("Earth imagery changed while loading");
+    for(const auto& [path,raster]:images.rasters)raster->generation.verify();
     for(const auto& p:surface.vertices())surface.imagery_uv.emplace_back(float((p.x-surface.min_x)/(surface.max_x-surface.min_x)),float((p.z-surface.min_z)/(surface.max_z-surface.min_z)));
 }
 #endif
-void triangleNormal(const vsg::dvec3& a,const vsg::dvec3& b,const vsg::dvec3& c,vsg::dvec3& n){n=vsg::cross(b-a,c-a);const double size=vsg::length(n);n=size>1e-15?n/size:vsg::dvec3(0,1,0);}
+void triangleNormal(const glm::dvec3& a,const glm::dvec3& b,const glm::dvec3& c,glm::dvec3& n){n=glm::cross(b-a,c-a);const double size=glm::length(n);n=size>1e-15?n/size:glm::dvec3(0,1,0);}
 }
 
+void EarthDataService::configureLocalSources(const nlohmann::json& options) {
+    tiles::configureLocalSources(options);
+}
 std::string EarthDataService::resolveUri(const std::string& ref,const std::string& document) {
-    if(ref.empty())return {};
-    if(ref.find("://")!=std::string::npos)throw std::invalid_argument("Earth P1 preload requires local data: "+ref);
-    std::string resolved=ref;
-    if(resolved.rfind("${",0)==0) {
-        const auto end=resolved.find('}');const auto name=end==std::string::npos?std::string():resolved.substr(2,end-2);
-        if(name!="VSGRAYSIM_EARTH_DATA_ROOT"&&name!="VSGRAYSIM_TAIPEI_DATA_ROOT")throw std::invalid_argument("unsupported Earth data environment reference");
-        const auto* value=std::getenv(name.c_str());if(!value||!*value||!fs::path(value).is_absolute())throw std::runtime_error(name+" must name an existing absolute data directory");
-        resolved=std::string(value)+resolved.substr(end+1);
-    }
-    fs::path path(resolved);if(path.is_relative())path=fs::absolute(fs::path(document)).parent_path()/path;
-    return path.lexically_normal().string();
+    return tiles::resolveUri(ref,document);
 }
 std::string EarthDataService::resolveMapPath(const json& scenario,const std::string& scenario_path) {
     const auto earth=scenario.value("earth",json::object());if(!earth.is_object())throw std::invalid_argument("earth must be an object");
@@ -277,7 +353,7 @@ EarthSurfaceSnapshotPtr EarthDataService::loadScenario(const json& scenario,cons
 }
 EarthSurfaceSnapshotPtr EarthDataService::loadMap(const std::string& reference,const simcore::geo::GeoAnchor& anchor,const json& config) {
     if(!config.is_object())throw std::invalid_argument("earth configuration must be an object");
-    simcore::geo::makeEnuToWorldMatrix(anchor);
+    simcore::geo::nativegeo::makeEnuToWorldMatrix(anchor);
     const auto map_path=fs::absolute(reference).lexically_normal().string();const Fingerprint original(map_path);
     auto surface=std::make_shared<EarthSurfaceSnapshot>();surface->anchor=anchor;surface->source=map_path;
     bool strict=config.value("strict",true);
@@ -295,8 +371,7 @@ EarthSurfaceSnapshotPtr EarthDataService::loadMap(const std::string& reference,c
         throw std::invalid_argument("Earth backend does not match terrain package: " + backend);
     if(format=="voxel-geodetic-v1" || (!voxel && heightmap.empty())) {
 #if VSGRAYSIM_EARTH_RASTER
-        static std::once_flag registered;
-        std::call_once(registered,[]{GDALAllRegister();});
+        detail::registerEarthRasterDrivers();
 #else
         throw std::invalid_argument("raster input requires the GDAL adapter; open a native voxel package");
 #endif
@@ -365,15 +440,16 @@ EarthSurfaceSnapshotPtr EarthDataService::loadMap(const std::string& reference,c
         for(uint32_t z=0;z<n;++z)for(uint32_t x=0;x<n;++x){
             const double ex=surface->min_x+x*dx,ez=surface->min_z+z*dz;double local_y=0;bool valid=true,coarse=false;
             for(int iteration=0;iteration<5;++iteration){
-                const auto ecef=simcore::geo::localToECEF(anchor,{ex,local_y,ez});const auto llh=simcore::geo::ecefToGeodetic(ecef.x,ecef.y,ecef.z);
+                const auto ecef=simcore::geo::nativegeo::localToECEF(anchor,{ex,local_y,ez});const auto llh=simcore::geo::nativegeo::ecefToGeodetic(ecef.x,ecef.y,ecef.z);
                 double h=0,resolution=0;if(!sources.sample(llh.y,llh.x,h,resolution,coarse)){valid=false;break;}
                 surface->dem_spacing_m=std::max(surface->dem_spacing_m,resolution);
                 surface->resolution_m=std::max(surface->resolution_m,resolution);
-                const auto local=simcore::geo::ecefToLocal(anchor,simcore::geo::geodeticToECEF(llh.x,llh.y,h));
+                const auto local=simcore::geo::nativegeo::ecefToLocal(anchor,simcore::geo::nativegeo::geodeticToECEF(llh.x,llh.y,h));
                 const double change=std::abs(local.y-local_y);local_y=local.y;if(change<1e-7)break;
             }
             surface->vertices_.push_back({ex,valid?local_y:0,ez});surface->valid_.push_back(valid?(coarse?2:1):0);if(valid)surface->valid_samples++;
         }
+        for(const auto& [path,raster]:sources.rasters)raster->generation.verify();
         for(const auto& [path,raster]:sources.rasters)if(!raster->fingerprint.unchanged(path))throw std::runtime_error("Earth elevation changed while loading; retry from a stable dataset");
         if(!surface->valid_samples || (strict&&surface->valid_samples!=surface->vertices_.size()))throw std::runtime_error("Earth coverage incomplete: "+std::to_string(surface->valid_samples)+" / "+std::to_string(surface->vertices_.size())+" valid samples");
 #endif
@@ -430,7 +506,7 @@ namespace {
 // Immutable snapshots share this bounded acceleration cache. Indices still
 // address the exact display/sensor triangles; no collision geometry is fitted.
 struct SurfaceRayIndex {
-    struct Node {vsg::dvec3 low,high;uint32_t first=0,count=0,right=0;};
+    struct Node {glm::dvec3 low,high;uint32_t first=0,count=0,right=0;};
     std::vector<Node> nodes;std::vector<uint32_t> triangles;
     explicit SurfaceRayIndex(const EarthSurfaceSnapshot& s) {
         const auto& v=s.vertices();const auto& ix=s.indices();triangles.resize(ix.size()/3);std::iota(triangles.begin(),triangles.end(),0u);
@@ -451,6 +527,37 @@ struct SurfaceRayIndex {
     }
     size_t bytes()const{return nodes.capacity()*sizeof(Node)+triangles.capacity()*sizeof(uint32_t);}
 };
+// The full index LRU fits only a handful of large surfaces. Retain just
+// their root bounds across eviction, so a miss never needs to rebuild a BVH.
+// Use actual indexed vertices, since authored extents may omit overhangs.
+const SurfaceRayIndex::Node& surfaceRayBounds(const EarthSurfaceSnapshot& surface,
+        const std::shared_ptr<const uint8_t>& identity, uint64_t generation) {
+    struct Root {
+        std::shared_ptr<const uint8_t> identity;
+        uint64_t generation, revision;
+        const void* vertices;
+        const void* indices;
+        size_t vertexCount, indexCount;
+        SurfaceRayIndex::Node bounds;
+    };
+    static thread_local std::unordered_map<const EarthSurfaceSnapshot*,Root> roots;
+    const auto& vertices=surface.vertices();
+    const auto& indices=surface.indices();
+    if(auto it=roots.find(&surface);it!=roots.end()) {
+        const auto& r=it->second;
+        if(r.identity==identity && r.generation==generation && r.revision==surface.revision &&
+           r.vertices==vertices.data() && r.indices==indices.data() &&
+           r.vertexCount==vertices.size() && r.indexCount==indices.size()) return r.bounds;
+    }
+    if(roots.size()>=512) roots.clear();
+    SurfaceRayIndex::Node bounds{vertices[indices.front()],vertices[indices.front()]};
+    for(auto i:indices) {
+        bounds.low=glm::min(bounds.low,vertices[i]);
+        bounds.high=glm::max(bounds.high,vertices[i]);
+    }
+    return roots.insert_or_assign(&surface,Root{identity,generation,surface.revision,
+        vertices.data(),indices.data(),vertices.size(),indices.size(),bounds}).first->second.bounds;
+}
 std::shared_ptr<const SurfaceRayIndex> surfaceRayIndex(const EarthSurfaceSnapshot& surface,const std::shared_ptr<const uint8_t>& identity,uint64_t generation) {
     struct Entry {std::shared_ptr<const uint8_t> identity;uint64_t generation,revision;const void* vertices;const void* indices;size_t vertexCount,indexCount;std::shared_ptr<const SurfaceRayIndex> index;};
     static std::mutex mutex;static std::list<Entry> entries;static size_t bytes=0;
@@ -463,17 +570,21 @@ std::shared_ptr<const SurfaceRayIndex> surfaceRayIndex(const EarthSurfaceSnapsho
     entries.push_front({identity,generation,surface.revision,surface.vertices().data(),surface.indices().data(),surface.vertices().size(),surface.indices().size(),index});bytes+=index->bytes();return index;
 }
 }
-bool EarthSurfaceSnapshot::intersectLocal(const vsg::dvec3& origin,const vsg::dvec3& direction,double max_distance,vsg::dvec3& hit,vsg::dvec3& normal)const {
-    if(!finite(origin)||!finite(direction)||!std::isfinite(max_distance)||max_distance<=0||vsg::length(direction)<1e-12)return false;
+bool EarthSurfaceSnapshot::intersectLocal(const glm::dvec3& origin,const glm::dvec3& direction,double max_distance,glm::dvec3& hit,glm::dvec3& normal,uint32_t* triangleHit)const {
+    if(!finite(origin)||!finite(direction)||!std::isfinite(max_distance)||max_distance<=0||glm::length(direction)<1e-12)return false;
     if(indices_.empty())return false;
-    const auto index=surfaceRayIndex(*this,rayIdentity_,rayGeneration_);const auto ray=direction/vsg::length(direction);double nearest=max_distance;bool found=false;uint32_t best=0;
+    const auto ray=direction/glm::length(direction);double nearest=max_distance;bool found=false;uint32_t best=0;
     auto box=[&](const SurfaceRayIndex::Node& n,double& entry){entry=0;double exit=nearest;const double epsilon=1e-9*(1+nearest);for(int a=0;a<3;++a){if(std::abs(ray[a])<1e-20){if(origin[a]<n.low[a]-epsilon||origin[a]>n.high[a]+epsilon)return false;continue;}double low=(n.low[a]-origin[a])/ray[a],high=(n.high[a]-origin[a])/ray[a];if(low>high)std::swap(low,high);entry=std::max(entry,low);exit=std::min(exit,high);if(entry>exit+epsilon)return false;}return true;};
+    double rootEntry;
+    if(!box(surfaceRayBounds(*this,rayIdentity_,rayGeneration_),rootEntry))return false;
+    const auto index=surfaceRayIndex(*this,rayIdentity_,rayGeneration_);
     std::array<uint32_t,64> stack{};size_t size=1;
     while(size) {
         const uint32_t at=stack[--size];const auto& node=index->nodes[at];double entry;if(!box(node,entry))continue;
         if(!node.count){double a,b;const bool left=box(index->nodes[at+1],a),right=box(index->nodes[node.right],b);if(left&&right){stack[size++]=a<b?node.right:at+1;stack[size++]=a<b?at+1:node.right;}else if(left)stack[size++]=at+1;else if(right)stack[size++]=node.right;continue;}
-        for(uint32_t j=node.first;j<node.first+node.count;++j){const auto triangle=index->triangles[j];const size_t i=size_t(triangle)*3;const auto& a=vertices_[indices_[i]];const auto& b=vertices_[indices_[i+1]];const auto& c=vertices_[indices_[i+2]];const auto e1=b-a,e2=c-a,p=vsg::cross(ray,e2);const double determinant=vsg::dot(e1,p);if(std::abs(determinant)<1e-12)continue;const double inverse=1/determinant;const auto t=origin-a;const double u=vsg::dot(t,p)*inverse;if(u<0||u>1)continue;const auto q=vsg::cross(t,e1);const double v=vsg::dot(ray,q)*inverse;if(v<0||u+v>1)continue;const double distance=vsg::dot(e2,q)*inverse;if(distance<0||distance>nearest||(found&&distance==nearest&&triangle<best))continue;nearest=distance;best=triangle;hit=origin+ray*distance;triangleNormal(a,b,c,normal);found=true;}
+        for(uint32_t j=node.first;j<node.first+node.count;++j){const auto triangle=index->triangles[j];const size_t i=size_t(triangle)*3;const auto& a=vertices_[indices_[i]];const auto& b=vertices_[indices_[i+1]];const auto& c=vertices_[indices_[i+2]];const auto e1=b-a,e2=c-a,p=glm::cross(ray,e2);const double determinant=glm::dot(e1,p);if(std::abs(determinant)<1e-12)continue;const double inverse=1/determinant;const auto t=origin-a;const double u=glm::dot(t,p)*inverse;if(u<0||u>1)continue;const auto q=glm::cross(t,e1);const double v=glm::dot(ray,q)*inverse;if(v<0||u+v>1)continue;const double distance=glm::dot(e2,q)*inverse;if(distance<0||distance>nearest||(found&&distance==nearest&&triangle<best))continue;nearest=distance;best=triangle;hit=origin+ray*distance;triangleNormal(a,b,c,normal);found=true;}
     }
+    if (found && triangleHit) *triangleHit=best;
     return found;
 }
 } // namespace vsgraysim::earth

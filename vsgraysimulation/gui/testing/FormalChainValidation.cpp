@@ -1,30 +1,27 @@
-#include <vsgraysim/broker/VoxelEquipmentSource.h>
+#include "native_earth/ProductViewport.h"
+#include <vsgraysim/engine/Project.h>
+#include <vsgraysim/earth/VoxelEquipmentRuntime.h>
 #include "FormalChainValidation.h"
 #include "SceneDesignerWindow.h"
 #include "SimulationControlWindow.h"
 #include "SimulationWorkerClient.h"
 #include "display/ControlWorkbench.h"
-#include "viewport3d/Viewport3DView.h"
-#include "viewport3d/VoxelSceneFeature.h"
-#include "viewport3d/EarthView.h"
-#include "viewport3d/EarthViewFeature.h"
-#include "viewport3d/EnvFeatures.h"
 #include <vsgraysim/broker/BrokerNet.h>
 #include <vsgraysim/broker/SimDataBroker.h>
 #include <QApplication>
+#include <QWindow>
+#include <QMouseEvent>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QDateTime>
 #include <QFileInfo>
 #include <QSaveFile>
-#include "viewport3d/VsgQtWidget.h"
 #include <QElapsedTimer>
 #include <QPainter>
 #include <QPushButton>
 #include <QDoubleSpinBox>
 #include <QLabel>
 #include <QComboBox>
-#include "viewport3d/PlatformMotionFeature.h"
 #include <QTableWidget>
 #include <QTimer>
 #include <QTreeWidget>
@@ -87,6 +84,113 @@ void watch(QWidget& window,const QString& role,std::function<void()> action){
         catch(const std::exception& error){timer->stop();write(role+"-error.json",{{"error",error.what()},{"pid",::getpid()}});QApplication::exit(2);}
     });timer->start(200);
 }
+// Exercise the real application and wait for a matching, settled presentation.
+// A compatibility image or a background globe does not qualify as a scene.
+bool probeNativeProduct(QWidget& window,const QString& role) {
+    if(root().isEmpty()||!qEnvironmentVariableIsSet("VSGRAYSIM_NATIVE_PRODUCT_PROBE"))return false;
+    QDir().mkpath(root());
+    // Keep the interactive desktop available while measuring the actual WSI windows.
+    window.lower();
+    watch(window,role,[&window,role,done=false,last=json{},clickStage=0,gridBefore=false]() mutable {
+        if(done) {
+            if(QFileInfo::exists(root()+"/release"))QApplication::exit(0);
+            return;
+        }
+        for(auto* view:window.findChildren<viewport3d::Viewport3DView*>()) {
+            if(!view->isVisible()||!view->isReady())continue;
+            auto* feature=view->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene");
+            const auto snapshot=feature?feature->snapshot():nullptr;
+            const json pending={{"backend",view->property("renderBackend").toString().toStdString()},
+                {"error",view->property("nativeRenderError").toString().toStdString()},
+                {"objects",snapshot?snapshot->objects.size():0},
+                {"pending_tiles",view->property("nativeTerrainPending").toBool()},
+                {"content",snapshot?snapshot->contentRevision:0},
+                {"presented",view->property("nativePresentedContentRevision").toULongLong()}};
+            if(last!=pending){write(role+"-status.json",pending);last=pending;}
+            if(!snapshot||snapshot->objects.empty()||view->property("renderBackend").toString()!="native_vulkan"||
+               view->property("nativeTerrainPending").toBool()||
+               !view->property("nativePresentedTick").isValid()||
+               view->property("nativePresentedTick").toULongLong()!=snapshot->tick||
+               view->property("nativePresentedContentRevision").toULongLong()!=snapshot->contentRevision)continue;
+            if(role=="designer"&&clickStage<5) {
+                auto* grid=view->feature("reference_grid");
+                const auto rect=view->property("nativeGridControl").toRectF();
+                if(!grid||rect.isEmpty())continue;
+                QWindow* surface=nullptr;
+                for(auto* w:QGuiApplication::allWindows())
+                    if(w->objectName()=="nativeVoxelWindow"&&w->isExposed()&&
+                       w->transientParent()==nullptr&&w->size()==view->size()){surface=w;break;}
+                if(!surface)continue;
+                if(clickStage==0)gridBefore=grid->enabled();
+                if(clickStage==2&&grid->enabled()==gridBefore)continue;
+                if(clickStage==4) {
+                    if(grid->enabled()!=gridBefore)continue;
+                    ++clickStage;
+                } else {
+                    const bool press=(clickStage%2)==0;
+                    const auto pos=rect.center();
+                    QMouseEvent mouse(press?QEvent::MouseButtonPress:QEvent::MouseButtonRelease,
+                        pos,surface->mapToGlobal(pos),Qt::LeftButton,press?Qt::LeftButton:Qt::NoButton,Qt::NoModifier);
+                    QCoreApplication::sendEvent(surface,&mouse);
+                    ++clickStage;
+                    write(role+"-click.json",{{"step",clickStage},{"enabled",grid->enabled()}});
+                    return;
+                }
+            }
+            json timings;
+            if(role=="designer") {
+                // Drive real presents without readback or a 60 Hz GUI timer cap.
+                view->setProperty("nativeMeasurePresent",true);
+                std::vector<double> gpu,interval;
+                QElapsedTimer elapsed;
+                elapsed.start();
+                qint64 lastPresent=0;
+                quint64 serial=0;
+                int submitted=0;
+                while(elapsed.elapsed()<15000&&submitted<70) {
+                    view->renderFrame();
+                    const auto current=view->property("nativeMeasureSerial").toULongLong();
+                    if(current==serial)continue;
+                    serial=current;
+                    const auto now=elapsed.nsecsElapsed();
+                    const auto ms=view->property("nativeMeasureGpuMs").toDouble();
+                    if(++submitted>10) {
+                        interval.push_back((now-lastPresent)*1.e-6);
+                        if(ms>0.)gpu.push_back(ms);
+                    }
+                    lastPresent=now;
+                }
+                view->setProperty("nativeMeasurePresent",false);
+                require(interval.size()==60,"insufficient native present samples");
+                const auto summarize=[](std::vector<double> samples)->json {
+                    if(samples.empty())return nullptr;
+                    std::sort(samples.begin(),samples.end());
+                    return {{"samples",samples.size()},{"median_ms",samples[samples.size()/2]},
+                        {"p95_ms",samples[samples.size()-1-samples.size()/20]}};
+                };
+                timings={{"gpu",summarize(gpu)},{"present_interval",summarize(interval)}};
+            }
+            const auto frame=view->grabFrame();
+            require(!frame.isNull()&&view->property("renderBackend").toString()=="native_vulkan","no native readback");
+            require(frame.save(root()+"/"+role+"-earth.png"),"unable to save native frame");
+            const auto seconds=view->property("nativePresentedSeconds");
+            require(seconds.isValid()&&std::abs(seconds.toDouble()-snapshot->timeSeconds())<1e-9,"native frame time differs from snapshot");
+            write(role+".json",{{"backend","native_vulkan"},{"tick",snapshot->tick},{"scene_seconds",seconds.toDouble()},
+                {"objects",snapshot->objects.size()},{"content_revision",snapshot->contentRevision},
+                {"terrain_tiles",view->property("nativeTerrainTiles").toUInt()},
+                {"cloud_sha256",view->property("nativePresentedCloudHash").toString().toStdString()},
+                {"solid_instances",view->property("nativePresentedSolidInstances").toUInt()},
+                {"solid_fallbacks",view->property("nativePresentedSolidFallbackCount").toUInt()},
+
+                {"compatibility_viewer",view->property("renderBackend").toString()=="compatibility"}
+                ,{"timing",timings},{"grid_click_roundtrip",clickStage==5},{"width",frame.width()},{"height",frame.height()}});
+            done=true;
+            if(!qEnvironmentVariableIsSet("VSGRAYSIM_HOLD_PRODUCT_PROBE"))QApplication::exit(0);
+            return;
+        }
+    });
+    return true;
+}
 json channels(){
     auto out=json::array();auto& broker=SimDataBroker::instance();
     for(const uint32_t id:{7101,7102,7103,7104}){
@@ -104,6 +208,7 @@ QPushButton* powerButton(display::ControlWorkbench& window){
 }
 }
 void installFormalValidation(SceneDesignerWindow& window){
+    if(probeNativeProduct(window,"designer"))return;
     const auto destination=qEnvironmentVariable("VSGRAYSIM_FORMAL_SCENE_SAVE");if(root().isEmpty()||destination.isEmpty())return;
     const auto usdInput = qEnvironmentVariable("VSGRAYSIM_FORMAL_USD_EDITS");
     const auto usdOutput = qEnvironmentVariable("VSGRAYSIM_FORMAL_USD_EXPORT");
@@ -135,22 +240,31 @@ void installFormalValidation(SceneDesignerWindow& window){
                 Q_ARG(QString, usdOutput)) && exported, "designer USD export failed");
         }
         auto* globe=view->featureAs<viewport3d::EarthViewFeature>("rocky_map");
-        require(globe&&globe->weather(),"designer weather not ready after settling");
-        require(std::abs(globe->weather()->seconds-feature->runtime()->snapshot()->timeSeconds())<1e-9,"paused designer cloud clock drifted from scene time");
+        const auto native=view->property("renderBackend").toString()=="native_vulkan";
+        const auto seconds=view->property("nativePresentedSeconds");
+        const auto state=feature->runtime()->snapshot();
+        if(native&&(!seconds.isValid()||view->property("nativePresentedRevision").toULongLong()!=state->revision)) {
+            view->markActivity();
+            return;
+        }
+        require(native && seconds.isValid(),"missing Vulkan sky and cloud presentation");
+        const double skyClock=seconds.toDouble(),cloudClock=seconds.toDouble();
+        require(std::abs(cloudClock-state->timeSeconds())<1e-9,"paused designer cloud clock drifted from scene time");
         const auto expected=feature->runtime()->checkpoint();bool saved=false;
         done=true; // The publisher processes paint and timer events while waiting for its worker.
         require(QMetaObject::invokeMethod(&window,"saveScenarioFile",Q_RETURN_ARG(bool,saved),Q_ARG(QString,destination))&&saved,"designer save failed");
-        auto project=VoxelSceneProject::open(destination.toStdString());require(project.createScene()->checkpoint()==expected,"designer dropped or altered authored voxel state");
+        auto project=engine::projects().open(destination.toStdString());require(project.createScene()->checkpoint()==expected,"designer dropped or altered authored voxel state");
         bool countConfigured=false;
         const auto configuredCount=qEnvironmentVariableIntValue("VSGRAYSIM_FORMAL_EQUIPMENT_COUNT",&countConfigured);
         const auto equipmentCount=project.equipmentConfig().equipment.size();
         require(equipmentCount==size_t(countConfigured?configuredCount:4),"designer dropped equipment configuration");
         capture(window,qEnvironmentVariable("VSGRAYSIM_FORMAL_DESIGNER_NAME","designer"));
-        write(qEnvironmentVariable("VSGRAYSIM_FORMAL_DESIGNER_NAME","designer")+".json",{{"pid",::getpid()},{"saved",destination.toStdString()},{"checkpoint_sha256",QCryptographicHash::hash(QByteArray::fromStdString(expected.dump()),QCryptographicHash::Sha256).toHex().toStdString()},{"content_revision",expected.at("content_revision")},{"tick",expected.at("tick")},{"equipment_count",equipmentCount},{"authoring_commands_applied",edited},{"usd_edit_layer_applied",usdEdited},{"terrain_display_pages",feature->terrainDisplayPageStats()},{"sky_clock_seconds",view->featureAs<viewport3d::SkyFeature>("rocky_sky")->clockSeconds()},{"cloud_clock_seconds",globe->weather()->seconds}});
+        write(qEnvironmentVariable("VSGRAYSIM_FORMAL_DESIGNER_NAME","designer")+".json",{{"pid",::getpid()},{"saved",destination.toStdString()},{"checkpoint_sha256",QCryptographicHash::hash(QByteArray::fromStdString(expected.dump()),QCryptographicHash::Sha256).toHex().toStdString()},{"content_revision",expected.at("content_revision")},{"tick",expected.at("tick")},{"equipment_count",equipmentCount},{"authoring_commands_applied",edited},{"usd_edit_layer_applied",usdEdited},{"terrain_display_pages",feature->terrainDisplayPageStats()},{"sky_clock_seconds",skyClock},{"cloud_clock_seconds",cloudClock}});
         QApplication::quit();
     });
 }
 void installFormalValidation(SimulationControlWindow& window){
+    if(probeNativeProduct(window,"simulation"))return;
     if(qEnvironmentVariableIsSet("VSGRAYSIM_WORKER_PROBE")) {
         watch(window,"simulation",[&window,last=uint64_t(0),previous=int64_t(0),gap=int64_t(0),serial=qulonglong(0),samples=std::vector<double>{},checkpointKey=std::string(),checkpointHash=std::string()]()mutable{
             const int64_t now=QDateTime::currentMSecsSinceEpoch();if(previous)gap=std::max(gap,now-previous);previous=now;
@@ -171,13 +285,9 @@ void installFormalValidation(SimulationControlWindow& window){
                 if(!samples.empty()){auto sorted=samples;std::sort(sorted.begin(),sorted.end());status["render"]={{"samples",sorted.size()},{"p50_ms",sorted[(sorted.size()-1)/2]},{"p95_ms",sorted[size_t((sorted.size()-1)*.95)]},{"fenced",widget->property("renderFrameFenced").toBool()},{"width",widget->width()},{"height",widget->height()}};}
             }
             if(view)status["voxel_read_error"]=view->property("publishedVoxelReadError").toString().toStdString();
-            if (auto* product=window.findChild<QLabel*>("serviceProductValues")) {
-                auto* image=window.findChild<QLabel*>("serviceProductImage");
+            if (auto* display=window.findChild<QPushButton*>("serviceOpenDisplay")) {
                 auto* notice=window.findChild<QLabel*>("serviceCommandNotice");
-                status["service_console"]={{"equipment_id",product->property("equipmentId").toUInt()},
-                    {"platform_id",product->property("platformId").toUInt()},
-                    {"frame_id",product->property("frameId").toString().toStdString()},
-                    {"values",product->text().toStdString()},{"image_visible",image&&!image->pixmap().isNull()},
+                status["service_console"]={{"display_available",display->isEnabled()},
                     {"notice",notice ? notice->text().toStdString() : std::string{}}};
             }
             status["view_ready"]=ready;status["ui_command_seq"]=last;write("probe-simulation.json",status);
@@ -190,12 +300,13 @@ void installFormalValidation(SimulationControlWindow& window){
             else if(action=="step")QMetaObject::invokeMethod(&window,"onStepOnce");
             else if(action=="stop")QMetaObject::invokeMethod(&window,"onStop");
             else if(action=="restart")QMetaObject::invokeMethod(&window,"onRestartWorker");
-            else if(action=="service_select_equipment") {
-                auto* box=window.findChild<QComboBox*>("serviceEquipment");
-                require(box,"service equipment selector missing");
-                const auto index=box->findData(command.at("equipment_id").get<uint32_t>());
-                require(index>=0,"equipment missing from service selector");
+            else if(action=="service_radio_validation") {
+                auto* box=window.findChild<QComboBox*>("radioValidationMode");
+                require(box&&box->isVisible(),"radio validation model selector is missing");
+                const auto index=box->findData(QString::fromStdString(command.at("mode").get<std::string>()));
+                require(index>=0,"radio validation model is missing from the selector");
                 box->setCurrentIndex(index);
+                require(QMetaObject::invokeMethod(box,"activated",Q_ARG(int,index)),"radio model selector did not activate");
             }
             else if(action=="service_course") {
                 auto* box=window.findChild<QComboBox*>("servicePlatforms");
@@ -232,7 +343,7 @@ void installFormalValidation(SimulationControlWindow& window){
                 return;
             }
             json archive;std::ifstream(context.at("voxel_scene").at("checkpoint_file").get<std::string>())>>archive;
-            const auto project=VoxelSceneProject::open(context.at("source_scenario"));const auto authored=project.createScene()->checkpoint();
+            const auto project=engine::projects().open(context.at("source_scenario"));const auto authored=project.createScene()->checkpoint();
             archive["paused"]=authored.at("paused");require(archive==authored,"formal simulation did not restore the saved canonical state");
             status["saved_checkpoint_restored"]=true;
             capture(window,"simulation-ready");status["terrain_display_pages"]=terrainPageStats(window);write("simulation-ready.json",status);phase=1;
@@ -246,6 +357,7 @@ void installFormalValidation(SimulationControlWindow& window){
     });
 }
 void installFormalValidation(display::ControlWorkbench& window){
+    if(probeNativeProduct(window,"display"))return;
     if(qEnvironmentVariableIsSet("VSGRAYSIM_WORKER_PROBE")) {
         watch(window,"display",[&window,last=uint64_t(0),serial=qulonglong(0),render=std::vector<double>{}]()mutable{
             auto status=window.connectionStatus();const auto meta=BrokerNet::instance().lastSimMeta();status["online"]=BrokerNet::instance().simOnline();status["running"]=meta.running;status["scene_session_id"]=meta.scene_session_id;status["sim_time"]=meta.sim_time;status["channels"]=channels();status["ui_pid"]=::getpid();status["command_seq"]=last;

@@ -27,7 +27,7 @@ void main(){
     auto shader=vsg::ShaderStage::create(VK_SHADER_STAGE_COMPUTE_BIT,"main",source);
     vsg::ShaderStages stages{shader};
     require(vsg::ShaderCompiler::create()->compile(stages),"marine specular fixture compile");
-    auto* device=context.device();
+    auto* device=recordingDevice(context);
     constexpr size_t bytes=128*sizeof(vsg::vec4);
     auto buffer=vsg::Buffer::create(bytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,VK_SHARING_MODE_EXCLUSIVE);
     buffer->compile(device);

@@ -16,13 +16,13 @@
 ///   4. 供电停帧 (eq/control)        —— PowerOff 后 dispatch 直接短路,
 ///      帧不再产出 (broker 通道 powered 为最终兜底)。
 ///
-/// 依赖: rocky_env 公共头 (SensorApi.h/SceneSource.h) + vsgraysim 公共头
+/// 依赖: rocky_env 公共头 (SensorApi.h/SensorDesc.h) + vsgraysim 公共头
 /// (SensorFrames.h), 全部为数据结构 —— 零符号链接, 纯头包含。
 #ifndef VSGRAYSIM_PRODUCT_DISPATCH_H
 #define VSGRAYSIM_PRODUCT_DISPATCH_H
 
 #include <rocky_env/SensorApi.h>
-#include <rocky_env/SceneSource.h>
+#include <rocky_env/SensorDesc.h>
 
 #include <vsgraysim/broker/SensorFrames.h>
 

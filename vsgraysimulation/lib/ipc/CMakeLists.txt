@@ -22,4 +22,4 @@ set(IPC_SOURCES
 
 add_library(vsgraysim_ipc STATIC ${IPC_SOURCES})
 target_include_directories(vsgraysim_ipc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(vsgraysim_ipc PUBLIC vsgraysim_common Threads::Threads)
+target_link_libraries(vsgraysim_ipc PUBLIC Threads::Threads)

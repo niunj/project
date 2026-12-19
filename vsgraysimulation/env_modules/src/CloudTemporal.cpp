@@ -1,4 +1,8 @@
 #include "CloudTemporal.h"
+#include "VsgGraphicsPipelineBinding.h"
+#include "VsgRenderScope.h"
+#include "VsgVoxelDraw.h"
+#include "NativeComputeGrid.h"
 #include "WeatherReflection.h"
 #include "EarthShader.h"
 #include "WeatherHistory.h"
@@ -64,6 +68,7 @@ struct CloudTemporal::Impl {
     vsg::ref_ptr<vsg::Switch> resolve, composite;
     uint32_t width = 0, height = 0, rawWidth = 0, rawHeight = 0;
     uint64_t phase = 0;
+    unsigned stableFrames=0;
     uint32_t failedWidth = 0, failedHeight = 0;
     std::shared_ptr<std::atomic<uint64_t>> recorded = std::make_shared<std::atomic<uint64_t>>(0);
     uint64_t lastRecord = 0;
@@ -86,7 +91,9 @@ void CloudTemporal::setDraws(vsg::ref_ptr<vsg::Node> direct, vsg::ref_ptr<vsg::N
     display->children.clear();
     display->addChild(true, direct);
 }
-bool CloudTemporal::update(vsg::Camera *camera, uint32_t width, uint32_t height, const VoxelWeatherFrame &f) {
+bool CloudTemporal::update(vsg::Camera *camera, uint32_t width, uint32_t height, const VoxelWeatherFrame &f,
+                           bool lightingChanged,bool reuseForSky,bool preview,float coarse,
+                           const VoxelWeather::RetireResources& retire) {
     auto &i = *impl_;
     const char *setting = std::getenv("VSGRAYSIM_CLOUD_TEMPORAL");
     const bool enabled = i.device && i.raw && camera && width > 0 && height > 0 && f.cloudObjects &&
@@ -98,13 +105,11 @@ bool CloudTemporal::update(vsg::Camera *camera, uint32_t width, uint32_t height,
         if (!display->children.empty())
             display->children[0].mask = vsg::MASK_ALL;
         i.previousValid = i.pendingValid = false;
+        i.stableFrames=0;
         return false;
     }
     bool rebuilt = false;
     if (i.width != width || i.height != height) {
-        // Rare resize only. Retire GPU resources before releasing their views.
-        if (i.width)
-            vkDeviceWaitIdle(*i.device);
         const auto rawWidth = std::max(1u, (width + 1) / 2), rawHeight = std::max(1u, (height + 1) / 2);
         try {
             auto rawColor = target(i.device, rawWidth, rawHeight, VK_FORMAT_R16G16B16A16_SFLOAT, true);
@@ -148,14 +153,16 @@ bool CloudTemporal::update(vsg::Camera *camera, uint32_t width, uint32_t height,
                                               vsg::RenderPass::Dependencies{before, after});
             auto framebuffer =
                 vsg::Framebuffer::create(rp, vsg::ImageViews{rawColor, rawDepth}, rawWidth, rawHeight, 1);
-            auto graph = vsg::RenderGraph::create();
+            auto graph = vsgraysim::render::VsgRenderScope::create();
             graph->framebuffer = framebuffer;
             graph->renderArea = {{0, 0}, {rawWidth, rawHeight}};
             graph->viewportState = vsg::ViewportState::create(VkExtent2D{rawWidth, rawHeight});
             graph->clearValues.resize(2);
             for (auto &clear : graph->clearValues)
                 clear.color = {{0, 0, 0, 0}};
-            graph->addChild(i.raw);
+            auto rawCamera=vsg::Camera::create(vsg::Perspective::create(),vsg::LookAt::create(),
+                graph->viewportState);
+            graph->addChild(vsg::View::create(rawCamera,i.raw,vsg::ViewFeatures(0)));
             auto init = Initialize::create();
             init->barrier = vsg::PipelineBarrier::create(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0);
@@ -167,19 +174,8 @@ bool CloudTemporal::update(vsg::Camera *camera, uint32_t width, uint32_t height,
             auto sampler = vsg::Sampler::create();
             sampler->addressModeU = sampler->addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
             sampler->maxLod = 0;
-            vsg::DescriptorSetLayoutBindings bindings;
-            for (uint32_t b = 0; b < 6; ++b)
-                bindings.push_back(
-                    {b, b < 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                     1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-            bindings.push_back(
-                {10, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-            bindings.push_back({11,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
-            auto layout = vsg::DescriptorSetLayout::create(bindings);
-            auto pipelineLayout =
-                vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{layout}, vsg::PushConstantRanges{});
-            auto pipeline = vsg::ComputePipeline::create(
-                pipelineLayout, vsgraysim::earth::earthShader("cloud_temporal_resolve.comp"));
+            auto compute=NativeComputeGrid::create();
+            compute->shaders={"cloud_temporal_resolve.comp"};
             auto resolve = vsg::Switch::create();
             auto composite = vsg::Switch::create();
             for (int n = 0; n < 2; ++n) {
@@ -196,13 +192,9 @@ bool CloudTemporal::update(vsg::Camera *camera, uint32_t width, uint32_t height,
                     5, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
                 descriptors.push_back(vsg::DescriptorBuffer::create(parameters, 10));
                 descriptors.push_back(vsg::DescriptorBuffer::create(motions,11));
-                auto set = vsg::DescriptorSet::create(layout, descriptors);
-                auto dispatch = vsg::Commands::create();
-                dispatch->addChild(vsg::BindComputePipeline::create(pipeline));
-                dispatch->addChild(vsg::BindDescriptorSets::create(
-                    VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, vsg::DescriptorSets{set}));
-                dispatch->addChild(vsg::Dispatch::create((width + 7) / 8, (height + 7) / 8, 1));
-                resolve->addChild(n == 0, dispatch);
+                compute->resources.push_back(std::move(descriptors));
+                resolve->addChild(n==0,NativeGridStep::create(compute,0,uint32_t(n),
+                    VkExtent3D{(width+7)/8,(height+7)/8,1}));
                 auto fogShader = vsg::ShaderSet::create(
                     vsg::ShaderStages{vsgraysim::earth::earthShader("planet_weather.vert"),
                                       vsgraysim::earth::earthShader("cloud_fog_sky.frag")});
@@ -229,7 +221,8 @@ bool CloudTemporal::update(vsg::Camera *camera, uint32_t width, uint32_t height,
                 fogCfg->init();
                 auto fogDraw = vsg::StateGroup::create();
                 fogCfg->copyTo(fogDraw);
-                fogDraw->addChild(vsg::Draw::create(3, 1, 0, 0));
+                vsgraysim::render::bindNativeVoxelGraphics(*fogDraw);
+                fogDraw->addChild(vsgraysim::render::VsgVoxelDraw::create(3,1,0,0));
                 auto shader = vsg::ShaderSet::create(
                     vsg::ShaderStages{vsgraysim::earth::earthShader("planet_weather.vert"),
                                       vsgraysim::earth::earthShader("cloud_temporal_composite.frag")});
@@ -266,7 +259,8 @@ bool CloudTemporal::update(vsg::Camera *camera, uint32_t width, uint32_t height,
                 cfg->init();
                 auto draw = vsg::StateGroup::create();
                 cfg->copyTo(draw);
-                draw->addChild(vsg::Draw::create(3, 1, 0, 0));
+                vsgraysim::render::bindNativeVoxelGraphics(*draw);
+                draw->addChild(vsgraysim::render::VsgVoxelDraw::create(3,1,0,0));
                 auto composed = vsg::Group::create();
                 composed->addChild(fogDraw);
                 composed->addChild(draw);
@@ -287,6 +281,18 @@ bool CloudTemporal::update(vsg::Camera *camera, uint32_t width, uint32_t height,
             sequence->addChild(memory(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                                       VK_ACCESS_SHADER_READ_BIT));
+            if(i.width) {
+                if(retire) {
+                    auto previous=vsg::Group::create();
+                    for(const auto& child:commands->children)previous->addChild(child.node);
+                    previous->addChild(i.composite);
+                    retire(previous);
+                } else {
+                    // Compatibility hosts may share the graph without a frame retirement queue.
+                    const auto result=vkDeviceWaitIdle(*i.device);
+                    if(result!=VK_SUCCESS)throw vsg::Exception{"retire cloud history",result};
+                }
+            }
             i.width = width;
             i.height = height;
             i.rawWidth = rawWidth;
@@ -297,6 +303,7 @@ bool CloudTemporal::update(vsg::Camera *camera, uint32_t width, uint32_t height,
             i.lastRecord = 0;
             i.previousValid = i.pendingValid = false;
             i.phase = 0;
+            i.stableFrames=0;
             rebuilt = true;
             i.failedWidth = i.failedHeight = 0;
             commands->children.clear();
@@ -333,6 +340,21 @@ bool CloudTemporal::update(vsg::Camera *camera, uint32_t width, uint32_t height,
     const auto origin = (*chart)[12];
     const vsg::dvec3 anchor(origin.x, origin.y, origin.z);
     const float weatherWeight=weatherHistoryWeight(f,i.previous.weather);
+    const auto& previous=i.previous.weather;
+    const bool frozen=i.previousValid&&dt==0.&&view==i.previous.view&&projection==i.previous.projection&&
+        anchor==i.previous.anchor&&weatherWeight==.88f&&f.sun==previous.sun&&f.moon==previous.moon&&
+        f.moonPhase==previous.moonPhase&&f.fogLight==previous.fogLight&&f.exposure==previous.exposure&&
+        f.displayAtmosphere==previous.displayAtmosphere;
+    if(!frozen||lightingChanged)i.stableFrames=0;
+    else i.stableFrames=std::min(8u,i.stableFrames+1);
+    if(!std::getenv("VSGRAYSIM_REFERENCE_WEATHER_TRANSITION")&&frozen&&
+       (reuseForSky||(!lightingChanged&&i.stableFrames>=8))) {
+        // No view or weather input moved. Hold the resolved cloud on the
+        // output grid and leave this frame's budget to the sky capture.
+        commands->setAllChildren(false);
+        i.pendingValid=false;
+        return rebuilt;
+    }
     bool valid =
         i.previousValid && dt >= 0 && dt <= .25 && vsg::length(f.eye - i.previous.eye) < 600. &&
         vsg::dot(f.sun, i.previous.weather.sun) > .9995f && weatherWeight>0 &&
@@ -364,8 +386,11 @@ bool CloudTemporal::update(vsg::Camera *camera, uint32_t width, uint32_t height,
         {-.375f, -.125f}, {.125f, -.375f}, {.375f, .125f}, {-.125f, .375f}};
     const auto j = jitter[i.phase % 4];
     (*parameters)[11] = vsg::vec4(weatherWeight, f.exposure, j.x, j.y);
-    (*parameters)[12] =
-        vsg::vec4(float(i.rawWidth), float(i.rawHeight), float(projection[2][2]), float(projection[3][2]));
+    const float scale=f.precipitationAltitude>=f.cloudBase-450.f?1.f:
+        preview?.5f:(frozen&&lightingChanged?1.f-.36f*coarse:1.f);
+    const auto rawWidth=std::max(1u,uint32_t(std::ceil(i.rawWidth*scale)));
+    const auto rawHeight=std::max(1u,uint32_t(std::ceil(i.rawHeight*scale)));
+    (*parameters)[12]=vsg::vec4(float(rawWidth),float(rawHeight),float(projection[2][2]),float(projection[3][2]));
     (*parameters)[13] = vsg::vec4(f.fogVisibility, f.fogHeight, f.seaLevel, 0);
     (*parameters)[14] = vsg::vec4(f.fogLight, 0);
     (*parameters)[15] = vsg::vec4(vsg::vec3(f.eye), 0);

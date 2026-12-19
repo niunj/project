@@ -1,0 +1,24 @@
+{
+  "format": "vsgraysim-terrain-region-v1",
+  "name": "吉斯伯恩·Tūranganui 河桥",
+  "center_lon_lat": [178.02854, -38.66862],
+  "span_m": 320,
+  "cell_size_m": 5,
+  "utc": "2026-12-08T00:00:00Z",
+  "water": "coastal",
+  "sea_level_m": 0,
+  "water_cut_m": 0.12,
+  "source_receipt": "bridge-pilot/source.json",
+  "elevation": {
+    "type": "dtm",
+    "spacing_m": 1,
+    "vertical_reference": "orthometric",
+    "geoid": "nz_linz_nzgeoid2016.tif",
+    "files": ["bridge-pilot/dem.tif"]
+  },
+  "imagery": {
+    "spacing_m": 0.05,
+    "acquisition": "2025-12",
+    "files": ["bridge-pilot/rgb.tif"]
+  }
+}

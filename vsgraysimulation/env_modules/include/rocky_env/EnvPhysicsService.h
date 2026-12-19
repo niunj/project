@@ -20,6 +20,7 @@
 #include "rocky_env/SensorApi.h"
 
 #include <vsg/maths/vec3.h>
+#include <rocky_env/SensorAtmosphere.h>
 #include <cstdint>
 #include <mutex>
 
@@ -32,7 +33,7 @@ class IOceanSampler;
 
 namespace sensor {
 
-class EnvPhysicsService {
+class EnvPhysicsService : public SensorAtmosphere {
 public:
     EnvPhysicsService() = default;
     ~EnvPhysicsService() = default;
@@ -58,11 +59,11 @@ public:
 
     /// 批次2: 云顶发射天空贡献 (W/m²/sr; 与 answer() 云项同式 —— 谱天空图
     /// 烘焙复用, 保证点查询与图烘焙云行为一致)。
-    double cloudContribution(const BandSpec& band) const;
+    using SensorAtmosphere::cloudContribution;
 
     /// 雨消光系数 (1/km, Napier; Marshall-Palmer 按波段) —— 供天空图烘焙
     /// 计算雨幕衰减/雨幕亮度, 与 answer() 的 σ 雨项同式同源。
-    double rainExtinction(const BandSpec& band) const;
+    using SensorAtmosphere::rainExtinction;
 
     // ---- 缓存真值 (调试/UI 回显) ----
     double cloudCoverage() const { return cloudCover_; }
@@ -77,23 +78,13 @@ public:
     bool   stackBound() const { return envStack_ != nullptr; }
     /// 指向太阳的 ENU 单位方向 (AtmosphereState 同源; 无栈回退旧缺省方向)。
     /// 宿主可用于管线 sun dir, 与天空渲染/传感器链保持单一真值。
-    vsg::vec3 sunDirEnu() const { return sunDirEnu_; }
+    vsg::vec3 sunDirEnu() const { return {sunDirEnu_.x,sunDirEnu_.y,sunDirEnu_.z}; }
 
 private:
     EnvAnswer answerImpl(const EnvRequest& req, bool includeOcean) const;
     double representativeFoam() const;
     IEnvStack* envStack_ = nullptr;   ///< 环境栈 (sky/cloud; 不拥有)
     IAtmosphereQuery* bandAtmo_ = nullptr;  ///< 批次2: 谱大气能力缓存 (update 时 dynamic_cast)
-    double cloudCover_ = 0.0;         ///< 总云量缓存 (栈内 ICloudQuery 或外部覆盖)
-    double cloudBaseM_ = 1200.0;      ///< 云底高度缓存 (m)
-    double precip_ = 0.0;             ///< 降水强度缓存 (0..1; R = p·50 mm/h)
-    double sunLight_ = 1.0;           ///< 太阳灯光强度因子 (AtmosphereState LDR)
-    double isDay_ = 1.0;              ///< 昼因子 (AtmosphereState)
-    double sunElevationDeg_ = 65.75;  ///< Cached ephemeris elevation, independent of a viewer.
-    bool physical_state_valid_ = false;
-    double visibilityM_ = 10000.0;    ///< 能见度 (m)
-    double hoursUtc_ = 4.0;
-    double simTime_ = 0.0;
     // ---- 批次3: 海洋真值缓存 (IOceanSampler; 无海洋 = 0/-1) ----
     double seaTempK_ = 0.0;           ///< 海表温度 (K); 0 = 无海洋
     IOceanSampler* oceanSampler_ = nullptr; ///< 栈持有；仅在完整应答中进行空间采样
@@ -104,7 +95,6 @@ private:
     mutable double foam_time_ = 0.0;
     mutable double foamFraction_ = 0.0; ///< 本批次精确的原点周边 4×4 均值
     int    beaufort_ = -1;            ///< 蒲福风级; -1 = 无海洋
-    vsg::vec3 sunDirEnu_{0.3f, 0.8f, 0.2f};   ///< 指向太阳 (ENU, 星历真值缓存)
 };
 
 } // namespace sensor

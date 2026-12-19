@@ -1,5 +1,7 @@
 #pragma once
+#include <rocky_env/SensorCloudSource.h>
 #include <vsg/core/Array.h>
+#include <vsg/core/Value.h>
 #include <vsg/nodes/Group.h>
 #include <vsg/nodes/Switch.h>
 #include <vsg/state/ImageInfo.h>
@@ -7,18 +9,23 @@
 #include <rocky_env/SparseCloudVolume.h>
 #include <rocky_env/GpuVoxelCloud.h>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 #include <array>
 
 namespace vsg { class Device; class Command; class Camera; }
 
+namespace vsgraysim::earth { class LocalLightingSurfaceBinding; }
+
 namespace rockyenv {
 class CloudTemporal;
 class WeatherReflection;
 class CloudLightCache;
 class CloudLightField;
+class CloudSurfaceShadow;
 class Precipitation;
+class AtmosphereLUT;
 // Share one device-local liquid-water image and its ECEF chart with every
 // consumer. Create before compiling the scene; never bind across devices.
 struct CloudGpuResources {
@@ -29,9 +36,26 @@ struct CloudGpuResources {
     vsg::Device* ownerDevice=nullptr;
     vsg::ref_ptr<vsg::ImageInfo> reflection;
     vsg::ref_ptr<vsg::vec4Array> reflectionState;
+    vsg::ref_ptr<vsg::ImageInfo> skyLighting;
+    vsg::ref_ptr<vsg::ImageInfo> surfaceCloudShadow;
+    vsg::ref_ptr<vsg::vec4Array> surfaceCloudShadowState;
+    vsg::ref_ptr<vsg::mat4Value> skyViewToWorld;
+    vsg::ref_ptr<vsg::vec4Value> surfaceMaterialView;
+    std::shared_ptr<const AtmosphereLUT> atmosphere;
+    std::shared_ptr<vsgraysim::earth::LocalLightingSurfaceBinding> localLightingSurface;
+    vsg::ref_ptr<vsg::ImageInfo> localIrradiance;
+    vsg::ref_ptr<vsg::vec4Array> localIrradianceState;
+    vsg::ref_ptr<vsg::Group> localIrradiancePass;
+    vsg::ref_ptr<vsg::ImageInfo> localReflectionCapture, localReflection;
+    vsg::ref_ptr<vsg::vec4Array> localReflectionState;
+    vsg::ref_ptr<vsg::Group> localReflectionPass;
 };
 std::shared_ptr<CloudGpuResources> createCloudGpuResources(vsg::Device* device=nullptr);
-struct CloudSceneBinding {
+// Reserve stable descriptors before any terrain or scene is compiled.
+void prepareSkyLighting(vsg::Device&,CloudGpuResources&);
+struct CloudSceneBinding final : sensor::SensorCloudSource {
+    std::vector<sensor::SensorDispatch::Binding> bindings(const sensor::SensorDevicePtr&) override;
+    void prepare(VkCommandBuffer) override;
     vsg::ref_ptr<vsg::DescriptorSetLayout> layout;
     vsg::ref_ptr<vsg::DescriptorSet> descriptors;
     std::shared_ptr<CloudGpuResources> resources;
@@ -65,6 +89,8 @@ struct VoxelWeatherFrame {
     bool overcast=false;
     float fogVisibility=0,fogHeight=180;
     vsg::vec3 fogLight{.60f,.72f,.83f};
+    vsg::vec3 waterAbsorption{.12f,.035f,.015f};
+    vsg::vec3 waterScattering{.006f,.012f,.018f};
 };
 
 struct CloudVoxelLayout {
@@ -79,6 +105,7 @@ CloudVoxelLayout planetCloudVoxelLayout();
 vsg::ref_ptr<vsg::Data> planetCloudTexture();
 vsg::ref_ptr<vsg::Data> planetCloudDetailTexture();
 vsg::ref_ptr<vsg::Data> planetSparseCloudPageTable();
+vsg::ref_ptr<vsg::Sampler> planetSparseCloudPageSampler();
 vsg::ref_ptr<vsg::Data> planetSparseCloudAtlas();
 vsg::ref_ptr<vsg::Data> planetSparseCloudParameters();
 vsg::vec4 planetAdvection(const VoxelWeatherFrame&);
@@ -92,11 +119,13 @@ float cloudTransmittance(const VoxelWeatherFrame&,const vsg::dvec3& origin,
 // visibility controls while sharing time, light and weather.
 class VoxelWeather {
 public:
+    using RetireResources=std::function<void(vsg::ref_ptr<vsg::Object>)>;
     explicit VoxelWeather(vsg::Device* device=nullptr,
-                          std::shared_ptr<CloudGpuResources> cloud={});
+                          std::shared_ptr<CloudGpuResources> cloud={},bool externalLocalLighting=false);
     ~VoxelWeather();
     void update(const VoxelWeatherFrame&);
-    bool updateTemporal(vsg::Camera*,uint32_t width,uint32_t height,bool active=true);
+    bool updateTemporal(vsg::Camera*,uint32_t width,uint32_t height,bool active=true,
+                        const RetireResources& retire={});
     vsg::Node* temporalCommands()const;
     vsg::vec4 temporalState()const; // history eligibility, phase, raw width, output width
     vsg::Command* gpuInitializationCommands() const;
@@ -125,10 +154,12 @@ private:
     std::unique_ptr<WeatherReflection> reflection_;
     std::unique_ptr<CloudLightCache> lightCache_;
     std::unique_ptr<CloudLightField> lightField_;
+    std::unique_ptr<CloudSurfaceShadow> surfaceShadow_;
     std::array<vsg::ref_ptr<vsg::Switch>,3> lightingDraws_;
     std::unique_ptr<Precipitation> precipitation_;
     vsg::ref_ptr<vsg::Switch> environmentCommands_;
     VoxelWeatherFrame lastFrame_;
+    bool skyDeferred_=false;
     struct GpuState;
     std::unique_ptr<GpuState> gpu_;
     std::shared_ptr<CloudGpuResources> cloudResources_;

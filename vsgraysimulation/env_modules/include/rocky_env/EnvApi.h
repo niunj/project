@@ -1,15 +1,16 @@
 #pragma once
 /// @file EnvApi.h
-/// @brief rocky 环境渲染模块 (sky / cloud / ocean) 的对外接口规范。
+/// @brief 自研环境模块 (sky / cloud / ocean) 的兼容视口接口。
 ///
-/// 设计目标: 以 rocky 为地球基座, 在其上提供可独立复用的天空/云层/海洋渲染。
-/// 三个模块都只依赖 VSG (VulkanSceneGraph) 与 rocky, 不依赖 Qt / 业务代码,
-/// 编译为独立静态库 `vsgraysim_rocky_env`。宿主 (viewport3d 的 Feature) 通过
-/// 本头文件的工厂创建模块, 每帧填充 EnvFrame 并调用 onFrame()。
+/// 本接口使用 VSG 节点适配地球视口, 不依赖第三方 Rocky 或 Qt / 业务代码。
+/// 环境实现由 `vsgraysim_earth_environment` 提供; 产品环境/传感器库保留
+/// `vsgraysim_rocky_env` 名称。rocky_env / rockyenv 是历史 API 名称,
+/// 不表示依赖 Rocky。宿主通过工厂创建模块, 每帧填充 EnvFrame 并调用 onFrame()。
+/// 原生 Vulkan 渲染通道位于 lib/rendering, 不通过本接口的 VSG 节点绘制。
 ///
 /// 坐标约定: 云/海洋的几何工作在锚点 ENU 切平面 (局部米制, +Y 朝上, +X 东,
 /// +Z 南), 由宿主通过 EnvFrame::model (ENU→世界/ECEF) 与 view_proj 完成定位;
-/// 天空 (rocky::SkyNode) 是地心级节点, 直接工作在 ECEF。
+/// 自研天空穹顶与天体光照工作在地心 ECEF 坐标系。
 #ifndef ROCKY_ENV_API_H
 #define ROCKY_ENV_API_H
 
@@ -94,7 +95,7 @@ public:
     virtual void setEnabled(bool on) = 0;
     virtual bool enabled() const = 0;
 
-    /// 挂载位置: true=世界根 (ECEF 地心级, 如 rocky 地球天空);
+    /// 挂载位置: true=世界根 (ECEF 地心级, 如天空);
     /// false=作业区 ENU 内容根 (云/海)。宿主据此选择挂载点。
     virtual bool mountInWorldRoot() const { return false; }
 
@@ -123,9 +124,9 @@ struct EnvSunInfo {
     float azimuthDeg   = 0.0f;             ///< 太阳方位角 (度, 北=0 顺时针)
 };
 
-/// 可选能力接口: 模块若由星历驱动太阳 (如 rocky_sky 封装 rocky::SkyNode),
+/// 可选能力接口: 模块若由共享星历驱动太阳 (如配置标识为 rocky_sky 的天空模块),
 /// 实现本接口。宿主每帧用 EnvFrame::model (ENU→世界) 查询太阳, 作为云/海
-/// shader 与平行光的**单一真值源**; 查询失败 (无 rocky/未挂载) 时宿主回退
+/// shader 与平行光的**单一真值源**; 查询失败 (星历不可用/未挂载) 时宿主回退
 /// 到手工 sun_el/sun_az 参数。用 dynamic_cast<IEnvModule*> 获取。
 class ISunProvider {
 public:
@@ -134,7 +135,7 @@ public:
     /// 同步当前 UTC 时刻 (与 EnvFrame 的 year/month/day/hours_utc 一致)。
     /// 宿主在**每帧查询太阳之前**调用 (通常在云/海 makeFrame 阶段), 保证
     /// 即使特性 onFrame 顺序不固定, 云/海拿到的太阳方向也是本帧时刻的;
-    /// 实现内部做脏标记, 时刻未变化时不重复触发 SkyNode 更新。
+    /// 实现可缓存已归一化的时刻, 避免重复计算星历。
     virtual void syncDateTime(int year, int month, int day, double hoursUtc) = 0;
 
     /// 计算已同步时刻、给定 ENU 锚点下的太阳方向。
@@ -238,7 +239,7 @@ public:
     virtual void setShowSun(bool on) = 0;
     /// 月光/月盘开关。
     virtual void setShowMoon(bool on) = 0;
-    /// 大气层渲染开关 (Rocky 后端)。
+    /// 自研天空的大气层渲染开关。
     virtual void setShowAtmosphere(bool on) = 0;
 
     /// ---- 查询 (回显当前生效值) ----
@@ -290,9 +291,6 @@ public:
 // Sky —— ECEF 天空与太阳、月亮照明。
 // ---------------------------------------------------------------------------
 struct SkyParams {
-    /// Rocky 兼容后端接收宿主地图的 rocky::VSGContextImpl*。
-    void*  rocky_context = nullptr;
-
     // ---- 时间 (UTC) ----
     int    year = 2026;
     int    month = 9;
@@ -301,22 +299,20 @@ struct SkyParams {
     double time_scale = 1.0;  ///< 仿真时间倍率 (1.0 = 实时)
 
     // ---- 渲染/物理 ----
-    bool   show_atmosphere = false; ///< rocky 内置大气天空 (false=原生 sky_dome 穹顶
-                                    ///  接管: 解析散射+日盘+程序化星空/银河, rocky
-                                    ///  SkyNode 无星空)
+    bool   show_atmosphere = false; ///< 大气散射、透射与雾霾
     bool   show_sun = true;        ///< 太阳平行光/散射
     bool   show_moon = true;       ///< 月光平行光 (月盘渲染在后续版本)
     float  exposure = 1.0f;        ///< 穹顶曝光倍率
     float  turbidity = 1.0f;       ///< Mie 浊度倍数 (越大越雾/霾, 与能见度联动预留)
     
-    // ---- P0: RockySky 增强 ----
-    bool   use_bruneton_lut = false;  ///< 是否使用 Bruneton LUT (RockySky 后端可选)
+    bool   use_bruneton_lut = false; ///< 使用 Bruneton 大气查找表
     bool   overcast = false;
-    bool voxel_earth = false; ///< Native ECEF dome and VSG lights; no Rocky context required.
 };
 
-/// 创建共享天空模块，后端依据构建选项及 voxel_earth 选择。
-std::unique_ptr<IEnvModule> createSkyModule(const SkyParams& p = {});
+/// 创建共享 ECEF 天空模块。
+class AtmosphereLUT;
+std::unique_ptr<IEnvModule> createSkyModule(const SkyParams& p = {},
+    std::shared_ptr<const AtmosphereLUT> atmosphere = {});
 
 // ---------------------------------------------------------------------------
 // Cloud —— 多层语义化云 (v4): 每层类型/高度/覆盖/密度独立配置; 层云片 +
@@ -563,8 +559,8 @@ std::unique_ptr<IEnvModule> createOceanModule(const OceanParams& p = {});
 // 动机: 三个模块 (sky/cloud/ocean) 各自创建/挂载/喂数据时, 宿主要重复写
 // 挂载分流 (worldRoot vs contentRoot)、能力查询 (ISunProvider 转发给云海)、
 // 时序 (sky 先算出光照真值再给云海)。本接口把这套约定固化到模块内, 宿主
-// (rocky 地球工作流) 只需:
-//   1. EnvironmentStackParams 决定要哪些模块 + rocky 上下文;
+// (VSG 兼容地球视口) 只需:
+//   1. EnvironmentStackParams 决定启用的模块及参数;
 //   2. createEnvironmentStack() 一次创建;
 //   3. 把 stack->worldRoot() / stack->contentRoot() 挂进场景;
 //   4. 每帧 fillEnvFrame(...) 后调 stack->onFrame(frame) —— 内部自动:
@@ -598,7 +594,7 @@ class IEnvStack {
 public:
     virtual ~IEnvStack() = default;
 
-    /// 挂到世界根的节点 (ECEF 级, rocky 地球天空)。无此类模块时返回
+    /// 挂到世界根的节点 (ECEF 级天空)。无此类模块时返回
     /// nullptr, 宿主可不挂。生命周期: 栈持有, 宿主只 addChild 不 delete。
     virtual vsg::Node* worldRoot() = 0;
 

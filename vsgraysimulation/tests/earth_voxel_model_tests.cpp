@@ -1,3 +1,5 @@
+#include <vsgraysim/scene_adapter/GeoFrame.h>
+#include "../src/earth/LegacyModelInput.h"
 #include "../src/earth/VoxelTerrainPhysics.h"
 #include "../src/earth/VoxelTerrainDebris.h"
 #include "../src/earth/VoxelModelVoxelizer.h"
@@ -57,13 +59,13 @@ int main(int argc, char** argv) {
     const double cx = model.origin.x + model.nx * model.cellSize * .5;
     const double cz = model.origin.z + model.nz * model.cellSize * .5;
     const double cy = model.origin.y + model.ny * model.cellSize + 5.;
-    vsg::dvec3 hit, normal;
+    glm::dvec3 hit, normal;
     require(physics.intersectLocal({cx, cy, cz}, {0., -1., 0.}, 100., hit, normal),
             "ray hits voxel model");
 
     // 4. Damage: blast a crater in the model.
     const std::size_t before = physics.voxelCount();
-    const auto modelCentre = vsg::dvec3{model.origin.x + model.nx*model.cellSize*.5,
+    const auto modelCentre = glm::dvec3{model.origin.x + model.nx*model.cellSize*.5,
                                         model.origin.y + model.ny*model.cellSize*.5,
                                         model.origin.z + model.nz*model.cellSize*.5};
     const std::size_t removed = physics.damage({modelCentre, {0., -1., 0.}, 500.});

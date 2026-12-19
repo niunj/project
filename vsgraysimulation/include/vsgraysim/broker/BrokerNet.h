@@ -66,6 +66,8 @@ public:
     /// 链接门控回调: 建链/断链时触发, 参数为当前全部已链接装备。
     /// 仿真侧据此开/关传感器产帧 (Simulation::setSensorGate)。
     void setLinkGate(std::function<void(const std::set<uint32_t>& linked)> cb);
+    /// HTTP preview readers share measurement demand with native data leases.
+    void setPreviewDataDemand(std::set<uint32_t> ids);
     /// 仿真元数据 (心跳携带, 显控显示链路健康状态)
     void setSimMeta(const std::string& scene, double sim_time,
                     double fps, bool running);
@@ -186,6 +188,7 @@ private:
     std::set<uint32_t> links_;                       // 已链接装备 (数据面门控)
     struct Lease {std::string client,token,scene;int64_t expires=0;bool data=true;};
     std::map<uint32_t,std::map<std::string,Lease>> leases_;
+    std::set<uint32_t> preview_links_;
     std::function<void(const std::set<uint32_t>&)> gate_cb_;
     std::string scene_name_;
     double sim_time_ = 0.0, sim_fps_ = 0.0;

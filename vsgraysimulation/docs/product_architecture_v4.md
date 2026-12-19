@@ -1,5 +1,7 @@
 # vsgraysimulation 产品架构设计 v4.0
 
+当前原生产品的模块归属、运行方式和实际接口见[引擎架构与软件分工](engine_architecture.md)。下文保留原产品设计基线。
+
 > 状态: 已批准的设计基线
 > 基座决策: 以第三代 **TimingBus + Products 内核** 为唯一运行时基座，整合三代代码资产
 > 前置文档: [architecture_overview.md](./architecture_overview.md) (v3.1, 第二代框架视角)

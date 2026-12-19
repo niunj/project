@@ -1,0 +1,26 @@
+add_library(vsgraysim_qt_surface STATIC ../viewport3d/QtVoxelSurface.cpp)
+target_link_libraries(vsgraysim_qt_surface PUBLIC Qt6::Gui vsgraysim_voxel_vulkan)
+add_library(vsgraysim_earth_window STATIC earth_archive_roam.cpp)
+target_include_directories(vsgraysim_earth_window PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(vsgraysim_earth_window PRIVATE vsgraysim_qt_surface vsgraysim_native_earth_capture vsgraysim_earth_tiles vsgraysim::terrain_stream)
+add_executable(vsgraysim_earth main.cpp)
+target_link_libraries(vsgraysim_earth PRIVATE vsgraysim_earth_window Qt6::Gui)
+
+# In the product build, resolve the same zlib as GDAL even when Qt is loaded
+# first. The standalone renderer can be built without any bundled raster stack.
+if(VSGRAYSIM_BASE_LIB_DIRS AND TARGET ZLIB::ZLIB AND UNIX AND NOT APPLE)
+    set_target_properties(vsgraysim_earth PROPERTIES BUILD_RPATH "${VSGRAYSIM_BASE_LIB_DIRS}")
+    target_link_options(vsgraysim_earth PRIVATE "-Wl,--disable-new-dtags")
+    target_link_libraries(vsgraysim_earth PRIVATE "-Wl,--push-state,--no-as-needed" ZLIB::ZLIB "-Wl,--pop-state")
+endif()
+
+if(TARGET vsgraysim_native_publication)
+    add_library(vsgraysim_qt_earth_execution STATIC ../viewport3d/QtEarthFrameExecutor.cpp)
+    target_include_directories(vsgraysim_qt_earth_execution PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../viewport3d")
+    target_link_libraries(vsgraysim_qt_earth_execution PUBLIC vsgraysim_qt_surface vsgraysim_engine_view)
+    if(BUILD_TESTING)
+        add_executable(sim_native_qt_earth_tests ../../tests/native_qt_earth_tests.cpp)
+        target_link_libraries(sim_native_qt_earth_tests PRIVATE vsgraysim_qt_earth_execution)
+        add_test(NAME native_qt_earth COMMAND sim_native_qt_earth_tests)
+    endif()
+endif()

@@ -4,7 +4,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QMessageBox>
-#include <QProcess>
+#include "base/DesktopApplication.h"
 #include <QStringList>
 
 namespace vsgraysim::ui {
@@ -47,8 +47,7 @@ struct ProductWorkflow {
                     .arg(executable));
             return false;
         }
-        qint64 processId = 0;
-        if (!QProcess::startDetached(program, arguments, QDir::currentPath(), &processId)) {
+        if (!::vsgraysim::ui::openDesktopApplication(program, arguments)) {
             QMessageBox::warning(parent, QObject::tr("无法启动%1").arg(label),
                 QObject::tr("操作系统未能启动 %1。\n程序：%2").arg(label, program));
             return false;

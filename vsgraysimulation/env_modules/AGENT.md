@@ -1,16 +1,32 @@
 # AGENT.md — rocky_env 环境渲染模块（sky / cloud / ocean）
 
-2026-11-12 构建约定：VSG、vsgXchange、vsgImGui、vsgBullet、Rocky及其小型头文件
-依赖已纳入根目录 third_party，以锁定源码构建；具体版本与许可证以
-third_party/upstream.lock.json 为准。环境模块继续保持独立库边界。宿主的
-RuntimePaths.h 默认值由构建注入，Rocky shader/font 来自当前构建的 share/rocky，
-PROJ/GDAL数据来自选定外部SDK；禁止重新写死个人机器的旧Rocky安装路径。
-标准构建及本地修改清单更新见 docs/build_dependencies.md。
+2026-12-16 依赖说明：上游 Rocky 源码、库和资源已退出当前产品构建；
+`rocky_env` / `rockyenv` 与 `rocky_map/sky/cloud/ocean` 仅保留 API/配置兼容名称。
+自研环境实现由 `vsgraysim_earth_environment` 提供，兼容视口使用 VSG 节点；
+原生 Vulkan 渲染通道位于 `lib/rendering`，设备基础设施位于 `lib/voxel_vulkan`。
+GDAL/PROJ 等底层依赖按根目录 `deps/` 包管理，实际路径由构建配置决定。
+日月轨道中的改编代码继续保留 `LICENSES/rocky-mit.txt` 来源和许可声明。
+当前依赖与构建入口以 `docs/build_dependencies.md`、源码 CMake 和锁文件为准。
+
+> 以下带日期的演进记录及“原 Rocky 后端定位”后的早期设计保留历史原文。
+> 其中 `RockySkyBackend`、`rocky::SkyNode`、`rocky_context`、`share/rocky`、
+> Rocky 硬依赖与开关测试均不是当前实现或接入要求；不要据此恢复旧依赖。
 
 > 本文件是 **rocky_env** 模块的“活文档”：写给后续维护者与 AI 代理。
 > 目标、架构、约定、路线图都在这里。**改动模块前先读本文；每次阶段性演进后回写本文。**
 
 ---
+
+## 2026-12-04 原生体素渲染适配
+
+- 单云对象的随机分布、云底、存续时间、风漂和形状种子从 `VoxelWeather.cpp` 提取到公共数学头 `include/vsgraysim/render/detail/CloudObjects.h`。VSG 路径维护原有天气参数与分桶，原生路径在自己的帧缓冲发布相同的云对象资料。
+- 原生渲染器从仿真海洋快照提取波谱及可见光水体参数。这条显示路径的水面基准用局部坡度和 WGS84 曲率近似。体素云微物理与海洋浮力的正式计算继续由既有运行时管理。
+
+## 2026-12-03 区域云影与海面光照
+
+- `CloudSurfaceShadow` 在环境计算阶段用正式体素云密度生成世界坐标透光图。128² RGBA16F 图覆盖 32 km，R 和 G 分别储存太阳和月亮的方向透射率。地形、近海和区域地球海面使用同一版本。窗口缩放保留图幅和绑定，图幅边缘及低仰角用既有光照计算过渡。
+- 天空 HDR 捕获向近海和区域海面提供环境反射及漫射输入。离水辐亮度从场景水体吸收和散射系数求值，后向散射占比采用显示估计。水下输运、碰撞和传感器继续读取正式水体与体素场。
+- 地球测试程序的 `--scene-environment-resources` 在设置 `VSGRAYSIM_CAPTURE_SURFACE_CLOUD_SHADOW=1` 时读回图幅并验证缩放前后的一致性。海面材质的独立参考开关见 `docs/voxel_asset_build_workflow.md`。
 
 ## 2026-11-17 正确性修订
 

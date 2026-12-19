@@ -1,0 +1,81 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_voxel.glsl"
+#define NATIVE_CLOUD_GLOBAL_BUFFER voxelFrame.clouds
+#define NATIVE_CLOUD_GLOBAL_BLOCKERS voxelFrame.cloudLightBlockers
+#include "native_voxel_volume_cloud.glsl"
+
+layout(local_size_x=8,local_size_y=4,local_size_z=2) in;
+layout(set=0,binding=1,rgba16f) uniform writeonly image2D transportField;
+layout(push_constant) uniform BuildControl {uint firstSlot;} build;
+shared vec3 escaped[64];
+shared uint occupiedBits[64];
+
+void main()
+{
+    ivec3 node=ivec3(gl_GlobalInvocationID);
+    if(build.firstSlot==0xffffffffu) {
+        uvec3 cell=uvec3(node-ivec3(48));
+        uint xy=cell.x*1597334677u ^ cell.y*3812015801u;
+        uvec4 z=uvec4(cell.z,cell.z+1u,cell.z,cell.z+1u)*2798796415u;
+        vec2 noise=nativeCloudNoiseHash(uvec4(xy)^z).xy;
+        ivec2 tile=ivec2(node.z%nativeCloudNoiseColumns,node.z/nativeCloudNoiseColumns);
+        // Spare BA channels are immutable like the noise lattice. Store
+        // adjacent Z planes so one bilinear tap suffices for each octave.
+        vec3 q=vec3(node)*nativeThermalScale;
+        vec2 crown=vec2(nativeThermalAnalytic(q),nativeThermalAnalytic(q+vec3(0,0,nativeThermalScale)));
+        imageStore(transportField,tile*nativeCloudNoiseSize+node.xy,vec4(noise,crown));
+        return;
+    }
+    const int n=nativeCloudTransportSize;
+    int slot=node.z/n;
+    node.z-=slot*n;
+    slot+=int(build.firstSlot);
+    NativeCloudObject cloud=voxelFrame.clouds[slot];
+    // Optical tiers share fixed slot pitches. Pack coarse nodes in the
+    // leading X/Z range so full subgroups can bypass expensive light rays.
+    ivec3 grid=nativeCloudTransportGrid(slot);
+    bool activeNode=all(lessThan(node,grid));
+    vec3 local=mix(nativeCloudShapeMin,nativeCloudShapeMax,vec3(node)/vec3(grid-1));
+    vec2 h=nativeCloudHeading(cloud);
+    vec3 radii=max(vec3(1),cloud.radiiSeed.xyz);
+    vec2 xz=h*((local.x-.20*local.y)*radii.x)+vec2(-h.y,h.x)*(local.z*radii.z);
+    vec3 point=cloud.centerExtinction.xyz+vec3(xz.x,local.y*radii.y,xz.y);
+    vec3 world,energy;
+    nativeCloudIlluminant(world,energy);
+    vec3 sunlight=nativeUnit(vec3(dot(world,voxelFrame.cloudEast.xyz),dot(world,voxelFrame.cloudUp.xyz),
+        dot(world,voxelFrame.cloudNorth.xyz)),vec3(0,1,0));
+    bool lit=nativeCloudIlluminates(energy);
+    ivec2 blockers=lit?nativeCloudLightBlockers(slot,voxelFrame.options.w,sunlight):ivec2(-1);
+    // Reject only blocks whose full trilinear receiver support is empty.
+    // Include all neighbours used below for the 2x2x2 slope estimate.
+    // Each mask bit is still computed at its own (different) cell spacing.
+    vec3 spacing=(nativeCloudShapeMax-nativeCloudShapeMin)/vec3(grid-1);
+    vec3 first=nativeCloudShapeMin+vec3(node&ivec3(-2))*spacing;
+    bool receiver=activeNode&&nativeCloudMayContainDensity(cloud,first-1.01*spacing,first+2.01*spacing);
+    vec3 optical=vec3(0);
+    if(receiver)optical=nativeCloudPathDepth(cloud,blockers,point,sunlight,lit,grid.x==n?25.:46.,nativeCloudWeatherProfile());
+    // Every dispatched workgroup consists of complete 2x2x2 cells in
+    // the same object. Measure transmission differences along all axes
+    // while the eight values are still in shared memory.
+    uint i=gl_LocalInvocationIndex;
+    vec3 cellSize=(nativeCloudShapeMax-nativeCloudShapeMin)/float(n);
+    vec3 lower=nativeCloudShapeMin+vec3(node)*cellSize;
+    // Only full-resolution pairs bound their corresponding mask cells.
+    // All lanes participate in the mask and barrier regardless of tier.
+    occupiedBits[i]=uint((grid.x!=n||receiver)&&nativeCloudMayContainDensity(cloud,lower,lower+cellSize))<<gl_LocalInvocationID.x;
+    escaped[i]=exp(-.65*optical);
+    barrier();
+    vec3 difference=max(abs(escaped[i]-escaped[i^1u]),abs(escaped[i]-escaped[i^8u]));
+    difference=max(difference,abs(escaped[i]-escaped[i^32u]));
+    float slope=max(max(difference.r,difference.g),difference.b);
+    int row=nativeCloudNoiseRows+node.z+n*slot;
+    if(activeNode)imageStore(transportField,ivec2(node.x+n*node.y,row),vec4(optical,receiver?slope:-60000.0));
+    // Reuse the shared-memory barrier above. Each 8-wide X group has
+    // a single writer and all integer masks 0..255 are exact in FP16.
+    if(gl_LocalInvocationID.x==0u) {
+        uint mask=0u;
+        for(uint lane=0u;lane<8u;++lane)mask|=occupiedBits[i+lane];
+        imageStore(transportField,ivec2(nativeCloudMaskColumn(node.xy),row),vec4(float(mask),0,0,0));
+    }
+}

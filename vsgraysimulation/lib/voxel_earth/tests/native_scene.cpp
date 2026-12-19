@@ -28,7 +28,6 @@ int main(int argc,char** argv) try {
     OrbitalGlobe globe(surface->orbital);
     globe.setWindows(surface->declaration.at("tile").get<OrbitalGlobe::TileKey>());
     rockyenv::EnvironmentStackParams params;
-    params.sky.voxel_earth=true;
     if (argc==3) params.ocean.wave_mode=2;
     EnvironmentTerrain terrain;
     terrain.bind(surface);

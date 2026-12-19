@@ -1,5 +1,6 @@
 #include "ServiceProducts.h"
 #include <vsgraysim/broker/SimDataBroker.h>
+#include <vsgraysim/broker/VisiblePreview.h>
 #include <QByteArray>
 #include <QSaveFile>
 #include <algorithm>
@@ -9,13 +10,14 @@
 namespace vsgraysim::service {
 namespace {
 using json=nlohmann::json;
-json image(const std::vector<float>& values,uint32_t width,uint32_t height,uint8_t stage) {
+json image(const std::vector<float>& values,uint32_t width,uint32_t height,uint8_t stage,float adcMax=0) {
     if(!width||!height||values.size()!=size_t(width)*height||values.size()>2048u*2048u)return nullptr;
     // Bound the preview transport while retaining the original product's dimensions and stage.
     const uint32_t stride=std::max(1u,(std::max(width,height)+511)/512);
     const uint32_t outW=(width+stride-1)/stride,outH=(height+stride-1)/stride;
     float lo=0,hi=1;
-    if(stage!=4){
+    if(adcMax>0)hi=adcMax;
+    else if(stage!=4){
         lo=std::numeric_limits<float>::infinity();hi=-lo;
         for(const float v:values)if(std::isfinite(v)){lo=std::min(lo,v);hi=std::max(hi,v);}
     }
@@ -26,7 +28,8 @@ json image(const std::vector<float>& values,uint32_t width,uint32_t height,uint8
         if(std::isfinite(value))gray[int(y*outW+x)]=char(std::lround(255*std::clamp((double(value)-lo)/range,0.,1.)));
     }
     return {{"pixel_format","gray8"},{"width",outW},{"height",outH},{"source_width",width},{"source_height",height},
-        {"mapping",stage==4?"display_normalized":"display_minmax"},{"pixels_base64",gray.toBase64().toStdString()}};
+        {"mapping",adcMax>0?"display_adc_scale":stage==4?"display_normalized":"display_minmax"},
+        {"pixels_base64",gray.toBase64().toStdString()}};
 }
 
 template<class Frame>
@@ -57,7 +60,30 @@ json preview(uint32_t id,const json& platforms,const json& navigation,
     VisFrame vis;
     if(broker.latestVis(id,&vis)&&!vis.empty()){
         auto out=metadata(vis,"visible");
-        out["image"]=image(vis.intensity,vis.width,vis.height,vis.stage);
+        const auto* camera=vis.camera ? &*vis.camera : nullptr;
+        if(camera)out["camera"]={{"profile_id",camera->profile_id},{"profile_revision",camera->profile_revision},
+            {"exposure_start_ns",std::to_string(camera->exposure_start_ns)},{"exposure_end_ns",std::to_string(vis.timestamp_ns)},
+            {"exposure_samples",camera->exposure_samples},{"adc_bits",camera->adc_bits},{"black_level_dn",camera->black_level_dn},
+            {"analog_gain",camera->analog_gain},{"channels",camera->channels},{"focal_length_mm",camera->focal_length_mm},
+            {"focus_distance_m",camera->focus_distance_m},{"raw_available",!camera->raw_dn.empty()},
+            {"encoding",vis.stage==4?"srgb":vis.stage==3?"dn":vis.stage==2?"irradiance":"radiance"}};
+        if(vis.hasLinearRgb()||(camera&&!camera->srgb.empty())){
+            const auto stride=std::max(1u,(std::max(vis.width,vis.height)+511)/512);
+            QByteArray bytes;
+            const bool isp=camera&&!camera->srgb.empty();
+            if(isp){
+                bytes.reserve(qsizetype((vis.width+stride-1)/stride)*((vis.height+stride-1)/stride)*3);
+                for(uint32_t y=0;y<vis.height;y+=stride)for(uint32_t x=0;x<vis.width;x+=stride)
+                    bytes.append(reinterpret_cast<const char*>(camera->srgb.data()+3*(size_t(y)*vis.width+x)),3);
+            }else{
+                const auto pixels=visibleRgbPreview(vis.linear_rgb,vis.width,vis.height,stride);
+                bytes=QByteArray(reinterpret_cast<const char*>(pixels.data()),qsizetype(pixels.size()));
+            }
+            out["image"]={{"pixel_format","rgb8"},{"width",(vis.width+stride-1)/stride},
+                {"height",(vis.height+stride-1)/stride},{"source_width",vis.width},{"source_height",vis.height},
+                {"mapping",isp?"camera_srgb":"display_rgb_srgb_p99"},{"pixels_base64",bytes.toBase64().toStdString()}};
+        }else out["image"]=image(vis.intensity,vis.width,vis.height,vis.stage,
+                                 camera&&vis.stage==3?float((1u<<camera->adc_bits)-1u):0.f);
         return out;
     }
     IrFrame ir;

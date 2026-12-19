@@ -15,12 +15,28 @@
   },
   "earth": {
     "backend": "voxel",
+    "orbital_preview": true,
     "strict": true,
     "vertical_datum": "unknown",
     "provenance_assumed": true,
     "min_lod": 6,
     "max_lod": 14,
     "initial_lod": 12,
+    "native_imagery_texels": 256,
+    "native_resident_tiles": 768,
+    "native_imagery_overlay": {
+      "uri": "${VSGRAYSIM_TAIPEI_DATA_ROOT}/global-tiles/native-rgb-overviews/{z}/{x}/{-y}.tif",
+      "min_level": 4, "max_level": 12, "texels_per_tile": 256,
+      "fallback_only": true
+    },
+    "native_height_bounds_m": [-12000, 10000],
+    "native_high_detail": {
+      "fallback_max_level": 5,
+      "imagery_context_level": 3,
+      "flattened_sea_tolerance_m": 0.25,
+      "imagery_edge_blend_m": 16000,
+      "bounds": [121.1005, 24.5005, 122.449, 25.649]
+    },
     "data_provenance": {
       "regional": "Taipei GLO-30 DSM (ellipsoid) / Sentinel-2B 2024-02-14",
       "hybrid_catalog": "${VSGRAYSIM_TAIPEI_DATA_ROOT}/global-tiles/provenance.json",

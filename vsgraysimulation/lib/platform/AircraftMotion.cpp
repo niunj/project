@@ -53,7 +53,7 @@ bool AircraftMotion::initialize(const nlohmann::json& config,
         !(params_.max_pitch_rate>0 && params_.max_pitch_rate<=360 && params_.max_roll_rate>0 && params_.max_roll_rate<=360 && params_.max_yaw_rate>0 && params_.max_yaw_rate<=360) ||
         !(params_.climb_rate_max>0 && params_.sink_rate_max>0 && params_.terrain_clearance>=0))
         throw std::invalid_argument("inconsistent aircraft flight envelope");
-    throttle_=clamp((vsg::length(initial.velocity)-params_.min_speed)/std::max(.001,params_.max_speed-params_.min_speed),0.,1.);
+    throttle_=clamp((glm::length(initial.velocity)-params_.min_speed)/std::max(.001,params_.max_speed-params_.min_speed),0.,1.);
     elevator_=aileron_=rudder_=0;control_inputs_valid_=false;
     return true;
 }
@@ -75,7 +75,7 @@ MotionState& AircraftMotion::update(double dt,
     double target_speed = local_cmd.auto_control ? params_.cruise_speed : local_cmd.desired_speed;
     target_speed = clamp(target_speed, params_.min_speed, params_.max_speed);
 
-    double current_speed = vsg::length(state.velocity);
+    double current_speed = glm::length(state.velocity);
     double speed_diff = target_speed - current_speed;
     double max_speed_change = (speed_diff >= 0 ? params_.max_accel : params_.max_decel) * dt;
     double new_speed = current_speed + clamp(speed_diff, -max_speed_change, max_speed_change);
@@ -108,7 +108,7 @@ MotionState& AircraftMotion::update(double dt,
     double pitch_rad = deg2rad(state.pitch);
 
     // 速度向量: 先从机体坐标系转出
-    vsg::dvec3 forward = {
+    glm::dvec3 forward = {
         std::sin(yaw_rad) * std::cos(pitch_rad),
         std::sin(pitch_rad),
         -std::cos(yaw_rad) * std::cos(pitch_rad)
@@ -126,7 +126,7 @@ MotionState& AircraftMotion::update(double dt,
     enforceFlightEnvelope(state);
 
     // 更新四元数
-    state.rotation = simcore::headingRotation(state.yaw,state.pitch,state.roll);
+    state.rotation = simcore::bodyHeading(state.yaw,state.pitch,state.roll);
 
     state.accel = (state.velocity - initial_state_.velocity) / std::max(dt, 1e-6);
     initial_state_.velocity = state.velocity;
@@ -144,7 +144,7 @@ nlohmann::json AircraftMotion::controlInputs() const {
 MotionState& AircraftMotion::updateFlight(double dt,const ControlCommand& cmd,MotionState& state) {
     control_inputs_valid_=true;
     const auto previous=state.velocity;
-    const double speed=vsg::length(previous);
+    const double speed=glm::length(previous);
     double throttle=cmd.throttle,elevator=cmd.elevator,aileron=cmd.aileron,rudder=cmd.rudder;
     if(cmd.flight_mode!="manual") {
         const double target=clamp(cmd.desired_speed,params_.min_speed,params_.max_speed);
@@ -177,10 +177,10 @@ MotionState& AircraftMotion::updateFlight(double dt,const ControlCommand& cmd,Mo
     state.yaw=normalizeAngle(state.yaw+state.yaw_rate*dt);
     state.pitch_rate=(state.pitch-previous_pitch)/dt;state.roll_rate=(state.roll-previous_roll)/dt;
     const double yaw=deg2rad(state.yaw),pitch=deg2rad(state.pitch);
-    state.velocity=vsg::dvec3{std::sin(yaw)*std::cos(pitch),std::sin(pitch),-std::cos(yaw)*std::cos(pitch)}*new_speed;
+    state.velocity=glm::dvec3{std::sin(yaw)*std::cos(pitch),std::sin(pitch),-std::cos(yaw)*std::cos(pitch)}*new_speed;
     if((state.position.y<=params_.min_altitude && state.velocity.y<0)||(state.position.y>=params_.max_altitude && state.velocity.y>0))state.velocity.y=0;
     state.position+=state.velocity*dt;
-    state.rotation=simcore::headingRotation(state.yaw,state.pitch,state.roll);
+    state.rotation=simcore::bodyHeading(state.yaw,state.pitch,state.roll);
     state.accel=(state.velocity-previous)/dt;
     return state;
 }
@@ -190,10 +190,10 @@ void AircraftMotion::applyLoadFactorLimit(MotionState& state,
                                            const ControlCommand& cmd) const
 {
     // 计算当前过载 (加速度 / g)
-    double speed = vsg::length(state.velocity);
+    double speed = glm::length(state.velocity);
     if (speed < 1.0) return;
 
-    double lateral_accel = vsg::length(state.accel);
+    double lateral_accel = glm::length(state.accel);
     double load_factor = lateral_accel / 9.81;
 
     if (load_factor > params_.max_load_factor) {
@@ -211,9 +211,9 @@ void AircraftMotion::enforceFlightEnvelope(MotionState& state) const
     state.position.y = clamp(state.position.y, params_.min_altitude, params_.max_altitude);
 
     // 速度限制
-    double speed = vsg::length(state.velocity);
+    double speed = glm::length(state.velocity);
     speed = clamp(speed, params_.min_speed, params_.max_speed);
-    double dir_len = vsg::length(state.velocity);
+    double dir_len = glm::length(state.velocity);
     if (dir_len > 1e-10) {
         state.velocity = (state.velocity / dir_len) * speed;
     }

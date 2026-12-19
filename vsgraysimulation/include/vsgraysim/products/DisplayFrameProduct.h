@@ -8,28 +8,22 @@
 /// 设计原则:
 ///   - 帧级瞬时数据，可丢弃。
 ///   - 主视图 + 传感器视图（按 sensor_id 键控，顺序稳定）。
-///   - 场景图对象（vsg::ref_ptr）仅存在于内存视图，不参与序列化。
+///   - 场景快照和帧资源仅存在于内存视图，不参与序列化。
 ///   - 通过 `std::any` user_data 扩展管线特定载荷。
 ///
 /// JSON 序列化支持：通过 nlohmann::json 的 ADL 实现 to_json/from_json。
-/// 注意：vsg 场景图对象（scene_root / render_target / overlay_geometry /
+/// 注意：场景和帧资源（scene_root / render_target / overlay_geometry /
 /// shadow_map / geometry）为运行时指针，序列化时跳过。
 
 #ifndef VSGRAYSIM_PRODUCTS_DISPLAY_FRAME_PRODUCT_H
 #define VSGRAYSIM_PRODUCTS_DISPLAY_FRAME_PRODUCT_H
 
-#include <vsg/maths/vec3.h>
-#include <vsg/maths/vec4.h>
-#include <vsg/maths/mat4.h>
-#include <vsg/nodes/Node.h>
-#include <vsg/state/Image.h>
-#include <vsg/app/ViewMatrix.h>
-#include <vsg/app/ProjectionMatrix.h>
-#include <vsg/core/ref_ptr.h>
+#include <glm/glm.hpp>
 
 #include <string>
 #include <vector>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <any>
 #include <cstdint>
@@ -37,39 +31,50 @@
 #include <nlohmann/json.hpp>
 
 namespace vsgraysim {
+namespace earth { struct VoxelSceneSnapshot; }
+namespace render {
+struct NativeDisplayCompletion;
+struct NativeGeometryPage;
+}
+
+// Runtime-only depth samples. The lease keeps the image alive for frame consumers.
+struct ShadowDepthImage {
+    uint32_t width = 0, height = 0;
+    std::shared_ptr<const float> depth;
+};
 
 /// Light data for rendering
 struct LightData {
     enum class Type { Directional, Point, Spot, Ambient } type = Type::Directional;
-    vsg::vec3 color = {1, 1, 1};
+    glm::vec3 color = {1, 1, 1};
     float intensity = 1.0f;
-    vsg::dvec3 direction = {0, 0, -1};  // For directional/spot
-    vsg::dvec3 position = {0, 0, 0};    // For point/spot
+    glm::dvec3 direction = {0, 0, -1};  // For directional/spot
+    glm::dvec3 position = {0, 0, 0};    // For point/spot
     float range = 1000.0f;
     float inner_angle = 0.0f;  // Spot
     float outer_angle = 45.0f; // Spot
     bool cast_shadow = false;
-    vsg::ref_ptr<vsg::Node> shadow_map; // Optional precomputed shadow map
+    std::shared_ptr<const ShadowDepthImage> shadow_map; // Optional precomputed shadow map
 };
 
 /// Environment uniforms for shaders
 struct EnvironmentUniforms {
-    vsg::vec3 sun_direction = {0.3f, -0.5f, -0.8f};
-    vsg::vec3 sun_color = {1.0f, 0.95f, 0.8f};
+    glm::vec3 sun_direction = {0.3f, -0.5f, -0.8f};
+    glm::vec3 sun_color = {1.0f, 0.95f, 0.8f};
     float sun_intensity = 100000.0f;
-    vsg::vec3 sky_color = {0.5f, 0.7f, 1.0f};
-    vsg::vec3 ground_color = {0.3f, 0.3f, 0.3f};
+    glm::vec3 sky_color = {0.5f, 0.7f, 1.0f};
+    glm::vec3 ground_color = {0.3f, 0.3f, 0.3f};
     float fog_density = 0.0001f;
-    vsg::vec3 fog_color = {0.7f, 0.75f, 0.8f};
+    glm::vec3 fog_color = {0.7f, 0.75f, 0.8f};
     float time_of_day = 12.0f;
     // Atmosphere
     float rayleigh_scale = 1.0f;
     float mie_scale = 0.001f;
-    vsg::vec3 absorption = {0, 0, 0};
+    glm::vec3 absorption = {0, 0, 0};
     // Ocean
     bool enable_ocean = false;
     float ocean_level = 0.0f;
-    vsg::vec3 water_color = {0.05f, 0.15f, 0.25f};
+    glm::vec3 water_color = {0.05f, 0.15f, 0.25f};
     float wave_amplitude = 0.5f;
     float wave_wavelength = 50.0f;
     float wave_speed = 5.0f;
@@ -77,12 +82,12 @@ struct EnvironmentUniforms {
 
 /// Main camera view data
 struct ViewData {
-    vsg::ref_ptr<vsg::ViewMatrix> view;
-    vsg::ref_ptr<vsg::ProjectionMatrix> projection;
-    vsg::ref_ptr<vsg::Node> scene_root;      // Complete scene graph (terrain + entities + effects)
+    glm::dmat4 view{1.0};
+    glm::dmat4 projection{1.0};
+    std::shared_ptr<const earth::VoxelSceneSnapshot> scene_root;      // Complete scene graph (terrain + entities + effects)
     std::vector<LightData> lights;
     EnvironmentUniforms environment;
-    vsg::dvec3 camera_position;              // World position for LOD/culling
+    glm::dvec3 camera_position{0.0};              // World position for LOD/culling
     double near_far[2] = {0.1, 100000.0};
 };
 
@@ -92,9 +97,9 @@ struct SensorViewData {
     std::string sensor_type;                 // "RADAR", "IR", "EO", "SAR", "LIDAR"
     std::string view_mode;                   // "PPI", "B-SCOPE", "RANGE_DOPPLER", "WATERFALL", "IMAGE"
 
-    // Render target (VSG texture/image)
-    vsg::ref_ptr<vsg::Image> render_target;  // Ready for display
-    vsg::ref_ptr<vsg::Node> overlay_geometry; // Optional geometry overlay (beam, tracks, grids)
+    // Retain native output until the display releases the frame.
+    std::shared_ptr<const render::NativeDisplayCompletion> render_target;  // Ready for display
+    std::shared_ptr<const render::NativeGeometryPage> overlay_geometry; // Optional geometry overlay (beam, tracks, grids)
 
     // Metadata for UI
     struct ViewInfo {
@@ -110,8 +115,8 @@ struct SensorViewData {
 /// Debug / diagnostic overlay
 struct DebugOverlay {
     enum class Type { Wireframe, BoundingBox, Normals, Velocity, Grid, Text, Custom } type;
-    vsg::ref_ptr<vsg::Node> geometry;
-    vsg::vec4 color = {1, 1, 0, 1};
+    std::shared_ptr<const render::NativeGeometryPage> geometry;
+    glm::vec4 color = {1, 1, 0, 1};
     bool depth_test = true;
     std::string label;
     std::any user_data;
@@ -155,11 +160,11 @@ struct DisplayFrameProduct {
 using DisplayFrameProductPtr = std::shared_ptr<DisplayFrameProduct>;
 
 // nlohmann/json ADL 序列化支持
-// 注意：vsg 场景图指针（scene_root / render_target / overlay_geometry /
+// 注意：场景和帧资源（scene_root / render_target / overlay_geometry /
 // shadow_map / geometry）与 std::any（user_data / parameters）是运行时对象，
 // 序列化时跳过。
 
-// LightData 序列化（shadow_map 为 vsg 指针，跳过）
+// LightData 序列化（shadow_map 为运行时数据，跳过）
 inline void to_json(nlohmann::json& j, const LightData& l) {
     j = nlohmann::json{
         {"type", static_cast<int>(l.type)},
@@ -227,7 +232,7 @@ inline void from_json(const nlohmann::json& j, EnvironmentUniforms& e) {
     if (j.contains("wave_speed")) j.at("wave_speed").get_to(e.wave_speed);
 }
 
-// ViewData 序列化（scene_root / view / projection 为 vsg 指针，跳过）
+// ViewData 序列化（scene_root / view / projection 为运行时数据，跳过）
 inline void to_json(nlohmann::json& j, const ViewData& v) {
     j = nlohmann::json{
         {"lights", v.lights},
@@ -245,7 +250,7 @@ inline void from_json(const nlohmann::json& j, ViewData& v) {
     if (j.contains("far")) v.near_far[1] = j["far"].get<double>();
 }
 
-// SensorViewData 序列化（render_target / overlay_geometry 为 vsg 指针，跳过）
+// SensorViewData 序列化（render_target / overlay_geometry 为运行时数据，跳过）
 inline void to_json(nlohmann::json& j, const SensorViewData& s) {
     j = nlohmann::json{
         {"sensor_id", s.sensor_id},
@@ -269,7 +274,7 @@ inline void from_json(const nlohmann::json& j, SensorViewData& s) {
     if (j.contains("elevation_span")) j.at("elevation_span").get_to(s.info.elevation_span);
 }
 
-// DebugOverlay 序列化（geometry 为 vsg 指针 / user_data 含 std::any，跳过）
+// DebugOverlay 序列化（geometry 为运行时数据 / user_data 含 std::any，跳过）
 inline void to_json(nlohmann::json& j, const DebugOverlay& d) {
     j = nlohmann::json{
         {"type", static_cast<int>(d.type)},
@@ -280,7 +285,7 @@ inline void to_json(nlohmann::json& j, const DebugOverlay& d) {
 }
 inline void from_json(const nlohmann::json& j, DebugOverlay& d) {
     if (j.contains("type")) d.type = static_cast<DebugOverlay::Type>(j.at("type").get<int>());
-    if (j.contains("color")) { auto& v = j["color"]; d.color = vsg::vec4(v[0], v[1], v[2], v[3]); }
+    if (j.contains("color")) { auto& v = j["color"]; d.color = glm::vec4(v[0], v[1], v[2], v[3]); }
     if (j.contains("depth_test")) j.at("depth_test").get_to(d.depth_test);
     if (j.contains("label")) j.at("label").get_to(d.label);
 }

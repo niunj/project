@@ -1,0 +1,4 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define NATIVE_SCREEN_FORMAT rgba16f
+#include "native_voxel_screen.glsl"

@@ -26,9 +26,6 @@
 using namespace vsgraysim::earth;
 using vsgraysim::PhysicsEngine;
 
-#include <vsg/maths/vec3.h>
-#include <vsg/maths/mat4.h>
-#include <vsg/io/Logger.h>
 
 #include <algorithm>
 #include <array>
@@ -46,7 +43,7 @@ using vsgraysim::PhysicsEngine;
 
 namespace {
 
-using vsg::dvec3;
+using glm::dvec3;
 
 // ---------------------------------------------------------------------------
 // Minimal PNG writer (8-bit RGB, no interlace). Only needs zlib.
@@ -153,7 +150,7 @@ bool voxelAt(const VoxelTerrainPhysics& physics, const dvec3& p) {
 // voxel is hit.  The ray may start outside the grid.
 bool rayVoxel(const VoxelTerrainPhysics& physics, const dvec3& origin, const dvec3& dir,
               double maxDist, dvec3& hit, dvec3& normal) {
-    const vsg::dbox bounds = physics.bounds();
+    const auto bounds = physics.bounds();
     const double cell = physics.cellSize();
     const int cx = physics.columnsX(), cz = physics.columnsZ(), layers = physics.layers();
     const dvec3 lo{bounds.min.x, bounds.min.y, bounds.min.z};
@@ -231,18 +228,18 @@ dvec3 shade(const dvec3& hit, const dvec3& normal, const dvec3& eye) {
     dvec3 albedo = checker ? dvec3{0.62, 0.60, 0.57} : dvec3{0.55, 0.53, 0.50};
 
     // Directional key light (upper-front-left).
-    const dvec3 keyDir = vsg::normalize(dvec3{-0.45, 0.85, 0.30});
-    const dvec3 fillDir = vsg::normalize(dvec3{0.60, 0.35, -0.70});
-    const dvec3 rimDir  = vsg::normalize(dvec3{0.20, 0.20, -0.95});
-    const dvec3 viewDir = vsg::normalize(eye - hit);
+    const dvec3 keyDir = glm::normalize(dvec3{-0.45, 0.85, 0.30});
+    const dvec3 fillDir = glm::normalize(dvec3{0.60, 0.35, -0.70});
+    const dvec3 rimDir  = glm::normalize(dvec3{0.20, 0.20, -0.95});
+    const dvec3 viewDir = glm::normalize(eye - hit);
 
-    const double nDotKey  = std::max(0.0, vsg::dot(normal, keyDir));
-    const double nDotFill = std::max(0.0, vsg::dot(normal, fillDir));
-    const double nDotRim  = std::max(0.0, vsg::dot(normal, rimDir));
+    const double nDotKey  = std::max(0.0, glm::dot(normal, keyDir));
+    const double nDotFill = std::max(0.0, glm::dot(normal, fillDir));
+    const double nDotRim  = std::max(0.0, glm::dot(normal, rimDir));
 
     // Specular highlight from the key light (Blinn-Phong).
-    const dvec3 halfV = vsg::normalize(keyDir + viewDir);
-    const double spec = std::pow(std::max(0.0, vsg::dot(normal, halfV)), 32.0);
+    const dvec3 halfV = glm::normalize(keyDir + viewDir);
+    const double spec = std::pow(std::max(0.0, glm::dot(normal, halfV)), 32.0);
 
     const dvec3 ambient{0.14, 0.15, 0.17};
     const dvec3 color = ambient
@@ -266,11 +263,11 @@ Camera orbitCamera(const dvec3& target, double radius,
     cam.eye = target + dvec3{radius * std::cos(el) * std::cos(az),
                              radius * std::sin(el),
                              radius * std::cos(el) * std::sin(az)};
-    cam.forward = vsg::normalize(target - cam.eye);
+    cam.forward = glm::normalize(target - cam.eye);
     // Right = normalize(forward x worldUp). Up = right x forward.
     const dvec3 worldUp{0, 1, 0};
-    cam.right = vsg::normalize(vsg::cross(cam.forward, worldUp));
-    cam.up = vsg::cross(cam.right, cam.forward);
+    cam.right = glm::normalize(glm::cross(cam.forward, worldUp));
+    cam.up = glm::cross(cam.right, cam.forward);
     const double aspect = 4.0 / 3.0;
     cam.orthoHalfWidth = radius * fovScale;
     cam.orthoHalfHeight = cam.orthoHalfWidth / aspect;
@@ -279,15 +276,15 @@ Camera orbitCamera(const dvec3& target, double radius,
 
 RenderResult renderView(const VoxelTerrainPhysics& physics, const Camera& cam,
                         const std::string& path, int width = 800, int height = 600,
-                        const std::vector<std::pair<vsg::dmat4,vsg::dvec3>>* debrisBoxes = nullptr) {
+                        const std::vector<std::pair<glm::dmat4,glm::dvec3>>* debrisBoxes = nullptr) {
     PngWriter png(path, width, height);
-    const vsg::dbox bounds = physics.bounds();
+    const auto bounds = physics.bounds();
     const dvec3 lo{bounds.min.x, bounds.min.y, bounds.min.z};
     const dvec3 hi{bounds.max.x, bounds.max.y, bounds.max.z};
     const dvec3 centre = (lo + hi) * 0.5;
     // Push the ray origin far back along -forward so we definitely start outside.
-    const double startBack = vsg::length(hi - lo) * 0.5 + 1.0;
-    const double maxDist = vsg::length(hi - lo) * 1.5 + 2.0;
+    const double startBack = glm::length(hi - lo) * 0.5 + 1.0;
+    const double maxDist = glm::length(hi - lo) * 1.5 + 2.0;
 
     // Background: vertical gradient sky.
     for (int y = 0; y < height; ++y) {
@@ -321,10 +318,10 @@ RenderResult renderView(const VoxelTerrainPhysics& physics, const Camera& cam,
     if (debrisBoxes && !debrisBoxes->empty()) {
         auto project = [&](const dvec3& p) -> std::pair<int,int> {
             const dvec3 rel = p - cam.eye;
-            const double depth = vsg::dot(rel, cam.forward);
+            const double depth = glm::dot(rel, cam.forward);
             if (depth < 1e-6) return {-1, -1};
-            const double sx = vsg::dot(rel, cam.right);
-            const double sy = vsg::dot(rel, cam.up);
+            const double sx = glm::dot(rel, cam.right);
+            const double sy = glm::dot(rel, cam.up);
             const double scale = double(width) / (2.0 * cam.orthoHalfWidth);
             return {int((0.5 + sx / (2.0 * cam.orthoHalfWidth)) * width),
                     int((0.5 - sy / (2.0 * cam.orthoHalfHeight)) * height)};
@@ -337,7 +334,7 @@ RenderResult renderView(const VoxelTerrainPhysics& physics, const Camera& cam,
                 {-halfExtents.x, halfExtents.y,-halfExtents.z},{-halfExtents.x, halfExtents.y, halfExtents.z}};
             dvec3 world[8];
             for (int k = 0; k < 8; ++k) {
-                const auto w = transform * vsg::dvec4(corners[k], 1.0);
+                const auto w = transform * glm::dvec4(corners[k], 1.0);
                 world[k] = {w.x, w.y, w.z};
             }
             static const int edges[12][2] = {{0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},
@@ -395,7 +392,6 @@ int main(int argc, char** argv) {
         else { std::cerr << "unknown flag: " << flag << "\n"; return 2; }
     }
 
-    vsg::Logger::instance()->level = vsg::Logger::LOGGER_WARN;
     fs::create_directories(outDirArg);
     const fs::path outDir = fs::absolute(outDirArg);
     auto log = [&](const std::string& m) { std::cout << "[voxel_target_sim] " << m << "\n"; };
@@ -415,11 +411,11 @@ int main(int argc, char** argv) {
             throw std::runtime_error("physics state did not adopt the voxel model");
         log("physics bound: " + std::to_string(physics.voxelCount()) + " voxels");
 
-        const vsg::dbox bounds = physics.bounds();
+        const auto bounds = physics.bounds();
         const dvec3 centre{(bounds.min.x+bounds.max.x)*.5,
                            (bounds.min.y+bounds.max.y)*.5,
                            (bounds.min.z+bounds.max.z)*.5};
-        const double radius = vsg::length(bounds.max - bounds.min) * 0.5;
+        const double radius = glm::length(bounds.max - bounds.min) * 0.5;
 
         auto makeViews = [&](double scale) {
             struct V { std::string name; Camera cam; };
@@ -430,7 +426,7 @@ int main(int argc, char** argv) {
             };
         };
         auto renderAll = [&](const std::string& label,
-                             const std::vector<std::pair<vsg::dmat4,vsg::dvec3>>* debrisBoxes = nullptr) {
+                             const std::vector<std::pair<glm::dmat4,glm::dvec3>>* debrisBoxes = nullptr) {
             for (const auto& v : makeViews(1.55)) {
                 const auto file = (outDir / (label+"-"+v.name+".png")).string();
                 const auto s = renderView(physics, v.cam, file, 800, 600, debrisBoxes);
@@ -487,7 +483,7 @@ int main(int argc, char** argv) {
         VoxelTerrainDebris debris(bullet, physics);
         const std::size_t spawned = debris.spawn(clusters, 8);
         log("debris spawned=" + std::to_string(spawned));
-        std::vector<std::pair<vsg::dmat4,vsg::dvec3>> debrisBoxes;
+        std::vector<std::pair<glm::dmat4,glm::dvec3>> debrisBoxes;
         if (spawned) {
             const auto t0 = debris.transforms();
             for (int i=0;i<12;++i) debris.step(1./30.);

@@ -1,0 +1,122 @@
+#version 450
+// One bounded workgroup is the sole writer of the renderer's persistent
+// physical table. No host query, GPU spin lock or unbounded probing.
+layout(local_size_x=128) in;
+layout(std430,binding=0) readonly buffer Packet {uint src[];};
+struct Entry {uvec4 key; uint age; uint previous; uint pad0; uint pad1;};
+layout(std430,binding=1) coherent buffer Cache {Entry slots[];};
+layout(std430,binding=2) writeonly buffer Commands {uint cmd[];};
+layout(std430,binding=3) writeonly buffer Directory {uint address[];};
+shared uvec4 keys[1024];
+shared uint age[1024],resolved[1024],victim[1024];
+// 30.5 KiB including the key table. Reuse the links as the replacement
+// queue after every lane has reserved its live pages.
+shared uint head[512],freePrefix[128];
+shared uint misses,evicted,resident,needsSlots;
+uint bucket(uvec4 key){return (key.x^key.y^key.z^key.w)&511u;}
+void main(){
+    uint i=gl_LocalInvocationIndex;
+    uint base=src[0],cap=src[1],count=src[2];
+    bool reset=src[3]!=0u,same=src[5]!=0u;
+    if(i==0u){misses=0u;evicted=0u;resident=0u;needsSlots=0u;}
+    for(uint j=i;j<512u;j+=128u)head[j]=0xffffffffu;
+    barrier();
+    for(uint j=i;j<cap;j+=128u){
+        age[j]=reset?0u:slots[j].age;
+        if(!same) {
+            keys[j]=reset?uvec4(0):slots[j].key;
+            if(age[j]!=0u)victim[j]=atomicExchange(head[bucket(keys[j])],j);
+        }
+    }
+    barrier();
+    // Reserve every hit before replacing any page. Keys are unique in
+    // the packet, including when multiple views of a chart alias a page.
+    for(uint j=i;j<count;j+=128u){
+        uint at=same?0x80000000u|j:src[8u+j];
+        uint found=0xffffffffu;
+        if((at&0x80000000u)!=0u)found=slots[at&1023u].previous;
+        else if(!reset){
+            uvec4 key=uvec4(src[at],src[at+1],src[at+2],src[at+3]);
+            for(uint k=head[bucket(key)];k!=0xffffffffu;k=victim[k])
+                if(all(equal(keys[k],key))){found=k;break;}
+        }
+        resolved[j]=found;
+        if(found!=0xffffffffu)age[found]=0xffffffffu;
+        else atomicAdd(needsSlots,1u);
+    }
+    barrier();
+    // Empty before cold, oldest before warm, slot number breaks age ties.
+    // Ages saturate well before the 22-bit order field wraps.
+    if(needsSlots!=0u){
+        // Stable free list, eight adjacent physical slots per lane. The
+        // common case (camera motion within the reserve) needs no sorting.
+        uint bits=0u;
+        for(uint j=0u;j<8u;++j)if(i*8u+j<cap&&age[i*8u+j]==0u)bits|=1u<<j;
+        freePrefix[i]=bitCount(bits);
+        barrier();
+        for(uint step=1u;step<128u;step<<=1u) {
+            uint more=i>=step?freePrefix[i-step]:0u;
+            barrier();
+            freePrefix[i]+=more;
+            barrier();
+        }
+        if(needsSlots<=freePrefix[127]) {
+            uint at=freePrefix[i]-bitCount(bits);
+            while(bits!=0u) {
+                victim[at++]=8u*i+uint(findLSB(bits));
+                bits&=bits-1u;
+            }
+            barrier();
+        } else {
+            // Only a full pool needs LRU selection. Bound the sorting
+            // network by the actual partition rather than the device limit.
+            uint width=1u<<uint(findMSB(max(1u,cap-1u))+1);
+            for(uint j=i;j<width;j+=128u) {
+                uint a=age[min(j,cap-1u)];
+                uint score=a==0u?0u:4194302u-min(a,4194301u);
+                victim[j]=(j<cap&&a!=0xffffffffu)?(score<<10u)|j:0xffffffffu;
+            }
+            barrier();
+            for(uint k=2u;k<=width;k*=2u)for(uint d=k/2u;d>0u;d/=2u) {
+                for(uint j=i;j<width/2u;j+=128u) {
+                    uint a=j+(j&~(d-1u)),b=a+d;
+                    uint x=victim[a],y=victim[b];
+                    victim[a]=(a&k)==0u?min(x,y):max(x,y);
+                    victim[b]=(a&k)==0u?max(x,y):min(x,y);
+                }
+                barrier();
+            }
+        }
+        for(uint j=i;j<count;j+=128u)if(resolved[j]==0xffffffffu){
+            uint index=atomicAdd(misses,1u);
+            uint physical=victim[index]&1023u;
+            if(age[physical]!=0u)atomicAdd(evicted,1u);
+            uint at=src[8u+j];
+            keys[physical]=uvec4(src[at],src[at+1],src[at+2],src[at+3]);
+            age[physical]=0xffffffffu;
+            resolved[j]=physical;
+            cmd[8u+2u*index]=at;
+            cmd[9u+2u*index]=base+physical;
+        }
+        barrier();
+    }
+    for(uint j=i;j<cap;j+=128u){
+        if(!same)slots[j].key=keys[j];
+        uint a=age[j];
+        if(a!=0u)atomicAdd(resident,1u);
+        slots[j].age=a==0u?0u:a==0xffffffffu?1u:min(a+1u,4194301u);
+        if(j<count)slots[j].previous=resolved[j];
+    }
+    for(uint j=i;j<src[4];j+=128u){
+        bool packed=src[6]!=0u;
+        uint at=8u+(same?0u:count)+(packed?j:2u*j);
+        uint dst=packed?src[at]>>10u:src[at];
+        uint id=packed?src[at]&1023u:src[at+1u];
+        address[dst]=512u*(base+resolved[id]);
+    }
+    barrier();
+    if(i==0u){
+        cmd[0]=misses; cmd[1]=1u; cmd[2]=1u;
+        cmd[3]=evicted; cmd[4]=resident;
+    }
+}

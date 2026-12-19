@@ -21,6 +21,4 @@ target_include_directories(vsgraysim_algo PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/include
 )
-target_link_libraries(vsgraysim_algo PUBLIC
-    vsgraysim_common
-)
+target_link_libraries(vsgraysim_algo PRIVATE nlohmann_json::nlohmann_json)

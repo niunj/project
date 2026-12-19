@@ -1,0 +1,165 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_voxel.glsl"
+#define NATIVE_ATMOSPHERE_NO_TEXTURES
+#include "native_voxel_atmosphere.glsl"
+#define NATIVE_CLOUD_GLOBAL_BUFFER voxelFrame.clouds
+#include "native_voxel_volume_cloud.glsl"
+#include "native_voxel_ocean_sky_coords.glsl"
+#include "native_voxel_published_cloud.glsl"
+
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=1,rgba16f) uniform writeonly image2D reflectedEnvironment;
+
+vec3 oceanCloudAxes(vec3 vector) {
+    return vec3(dot(vector,voxelFrame.cloudEast.xyz),dot(vector,voxelFrame.cloudUp.xyz),
+        dot(vector,voxelFrame.cloudNorth.xyz));
+}
+
+struct OceanCloudLayer {
+    float entry, depth, centre;
+    uint cloud;
+};
+
+OceanCloudLayer oceanCloudLayer(NativeCloudObject object,uint index,vec2 interval,
+                                vec3 origin,vec3 direction,float angularFootprint,vec3 regime) {
+    float extent=interval.y-interval.x;
+    OceanCloudLayer layer=OceanCloudLayer(interval.x,0.0,0.0,index);
+
+    // Nonuniform quadrature samples the full body, with more resolution
+    // near the light-catching boundary. The angular footprint filters wisps.
+    const int stepCount=12;
+    for(int i=0;i<stepCount;++i) {
+        float a=float(i)/float(stepCount),b=float(i+1)/float(stepCount);
+        float start=interval.x+extent*a*a,end=interval.x+extent*b*b;
+        float distance=.5*(start+end);
+        float footprint=max(.35*(end-start),angularFootprint*distance);
+        float opticalDepth=nativeCloudExtinction(nativeCloudDensity(object,origin+direction*distance,footprint,0.0,regime))*(end-start);
+        // The visible side dominates a thick volume. A mass centroid
+        // incorrectly shades the opaque core instead of the lit boundary.
+        layer.centre+=exp(-layer.depth)*(1.-exp(-opticalDepth))*distance;
+        layer.depth+=opticalDepth;
+        if(layer.depth>9.)break;
+    }
+    layer.centre/=max(.0001,1.-exp(-layer.depth));
+    return layer;
+}
+
+vec4 oceanCloudRadiance(vec3 worldOrigin,vec3 direction,float angularFootprint,vec3 clearSky) {
+    uint count=min(voxelFrame.options.w,uint(NATIVE_CLOUD_CAPACITY));
+    if(count==0u&&publishedCloud.size.x==0u)return vec4(clearSky,0.0);
+    vec3 origin=oceanCloudAxes(worldOrigin-voxelFrame.cloudOrigin.xyz);
+    vec3 ray=oceanCloudAxes(direction);
+    vec3 worldLight,direct;
+    nativeCloudIlluminant(worldLight,direct);
+    vec3 sun=nativeUnit(oceanCloudAxes(worldLight),vec3(0,1,0));
+    bool lit=nativeCloudIlluminates(direct);
+    vec3 ground=nativeCloudGroundBounce();
+    vec2 span=publishedCloud.size.x>0u?publishedCloudSpan(origin,ray,160000.):vec2(0);
+    bool hasLocal=span.y>span.x;
+    const int capacity=3;
+    OceanCloudLayer layers[capacity];
+    for(int i=0;i<capacity;++i)layers[i]=OceanCloudLayer(1.e9,0.0,0.0,0u);
+    vec3 regime=nativeCloudWeatherProfile();
+    for(uint index=0u;index<count;++index) {
+        NativeCloudObject object=voxelFrame.clouds[index];
+        vec2 interval=nativeCloudInterval(object,origin,ray,160000.0);
+        // A farther interval cannot displace any of the three retained
+        // layers. Empty nearer intervals never enter the retained set.
+        if(interval.y<=interval.x||interval.x>=layers[capacity-1].entry)continue;
+        for(int side=0;side<(hasLocal?2:1);++side) {
+            vec2 part=interval;
+            if(hasLocal) {
+                if(side==0)part.y=min(part.y,span.x);
+                else part.x=max(part.x,span.y);
+            }
+            if(part.y<=part.x||part.x>=layers[capacity-1].entry)continue;
+            OceanCloudLayer layer=oceanCloudLayer(object,index,part,origin,ray,angularFootprint,regime);
+            if(layer.depth<=.003)continue;
+            for(int level=0;level<capacity;++level)if(layer.entry<layers[level].entry) {
+                OceanCloudLayer farther=layers[level];
+                layers[level]=layer;
+                layer=farther;
+            }
+        }
+    }
+
+    float cosine=clamp(dot(ray,sun),-1.0,1.0);
+    vec2 cloudPrecipitation=regime.xy;
+    float phase=nativeCloudSkyPhase(cosine,cloudPrecipitation.y);
+    vec3 iceHalo=vec3(0);
+    bool needIceHalo=lit;
+    float remaining=1.0,weightedDistance=0.0;
+    vec3 radiance=vec3(0);
+    for(int i=0;i<=capacity;++i) {
+        // The clipped regional intervals lie entirely before or after the authority box.
+        // Insert its exact water integral once between them, also when all three are empty.
+        if(hasLocal&&(i==capacity||span.x<=layers[min(i,capacity-1)].entry)) {
+            NativeCloudVolume local=NativeCloudVolume(radiance,remaining,weightedDistance,0xffffffffu,0.);
+            vec3 localSky=nativeSkyIrradianceAt(worldOrigin+direction*(.5*(span.x+span.y)));
+            integratePublishedCloud(local,span,origin,ray,sun,direct,localSky,angularFootprint);
+            radiance=local.radiance;remaining=local.transmittance;weightedDistance=local.weightedDistance;
+            hasLocal=false;
+        }
+        if(i==capacity)break;
+        OceanCloudLayer layer=layers[i];
+        if(layer.depth<=0.0||remaining<.006)break;
+        vec3 point=origin+ray*layer.centre;
+        NativeCloudObject object=voxelFrame.clouds[layer.cloud];
+        float iceFraction=nativeCloudIceWeight(object);
+        if(needIceHalo&&iceFraction>0.0) {
+            iceHalo=nativeCloudIceHalo(cosine,angularFootprint);
+            needIceHalo=false;
+        }
+        vec3 waterCorona=nativeCloudWaterCorona(cosine,angularFootprint,cloudPrecipitation.x,object);
+        float solarDepth=lit?nativeCloudShadowDepth(object,point,sun,4,40.0,regime):0.0;
+        float overhead=nativeCloudShadowDepth(object,point,vec3(0,1,0),4,40.0,regime);
+        // A lower bank reflected in the water is also shaded by the upper
+        // decks. Use the same candidate pair as the primary cloud march.
+        if(lit&&solarDepth<10.) {
+            ivec2 upstream=nativeCloudLightBlockers(int(layer.cloud),count,sun);
+            for(int j=0;j<2;++j)if(upstream[j]>=0)
+                solarDepth+=nativeCloudShadowDepth(voxelFrame.clouds[upstream[j]],point,sun,3,40.,regime);
+        }
+        float footprint=angularFootprint*layer.centre;
+        float sigma=nativeCloudExtinction(nativeCloudDensity(object,point,footprint,0.0,regime));
+        vec2 depth=vec2(solarDepth,overhead);
+        vec4 escape=nativeCloudNeighbourhood(object,point,sigma,footprint,sun,regime,depth);
+        vec3 cloudSky=nativeSkyIrradianceAt(nativeCloudWorldPoint(point));
+        vec3 single;
+        vec3 source=nativeCloudSourceComponents(depth.x,depth.y,sigma*35.,phase,direct,cloudSky,ground,
+            object.windTime.y,0.0,cloudPrecipitation,waterCorona,iceHalo,iceFraction,single);
+        source=single+nativeCloudDiffuseTransport(max(vec3(0),source-single),cloudSky,ground,ray,sun,
+                                                 depth,escape,0.,1.-iceFraction);
+        float transmission=exp(-layer.depth);
+        float weight=remaining*(1.0-transmission);
+        radiance+=weight*source;
+        weightedDistance+=weight*layer.centre;
+        remaining*=transmission;
+    }
+
+    float opacity=1.0-remaining;
+    if(opacity<1.e-4)return vec4(clearSky,0.0);
+    float distance=weightedDistance/opacity;
+    vec3 transmittance;
+    vec3 cloud=nativeAirTransmissionAt(worldOrigin,radiance/opacity,worldOrigin+direction*distance,transmittance);
+    // The alpha channel is a weighted cloud distance in kilometres. It
+    // permits a parallax correction at the water surface without another march.
+    return vec4(mix(clearSky,cloud,opacity),smoothstep(.015,.18,opacity)*distance*.001);
+}
+
+void main() {
+    ivec2 pixel=ivec2(gl_GlobalInvocationID.xy),resolution=imageSize(reflectedEnvironment);
+    if(any(greaterThanEqual(pixel,resolution)))return;
+    vec2 uv=(vec2(pixel)+.5)/vec2(resolution);
+    vec3 origin=nativeOceanSkyOrigin();
+    vec3 direction=nativeOceanSkyRay(uv);
+    float azimuthFootprint=length(direction-nativeOceanSkyRay(uv+vec2(1.0/float(resolution.x),0.0)));
+    float verticalFootprint=length(direction-nativeOceanSkyRay(uv+vec2(0.0,1.0/float(resolution.y))));
+    float footprint=max(azimuthFootprint,verticalFootprint);
+    // Match the direct sky's quadrature, with coverage based on the
+    // cache texel rather than the unrelated viewer's camera/FOV.
+    vec3 clearSky=nativeSkyRadianceAt(origin,direction,false,max(.000015,.5*verticalFootprint),5);
+    vec4 environment=oceanCloudRadiance(origin,direction,footprint,clearSky);
+    imageStore(reflectedEnvironment,pixel,clamp(environment,vec4(0),vec4(64000.0)));
+}

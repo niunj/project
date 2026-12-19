@@ -1,0 +1,36 @@
+{
+  "format": "vsgraysim-terrain-region-v1",
+  "name": "吉斯伯恩·凯蒂海岸",
+  "center_lon_lat": [
+    178.0273,
+    -38.6778
+  ],
+  "span_m": 1000,
+  "cell_size_m": 5,
+  "utc": "2026-12-08T00:00:00Z",
+  "water": "coastal",
+  "sea_level_m": 0,
+  "water_cut_m": 0.12,
+  "source_receipt": "source.json",
+  "elevation": {
+    "type": "dtm",
+    "spacing_m": 1,
+    "vertical_reference": "orthometric",
+    "geoid": "nz_linz_nzgeoid2016.tif",
+    "files": [
+      "dem/BG43_10000_0404.tif"
+    ]
+  },
+  "imagery": {
+    "acquisition": "2025-12",
+    "spacing_m": 0.05,
+    "files": [
+      "rgb/BG43_1000_3236.tif",
+      "rgb/BG43_1000_3237.tif",
+      "rgb/BG43_1000_3238.tif",
+      "rgb/BG43_1000_3336.tif",
+      "rgb/BG43_1000_3337.tif",
+      "rgb/BG43_1000_3338.tif"
+    ]
+  }
+}

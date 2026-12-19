@@ -1,5 +1,7 @@
 # 场景配置说明
 
+> 2026-12-16：本目录旧台北、山地、沙漠示例仅保留配置参考，配套旧地形已退役，不再作为可直接运行的验收入口。后续统一使用 `models/Terrain/Regions/kaikoura/semantic/roam.json`。旧任务尚未迁移到凯库拉，不能仅替换地名或坐标。
+
 本目录包含 vsgraysimulation 的场景配置文件示例。
 
 ## 文件列表

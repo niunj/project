@@ -1,14 +1,17 @@
+import {ViewportVideo, supportsViewportVideo, viewportCodec, viewportPackets} from './viewport-video';
 import {VoxelEarthView, type RunSurface} from './voxel-earth-view';
 import {type Anchor, type Vec} from './earth-geo';
+import {type ModelExperiment, type PickedCell} from './model-panel';
 
 export type Api = <T>(path: string, method?: string, body?: object) => Promise<T>;
 type EarthScale = 'globe' | 'tb';
 type Camera = { preset: EarthScale; yaw_deg: number; pitch_deg: number; zoom: number; pan_x: number; pan_y: number; focus_m?: [number, number, number] };
-type ViewScope = { key: string; body: object; shared: boolean };
+type SectionPick = {seq:number; frame_serial:number; x:number; y:number};
+type ViewScope = { key: string; body: object; shared: boolean; forceNative: boolean; publishedCloud: boolean };
 type ViewConnection = {
   id: string; scope: ViewScope; client: string; abort: AbortController;
   sentRevision: number; displayedRevision: number; frameToken: string;
-  sending: boolean; reading: boolean;
+  sending: boolean; reading: boolean; decoder?:ViewportVideo;
 };
 const orbitDegreesPerPixel = .008 * 180 / Math.PI;
 const zoomPerNotch = .82;
@@ -25,6 +28,19 @@ export class EarthViewport {
   private readonly rendererToggle = document.querySelector<HTMLButtonElement>('#toggle-earth-renderer')!;
   private readonly gpuCanvas = document.createElement('canvas');
   private readonly markerLayer = document.createElement('div');
+  private readonly sectionButton = document.createElement('button');
+  private readonly sectionPanel = document.createElement('div');
+  private readonly sectionTarget = document.createElement('select');
+  private readonly sectionAxis = document.createElement('select');
+  private readonly sectionPosition = document.createElement('input');
+  private readonly sectionSide = document.createElement('button');
+  private readonly sectionStatus = document.createElement('span');
+  private readonly sceneOverlays = {reference_grid:false,pose_tracks:false,observed_tracks:false};
+  private readonly gridButton = document.createElement('button');
+  private readonly tracksButton = document.createElement('button');
+  private readonly observedTracksButton = document.createElement('button');
+  private sectionReverse = false;
+  private sectionPick?: SectionPick;
   private gpu?: VoxelEarthView;
   private localOpening = false;
   private localUnavailable = false;
@@ -33,27 +49,47 @@ export class EarthViewport {
   private pickSequence = 0;
   private anchor: Anchor = {lat:25.078,lon:121.772};
   private markerNodes: {element: HTMLElement; position: Vec; world: boolean}[]=[];
-  private preferVsg=new URLSearchParams(location.search).get('renderer')==='vsg';
+  private rendererChoice=new URLSearchParams(location.search).get('renderer');
   private camera = homeCamera('globe');
   private scope?: ViewScope;
   private view?: ViewConnection;
   private opening = false;
+  private closing?: Promise<void>;
   private generation = 0;
   private retryAt = 0;
-  private dragging?: { id: number; x: number; y: number; action: 'orbit' | 'pan' | 'dolly' };
+  private dragging?: { id: number; x: number; y: number; action: 'orbit' | 'pan' | 'dolly' | 'pose' };
+  private modelPose = [0,0,0];
+  private modelRadarRays = false;
+  private modelExperiment?: ModelExperiment;
+  private cellPick?: {x:number;y:number;seq:number};
   private cameraVersion = 0;
+  private videoFailed=false;
   private minimumCameraVersion = 0;
   onScaleChange?: (scale: EarthScale) => void;
   onGroundPick?: (position: Vec) => void;
+  onModelPoseDrag?: (yaw: number, pitch: number) => void;
+  onModelManualCamera?: () => void;
+  onModelCell?: (hit:PickedCell) => void;
 
   constructor(private readonly api: Api, private readonly token: () => string) {
+    const activityChanged=()=>{
+      ++this.cameraVersion;
+      const view=this.view;
+      if(view && !view.sending) void this.sendCamera(view);
+    };
+    document.addEventListener('visibilitychange',activityChanged);
+    window.addEventListener('focus',activityChanged);
+    window.addEventListener('blur',activityChanged);
+    window.addEventListener('pagehide',()=>this.resetConnection());
     this.gpuCanvas.className='webgpu-earth';
     this.gpuCanvas.hidden=true;
     this.gpuCanvas.setAttribute('aria-hidden','true');
     this.markerLayer.className='earth-markers';
     this.canvas.before(this.gpuCanvas,this.markerLayer);
+    this.installSections();
+    this.installSceneOverlays();
     this.rendererToggle.addEventListener('click',()=>{
-      this.preferVsg=!!this.gpu;
+      this.rendererChoice=this.gpu?'native':'webgpu';
       this.resetConnection();
       this.message.textContent='正在切换地球渲染方式';
       this.message.hidden=false;
@@ -67,7 +103,10 @@ export class EarthViewport {
     document.querySelector('#reset-camera')!.addEventListener('click', () => this.setPreset(this.camera.preset));
     this.canvas.addEventListener('pointerdown', event => {
       if (event.button < 0 || event.button > 2) return;
-      const action = event.button === 2 ? 'dolly' : event.shiftKey || (event.button === 0 && event.ctrlKey) ? 'pan' : 'orbit';
+      if (event.altKey && !this.sectionPanel.hidden) return;
+      if (this.studio()) this.onModelManualCamera?.();
+      const action = event.button === 2 ? 'dolly' : event.shiftKey && event.button===0 && this.studio() ? 'pose'
+        : event.shiftKey || (event.button === 0 && event.ctrlKey) ? 'pan' : 'orbit';
       event.preventDefault();
       this.canvas.focus({preventScroll: true});
       this.canvas.setPointerCapture(event.pointerId);
@@ -79,6 +118,7 @@ export class EarthViewport {
       if (!drag || drag.id !== event.pointerId) return;
       const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
       if (drag.action === 'dolly') this.zoom(Math.exp(dy * .0035));
+      else if (drag.action === 'pose') this.onModelPoseDrag?.(dx*orbitDegreesPerPixel,dy*orbitDegreesPerPixel);
       else if (drag.action === 'pan' && !this.studio()) {
         this.camera.pan_x = clamp(this.camera.pan_x - dx * .0016, -4, 4);
         this.camera.pan_y = clamp(this.camera.pan_y + dy * .0016, -4, 4);
@@ -94,6 +134,17 @@ export class EarthViewport {
     this.canvas.addEventListener('contextmenu', event => event.preventDefault());
     this.canvas.addEventListener('dblclick', () => this.setPreset(this.camera.preset));
     this.canvas.addEventListener('click', event=>{
+      if(event.altKey && !this.sectionPanel.hidden && this.canvas.dataset.renderer==='native_voxel') {
+        const rect=this.canvas.getBoundingClientRect();
+        const serial=Number(this.canvas.dataset.nativeFrame);
+        if(rect.width>0 && rect.height>0 && Number.isSafeInteger(serial) && serial>0) {
+          this.sectionPick={seq:++this.pickSequence,frame_serial:serial,
+            x:clamp((event.clientX-rect.x)/rect.width,0,1),y:clamp((event.clientY-rect.y)/rect.height,0,1)};
+          this.sectionStatus.textContent='正在读取体素';
+          ++this.cameraVersion;
+        }
+        return;
+      }
       if (!event.altKey || !this.gpu) return;
       void this.pickGround(event);
     });
@@ -117,6 +168,9 @@ export class EarthViewport {
     });
     window.setInterval(() => void this.updateConnection(), 33);
     const paint=()=>{
+      const view=this.view;
+      if(view && !document.hidden && !view.sending && view.sentRevision<this.cameraVersion)
+        void this.sendCamera(view);
       if (this.gpu && !document.hidden && !this.canvas.hidden) {
         const before=this.gpuCanvas.dataset.frames;
         this.gpu.frame(this.camera,this.anchor,this.cameraVersion);
@@ -127,29 +181,100 @@ export class EarthViewport {
     requestAnimationFrame(paint);
   }
 
-  show(key: string, source: object, preset: EarthScale, shared = false, anchor?: Anchor) {
+  private installSections() {
+    this.sectionPanel.className='glass section-tools';
+    this.sectionPanel.hidden=true;
+    this.sectionButton.type=this.sectionSide.type='button';
+    this.sectionButton.textContent='体素剖切';
+    this.sectionButton.setAttribute('aria-pressed','false');
+    this.sectionButton.hidden=true;
+    this.sectionAxis.setAttribute('aria-label','剖切轴');
+    this.sectionTarget.setAttribute('aria-label','剖切目标');
+    this.sectionAxis.replaceChildren(...['X','Y','Z'].map((axis,i)=>new Option(axis,String(i))));
+    this.sectionTarget.add(new Option('自动目标',''));
+    this.sectionPosition.type='range';
+    this.sectionPosition.min='0';
+    this.sectionPosition.max='1';
+    this.sectionPosition.step='.001';
+    this.sectionPosition.value='.5';
+    this.sectionPosition.setAttribute('aria-label','剖切位置');
+    this.sectionSide.textContent='反向保留';
+    this.sectionSide.setAttribute('aria-pressed','false');
+    this.sectionStatus.setAttribute('role','status');
+    this.sectionStatus.textContent='Alt + 单击查看体素';
+    this.sectionPanel.append(this.sectionTarget,this.sectionAxis,this.sectionPosition,this.sectionSide,this.sectionStatus);
+    document.querySelector('#view-tools')?.append(this.sectionButton,this.sectionPanel);
+    this.sectionButton.addEventListener('click',()=>{
+      this.sectionPanel.hidden=!this.sectionPanel.hidden;
+      this.sectionButton.setAttribute('aria-pressed',String(!this.sectionPanel.hidden));
+      this.sectionPick=undefined;
+      if(this.gpu) this.resetConnection();
+      ++this.cameraVersion;
+    });
+    for(const input of [this.sectionAxis,this.sectionTarget,this.sectionPosition])
+      input.addEventListener('input',()=>{ ++this.cameraVersion; });
+    this.sectionSide.addEventListener('click',()=>{
+      this.sectionReverse=!this.sectionReverse;
+      this.sectionSide.setAttribute('aria-pressed',String(this.sectionReverse));
+      ++this.cameraVersion;
+    });
+  }
+
+  private installSceneOverlays() {
+    const buttons=[['reference_grid',this.gridButton,'参考网格'],
+      ['pose_tracks',this.tracksButton,'规划航迹'],
+      ['observed_tracks',this.observedTracksButton,'运行轨迹']] as const;
+    for(const [key,button,label] of buttons) {
+      button.type='button';
+      button.textContent=label;
+      button.hidden=true;
+      button.setAttribute('aria-pressed','false');
+      button.addEventListener('click',()=>{
+        const wasServer=this.usesNative();
+        this.sceneOverlays[key]=!this.sceneOverlays[key];
+        button.setAttribute('aria-pressed',String(this.sceneOverlays[key]));
+        if(wasServer!==this.usesNative())this.resetConnection();
+        ++this.cameraVersion;
+      });
+    }
+    document.querySelector('#view-tools')?.append(this.gridButton,this.tracksButton,this.observedTracksButton);
+  }
+
+  show(key: string, source: object, preset: EarthScale, shared = false, anchor?: Anchor, forceNative = false, publishedCloud = false) {
     if (anchor && Number.isFinite(anchor.lat) && Number.isFinite(anchor.lon) && JSON.stringify(anchor)!==JSON.stringify(this.anchor)) {
       this.anchor=anchor;
       ++this.cameraVersion;
     }
-    if (key === this.scope?.key) return;
+    if (key === this.scope?.key && this.scope.forceNative===forceNative && this.scope.publishedCloud===publishedCloud) return;
+    const sameModel = this.scope && 'model_id' in this.scope.body && 'model_id' in source &&
+      this.scope.body.model_id===source.model_id;
     this.resetConnection();
-    this.scope = { key, body: source, shared };
-    this.rendererToggle.hidden=this.studio();
+    this.cellPick=undefined;
+    this.sectionPick=undefined;
+    this.sectionPanel.hidden=true;
+    this.sectionButton.setAttribute('aria-pressed','false');
+    this.sectionButton.hidden='model_id' in source || 'sensor_preview' in source;
+    this.gridButton.hidden=this.tracksButton.hidden=this.observedTracksButton.hidden=this.sectionButton.hidden||forceNative;
+    this.scope = { key, body: source, shared, forceNative, publishedCloud };
+    this.rendererToggle.hidden=this.studio()||forceNative||publishedCloud;
     this.slider.min = shared ? '-10.64' : '-2';
     this.slider.max = shared ? '7.96' : '2';
-    this.setPreset(preset);
+    if (!sameModel) this.setPreset(preset);
     this.minimumCameraVersion = this.cameraVersion;
     this.status.textContent = '正在准备三维视口';
-    this.message.textContent = this.studio() ? '正在加载独立模型' : preset === 'globe' ? '正在加载地球' : '正在加载局部地形';
+    this.message.textContent = 'sensor_preview' in source ? 'GPU 正在测量草稿参数' :
+      this.studio() ? '正在加载独立模型' : preset === 'globe' ? '正在加载地球' : '正在加载局部地形';
     this.message.hidden = false;
   }
 
   clear() {
     this.scope = undefined;
+    this.sectionPanel.hidden=this.sectionButton.hidden=true;
+    this.gridButton.hidden=this.tracksButton.hidden=this.observedTracksButton.hidden=true;
     this.resetConnection();
     this.context.clearRect(0,0,this.canvas.width,this.canvas.height);
     delete this.canvas.dataset.layoutRevision;
+    this.canvas.dispatchEvent(new CustomEvent('radio-validation-frame'));
   }
 
   focus(position: [number, number, number]) {
@@ -160,8 +285,11 @@ export class EarthViewport {
   }
 
   resetConnection() {
-    this.view?.abort.abort();
-    this.view = undefined;
+    if(this.view) {
+      this.view.abort.abort();
+      this.closeViewport(this.view.id,this.view.client);
+      this.view=undefined;
+    }
     this.localRun?.abort();
     this.localRun=undefined;
     this.gpu?.destroy();
@@ -170,12 +298,21 @@ export class EarthViewport {
     this.markerLayer.hidden=true;
     this.canvas.classList.remove('local-earth-active');
     this.canvas.removeAttribute('data-renderer');
+    delete this.canvas.dataset.contentRevision;
     this.localUnavailable=false;
     this.localDisplayedRevision=-1;
     delete this.canvas.dataset.activeGround;
     this.clearPick();
     ++this.generation;
     this.retryAt = 0;
+  }
+
+  private closeViewport(id: string,client: string) {
+    const closing=fetch('/api/v1/views/'+encodeURIComponent(id),{
+      method:'DELETE',headers:{'X-Client-Id':client},keepalive:true,signal:AbortSignal.timeout(2000)
+    }).then(()=>{},()=>{});
+    this.closing=closing;
+    void closing.then(()=>{if(this.closing===closing)this.closing=undefined;});
   }
 
   chooseScale(scale: EarthScale) {
@@ -191,13 +328,26 @@ export class EarthViewport {
 
   private studio() { return !!this.scope && 'model_id' in this.scope.body; }
 
+  private usesNative() {
+    if (!this.sectionPanel.hidden) return true;
+    if (this.camera.preset!=='globe'&&Object.values(this.sceneOverlays).some(Boolean)) return true;
+    if (this.scope?.forceNative || this.scope?.publishedCloud) return true;
+    if (this.rendererChoice==='native'||this.rendererChoice==='vsg') return true;
+    if (this.rendererChoice==='webgpu') return false;
+    // The native viewport draws scene effects from the same committed world frame.
+    return true;
+  }
+
   private setPreset(preset: EarthScale) {
+    if (this.studio()) this.onModelManualCamera?.();
+    const wasNative=this.usesNative();
     const changedScale = preset !== this.camera.preset;
     if ((preset === 'globe') !== (this.camera.preset === 'globe')) {
       this.message.textContent = preset === 'globe' ? '正在加载地球' : '正在加载局部地形';
       this.message.hidden = false;
     }
     this.camera = homeCamera(preset);
+    if (wasNative!==this.usesNative()) this.resetConnection();
     this.slider.value = '0';
     for (const button of this.presets) {
       if (this.scope?.shared) button.removeAttribute('aria-pressed');
@@ -212,33 +362,82 @@ export class EarthViewport {
   }
 
   private setZoom(zoom: number) {
+    if (this.studio()) this.onModelManualCamera?.();
     this.camera.zoom = this.scope?.shared ? clamp(zoom, .004, 1600) : clamp(zoom, .25, 4);
     this.slider.valueAsNumber = -Math.log2(this.camera.zoom);
     ++this.cameraVersion;
   }
 
   private rotate(dx: number, dy: number) {
+    if (this.studio()) this.onModelManualCamera?.();
     const yaw = this.camera.yaw_deg + dx * orbitDegreesPerPixel;
     this.camera.yaw_deg = yaw - Math.round(yaw / 360) * 360;
     this.camera.pitch_deg = clamp(this.camera.pitch_deg + dy * orbitDegreesPerPixel, -89, 89);
     ++this.cameraVersion;
   }
 
-  private cameraRequest(scope: ViewScope) {
+  modelCamera() {
+    return this.scope && this.studio() ? this.cameraRequest(this.scope,false) : undefined;
+  }
+
+  pickModelCell(clientX:number,clientY:number) {
+    if (!this.studio() || this.canvas.dataset.renderer!=='vsg'&&this.canvas.dataset.renderer!=='native_voxel') return false;
+    const rect=this.canvas.getBoundingClientRect();
+    const scale=Math.min(rect.width/this.canvas.width,rect.height/this.canvas.height);
+    const width=this.canvas.width*scale,height=this.canvas.height*scale;
+    const x=(clientX-rect.left-(rect.width-width)/2)/width;
+    const y=(clientY-rect.top-(rect.height-height)/2)/height;
+    if (x<0 || x>1 || y<0 || y>1) return false;
+    this.cellPick={x,y,seq:++this.cameraVersion};
+    return true;
+  }
+
+  setModelSweepYaw(yaw: number) {
+    if (!this.studio()) return;
+    this.camera.yaw_deg=yaw-Math.round(yaw/360)*360;
+    ++this.cameraVersion;
+  }
+
+  setModelPose(rotation: number[]) {
+    if (this.modelPose.every((value,index)=>value===rotation[index])) return;
+    this.modelPose=rotation;
+    ++this.cameraVersion;
+  }
+
+  setModelRadarRays(visible: boolean) {
+    if (this.modelRadarRays===visible) return;
+    this.modelRadarRays=visible;
+    ++this.cameraVersion;
+  }
+
+  setModelExperiment(experiment: ModelExperiment) {
+    this.modelExperiment=experiment;
+    ++this.cameraVersion;
+  }
+
+  private cameraRequest(scope: ViewScope, includePick=true) {
     const run='run_id' in scope.body;
+    const activity={lighting_visible:!document.hidden,lighting_priority:document.hasFocus()?2:1};
+    const section=this.sectionPanel.hidden?{}:{section:{object:this.sectionTarget.value,
+      axis:Number(this.sectionAxis.value),position:this.sectionPosition.valueAsNumber,reverse:this.sectionReverse},
+      ...(this.sectionPick?{section_pick:this.sectionPick}:{})};
+    const overlays=this.gridButton.hidden?{}:{scene_overlays:{...this.sceneOverlays}};
     if (run) {
       const globe=this.camera.preset==='globe' || (scope.shared && this.camera.zoom>180);
-      return {...this.camera, input_revision:this.cameraVersion, preset:globe?'globe':'scene',
+      return {...this.camera, ...activity, ...section, ...overlays, input_revision:this.cameraVersion, preset:globe?'globe':'scene',
         zoom:clamp(globe && scope.shared ? this.camera.zoom/920 : this.camera.zoom,.25,4)};
     }
-    return {...this.camera, input_revision: this.cameraVersion, preset: scope.shared ? 'workspace'
+    const studio='model_id' in scope.body ? {model_rotation_deg:this.modelPose,radar_rays:this.modelRadarRays,
+      model_experiment:this.modelExperiment,
+      ...(includePick && this.cellPick ? {pick_cell:this.cellPick} : {})} : {};
+    return {...this.camera, ...studio, ...activity, ...section, ...overlays, input_revision: this.cameraVersion, preset: scope.shared ? 'workspace'
       : this.camera.preset === 'tb' ? 'area' : 'globe'};
   }
 
   private async updateConnection() {
     const {scope, view} = this, client = this.token();
     if (!scope || !client || document.hidden || Date.now() < this.retryAt) return;
-    if (!this.studio() && !this.preferVsg && !this.localUnavailable) {
+    if (!this.studio() && !this.usesNative() && !this.localUnavailable) {
       if (!this.gpu && !this.localOpening) void this.openLocal(scope,client);
       return;
     }
@@ -247,14 +446,20 @@ export class EarthViewport {
       if (!view.reading) void this.readFrames(view);
       return;
     }
-    if (this.opening) return;
-    if (view) this.resetConnection();
+    if (this.opening || this.closing) return;
+    if (view) {this.resetConnection();return;}
     this.opening = true;
     const generation = this.generation;
     const camera = this.cameraRequest(scope);
     try {
-      const {view_id} = await this.api<{view_id: string}>('/views', 'POST', {...scope.body, camera});
-      if (this.generation !== generation || this.token() !== client) return;
+      const video=!this.videoFailed && !('model_id' in scope.body) && await supportsViewportVideo();
+      if(this.generation!==generation || this.token()!==client)return;
+      const {view_id} = await this.api<{view_id: string}>('/views', 'POST',
+        {...scope.body, camera,...(video?{video:'h264'}:{})});
+      if (this.generation !== generation || this.token() !== client) {
+        this.closeViewport(view_id,client);
+        return;
+      }
       this.view = {id:view_id, scope, client, abort:new AbortController(), sentRevision:camera.input_revision,
         displayedRevision:-1, frameToken:'', sending:false, reading:false};
       void this.readFrames(this.view);
@@ -346,7 +551,7 @@ export class EarthViewport {
       const gpu=await VoxelEarthView.create(this.gpuCanvas,client);
       if (this.generation!==generation || this.token()!==client) {gpu.destroy();return;}
       this.gpu=gpu;
-      this.rendererToggle.textContent='VSG 视图';
+      this.rendererToggle.textContent='原生视图';
       this.gpuCanvas.hidden=false;
       this.markerLayer.hidden=false;
       this.canvas.classList.add('local-earth-active');
@@ -390,7 +595,11 @@ export class EarthViewport {
       view.sentRevision = camera.input_revision;
     } catch (error) {
       if (this.view === view && this.token() === view.client) this.report(error);
-    } finally { view.sending = false; }
+    } finally {
+      view.sending = false;
+      if(document.hidden && this.view===view && camera.input_revision<this.cameraVersion)
+        void this.sendCamera(view);
+    }
   }
 
   private async readFrames(view: ViewConnection) {
@@ -398,9 +607,8 @@ export class EarthViewport {
     const current = () => this.view === view && this.token() === view.client;
     try {
       while (current() && !document.hidden) {
-        const scale = this.camera.preset;
         const response = await fetch('/api/v1/views/' + view.id + '/frame', {
-          headers: {'X-Client-Id': view.client, 'X-After-Frame': view.frameToken, 'X-Wait-For-Frame': '1'},
+          headers: {'X-Client-Id': view.client, 'X-After-Frame': view.frameToken, 'X-Wait-For-Frame': '1','X-Video-Stream':'1'},
           signal: AbortSignal.any([view.abort.signal, AbortSignal.timeout(3500)])
         });
         if (!current()) return;
@@ -411,28 +619,45 @@ export class EarthViewport {
         }
         if (response.status === 404) { this.resetConnection(); return; }
         if (!response.ok) throw new Error((await response.json()).message ?? '视口暂不可用');
-        view.frameToken = response.headers.get('X-Frame-Token') ?? '';
-        const revisionHeader = response.headers.get('X-Camera-Revision');
-        const revision = revisionHeader === null ? undefined : Number(revisionHeader);
-        if (revision !== undefined && revision < Math.max(view.displayedRevision,this.minimumCameraVersion)) {
-          await response.body?.cancel();
-          continue;
+        const streaming=response.headers.get('Content-Type')==='application/vnd.voxel.avc-stream';
+        this.canvas.dataset.transport=streaming?'avc-stream':'single-frame';
+        for await(const packet of viewportPackets(response)) {
+          if(!current()||document.hidden)return;
+          view.frameToken=packet.headers.get('X-Frame-Token')??'';
+          const rev=packet.headers.get('X-Camera-Revision');
+          const revision=rev===null?undefined:Number(rev);
+          if(revision!==undefined&&revision<Math.max(view.displayedRevision,this.minimumCameraVersion))continue;
+          const scale=this.camera.preset;
+          let bitmap:ImageBitmap|VideoFrame;
+          if(packet.headers.get('X-Frame-Codec')===viewportCodec) {
+            const encoded=await packet.arrayBuffer();
+            if(!current())return;
+            try {
+              view.decoder??=new ViewportVideo(view.abort.signal);
+              bitmap=await view.decoder.decode(encoded);
+            } catch(error) {
+              if(current()){this.videoFailed=true;this.resetConnection();}
+              return;
+            }
+          } else bitmap=await createImageBitmap(await packet.blob());
+          try {
+            if(current()&&this.camera.preset===scale&&
+                (revision===undefined||revision>=this.minimumCameraVersion))
+              this.displayFrame(bitmap,packet.headers,view,revision);
+          } finally {bitmap.close();}
         }
-        const bitmap = await createImageBitmap(await response.blob());
-        if (current() && this.camera.preset === scale &&
-            (revision === undefined || revision >= this.minimumCameraVersion)) {
-          this.displayFrame(bitmap,response.headers,view,revision);
-        }
-        bitmap.close();
       }
     } catch (error) {
       if (current()) this.report(error);
     } finally { view.reading = false; }
   }
 
-  private displayFrame(bitmap: ImageBitmap, headers: Headers, view: ViewConnection, revision?: number) {
-    if (this.canvas.width !== bitmap.width || this.canvas.height !== bitmap.height) {
-      this.canvas.width = bitmap.width; this.canvas.height = bitmap.height;
+  private displayFrame(bitmap: ImageBitmap|VideoFrame, headers: Headers, view: ViewConnection, revision?: number) {
+    const width='displayWidth' in bitmap ? bitmap.displayWidth : bitmap.width;
+    const height='displayHeight' in bitmap ? bitmap.displayHeight : bitmap.height;
+    this.canvas.dataset.codec=headers.get('X-Frame-Codec')??'jpeg';
+    if (this.canvas.width !== width || this.canvas.height !== height) {
+      this.canvas.width = width; this.canvas.height = height;
     }
     this.context.drawImage(bitmap, 0, 0);
     if (revision !== undefined) view.displayedRevision = revision;
@@ -444,10 +669,48 @@ export class EarthViewport {
     this.canvas.dataset.layoutRevision = layout;
     this.canvas.dataset.cameraRevision = headers.get('X-Camera-Revision') ?? '';
     this.canvas.dataset.cameraZoom = headers.get('X-Camera-Zoom') ?? '';
-    this.canvas.dataset.renderer='vsg';
+    this.canvas.dataset.nativeFrame=headers.get('X-Native-Frame')??'';
+    this.canvas.dataset.renderer=headers.get('X-Render-Backend')??'vsg';
+    this.canvas.dataset.solidInstances=headers.get('X-Native-Solid-Instances')??'';
+    this.canvas.dataset.solidFallback=headers.get('X-Native-Solid-Fallback')??'';
+    this.canvas.dataset.earthTiles=headers.get('X-Earth-Tiles')??'';
+    const available=headers.get('X-Voxel-Solids');
+    if(available && this.sectionTarget.dataset.ids!==available) {
+      this.sectionTarget.dataset.ids=available;
+      const object=this.sectionTarget.value;
+      this.sectionTarget.replaceChildren(new Option('自动目标',''),
+        ...(JSON.parse(available) as string[]).map(id=>new Option(id,id)));
+      if(Array.from(this.sectionTarget.options).some(option=>option.value===object))this.sectionTarget.value=object;
+    }
+    const result=headers.get('X-Section-Pick');
+    if(result && this.sectionPick) {
+      const hit=JSON.parse(result);
+      if(hit.seq===this.sectionPick.seq) {
+        this.sectionPick=undefined;
+        this.sectionStatus.textContent=hit.status==='hit' ? `${hit.object} · ${hit.cap?'剖面':'表面'} [${hit.cell.join(', ')}]` :
+          hit.status==='expired' ? '该画面已更新，请重新点选' : '当前位置没有体素';
+      }
+    }
+    const pick=headers.get('X-Cell-Pick');
+    if (pick && this.cellPick) {
+      const hit=JSON.parse(pick) as PickedCell;
+      if (hit.seq===this.cellPick.seq) {
+        this.cellPick=undefined;
+        this.onModelCell?.(hit);
+      }
+    }
+    const geometry = headers.get('X-Content-Revision') ?? '';
+    if (this.canvas.dataset.contentRevision !== geometry) {
+      this.canvas.dataset.contentRevision = geometry;
+      this.canvas.dispatchEvent(new Event('voxel-content-revision'));
+    }
+    const radio=headers.get('X-Radio-Validation');
+    const packet=radio?JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(radio),c=>c.charCodeAt(0)))):null;
+    this.canvas.dispatchEvent(new CustomEvent('radio-validation-frame',{detail:
+      packet?.tick===this.canvas.dataset.tick&&packet?.content_revision===geometry?packet:null}));
     this.rendererToggle.textContent='WebGPU 视图';
     this.message.hidden = true;
-    this.status.textContent = 'Vulkan · ' + bitmap.width + ' × ' + bitmap.height +
+    this.status.textContent = (this.canvas.dataset.renderer==='native_voxel' ? '原生 Vulkan · ' : 'Vulkan · ') + width + ' × ' + height + (this.canvas.dataset.codec===viewportCodec?' · H.264':'') +
       (layout ? ' · 共享工程 r' + layout : ' · 渲染帧 #' + this.canvas.dataset.sequence + ' · 步 ' + this.canvas.dataset.tick);
   }
 

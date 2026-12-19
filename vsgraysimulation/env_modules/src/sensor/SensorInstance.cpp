@@ -38,20 +38,21 @@ std::vector<SensorInstance> SensorRegistry::createFromScene(const SceneData& dat
         SensorInstance inst;
         inst.desc = &d;
         inst.profile = profileFromDesc(d);
-        vsg::dquat rotation{0,0,0,1};
+        glm::dquat rotation{1,0,0,0};
 
         if (const SceneObjectDesc* plat = data.findObject(d.platform)) {
-            rotation=simcore::headingRotation(plat->rotation_deg.y,plat->rotation_deg.x,plat->rotation_deg.z);
-            inst.position_enu = plat->position_enu + rotation*d.aperture_offset;
+            rotation=simcore::bodyHeading(plat->rotation_deg.y,plat->rotation_deg.x,plat->rotation_deg.z);
+            inst.position_enu = plat->position_enu + rotation*glm::dvec3(d.aperture_offset.x,d.aperture_offset.y,d.aperture_offset.z);
         } else {
-            inst.position_enu = d.aperture_offset;   // 未绑定平台: ENU 原点安装
+            inst.position_enu = glm::dvec3(d.aperture_offset.x,d.aperture_offset.y,d.aperture_offset.z);   // 未绑定平台: ENU 原点安装
             std::fprintf(stderr,
                          "[registry] 传感器 %s 平台未绑定: '%s' (ENU 原点安装)\n",
                          d.name.c_str(), d.platform.c_str());
         }
 
-        const double len = vsg::length(d.direction);
-        inst.los_dir = rotation*((len > 1e-9) ? vsg::dvec3(d.direction / len) : vsg::dvec3(0.0, 0.0, -1.0));
+        const glm::dvec3 dir(d.direction.x,d.direction.y,d.direction.z);
+        const double len = glm::length(dir);
+        inst.los_dir = rotation*((len > 1e-9) ? (dir / len) : glm::dvec3(0.0, 0.0, -1.0));
         inst.renderable = (d.frame_kind == "VIS" || d.frame_kind == "SWIR" ||
                            d.frame_kind == "MWIR" || d.frame_kind == "LWIR");
         out.push_back(std::move(inst));

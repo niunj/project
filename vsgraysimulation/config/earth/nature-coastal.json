@@ -1,0 +1,18 @@
+{
+  "water": {
+    "body": "ocean",
+    "extinction_per_m": 0.0,
+    "breaking": 1.0,
+    "caustics": 0.55
+  },
+  "terrain": {
+    "height_blend": 0.72,
+    "relief": 1.0,
+    "wet_margin_m": 0.34
+  },
+  "vegetation": {
+    "transmission": 0.72,
+    "flexibility": 1.0,
+    "shelter": 0.35
+  }
+}

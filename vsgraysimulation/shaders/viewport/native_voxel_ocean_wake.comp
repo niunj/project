@@ -1,0 +1,290 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_voxel.glsl"
+
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=1,rgba16f) uniform writeonly image2D wakeField;
+
+layout(set=0,binding=2,rgba16f) uniform readonly image2D shallow;
+shared uint wakeMask;
+shared uint foamMask[6];
+
+bool overlapsTile(vec2 centre,vec2 halfSpan,vec2 low,vec2 high) {
+    return all(greaterThanEqual(centre+halfSpan,low))&&all(lessThanEqual(centre-halfSpan,high));
+}
+
+vec3 waveAt(vec4 packet,vec4 shape,vec2 point,float footprint) {
+    vec2 offset=point-packet.xy;
+    float width=shape.x,k=shape.y;
+    float radius=sqrt(dot(offset,offset)+.04*width*width),delta=radius-packet.z;
+    float span=3.0*width;
+    if(abs(delta)>=span)return vec3(0);
+    float retained=1.0-smoothstep(.65,2.9,k*footprint);
+    if(retained<=0.0)return vec3(0);
+    // Same compact dispersive packet and derivative used by the fluid
+    // surface. The finest render chart band-limits it to its sample spacing.
+    float edge=1.0-delta*delta/(span*span);
+    float envelope=edge*edge*edge;
+    float gradient=-6.0*delta/(span*span)*edge*edge;
+    float phase=k*delta,amplitude=packet.w*retained;
+    return vec3(amplitude*envelope*cos(phase),
+        offset/radius*amplitude*(gradient*cos(phase)-k*envelope*sin(phase)));
+}
+
+float noiseAt(vec2 point) {
+    ivec2 cell=ivec2(floor(point));
+    vec2 f=fract(point);
+    f=f*f*(3.0-2.0*f);
+    float sum=0.0;
+    for(int y=0;y<2;++y)for(int x=0;x<2;++x) {
+        uvec2 id=uvec2(cell+ivec2(x,y));
+        uint n=(id.x*1597334677u)^(id.y*3812015801u);
+        n=(n^(n>>16))*2246822519u;
+        sum+=float(n^(n>>13))*(1.0/4294967296.0)*(x==0?1.0-f.x:f.x)*(y==0?1.0-f.y:f.y);
+    }
+    return sum;
+}
+
+float hullFoam(vec2 q,vec2 span,vec4 appearance,vec4 contour,float footprint) {
+    float station=q.x/span.x;
+    if(abs(station)>=1.0)return 0.0;
+    float ahead=station*contour.y;
+    float taper=.95*smoothstep(.42,1.0,ahead)+.53*smoothstep(.51,1.0,-ahead);
+    float exterior=sign(contour.x)*(q.y+contour.x*taper);
+    float shoulder=smoothstep(.36,.72,ahead)*(1.0-smoothstep(.85,1.0,ahead));
+    float transverse=(exterior-.16*span.y)/span.y;
+    float breaking=(exterior-(.70+.44*shoulder)*span.y)/span.y;
+    if(transverse<-1.5||breaking>1.5)return 0.0;
+    float longitudinal=1.0-smoothstep(.81,1.0,abs(station));
+    float wash=exp(-3.1*transverse*transverse);
+    float crest=exp(-4.0*breaking*breaking)*shoulder;
+    float detail=1.0-smoothstep(.55,2.8,footprint);
+    float texture=detail>0.0?noiseAt(vec2(q.x*.63-.72*contour.z,exterior*1.35)+appearance.w):.52;
+    float froth=wash*mix(.54,1.02,texture)+.72*crest*mix(.37,1.0,smoothstep(.18,.74,texture));
+    return clamp(appearance.z*longitudinal*froth,0.0,.94);
+}
+
+float foamAt(vec4 deposit,vec4 appearance,vec4 contour,vec2 point,float footprint) {
+    vec2 axis=appearance.xy,side=vec2(-axis.y,axis.x);
+    vec2 q=vec2(dot(point-deposit.xy,axis),dot(point-deposit.xy,side));
+    vec2 span=sqrt(deposit.zw*deposit.zw+vec2(.28*footprint*footprint));
+    if(contour.w==1.0)return hullFoam(q,span,appearance,contour,footprint)*deposit.w/span.y;
+    bool stern=contour.w==2.0;
+    float core=contour.z;
+    if(stern) {
+        // The same advected breakup spans neighbouring stern stamps. An
+        // unrelated seed per stamp averages into a smooth white ribbon.
+        vec2 band=vec2(dot(point,axis)*.27,dot(point,side)*.73)-voxelFrame.ocean.foamPattern.xy*vec2(2.25,3.0);
+        float meander=noiseAt(band*vec2(.86,.48))-.5;
+        q.y+=.40*span.y*meander;
+        vec2 shape=vec2(max(0.0,abs(q.x)-core)/(span.x-core),q.y/span.y);
+        float radius=dot(shape,shape);
+        if(radius>=1.0)return 0.0;
+        float cells=noiseAt(band+vec2(13.9,4.1));
+        float weave=smoothstep(.27,.75,cells);
+        float nearDetail=1.0-smoothstep(.65,3.0,footprint);
+        float edge=exp(-2.75*radius)*(1.0-smoothstep(.35,1.0,radius));
+        float foam=mix(.63,mix(.30,1.28,weave),nearDetail);
+        vec2 conservation=deposit.zw/span;
+        return clamp(appearance.z*conservation.x*conservation.y*edge*foam,0.0,.92);
+    }
+    vec2 normalised=vec2(max(0.0,abs(q.x)-core)/(span.x-core),q.y/span.y);
+    float radius=dot(normalised,normalised);
+    if(radius>=1.0)return 0.0;
+    float seed=appearance.w;
+    float detail=1.0-smoothstep(.55,2.8,footprint);
+    float streaks=noiseAt(q*vec2(.34,1.42)+vec2(seed,seed*.73));
+    float pockets=noiseAt(q*vec2(.91,2.28)+vec2(seed*.17,7.1));
+    float strands=mix(.53,.73*streaks+.27*pockets,detail);
+    float veil=exp(-2.85*radius)*(1.0-smoothstep(.45,1.0,radius));
+    vec2 conservation=deposit.zw/span;
+    return clamp(appearance.z*conservation.x*conservation.y*veil*
+        mix(.22,1.62,smoothstep(.21,.78,strands)),0.0,.94);
+}
+
+// Finite-volume shore response and moving waterline sources feed both
+// intersection and shading. Take the derivative of the same surface.
+vec4 shoreField(vec2 point) {
+    vec2 uv=2.*(point-voxelFrame.surfaceOrigin.xy);
+    if(voxelFrame.surfaceCounts.x==0u||any(lessThan(uv,vec2(1)))||any(greaterThanEqual(uv,vec2(318))))return vec4(0);
+    ivec2 p=ivec2(uv);
+    vec2 f=fract(uv);
+    vec4 a=imageLoad(shallow,p),b=imageLoad(shallow,p+ivec2(1,0));
+    vec4 c=imageLoad(shallow,p+ivec2(0,1)),d=imageLoad(shallow,p+1);
+    vec4 field=mix(mix(a,b,f.x),mix(c,d,f.x),f.y);
+    vec2 slope=2.*vec2(mix(b.x-a.x,d.x-c.x,f.y),mix(c.x-a.x,d.x-b.x,f.x));
+    // Remove exactly the incident long-wave band before adding this tile
+    // to the existing spectral surface. Retain all unresolved capillary detail.
+    vec3 base=vec3(0);
+    for(uint i=0u;i<voxelFrame.ocean.spectral.x;++i) {
+        vec4 h=voxelFrame.ocean.spectrum[i];
+        if(h.y>1.22)continue;
+        float phase=h.y*dot(h.zw,point)+voxelFrame.ocean.phases[i].x;
+        base+=h.x*vec3(cos(phase),-h.y*sin(phase)*h.zw);
+    }
+    float weight=smoothstep(1.,24.,min(min(uv.x,uv.y),min(319.-uv.x,319.-uv.y)));
+    vec3 excess=clamp(vec3(field.x,slope)-base,vec3(-1.,-.82,-.82),vec3(1.,.82,.82));
+    return vec4(excess,field.w)*weight;
+}
+
+vec2 displacement(vec2 q,vec4 body) {
+    float speed=body.w,beam=body.y;
+    float station=q.x/body.x;
+    float halfBeam=beam*(.50-.47*smoothstep(.23,.50,station)-.19*smoothstep(.34,.5,-station));
+    float across=abs(q.y)-halfBeam;
+    float amplitude=min(.86,min(.13*body.z,.009*speed*speed));
+    float reach=max(1.,beam*.19);
+    float y=across/reach;
+    float side=exp(-.68*y*y);
+    float shoulder=smoothstep(.18,.46,station)*(1.-smoothstep(.48,.53,station));
+    float run=(.48-station)*body.x;
+    float breaker=(abs(q.y)-max(0.,run)*.34-.06*beam)/reach;
+    float fan=exp(-.55*breaker*breaker)*smoothstep(-1.,reach,run)*exp(-max(0.,run)/(.48*body.x));
+    float trough=exp(-32.*(station-.13)*(station-.13));
+    float exit=exp(-105.*(station+.44)*(station+.44));
+    float crest=amplitude*(side*(.86*shoulder-.31*trough+.25*exit)+.43*fan*cos(2.5*breaker));
+    float foam=side*(shoulder+.37*exit+.23*(1.-smoothstep(.42,.51,abs(station))))+.69*fan;
+    return vec2(crest,foam*smoothstep(.65,8.,speed));
+}
+vec4 vesselField(vec2 point,float footprint) {
+    vec3 waves=vec3(0);
+    float foam=0.;
+    float time=voxelFrame.surfaceOrigin.z;
+    for(uint j=0u;j<voxelFrame.surfaceCounts.y;++j) {
+        vec4 pose=voxelFrame.waterHull[2*j],body=voxelFrame.waterHull[2*j+1];
+        vec2 axis=pose.zw,lateral=vec2(-axis.y,axis.x);
+        vec2 q=vec2(dot(point-pose.xy,axis),dot(point-pose.xy,lateral));
+        if(abs(q.x)>.7*body.x||abs(q.y)>body.y+.37*body.x)continue;
+        vec2 grid=point-voxelFrame.surfaceOrigin.xy;
+        float inside=voxelFrame.surfaceCounts.x!=0u?smoothstep(1.,12.,min(min(grid.x,grid.y),min(159.-grid.x,159.-grid.y))):0.;
+        // Keep the far-field fan. Close to the moving waterline the solver
+        // provides the displaced crest, avoiding duplicate bow energy.
+        float blend=1.-.72*inside*smoothstep(.2,.43,q.x/body.x);
+        vec2 h=displacement(q,body);
+        h.x*=blend;
+        // Aeration on the outward shoulder extends past the displaced crest.
+        // Do not suppress this cross-flow foam when blending displacements.
+        h.y*=mix(1.,.74,inside);
+        float e=max(.34,.48*footprint);
+        vec2 dx=vec2(e,0),dz=dx.yx;
+        vec2 slope=vec2(displacement(q+dx,body).x-displacement(q-dx,body).x,
+                        displacement(q+dz,body).x-displacement(q-dz,body).x)/max(.1,2.*e);
+        waves+=vec3(h.x,blend*(axis*slope.x+lateral*slope.y));
+        foam=max(foam,h.y*mix(.32,1.08,noiseAt(q*vec2(.34,.8)+vec2(time*1.35,.0))));
+    }
+    // Closest point on the recorded stern path. The trail drifts after
+    // emission, including when the hull has since turned or stopped.
+    float best=0.;
+    vec4 wake=vec4(0);
+    float crossTrack=0.;
+    vec2 outward=vec2(0);
+    for(uint j=0u;j<voxelFrame.surfaceCounts.z;++j) {
+        vec4 ab=voxelFrame.waterTrail[2*j],state=voxelFrame.waterTrail[2*j+1];
+        vec2 d=ab.zw-ab.xy;
+        float l2=dot(d,d);
+        float u=clamp(dot(point-ab.xy,d)/max(.001,l2),0.,1.);
+        vec2 offset=point-ab.xy-u*d;
+        float age=mix(state.x,state.y,u);
+        float spread=.25*state.z+age*(.36+.037*state.w);
+        float r2=dot(offset,offset)/(spread*spread);
+        if(r2>6.)continue;
+        float influence=exp(-.57*r2)*(1.-smoothstep(9.,24.,age))*smoothstep(.45,6.,state.w);
+        if(influence>best) {
+            best=influence;
+            crossTrack=length(offset);
+            outward=offset/max(.01,crossTrack);
+            wake=vec4(age,spread,state.w,state.z);
+        }
+    }
+    if(best>0.) {
+        float r=crossTrack/wake.y;
+        float eddies=noiseAt(.14*point+vec2(.32*time,0));
+        float n=noiseAt(point*.52+vec2(-.41*time,eddies*1.5));
+        float live=exp(-.072*wake.x);
+        float froth=smoothstep(.22,.83,.47*n+.53*eddies+.15*live);
+        float strand=exp(-8.*pow(abs(r-.74+.37*(eddies-.5)),2.));
+        foam=max(foam,best*(.26+.92*froth+.4*strand)*live);
+        // Dispersive stern shoulder. The wake arms keep widening even
+        // after the source has moved on, along the recorded course.
+        float spreadSpeed=.28*wake.z;
+        float band=max(1.3,.16*wake.w);
+        float distance=crossTrack-.23*wake.w-spreadSpeed*wake.x;
+        float k=clamp(9.81/max(1.,spreadSpeed*spreadSpeed),.29,1.48);
+        float taper=exp(-.38*distance*distance/(band*band));
+        float front=.19*taper*live*smoothstep(0.,.55,wake.x)*smoothstep(.0,.13,best);
+        waves.x+=front*cos(k*distance);
+        waves.yz-=outward*front*(k*sin(k*distance)+.76*distance/(band*band)*cos(k*distance));
+        foam=max(foam,front*(.46+1.08*froth));
+        waves.x+=.17*best*live*(n-.4);
+        waves.yz+=.12*best*live*(vec2(n,eddies)-.5);
+    }
+    return vec4(clamp(waves.x,-1.25,1.25),waves.yz,clamp(foam,0.,.97));
+}
+
+void main() {
+    ivec2 xy=ivec2(gl_GlobalInvocationID.xy),size=imageSize(wakeField);
+    int chartWidth=size.x/2;
+    bool nearChart=xy.x<chartWidth;
+    vec4 chart=nearChart?voxelFrame.ocean.wakeNear:voxelFrame.ocean.wakeFar;
+    float footprint=1.0/(chart.z*float(chartWidth));
+    ivec2 pixelInChart=ivec2(xy.x%chartWidth,xy.y);
+    vec2 tileLow=chart.xy+vec2((pixelInChart/8)*8)*footprint,tileHigh=tileLow+8.0*footprint;
+    uint lane=gl_LocalInvocationIndex;
+    if(lane==0u)wakeMask=0u;
+    if(lane<6u)foamMask[lane]=0u;
+    barrier();
+
+    uvec2 counts=voxelFrame.oceanDisturbance.counts.xy;
+    if(lane<counts.x) {
+        vec4 packet=voxelFrame.oceanDisturbance.packets[lane];
+        float reach=packet.z+3.0*voxelFrame.oceanDisturbance.waveShape[lane].x;
+        if(overlapsTile(packet.xy,vec2(reach),tileLow,tileHigh))atomicOr(wakeMask,1u<<lane);
+    }
+    for(uint i=lane;i<counts.y;i+=64u) {
+        vec4 deposit=voxelFrame.oceanDisturbance.foam[i];
+        vec2 axis=voxelFrame.oceanDisturbance.foamShape[i].xy;
+        vec4 contour=voxelFrame.oceanDisturbance.foamContour[i];
+        float across=contour.w==1.0?abs(contour.x)+2.6*deposit.w:deposit.w;
+        vec2 extent=abs(axis)*deposit.z+abs(axis.yx)*across+vec2(footprint);
+        if(overlapsTile(deposit.xy,extent,tileLow,tileHigh))atomicOr(foamMask[i>>5u],1u<<(i&31u));
+    }
+    barrier();
+
+    vec2 point=chart.xy+(vec2(pixelInChart)+.5)*footprint;
+    vec3 waves=vec3(0);
+    uint wavesHere=wakeMask;
+    while(wavesHere!=0u) {
+        uint index=uint(findLSB(wavesHere));
+        wavesHere&=wavesHere-1u;
+        waves+=waveAt(voxelFrame.oceanDisturbance.packets[index],voxelFrame.oceanDisturbance.waveShape[index],point,footprint);
+    }
+    float cleared=1.0,strongest=0.0;
+    for(uint group=0u;group<6u;++group) {
+        uint deposits=foamMask[group];
+        while(deposits!=0u&&cleared>.035) {
+            uint index=group*32u+uint(findLSB(deposits));
+            deposits&=deposits-1u;
+            float coverage=foamAt(voxelFrame.oceanDisturbance.foam[index],voxelFrame.oceanDisturbance.foamShape[index],
+                voxelFrame.oceanDisturbance.foamContour[index],point,footprint);
+            cleared*=1.0-coverage;
+            strongest=max(strongest,coverage);
+        }
+    }
+    // Aeration around fresh breaking wake crests follows the stamped wave
+    // gradient. Keep a thin connected veil beneath the brighter torn foam.
+    float steepness=smoothstep(.018,.092,length(waves.yz))*smoothstep(-.028,.042,waves.x);
+    float foam=mix(strongest,1.0-cleared,.64);
+    if(steepness>0.0) {
+        float tuft=noiseAt(point*vec2(.62,.81));
+        float tearing=smoothstep(.25,.76,tuft*.68+.32*noiseAt(point*vec2(1.71,2.38)+vec2(3.9,11.7)));
+        float fresh=.29*steepness*mix(.56,mix(.26,1.0,tearing),1.0-smoothstep(.72,2.70,footprint));
+        foam+=fresh*(1.0-foam);
+    }
+    vec4 shore=shoreField(point);
+    vec4 vessel=vesselField(point,footprint);
+    waves+=shore.xyz+vessel.xyz;
+    float windNoise=noiseAt(point*.73-voxelFrame.surfaceOrigin.z*vec2(.18,.11));
+    float surf=shore.w*mix(.46,1.,windNoise);
+    foam=1.-(1.-foam)*(1.-surf)*(1.-vessel.w);
+    imageStore(wakeField,xy,vec4(waves,foam));
+}

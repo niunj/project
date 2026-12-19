@@ -6,7 +6,7 @@
 #include "ViewportContext.h"
 #include "ViewportKit.h"
 #include "VoxelSceneFeature.h"
-#include <simcore/GeoFrame.h>
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 #include <spdlog/spdlog.h>
 
 #include <vsg/all.h>
@@ -465,7 +465,7 @@ void ScenePlatformMotion::onFrame(ViewportContext& context,const FrameTick& time
             }
             if(!instance.actor)continue;
             const double scale=body->second.provenance.value("units_to_metres",1.);
-            instance.actor->setMotion(fromScene*body->second.pose(snapshot->tick,snapshot->fixedStep)*vsg::scale(scale),travel/scale);
+            instance.actor->setMotion(fromScene*simcore::toScene(body->second.pose(snapshot->tick,snapshot->fixedStep))*vsg::scale(scale),travel/scale);
             instance.actor->setDisplayAngles(vsg::radians(yaw),vsg::radians(pitch));
             instance.actor->setEnabled(true);
             auto sceneFrame=time;

@@ -1,6 +1,6 @@
 #pragma once
 #include <QObject>
-#include <QProcess>
+namespace vsgraysim::process { class Child; }
 #include <QTemporaryDir>
 #include <vsgraysim/broker/EquipmentInfo.h>
 #include <nlohmann/json.hpp>
@@ -20,9 +20,9 @@ public:
     nlohmann::json status() const;
     nlohmann::json consoleStatus() const;
 private:
-    struct View {std::unique_ptr<QProcess> process;QString path;std::string scene;EquipmentInfo equipment;nlohmann::json report=nlohmann::json::object();};
+    struct View {std::shared_ptr<process::Child> process;QString path;std::string scene;EquipmentInfo equipment;nlohmann::json report=nlohmann::json::object();};
     QTemporaryDir directory_;
     std::map<uint32_t,View> views_;
-    std::map<QString,std::unique_ptr<QProcess>> consoles_;
+    std::map<QString,std::shared_ptr<process::Child>> consoles_;
 };
 }

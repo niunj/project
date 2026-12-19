@@ -7,10 +7,12 @@
 // 精确计算; 片上共享内存归约后写段部分和 partSum 槽 (每组单写者, 无原子)。
 // 段维 S 保证 GPU 并行度 (散射体集中单桶时组内迭代过长 → 分段铺满 SM)。
 // radar_echo_reduce.comp 随后无原子汇总各段 → echo。
-// E(n, fast) = Σₖ σₖ·exp(−j4πRₖ(n)/λ)·rect(fast − 2Rₖ(n)/c)   (与 B6 同式同序保护:
-//   bf/相位/波束增益表达式与原子版逐字符一致, 保证与 CPU 基准交叉对比不回归)。
+// E(n, fast) = Σₖ sₖ·exp(−j4πRₖ(n)/λ)，按 2Rₖ(n)/c 投入相邻快时间采样。
+// 相干表面模式在 sₖ 中计入直达路径的双程扩散及介质衰减。
 #version 460
 #extension GL_EXT_shader_atomic_float : require
+#extension GL_GOOGLE_include_directive : require
+#include "radar_direct.glsl"
 
 layout(local_size_x = 128) in;    // 每线程对应块内 1 个 fast bin (写回)
 
@@ -23,6 +25,7 @@ layout(set = 0, binding = 3) uniform Params {
     vec4 m0;         // (lambda, c, rangeMin, drFast)
     vec4 m1;         // (nPulses, nFast, enable, nScat)
     vec4 m2;         // P5: (beamWidth, gExp, hasBeam, 0)
+    vec4 m3;         // (noise RMS, seed, coherent surface, one-way dB/km)
 } pr;
 layout(set = 0, binding = 4) buffer MetaSorted { uint metaSorted[]; };   // bmin|bmax<<12 桶序
 layout(set = 0, binding = 5) buffer BucketOffs { uint offs[]; };         // 桶起始 (nFast+1)
@@ -75,6 +78,7 @@ void main() {
     const float rMin = pr.m0.z, drFast = pr.m0.w;
     const bool hasBeam = pr.m2.z > 0.5;
     const float gExp = pr.m2.y;
+    const bool surfaceModel = pr.m3.z > 0.5;
 
     // 段 [s0z, s1z) → (桶 j, 段内偏移) 双层遍历
     uint bucketBegin = 0u;
@@ -98,15 +102,16 @@ void main() {
             const vec4 p = posSorted[e];             // 桶序 coalesced 读
             const float R = distance(p.xyz, pr.ant[n].xyz);
             const float rMax = pr.ant[n].w;
-            if (R < rMin || (rMax > rMin && R > rMax)) continue;
+            if (R <= 0.0 || R < rMin || (rMax > rMin && R > rMax)) continue;
             const float bf = (R - rMin) * (2.0 / c) / drFast;
             if (bf < 0.0 || bf >= float(nFast)) continue;
             const uint bb = uint(floor(bf));
             if (bb + 1u < b0 || bb >= b0 + 128u) continue;              // 精确块判定
 
             // σₖ·exp(−j4πR/λ) (复乘, 与原子版同式)
-            const vec2 sig = sigSorted[e].xy;
-            const float ph = -4.0 * PI * R / lambda;
+            vec2 sig = sigSorted[e].xy;
+            if (surfaceModel) sig *= directRadarVoltage(R, pr.m3.w);
+            const float ph = surfaceModel ? directRadarPhase(R, lambda) : -4.0 * PI * R / lambda;
             const float cs = cos(ph), sn = sin(ph);
             float re = sig.x * cs - sig.y * sn;
             float im = sig.x * sn + sig.y * cs;

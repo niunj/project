@@ -24,7 +24,8 @@ struct LightCacheRecorded : vsg::Inherit<vsg::Command,LightCacheRecorded> {
 }
 CloudLightCache::CloudLightCache(vsg::Device* device,vsg::ref_ptr<vsg::vec4Array> source):source_(source) {
     state=vsg::vec4Array::create(218,vsg::vec4{});
-    bakedKeys=vsg::vec4Array::create(145,vsg::vec4{});
+    constexpr size_t keyCount=2*144;
+    bakedKeys=vsg::vec4Array::create(keyCount,vsg::vec4{});
     bakedKeyBuffer=vsg::BufferInfo::create(bakedKeys);
     state->properties.dataVariance=vsg::DYNAMIC_DATA;
     commands=vsg::Switch::create();
@@ -36,10 +37,10 @@ CloudLightCache::CloudLightCache(vsg::Device* device,vsg::ref_ptr<vsg::vec4Array
         auto zero=vsg::floatArray3D::create(1,1,1,0.f);zero->properties.format=VK_FORMAT_R32_SFLOAT;
         image=vsg::ImageInfo::create(sampler,zero);return;
     }
-    auto keyStorage=vsg::Buffer::create(145*sizeof(vsg::vec4),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_SHARING_MODE_EXCLUSIVE);
+    auto keyStorage=vsg::Buffer::create(keyCount*sizeof(vsg::vec4),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_SHARING_MODE_EXCLUSIVE);
     keyStorage->compile(device);
     auto keyMemory=vsg::DeviceMemory::create(device,keyStorage->getMemoryRequirements(device->deviceID),VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    keyStorage->bind(keyMemory,0);bakedKeyBuffer=vsg::BufferInfo::create(keyStorage,0,145*sizeof(vsg::vec4));
+    keyStorage->bind(keyMemory,0);bakedKeyBuffer=vsg::BufferInfo::create(keyStorage,0,keyCount*sizeof(vsg::vec4));
     constexpr int side=48,tile=side+2,axis=6;
     (*state)[0]=vsg::vec4(side,tile,axis,0);
     auto texture=vsg::Image::create();

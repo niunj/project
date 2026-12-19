@@ -10,7 +10,7 @@
 ///   h0(k) = √(S·D·dkx·dky/2)·(ξr+i·ξi)               (确定性高斯相位)
 #include "OceanFFTField.h"
 #include "WaveField.h"
-#include "EarthShader.h"
+#include "NativeComputeGrid.h"
 
 #include <vsg/all.h>
 #include <vsg/commands/PipelineBarrier.h>
@@ -111,10 +111,6 @@ struct OceanFFTField::Impl {
     vsg::ref_ptr<vsg::ImageView> spec[5];    // H, chopX, chopZ, slopeX, slopeZ
     vsg::ref_ptr<vsg::ImageView> fftA[5];
     vsg::ref_ptr<vsg::ImageView> fftB[5];
-    vsg::ref_ptr<vsg::PipelineLayout> specLayout, ifftLayout, compLayout;
-    vsg::ref_ptr<vsg::ComputePipeline> specPipe, ifftPipe, compPipe;
-    vsg::ref_ptr<vsg::DescriptorSet> specDS, compDS;
-    vsg::ref_ptr<vsg::DescriptorSet> ifftDS[5][2];  // 每场 × (行/列)
 };
 
 OceanFFTField::OceanFFTField() = default;
@@ -162,22 +158,18 @@ OceanFFTField::Result OceanFFTField::buildOffscreen(vsg::Device& deviceArg,uint3
     dispView_ = makeStorageImg(device, VK_FORMAT_R32G32B32A32_SFLOAT, N, N);
     foamView_ = makeStorageImg(device, VK_FORMAT_R32G32B32A32_SFLOAT, N, N);
 
-    // ---- shader ----
-    auto shSpec = vsgraysim::earth::earthShader("ocean_fft_spectrum.comp");
-    auto shIfft = vsgraysim::earth::earthShader("ocean_ifft.comp");
-    auto shComp = vsgraysim::earth::earthShader("ocean_fft_compose.comp");
+    auto spectrum=NativeComputeGrid::create();
+    spectrum->shaders={"ocean_fft_spectrum.comp"};
+    spectrum->pushBytes=sizeof(SpecPush);
+    auto inverse=NativeComputeGrid::create();
+    inverse->shaders={"ocean_ifft.comp"};
+    inverse->pushBytes=sizeof(IfftPush);
+    auto compose=NativeComputeGrid::create();
+    compose->shaders={"ocean_fft_compose.comp"};
+    compose->pushBytes=sizeof(CompPush);
 
     // ---- spectrum 管线 (binding0 h0 sampler, 1..5 输出 spec) ----
     {
-        vsg::DescriptorSetLayoutBindings b{
-            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
-        for (uint32_t i = 1; i <= 5; ++i)
-            b.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-        auto dsl = vsg::DescriptorSetLayout::create(b);
-        impl_->specLayout = vsg::PipelineLayout::create(
-            vsg::DescriptorSetLayouts{dsl},
-            vsg::PushConstantRanges{{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(float) * 6}});
-        impl_->specPipe = vsg::ComputePipeline::create(impl_->specLayout, shSpec);
         auto h0Info = vsg::ImageInfo::create(impl_->h0Sampler, impl_->h0View,
                                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         vsg::Descriptors ds{vsg::DescriptorImage::create(h0Info, 0)};
@@ -186,27 +178,19 @@ OceanFFTField::Result OceanFFTField::buildOffscreen(vsg::Device& deviceArg,uint3
                 vsg::ImageInfo::create(vsg::ref_ptr<vsg::Sampler>{}, impl_->spec[i],
                                        VK_IMAGE_LAYOUT_GENERAL), i + 1, 0,
                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
-        impl_->specDS = vsg::DescriptorSet::create(dsl, ds);
+        spectrum->resources.push_back(std::move(ds));
     }
 
     // ---- ifft 管线 (binding0 src storage, 1 dst storage; push N,count,scale,transpose) ----
     {
-        vsg::DescriptorSetLayoutBindings b{
-            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
-        auto dsl = vsg::DescriptorSetLayout::create(b);
-        impl_->ifftLayout = vsg::PipelineLayout::create(
-            vsg::DescriptorSetLayouts{dsl},
-            vsg::PushConstantRanges{{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t) * 2 + sizeof(float) * 2}});
-        impl_->ifftPipe = vsg::ComputePipeline::create(impl_->ifftLayout, shIfft);
         // 每场: 行 (spec→fftA, transpose=0), 列 (fftA→fftB, transpose=1)
         for (int i = 0; i < 5; ++i) {
-            impl_->ifftDS[i][0] = vsg::DescriptorSet::create(dsl, vsg::Descriptors{
+            inverse->resources.push_back(vsg::Descriptors{
                 vsg::DescriptorImage::create(vsg::ImageInfo::create(vsg::ref_ptr<vsg::Sampler>{},
                     impl_->spec[i], VK_IMAGE_LAYOUT_GENERAL), 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
                 vsg::DescriptorImage::create(vsg::ImageInfo::create(vsg::ref_ptr<vsg::Sampler>{},
                     impl_->fftA[i], VK_IMAGE_LAYOUT_GENERAL), 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)});
-            impl_->ifftDS[i][1] = vsg::DescriptorSet::create(dsl, vsg::Descriptors{
+            inverse->resources.push_back(vsg::Descriptors{
                 vsg::DescriptorImage::create(vsg::ImageInfo::create(vsg::ref_ptr<vsg::Sampler>{},
                     impl_->fftA[i], VK_IMAGE_LAYOUT_GENERAL), 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
                 vsg::DescriptorImage::create(vsg::ImageInfo::create(vsg::ref_ptr<vsg::Sampler>{},
@@ -216,16 +200,6 @@ OceanFFTField::Result OceanFFTField::buildOffscreen(vsg::Device& deviceArg,uint3
 
     // ---- compose 管线 (binding0..4 采样 fftB, 5/6 输出 disp/foam) ----
     {
-        vsg::DescriptorSetLayoutBindings b;
-        for (uint32_t i = 0; i < 5; ++i)
-            b.push_back({i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-        b.push_back({5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-        b.push_back({6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-        auto dsl = vsg::DescriptorSetLayout::create(b);
-        impl_->compLayout = vsg::PipelineLayout::create(
-            vsg::DescriptorSetLayouts{dsl},
-            vsg::PushConstantRanges{{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(float) * 4}});
-        impl_->compPipe = vsg::ComputePipeline::create(impl_->compLayout, shComp);
         vsg::Descriptors ds;
         for (int i = 0; i < 5; ++i)
             ds.push_back(vsg::DescriptorImage::create(
@@ -236,7 +210,7 @@ OceanFFTField::Result OceanFFTField::buildOffscreen(vsg::Device& deviceArg,uint3
         ds.push_back(vsg::DescriptorImage::create(
             vsg::ImageInfo::create(vsg::ref_ptr<vsg::Sampler>{}, foamView_, VK_IMAGE_LAYOUT_GENERAL),
             6, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
-        impl_->compDS = vsg::DescriptorSet::create(dsl, ds);
+        compose->resources.push_back(std::move(ds));
     }
 
     // ---- 每帧 commands: spectrum → barrier → ifft 行/列×5 → barrier → compose ----
@@ -248,9 +222,6 @@ OceanFFTField::Result OceanFFTField::buildOffscreen(vsg::Device& deviceArg,uint3
 
     commands_ = vsg::Commands::create();
     // spectrum
-    commands_->addChild(vsg::BindComputePipeline::create(impl_->specPipe));
-    commands_->addChild(vsg::BindDescriptorSets::create(
-        VK_PIPELINE_BIND_POINT_COMPUTE, impl_->specLayout, 0, vsg::DescriptorSets{impl_->specDS}));
     // 布局: 5 路 spec UNDEFINED→GENERAL
     {
         auto pre = vsg::PipelineBarrier::create(
@@ -263,41 +234,25 @@ OceanFFTField::Result OceanFFTField::buildOffscreen(vsg::Device& deviceArg,uint3
                     VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}));
         commands_->addChild(pre);
     }
-    commands_->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, specPush_));
-    const uint32_t gx = (N_ + 7) / 8, gy = (N_ + 7) / 8;
-    commands_->addChild(vsg::Dispatch::create(gx, gy, 1));
+    const VkExtent3D groups{(N_+7)/8,(N_+7)/8,1};
+    commands_->addChild(NativeGridStep::create(spectrum,0,0,groups,specPush_));
     // spec→ifft 读
     commands_->addChild(vsg::PipelineBarrier::create(
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
         vsg::MemoryBarrier::create(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT)));
 
     // ifft: 每场 行(transpose=0, spec→fftA) + 列(transpose=1, fftA→fftB)
-    for (int i = 0; i < 5; ++i) {
-        // 行
-        commands_->addChild(vsg::BindComputePipeline::create(impl_->ifftPipe));
-        commands_->addChild(vsg::BindDescriptorSets::create(
-            VK_PIPELINE_BIND_POINT_COMPUTE, impl_->ifftLayout, 0,
-            vsg::DescriptorSets{impl_->ifftDS[i][0]}));
-        commands_->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, ifftPushRow_));
-        commands_->addChild(vsg::Dispatch::create(N_, 1, 1));
-        commands_->addChild(vsg::PipelineBarrier::create(
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-            vsg::MemoryBarrier::create(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT)));
-        // 列
-        commands_->addChild(vsg::BindDescriptorSets::create(
-            VK_PIPELINE_BIND_POINT_COMPUTE, impl_->ifftLayout, 0,
-            vsg::DescriptorSets{impl_->ifftDS[i][1]}));
-        commands_->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, ifftPushCol_));
-        commands_->addChild(vsg::Dispatch::create(N_, 1, 1));
-        commands_->addChild(vsg::PipelineBarrier::create(
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-            vsg::MemoryBarrier::create(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT)));
+    const VkExtent3D inverseGroups{N_,1,1};
+    const auto between=vsg::PipelineBarrier::create(
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,
+        vsg::MemoryBarrier::create(VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT));
+    for(uint32_t slot=0;slot<inverse->resources.size();++slot) {
+        const auto& push=slot%2?ifftPushCol_:ifftPushRow_;
+        commands_->addChild(NativeGridStep::create(inverse,0,slot,inverseGroups,push));
+        commands_->addChild(between);
     }
 
     // compose
-    commands_->addChild(vsg::BindComputePipeline::create(impl_->compPipe));
-    commands_->addChild(vsg::BindDescriptorSets::create(
-        VK_PIPELINE_BIND_POINT_COMPUTE, impl_->compLayout, 0, vsg::DescriptorSets{impl_->compDS}));
     {
         auto pre = vsg::PipelineBarrier::create(
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0);
@@ -311,8 +266,7 @@ OceanFFTField::Result OceanFFTField::buildOffscreen(vsg::Device& deviceArg,uint3
             VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}));
         commands_->addChild(pre);
     }
-    commands_->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, compPush_));
-    commands_->addChild(vsg::Dispatch::create(gx, gy, 1));
+    commands_->addChild(NativeGridStep::create(compose,0,0,groups,compPush_));
     commands_->addChild(vsg::PipelineBarrier::create(
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,

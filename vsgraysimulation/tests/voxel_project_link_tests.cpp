@@ -1,3 +1,4 @@
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 #include <vsgraysim/broker/VoxelEquipmentSource.h>
 #include <vsgraysim/broker/BrokerNet.h>
 #include <vsgraysim/broker/SimDataBroker.h>
@@ -91,7 +92,7 @@ int main()try{
         bus.setPaused(true);require(bus.tick()&&source->snapshot()->tick==snapshot->tick,"pause advanced the model clock");
         require(json::parse(BrokerNet::instance().lastSimMeta().earth_json).at("voxel_scene").at("model_state_messages")==messages,
             "paused world delivered an additional cross-model step");
-        const auto actual=snapshot->objects.at("target").pose(snapshot->tick,snapshot->fixedStep);const auto wanted=source->snapshot()->objects.at("target").pose(snapshot->tick,snapshot->fixedStep);
+        const auto actual=simcore::toScene(snapshot->objects.at("target").pose(snapshot->tick,snapshot->fixedStep));const auto wanted=simcore::toScene(source->snapshot()->objects.at("target").pose(snapshot->tick,snapshot->fixedStep));
         require(actual==wanted,"published source transform changed in the read-only view");
         const auto recovery=fs::path(directory.path)/"recovery.json";source->saveRecovery(recovery.string());
         const auto durable=json::parse(std::ifstream(recovery));auto restored=earth::VoxelScene::load(durable,recovery.string());
@@ -102,8 +103,8 @@ int main()try{
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
             while(!decoded&&std::chrono::steady_clock::now()<deadline){decoded=async.take(nullptr,&visuals);std::this_thread::sleep_for(std::chrono::milliseconds(5));}
             require(decoded&&decoded->tick==snapshot->tick&&async.error().empty(),"asynchronous immutable view did not decode the source state");
-            require(decoded->objects.at("target").pose(decoded->tick,decoded->fixedStep)==actual,"async decode changed the canonical transform");
-            require(visuals.at("version")==1&&visuals.at("tick")==decoded->tick&&
+            require(simcore::toScene(decoded->objects.at("target").pose(decoded->tick,decoded->fixedStep))==actual,"async decode changed the canonical transform");
+            require(visuals.at("version")==2&&visuals.at("tick")==decoded->tick&&
                 visuals.at("content_revision")==decoded->contentRevision,"equipment display and geometry refer to different snapshots");
             const auto& overlays=visuals.at("items");
             require(overlays.size()==1&&overlays[0].at("model_id")=="optical-camera-1"&&

@@ -31,6 +31,16 @@ int main()try{
     std::this_thread::sleep_for(std::chrono::milliseconds(650));require(!net.linkAllows(4201)&&!SimDataBroker::instance().isSubscribed(4201),"abandoned final subscriber did not expire");
     require(request(b,"broker/link/renew",renewal).at("valid").empty(),"expired lease resurrected without operator attach");
     const auto rebound=attach(b,"operator_b",true);require(rebound.at("token")!=second.at("token"),"reattach reused expired identity");
+    net.setPreviewDataDemand({4201});
+    net.setPreviewDataDemand({});
+    require(net.linkAllows(4201)&&SimDataBroker::instance().isSubscribed(4201),
+            "browser release stopped a native stream");
+    net.setPreviewDataDemand({4201});
+    require(request(b,"broker/link/detach",rebound).at("ok"),"cannot detach native stream");
+    require(!net.linkAllows(4201)&&SimDataBroker::instance().isSubscribed(4201),
+            "native release stopped a browser preview or routed it over native IPC");
+    net.setPreviewDataDemand({});
+    require(!SimDataBroker::instance().isSubscribed(4201),"the last browser preview did not release measurement demand");
     net.clearLinks();require(!net.linkAllows(4201)&&net.subscriptionStatus().empty(),"scene reset retained subscriptions");require(!request(b,"broker/link/detach",rebound).at("ok").get<bool>(),"old scene command accepted after reset");
     json world={{"client_id","platform_console"},{"equipment_id",0},{"scene_session_id",net.lastSimMeta().scene_session_id},{"receive_frames",false},{"task_type","world"}};
     const auto worldReply=request(a,"broker/link/attach",world);require(worldReply.at("ok"),"time/platform task lease rejected");world["token"]=worldReply.at("token");require(net.hasTaskDemand()&&!net.linkAllows(0)&&!SimDataBroker::instance().isSubscribed(0),"world observer was treated as measurement equipment");

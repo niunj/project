@@ -23,12 +23,17 @@
 #include <string>
 #include <vector>
 
-namespace vsg { class Group; class Node; }
-namespace vsgraysim::earth { struct VoxelEquipmentConfig; }
+namespace vsg { class Group; class Node; class Text; }
+namespace vsgraysim::earth { struct VoxelEquipmentConfig; struct VoxelSceneSnapshot; }
 
 namespace vsgraysim { namespace viewport3d {
 
 class VoxelSceneFeature;
+
+// Synthetic angular reference used only in the propagation study viewport.
+vsg::ref_ptr<vsg::Node> makeRadioStudyBeam(const earth::VoxelSceneSnapshot&,
+    const vsg::dvec3& origin, const vsg::dvec3& end, double halfPowerWidthDegrees,
+    std::optional<double> referenceSeaLevel);
 
 /// 传感器 FoV 视锥线框。
 /// 两种挂载模式:
@@ -76,18 +81,26 @@ public:
     struct EquipmentPose {
         vsg::dvec3 origin, direction;
         double azimuthDegrees, simulationSeconds;
+        std::optional<double> terrainOnAxisMetres, observedGroundRangeMetres;
     };
     std::optional<EquipmentPose> displayedEquipmentPose(uint32_t id) const;
     size_t equipmentGeometryBuilds() const { return equipment_geometry_builds_; }
 
 private:
     struct EquipmentOverlay {
-        vsg::ref_ptr<vsg::MatrixTransform> mount, beam;
+        vsg::ref_ptr<vsg::MatrixTransform> mount;
         model_sdk::EquipmentVisualStyle style;
+        double antennaSpan = 0.;
+        double radarNearRange = 0., radarExponent = 0.;
+        vsg::ref_ptr<vsg::vec4Array> terrainRanges;
+        vsg::ref_ptr<vsg::Switch> observation;
+        vsg::ref_ptr<vsg::MatrixTransform> observationPosition;
+        vsg::ref_ptr<vsg::Text> observationText;
         EquipmentPose pose;
     };
     void syncEquipment(ViewportContext&);
     vsg::ref_ptr<vsg::Switch> holder_;
+    vsg::ref_ptr<vsg::Group> attached_root_;
     vsg::ref_ptr<vsg::Group> equipment_root_;
     std::map<uint32_t,EquipmentOverlay> equipment_;
     const VoxelSceneFeature* last_equipment_source_ = nullptr;

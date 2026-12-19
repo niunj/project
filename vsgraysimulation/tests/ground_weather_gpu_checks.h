@@ -14,12 +14,12 @@ result[4*i+3]=vec4(length(hi.rgb-lo.rgb),groundWeather(base,p,vec3(1,0,0),up,1.,
 groundWeather(base,p,up,up,1.,0.,1.).g,groundWeather(base,p,vec3(.6,.8,0),up,1.,0.,.5).g);})";
     auto shader=vsg::ShaderStage::create(VK_SHADER_STAGE_COMPUTE_BIT,"main",source);
     vsg::ShaderStages stages{shader};check(vsg::ShaderCompiler::create()->compile(stages),"ground weather compute compile");
-    HostBuffer output(*context.device(),1024*sizeof(vsg::vec4),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    HostBuffer output(*recordingDevice(context),1024*sizeof(vsg::vec4),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     auto dsl=vsg::DescriptorSetLayout::create(vsg::DescriptorSetLayoutBindings{{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}});
     auto layout=vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{dsl},vsg::PushConstantRanges{});
     auto descriptors=vsg::DescriptorSet::create(dsl,vsg::Descriptors{vsg::DescriptorBuffer::create(
         vsg::BufferInfoList{vsg::BufferInfo::create(output.buffer,0,1024*sizeof(vsg::vec4))},0,0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)});
-    auto graph=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(context.device()),context.device()->getPhysicalDevice()->getQueueFamily(VK_QUEUE_GRAPHICS_BIT));
+    auto graph=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(recordingDevice(context)),context.queueFamily());
     graph->addChild(vsg::BindComputePipeline::create(vsg::ComputePipeline::create(layout,shader)));
     graph->addChild(vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,descriptors));
     graph->addChild(vsg::Dispatch::create(4,1,1));

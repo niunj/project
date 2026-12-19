@@ -1,0 +1,68 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "local_irradiance.glsl"
+#include "sky_lighting.glsl"
+
+layout(local_size_x=4,local_size_y=4) in;
+layout(set=0,binding=0) uniform Parameters {LocalIrradianceState value;} params;
+layout(set=0,binding=1,std430) readonly buffer Samples {vec4 value[];} rays;
+layout(set=0,binding=2) uniform sampler2DArray skyLighting;
+layout(set=0,binding=3) uniform sampler2D skyRadiance;
+layout(set=0,binding=4) uniform SkyState {vec4 value,eye;} sky;
+layout(set=0,binding=5,rgba16f) uniform writeonly image2DArray outputImage;
+
+const int rayCount=24;
+const vec3 axis[6]=vec3[6](vec3(1,0,0),vec3(-1,0,0),vec3(0,1,0),vec3(0,-1,0),vec3(0,0,1),vec3(0,0,-1));
+
+vec3 sampleDirection(int i) {
+    float y=1.-2.*(float(i)+.5)/float(rayCount);
+    float a=2.*skyPi*fract(.61803398875*float(i));
+    return vec3(cos(a)*sqrt(1.-y*y),y,sin(a)*sqrt(1.-y*y));
+}
+
+void main() {
+    if(any(greaterThanEqual(ivec3(gl_GlobalInvocationID),imageSize(outputImage))))return;
+    ivec3 p=ivec3(gl_GlobalInvocationID);
+    LocalIrradianceState state=params.value;
+    ivec3 size=ivec3(state.sizeAndActive.xyz);
+    int face=p.z/size.z;
+    int index=((p.z%size.z*size.y+p.y)*size.x+p.x)*rayCount*3;
+    ivec3 visibilityTexel=p+ivec3(0,0,6*size.z);
+    if(rays.value[index].w<0.||sky.value.y<=0.) {
+        imageStore(outputImage,p,vec4(0.));
+        imageStore(outputImage,visibilityTexel,vec4(1.));
+        return;
+    }
+    mat3 toSky=transpose(skyProbeBasis(sky.eye.xyz))*mat3(state.sceneToWorld);
+    float sunTransmission=clamp(1.-textureLod(skyRadiance,skyHemisphereUv(toSky*state.sunDirection.xyz),0.).a,.02,1.);
+    float moonTransmission=clamp(1.-textureLod(skyRadiance,skyHemisphereUv(toSky*state.moonDirection.xyz),0.).a,.02,1.);
+    vec3 bounce=vec3(0.),skyTotal=vec3(0.),skyVisible=vec3(0.);
+    int backFaces=0;
+    for(int i=0;i<rayCount;++i) {
+        vec3 direction=sampleDirection(i);
+        vec4 hit=rays.value[index+3*i];
+        if(hit.w>1.)++backFaces;
+        float weight=max(dot(axis[face],direction),0.);
+        if(weight<=0.)continue;
+        vec3 skyDirection=toSky*direction;
+        if(skyDirection.z>0.) {
+            vec3 skySample=weight*textureLod(skyRadiance,skyHemisphereUv(skyDirection),0.).rgb;
+            skyTotal+=skySample;
+            if(hit.w==0.)skyVisible+=skySample;
+        }
+        if(hit.w!=1.)continue;
+        vec4 surface=rays.value[index+3*i+1];
+        vec3 incoming=skyDiffuse(skyLighting,toSky*hit.xyz);
+        float sunVisible=float((int(surface.w)&1)!=0);
+        float moonVisible=float((int(surface.w)&2)!=0);
+        incoming+=state.sun.rgb*(max(dot(hit.xyz,state.sunDirection.xyz),0.)*sunTransmission*sunVisible/skyPi);
+        incoming+=state.moon.rgb*(max(dot(hit.xyz,state.moonDirection.xyz),0.)*moonTransmission*moonVisible/skyPi);
+        // Convert irradiance to diffuse radiance at the hit, then integrate at the receiver.
+        bounce+=weight*(surface.rgb*incoming+rays.value[index+3*i+2].rgb);
+    }
+    // Probes surrounded by back faces lie inside solid geometry.
+    float confidence=backFaces>rayCount/2?0.:1.;
+    vec3 transmission=mix(vec3(1.),clamp(skyVisible/max(skyTotal,vec3(1.e-6)),0.,1.),step(vec3(1.e-6),skyTotal));
+    imageStore(outputImage,p,vec4(bounce*(4./float(rayCount)),confidence));
+    imageStore(outputImage,visibilityTexel,vec4(transmission,1.));
+}

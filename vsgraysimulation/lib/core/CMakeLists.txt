@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 3.20)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    project(vsgraysim_base_core LANGUAGES CXX)
+    include(CTest)
+endif()
+
+add_library(vsgraysim_base_core INTERFACE)
+add_library(vsgraysim::core ALIAS vsgraysim_base_core)
+target_compile_features(vsgraysim_base_core INTERFACE cxx_std_17)
+target_include_directories(vsgraysim_base_core INTERFACE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
+
+if(BUILD_TESTING)
+    add_executable(sim_core_contracts tests/contracts.cpp)
+    target_link_libraries(sim_core_contracts PRIVATE vsgraysim_base_core)
+    add_test(NAME p0_core COMMAND sim_core_contracts)
+    set_tests_properties(p0_core PROPERTIES TIMEOUT 20)
+endif()

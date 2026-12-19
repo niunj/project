@@ -3,6 +3,8 @@
 #define LUNAR_LUT
 #include "celestial_discs.glsl"
 #include "../earth_atmosphere_optics.glsl"
+#include "sky_scattering_table.glsl"
+#include "../viewport/scene_color.glsl"
 /// @file sky_dome.frag
 /// @brief Bruneton 预计算大气 LUT 查表渲染 (性能版)。
 ///
@@ -56,7 +58,6 @@ const vec3 BETA_RAYLEIGH = vec3(5.802e-6, 13.558e-6, 33.1e-6);
 const vec3 BETA_MIE_SCAT = vec3(3.996e-6);
 const vec3 BETA_MIE_EXT = BETA_MIE_SCAT / 0.9;
 const vec3 BETA_OZONE = vec3(0.650e-6, 1.881e-6, 0.085e-6);
-const float MIE_G = 0.76;
 
 // ---- LUT 参数 ----
 const float LUT_PLANET_RADIUS = 6371000.0;
@@ -64,13 +65,6 @@ const float LUT_ATMOSPHERE_HEIGHT = 100000.0;
 const float LUT_MAX_HEIGHT = 100000.0;
 
 // ---- 辅助函数 ----
-float rayleighPhase(float ct) { return (3.0/(16.0*PI))*(1.0+ct*ct); }
-float miePhase(float ct, float g) {
-    float g2 = g*g;
-    return 3.0*(1.0-g2)*(1.0+ct*ct) /
-           ((8.0*PI)*(2.0+g2)*pow(1.0+g2-2.0*g*ct, 1.5));
-}
-
 vec2 raySphereIntersect2(vec3 origin, vec3 dir, float radius) {
     float b = dot(origin, dir);
     float c = dot(origin, origin) - radius * radius;
@@ -103,37 +97,6 @@ vec3 acesFilmic(vec3 x) {
 /// @param sunCosZenith 太阳天顶角余弦 (-1..1)
 vec3 sampleTransmittance(float viewHeight, float sunCosZenith) {
     return earthAirTransmission(transmittanceLUT,viewHeight,sunCosZenith);
-}
-
-// Packed fourth coordinate: four relative-azimuth cosines, each containing
-// separate Rayleigh, Mie and multiple-scattering RGB integrals. Filtering must
-// stay inside each altitude block; hardware trilinear filtering must never
-// interpolate the last altitude of one component into the first of another.
-const int SCATTERING_AZIMUTHS=4;
-const int SCATTERING_COMPONENTS=3;
-vec2 scatteringCoordinate(vec2 cosine) {
-    vec2 x=(sqrt(.1225+2.60*abs(cosine))-.35)/1.30;
-    return clamp(.5+.5*sign(cosine)*x,0.,1.);
-}
-vec3 scatteringIntegral(float h,float mu,float muSun,int azimuth,int component) {
-    vec3 size=vec3(textureSize(scatteringLUT,0));
-    float heights=size.z/float(SCATTERING_AZIMUTHS*SCATTERING_COMPONENTS);
-    vec3 index=vec3(scatteringCoordinate(vec2(muSun,mu))*(size.xy-1.),
-        sqrt(clamp(h/LUT_MAX_HEIGHT,0.,1.))*(heights-1.)+
-        float(azimuth*SCATTERING_COMPONENTS+component)*heights);
-    return texture(scatteringLUT,(index+.5)/size).rgb;
-}
-vec3 sampleScattering(float h,float mu,float muSun,float nu) {
-    mu=clamp(mu,-1.,1.);muSun=clamp(muSun,-1.,1.);
-    float horizontal=sqrt(max(0.,(1.-mu*mu)*(1.-muSun*muSun)));
-    float relative=horizontal>1e-6 ? clamp((nu-mu*muSun)/horizontal,-1.,1.) : 0.;
-    nu=mu*muSun+horizontal*relative;
-    float a=(relative+1.)*.5*float(SCATTERING_AZIMUTHS-1);
-    int a0=int(floor(a)),a1=min(a0+1,SCATTERING_AZIMUTHS-1);
-    vec3 r=mix(scatteringIntegral(h,mu,muSun,a0,0),scatteringIntegral(h,mu,muSun,a1,0),fract(a));
-    vec3 m=mix(scatteringIntegral(h,mu,muSun,a0,1),scatteringIntegral(h,mu,muSun,a1,1),fract(a));
-    vec3 ms=mix(scatteringIntegral(h,mu,muSun,a0,2),scatteringIntegral(h,mu,muSun,a1,2),fract(a));
-    return r*rayleighPhase(nu)+m*miePhase(nu,MIE_G)+ms;
 }
 
 /// 采样 irradiance LUT
@@ -198,11 +161,8 @@ void main() {
     vec3 scattered=vec3(0);
     vec3 moonDir=normalize(env.moon.xyz);
     if(atmosphereOn&&!vacuum) {
-        scattered=EARTH_AIR_SOLAR_SCALE*sampleScattering(viewHeight,viewCosZenith,sunCosZenith,viewSunCosTheta);
-        float lunar=earthDisplayMoon(max(env.moon.w,0.),sunCosZenith);
-        if(lunar>1.e-5)
-            scattered+=EARTH_AIR_SOLAR_SCALE*lunar*sampleScattering(viewHeight,viewCosZenith,
-                                             dot(moonDir,entryUp),dot(rayDir,moonDir));
+        scattered=skyAtmosphereRadiance(scatteringLUT,viewHeight,viewCosZenith,sunCosZenith,viewSunCosTheta,
+                                        dot(moonDir,entryUp),dot(rayDir,moonDir),max(env.moon.w,0.),true);
     }
 
     if(vacuum) {scattered=vec3(0.);viewTransmittance=vec3(1.);}
@@ -229,5 +189,5 @@ void main() {
     }
 
     // ---- 最终颜色 ----
-    outColor = vec4(acesFilmic(scattered * exposure), 1.0);
+    outColor = vec4(displayRadiance(scattered, exposure), 1.0);
 }

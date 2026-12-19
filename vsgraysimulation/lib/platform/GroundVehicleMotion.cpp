@@ -14,9 +14,9 @@ namespace vsgraysim::platform {
 static double deg2rad(double deg) { return deg * M_PI / 180.0; }
 static double rad2deg(double rad) { return rad * 180.0 / M_PI; }
 static double clamp(double v, double lo, double hi) { return std::max(lo, std::min(hi, v)); }
-static vsg::dvec3 normalizeOrZero(const vsg::dvec3& v) {
-    double len = vsg::length(v);
-    return len > 1e-10 ? v / len : vsg::dvec3{0, 0, 0};
+static glm::dvec3 normalizeOrZero(const glm::dvec3& v) {
+    double len = glm::length(v);
+    return len > 1e-10 ? v / len : glm::dvec3{0, 0, 0};
 }
 
 // =============================================================================
@@ -50,10 +50,10 @@ MotionState& GroundVehicleMotion::update(double dt,
     double target_speed = cmd.desired_speed;
     target_speed = clamp(target_speed, -params_.max_speed_rev, params_.max_speed_fwd);
 
-    double current_speed = vsg::length(state.velocity);
+    double current_speed = glm::length(state.velocity);
     double speed_sign = 1.0;
     if (current_speed > 0.01) {
-        speed_sign = (vsg::dot(state.velocity, state.rotation * vsg::dvec3{0, 0, -1}) >= 0) ? 1.0 : -1.0;
+        speed_sign = (glm::dot(state.velocity, state.rotation * glm::dvec3{0, 0, -1}) >= 0) ? 1.0 : -1.0;
     }
     double signed_speed = current_speed * speed_sign;
 
@@ -63,7 +63,7 @@ MotionState& GroundVehicleMotion::update(double dt,
     new_speed = clamp(new_speed, -params_.max_speed_rev, params_.max_speed_fwd);
 
     // 爬坡速度限制
-    double slope_angle = std::acos(clamp(vsg::dot(env.terrain_normal, vsg::dvec3{0, 1, 0}), -1.0, 1.0));
+    double slope_angle = std::acos(clamp(glm::dot(env.terrain_normal, glm::dvec3{0, 1, 0}), -1.0, 1.0));
     slope_angle = rad2deg(slope_angle);
     if (new_speed > 0 && slope_angle > params_.max_climb_angle) {
         new_speed = 0; // 爬不上去
@@ -90,10 +90,10 @@ MotionState& GroundVehicleMotion::update(double dt,
 
     // 4. 地形跟随: 计算前进方向的速度向量
     double yaw_rad = deg2rad(state.yaw);
-    vsg::dvec3 forward = {std::sin(yaw_rad), 0, -std::cos(yaw_rad)};
+    glm::dvec3 forward = {std::sin(yaw_rad), 0, -std::cos(yaw_rad)};
 
     // 在地形切平面上投影
-    vsg::dvec3 proj_forward = forward - vsg::dot(forward, env.terrain_normal) * env.terrain_normal;
+    glm::dvec3 proj_forward = forward - glm::dot(forward, env.terrain_normal) * env.terrain_normal;
     proj_forward = normalizeOrZero(proj_forward);
 
     state.velocity = proj_forward * new_speed;
@@ -105,14 +105,14 @@ MotionState& GroundVehicleMotion::update(double dt,
     state.position.y = env.terrain_height + params_.suspension_travel;
 
     // 6. 更新姿态 (俯仰/滚转跟随地形)
-    state.pitch = -rad2deg(std::asin(clamp(vsg::dot(forward, env.terrain_normal), -1.0, 1.0)));
-    state.roll = rad2deg(std::asin(clamp(vsg::dot(proj_forward, vsg::dvec3{0, 1, 0}), -1.0, 1.0)));
+    state.pitch = -rad2deg(std::asin(clamp(glm::dot(forward, env.terrain_normal), -1.0, 1.0)));
+    state.roll = rad2deg(std::asin(clamp(glm::dot(proj_forward, glm::dvec3{0, 1, 0}), -1.0, 1.0)));
 
     // 限制侧倾角
     state.roll = clamp(state.roll, -params_.max_side_slope, params_.max_side_slope);
 
     // 更新四元数
-    state.rotation = simcore::headingRotation(state.yaw,state.pitch,state.roll);
+    state.rotation = simcore::bodyHeading(state.yaw,state.pitch,state.roll);
 
     state.accel = (state.velocity - initial_state_.velocity) / std::max(dt, 1e-6);
     initial_state_.velocity = state.velocity;

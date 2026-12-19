@@ -1,3 +1,4 @@
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 #include "earth_detail_capture.h"
 #include "viewport3d/Viewport3DView.h"
 #include "viewport3d/ViewportConfig.h"
@@ -5,7 +6,7 @@
 #include "viewport3d/EnvFeatures.h"
 #include "viewport3d/VsgQtWidget.h"
 #include <vsgraysim/earth/SurfaceQuality.h>
-#include <simcore/GeoNavigation.h>
+#include <vsgraysim/scene_adapter/GeoNavigation.h>
 #include <QApplication>
 #include <QAction>
 #include <QDir>
@@ -166,7 +167,7 @@ void runEarthDetailCapture(const QString& output,bool interactive,EarthDetailRou
     vsg::dvec3 measuredPeak{0,h,0};
     for(const auto& point:surface->vertices())
         if(std::abs(point.x)<19000 && std::abs(point.z)<19000 && point.y>measuredPeak.y)
-            measuredPeak=point;
+            measuredPeak=simcore::toScene(point);
     auto terrainRidge=[&]{pose(measuredPeak+vsg::dvec3(6000,4400,6500),measuredPeak+vsg::dvec3(-2000,-450,-2000));};
     const double startAltitude=h+180.;
     const double endAltitude=120000.;

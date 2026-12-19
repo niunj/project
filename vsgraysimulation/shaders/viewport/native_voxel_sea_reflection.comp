@@ -1,0 +1,5 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define NATIVE_SEA_COMPUTE
+#define NATIVE_REFLECTION_PASS
+#include "native_voxel_ocean_surface.glsl"

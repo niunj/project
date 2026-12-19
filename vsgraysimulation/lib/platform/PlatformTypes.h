@@ -3,6 +3,7 @@
 /// @brief 平台运动模型共享类型定义。
 
 #include <cstdint>
+#include "PlatformCategory.h"
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -10,23 +11,15 @@
 
 #include <nlohmann/json.hpp>
 
-#include <vsg/maths/vec3.h>
-#include <vsg/maths/quat.h>
-#include <vsg/maths/mat4.h>
+#include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 namespace vsgraysim::platform {
 
 // =============================================================================
 // 平台类型枚举
 // =============================================================================
-enum class PlatformCategory : uint8_t {
-    GROUND_VEHICLE = 0,  // 地面目标 (坦克/装甲车)
-    AIRCRAFT       = 1,  // 空中目标 (飞机/无人机)
-    NAVAL_VESSEL   = 2,  // 海面目标 (舰船)
-    MISSILE        = 3,  // 导弹
-    STATIC         = 4,  // 静止目标 (建筑/设施)
-    OTHER          = 5
-};
+
 
 inline const char* platformCategoryName(PlatformCategory cat) {
     switch (cat) {
@@ -44,10 +37,10 @@ inline const char* platformCategoryName(PlatformCategory cat) {
 // =============================================================================
 struct MotionState {
     // 位置与姿态 (世界坐标系)
-    vsg::dvec3 position  = {0, 0, 0};     // 质心位置 (m)
-    vsg::dquat rotation  = {0, 0, 0, 1};  // 姿态四元数 (ENU 坐标系)
-    vsg::dvec3 velocity  = {0, 0, 0};     // 速度向量 (m/s, 世界坐标系)
-    vsg::dvec3 accel     = {0, 0, 0};     // 加速度 (m/s^2)
+    glm::dvec3 position  = {0, 0, 0};     // 质心位置 (m)
+    glm::dquat rotation  = {1, 0, 0, 0};  // 姿态四元数 (ENU 坐标系)
+    glm::dvec3 velocity  = {0, 0, 0};     // 速度向量 (m/s, 世界坐标系)
+    glm::dvec3 accel     = {0, 0, 0};     // 加速度 (m/s^2)
 
     // 姿态角 (欧拉, 度)
     double yaw   = 0.0;   // 偏航角 (度, 北偏东为正)
@@ -60,7 +53,11 @@ struct MotionState {
     double roll_rate  = 0.0;  // 滚转角速度
 
     // 导出变换矩阵
-    vsg::dmat4 matrix() const;
+    glm::dmat4 matrix() const {
+        auto model = glm::mat4_cast(rotation);
+        model[3] = glm::dvec4(position, 1.0);
+        return model;
+    }
 };
 
 // =============================================================================
@@ -68,11 +65,11 @@ struct MotionState {
 // =============================================================================
 struct EnvironmentContext {
     double terrain_height = 0.0;     // 地形高度 (m)
-    vsg::dvec3 terrain_normal = {0, 1, 0};  // 地形法线
+    glm::dvec3 terrain_normal = {0, 1, 0};  // 地形法线
     double sea_level = 0.0;          // 海平面高度 (m)
     double wave_height = 0.0;        // 当前浪高 (m)
     double wind_speed = 0.0;         // 风速 (m/s)
-    vsg::dvec3 wind_direction = {0, 0, 0};  // 风向
+    glm::dvec3 wind_direction = {0, 0, 0};  // 风向
     double air_density = 1.225;      // 空气密度 (kg/m^3)
 };
 
@@ -161,10 +158,10 @@ struct ControlCommand {
     double desired_pitch_rate = 0.0;   // 期望俯仰角速度 (度/秒)
     double desired_roll = 0.0;         // 期望滚转角 (度)
     double desired_altitude = 0.0;     // 期望高度 (m)
-    vsg::dvec3 desired_accel = {0, 0, 0}; // 期望加速度
+    glm::dvec3 desired_accel = {0, 0, 0}; // 期望加速度
 
     // 目标制导 (导弹/飞行器)
-    vsg::dvec3 target_position = {0, 0, 0};
+    glm::dvec3 target_position = {0, 0, 0};
     uint32_t target_platform_id = 0;   // 锁定目标平台 ID
 
     // 是否自动驾驶 / 手动控制
@@ -173,7 +170,7 @@ struct ControlCommand {
 
     // 轨迹点索引 (跟随预设轨迹时)
     size_t waypoint_index = 0;
-    std::vector<vsg::dvec3> waypoints;
+    std::vector<glm::dvec3> waypoints;
 };
 
 } // namespace vsgraysim::platform

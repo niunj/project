@@ -7,7 +7,7 @@
 #include "ViewportKit.h"
 #include "VsgQtWidget.h"
 
-#include <vsgImGui/imgui.h>
+#include <imgui.h>
 
 #include <vsg/app/Camera.h>
 #include <vsg/lighting/AmbientLight.h>
@@ -87,7 +87,7 @@ void LightsFeature::applyParams()
 }
 
 // ---------------------------------------------------------------------------
-// AxisGizmoFeature — 右下角 XYZ 轴向指示 (vsgImGui 前景层绘制)
+// AxisGizmoFeature — 右下角 XYZ 轴向指示 (ImGui 前景层绘制)
 // ---------------------------------------------------------------------------
 void AxisGizmoFeature::onAttach(ViewportContext& ctx)
 {
@@ -108,7 +108,7 @@ void AxisGizmoFeature::onFrame(ViewportContext& ctx, const FrameTick& tick)
     auto* w = ctx.widget();
     if (!w) return;
 
-    // 惰性注册: vsgImGui 就绪后挂一次每帧绘制回调 (attach 时往往尚未初始化)
+    // 惰性注册: ImGui 就绪后挂一次每帧绘制回调 (attach 时往往尚未初始化)
     if (!registered_ && w->imGuiReady()) {
         registered_ = true;
         auto alive = imgui_alive_;
@@ -138,7 +138,7 @@ void AxisGizmoFeature::draw()
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     if (!dl) return;
 
-    // 不用 io.DisplaySize (vsgImGui 构造时缓存 extent, 窗口缩放后过期),
+    // 按当前窗口尺寸和设备像素比定位,
     // 每帧从 Qt 部件取实时尺寸 × DPR → Vulkan 设备像素坐标系。
     const float dpr = float(w->devicePixelRatioF());
     const QSize  ws = w->size();

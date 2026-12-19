@@ -1,15 +1,27 @@
 #include "EarthShader.h"
-#include <iterator>
-#include <stdexcept>
-@shader_includes@
+#include "EarthShaderArchive.h"
+#include <vsg/core/Value.h>
+
 namespace vsgraysim::earth {
-namespace {
-template<size_t N>
-vsg::ref_ptr<vsg::ShaderStage> makeStage(VkShaderStageFlagBits stage, const uint32_t (&code)[N]) {
-    return vsg::ShaderStage::create(stage, "main", vsg::ShaderModule::SPIRV(std::begin(code),std::end(code)));
-}
-}
 vsg::ref_ptr<vsg::ShaderStage> earthShader(std::string_view name) {
-@shader_cases@    throw std::invalid_argument("unknown Earth shader: " + std::string(name));
+    const auto code=earthShaderCode(name);
+    auto shader=vsg::ShaderStage::create(code.stage,"main",vsg::ShaderModule::SPIRV(code.words.begin(),code.words.end()));
+    if(code.sceneLinear)shader->specializationConstants[31]=vsg::uintValue::create(0);
+    return shader;
+}
+std::string_view skyLightingShaderSource() {
+    return R"SKY_LIGHTING(@sky_lighting_glsl@)SKY_LIGHTING";
+}
+std::string_view directionalShadowShaderSource() {
+    return R"SHADOW(@directional_shadow_glsl@)SHADOW";
+}
+std::string_view localIrradianceShaderSource() {
+    return R"IRRADIANCE(@local_irradiance_glsl@)IRRADIANCE";
+}
+std::string_view localReflectionShaderSource() {
+    return R"REFLECTION(@local_reflection_glsl@)REFLECTION";
+}
+std::string_view voxelGlassShaderSource() {
+    return R"DEPTH(@scene_depth_trace_glsl@)DEPTH" R"GLASS(@voxel_glass_glsl@)GLASS";
 }
 }

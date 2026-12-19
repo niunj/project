@@ -21,12 +21,26 @@ int main()try{
     auto authored=earth::VoxelScene::load(source);authored->schedule({{"kind","damage"},{"tick",6},{"object","target"},{"point_m",{0,.5,0}},{"radius_m",.8},{"energy_j",1e9}});
     std::ofstream(topic)<<json{{"format","earth-scene-topic-v1"},{"scene",sourceFile.string()},{"earth_map",fs::absolute("config/earth/default.map.json").string()},{"clouds",{{"cover",0}}},{"equipment",devices},{"checkpoint",authored->checkpoint()}};
     BrokerNet::Config transport;transport.enabled=false;BrokerNet::instance().startSimRole(transport);
-    auto run=[&](bool process){if(process)::unsetenv("VSGRAYSIM_GPU_SERIAL_REFERENCE");else ::setenv("VSGRAYSIM_GPU_SERIAL_REFERENCE","1",1);auto src=std::make_shared<VoxelEquipmentSource>(VoxelSceneProject::open(topic));json options=json::object();if(process)options["measurement_worker"]=VSGRAYSIM_MEASUREMENT_WORKER_PATH;
+    auto run=[&](bool process){if(process)::unsetenv("VSGRAYSIM_GPU_SERIAL_REFERENCE");else ::setenv("VSGRAYSIM_GPU_SERIAL_REFERENCE","1",1);auto src=std::make_shared<VoxelEquipmentSource>(VoxelSceneProject::open(topic));json options=json::object();if(process)options={{"measurement_worker",VSGRAYSIM_MEASUREMENT_WORKER_PATH},{"measurement_queue_capacity",4},{"incremental_geometry_publication",true}};
         require(src->initialize(options),"source init failed");TimingBus bus;bus.configureFixedStep(.02);bus.registerSubsystem(src);require(bus.initialize(),"bus init failed");bus.start();
         if(process){src->idleMeasurements();require(src->diagnostics().at("gpu_pool").at("pid")==0,"GPU process started without a data lease");}
-        require(SimDataBroker::instance().subscribe(7101)&&SimDataBroker::instance().subscribe(7104),"cannot enable test devices");
-        for(int n=0;n<16;++n){require(bus.tick(),"fixed-step failure");if(!src->isHealthy())throw std::runtime_error(src->diagnostics().dump());}
-        if(process){const auto gpu=src->diagnostics().at("gpu_pool");require(gpu.at("pid").get<int>()>0&&gpu.at("pid")!=::getpid(),"measurement did not execute in a separate process");}
+        require(SimDataBroker::instance().subscribe(7101),"cannot enable test camera");
+        for(int n=0;n<16;++n){
+            // The radar first subscribes after the cut and must get the new
+            // geometry on its original cadence even without a staged graph.
+            if(n==8)require(SimDataBroker::instance().subscribe(7104),"cannot enable deferred radar");
+            require(bus.tick(),"fixed-step failure");if(!src->isHealthy())throw std::runtime_error(src->diagnostics().dump());
+        }
+        if(process){
+            src->flushMeasurements();
+            src->idleMeasurements();
+            const auto gpu=src->diagnostics().at("gpu_pool");
+            require(gpu.at("pid").get<int>()>0&&gpu.at("pid")!=::getpid(),"measurement did not execute in a separate process");
+            require(gpu.at("high_watermark").get<int>()>1&&gpu.at("high_watermark").get<int>()<=4,
+                    "measurement queue did not overlap or exceeded its bound");
+            require(gpu.at("pending")==0&&gpu.at("completed_tick")==16&&gpu.at("jobs")==16,
+                    "ordered drain skipped or retained a truth sample");
+        }
         Result out;require(SimDataBroker::instance().latestVis(7101,&out.image)&&SimDataBroker::instance().latestRadar(7104,&out.radar),"missing actual GPU products");const auto checkpoint=fs::path(root)/(process?"remote.json":"reference.json");src->saveRecovery(checkpoint.string());std::ifstream(checkpoint)>>out.checkpoint;
         require(out.checkpoint.at("content_revision").get<uint64_t>()>1,"damage did not change topology");require(src->diagnostics().at("rejected_windows").get<uint64_t>()>0,"CPI crossing topology was not rejected");bus.stop();return out;};
     const auto reference=run(false),repeat=run(false),remote=run(true);require(reference.checkpoint==remote.checkpoint,"process boundary changed authoritative physics or pending events");

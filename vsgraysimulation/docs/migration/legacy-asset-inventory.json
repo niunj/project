@@ -1,0 +1,1323 @@
+{
+  "schema": "vsgraysim.legacy_asset_inventory",
+  "version": 1,
+  "assets": [
+    {
+      "path": "models/AGM-114/AGM-114.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 189112,
+      "sha256": "60c1d0fb1cff0fc2253183ad7a96b6fe9e95fe08b053090e5a792065b3fa3387",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/AGM-114/AGM-114.obj",
+      "sibling_candidates": [
+        "models/AGM-114/AGM-114.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/AGM-114/plume.osg",
+      "format": ".osg",
+      "bytes": 4529,
+      "sha256": "78bb8490fd6a0be3ff6187a80d171559ff02642ca7f06f53e21574b804ef23fc",
+      "risk": "usage_or_conversion_unresolved",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": null,
+      "sibling_candidates": [
+        "models/AGM-114/AGM-114.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/AH-64/AH-64.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 1584472,
+      "sha256": "56f173700a83511c8a2319d2ed95048f224e345e80083276dce3032d95cace7e",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/AH-64/AH-64.obj",
+      "sibling_candidates": [
+        "models/AH-64/AH-64.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/AH-64/AH-64.osgb",
+      "format": ".osgb",
+      "bytes": 3881476,
+      "sha256": "fcd44a7710f470d91528f85bf0ea8f2cf4a4e85bfaae475fc3592d9c5f120604",
+      "risk": "usage_or_conversion_unresolved",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": null,
+      "sibling_candidates": [
+        "models/AH-64/AH-64.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/AH-64/AH-64.vsgb",
+      "format": ".vsgb",
+      "bytes": 6926474,
+      "sha256": "fcfb1c9b97328493119a0fdc38e212b70eb631ea4988bbed14bd5a79c5e974f5",
+      "risk": "referenced_without_explicit_replacement",
+      "references": [
+        {
+          "document": "config/earth/unified-scene.vscene.json",
+          "line": 89,
+          "value": "../../models/AH-64/AH-64.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/AH-64/AH-64.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "other_configuration_or_code_not_proven_active"
+        },
+        {
+          "document": "tools/prepare_taipei_eoir.py",
+          "line": 153,
+          "value": "models/AH-64/AH-64.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/AH-64/AH-64.vsgb"
+          ],
+          "scope": "test_or_tool",
+          "configuration_role": "other_configuration_or_code_not_proven_active"
+        }
+      ],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": null,
+      "sibling_candidates": [
+        "models/AH-64/AH-64.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/AxisTest/AxisTest.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 198327,
+      "sha256": "5cf28a90c8141b4bd99c6619ce8396a97f6e2be9303983bef383bc64b63e04cb",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/AxisTest/AxisTest.obj",
+      "sibling_candidates": [
+        "models/AxisTest/AxisTest.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/Bunker/Bunker.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 90400,
+      "sha256": "52e022bf71e9a063707ce08879304ed9e9b5d31f6e7ce2dff9d1f4abce5605ce",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/Bunker/Bunker.obj",
+      "sibling_candidates": [
+        "models/Bunker/Bunker.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/CG-57/RadarRig/antenna.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 420019,
+      "sha256": "ccdda698ec473ea1cecda8662c81fd5518a6c676895092f664f8585832dc5b71",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/CG-57/RadarRig/antenna.obj",
+      "sibling_candidates": [
+        "models/CG-57/RadarRig/antenna.obj",
+        "models/CG-57/RadarRig/hull.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/CG-57/RadarRig/hull.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 20994052,
+      "sha256": "80a175b71be6790fc69b71f35e08b5c0fe5370564cc16659290b06be772d015c",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/CG-57/RadarRig/hull.obj",
+      "sibling_candidates": [
+        "models/CG-57/RadarRig/antenna.obj",
+        "models/CG-57/RadarRig/hull.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/CG-57/cg57.osgb",
+      "format": ".osgb",
+      "bytes": 25209643,
+      "sha256": "05702ad98a115dae13fd503528e4c93be9703debd8ece195ac1ecea1c982ecff",
+      "risk": "usage_or_conversion_unresolved",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": null,
+      "sibling_candidates": [],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/CG-57/cg57.vsgb",
+      "format": ".vsgb",
+      "bytes": 57403791,
+      "sha256": "5334c8f0fd20afb09b944cc1f0d9c6d6b7648d4847263edc9b45dcf85ed8a85d",
+      "risk": "referenced_without_explicit_replacement",
+      "references": [
+        {
+          "document": "config/deployment/catalog.json",
+          "line": 8,
+          "value": "models/CG-57/cg57.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/CG-57/cg57.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "model_or_deployment_catalogue"
+        },
+        {
+          "document": "config/earth/taipei-integrated.vscene.json",
+          "line": 63,
+          "value": "../../models/CG-57/cg57.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/CG-57/cg57.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "historical_taipei_configuration"
+        },
+        {
+          "document": "config/earth/taipei-ocean-reference-boat.vscene.json",
+          "line": 71,
+          "value": "../../models/CG-57/cg57.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/CG-57/cg57.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "historical_taipei_configuration"
+        },
+        {
+          "document": "config/earth/taipei-coast-ocean.vscene.json",
+          "line": 63,
+          "value": "../../models/CG-57/cg57.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/CG-57/cg57.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "historical_taipei_configuration"
+        },
+        {
+          "document": "config/earth/taipei-coast-ocean-reference-boat.vscene.json",
+          "line": 85,
+          "value": "../../models/CG-57/cg57.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/CG-57/cg57.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "historical_taipei_configuration"
+        },
+        {
+          "document": "config/earth/taipei-integrated-reference.vscene.json",
+          "line": 62,
+          "value": "../../models/CG-57/cg57.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/CG-57/cg57.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "historical_taipei_configuration"
+        },
+        {
+          "document": "config/earth/taipei-weather.vscene.json",
+          "line": 64,
+          "value": "../../models/CG-57/cg57.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/CG-57/cg57.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "historical_taipei_configuration"
+        },
+        {
+          "document": "config/earth/taipei-ocean.vscene.json",
+          "line": 49,
+          "value": "../../models/CG-57/cg57.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/CG-57/cg57.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "historical_taipei_configuration"
+        },
+        {
+          "document": "config/earth/taipei-underwater-survey.vscene.json",
+          "line": 111,
+          "value": "../../models/CG-57/cg57.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/CG-57/cg57.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "historical_taipei_configuration"
+        },
+        {
+          "document": "config/earth/taipei-service-coast.vscene.json",
+          "line": 119,
+          "value": "../../models/CG-57/cg57.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/CG-57/cg57.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "historical_taipei_configuration"
+        },
+        {
+          "document": "models/library.json",
+          "line": 30,
+          "value": "CG-57/cg57.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/CG-57/cg57.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "model_or_deployment_catalogue"
+        },
+        {
+          "document": "tools/prepare_taipei_airborne_spectral.py",
+          "line": 90,
+          "value": "models/CG-57/cg57.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/CG-57/cg57.vsgb"
+          ],
+          "scope": "test_or_tool",
+          "configuration_role": "other_configuration_or_code_not_proven_active"
+        },
+        {
+          "document": "tools/prepare_sonar_crossing.py",
+          "line": 62,
+          "value": "models/CG-57/cg57.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/CG-57/cg57.vsgb"
+          ],
+          "scope": "test_or_tool",
+          "configuration_role": "other_configuration_or_code_not_proven_active"
+        },
+        {
+          "document": "tools/prepare_cg57_deck_takeoff.py",
+          "line": 58,
+          "value": "cg57.vsgb",
+          "resolution": "basename_candidate",
+          "matches": [
+            "models/CG-57/cg57.vsgb"
+          ],
+          "scope": "test_or_tool",
+          "configuration_role": "other_configuration_or_code_not_proven_active"
+        },
+        {
+          "document": "tools/prepare_environment_motion.py",
+          "line": 33,
+          "value": "models/CG-57/cg57.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/CG-57/cg57.vsgb"
+          ],
+          "scope": "test_or_tool",
+          "configuration_role": "other_configuration_or_code_not_proven_active"
+        }
+      ],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": null,
+      "sibling_candidates": [],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/F-16/F-16.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 443236,
+      "sha256": "0a0d9676c8f607584619bef254829eeb4a6eacc059ae245f51e78b4a2d602330",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/F-16/F-16.obj",
+      "sibling_candidates": [
+        "models/F-16/F-16.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/HJ-10/HJ-10.ive",
+      "format": ".ive",
+      "bytes": 12636272,
+      "sha256": "8af916134dfcef61de1bbf687a26b1115b8e28c83126fa3760866002b6cfe5b9",
+      "risk": "usage_or_conversion_unresolved",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": null,
+      "sibling_candidates": [
+        "models/HJ-10/HJ-10.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/HJ-10/HJ-10.osgb",
+      "format": ".osgb",
+      "bytes": 12636860,
+      "sha256": "dc1ed228b2c29ba6f33e6c09bbe253dc9e73c2111ba3b7b1b2e64690575d2e6a",
+      "risk": "usage_or_conversion_unresolved",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": null,
+      "sibling_candidates": [
+        "models/HJ-10/HJ-10.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/M1A2/M1A2.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 621652,
+      "sha256": "a138e95bc9da57afb52ef0e972a691f6a919a042ada98b0febfa6a226879a874",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/M1A2/M1A2.obj",
+      "sibling_candidates": [
+        "models/M1A2/M1A2.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/M1A2/M1A2.osgb",
+      "format": ".osgb",
+      "bytes": 16966733,
+      "sha256": "b3cd0d7889f6d957abf2af951a681b6342d9a64ffbba3a38dbed40a8ff70b3bc",
+      "risk": "usage_or_conversion_unresolved",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": null,
+      "sibling_candidates": [
+        "models/M1A2/M1A2.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/MQ-9/MQ-9.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 1734592,
+      "sha256": "0cb899020a4203000a742a1bf30d86b6361343650ee809c0f70b1baf0631cb9e",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/MQ-9/MQ-9.obj",
+      "sibling_candidates": [
+        "models/MQ-9/MQ-9.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/MQ-9/MQ-9.osgb",
+      "format": ".osgb",
+      "bytes": 13083693,
+      "sha256": "365a6e37fbf9a9e7442367cb30a12b0b1652a89693ba912805da220c5b805de4",
+      "risk": "usage_or_conversion_unresolved",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": null,
+      "sibling_candidates": [
+        "models/MQ-9/MQ-9.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/MQ-9/MQ-9.vsgb",
+      "format": ".vsgb",
+      "bytes": 19776266,
+      "sha256": "e62b9b039149345af34df677177403562754c394d7e56390816b35e56907b7e1",
+      "risk": "referenced_without_explicit_replacement",
+      "references": [
+        {
+          "document": "config/earth/unified-scene.vscene.json",
+          "line": 50,
+          "value": "../../models/MQ-9/MQ-9.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/MQ-9/MQ-9.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "other_configuration_or_code_not_proven_active"
+        },
+        {
+          "document": "tests/earth_unified_capture.cpp",
+          "line": 4146,
+          "value": "models/MQ-9/MQ-9.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/MQ-9/MQ-9.vsgb"
+          ],
+          "scope": "test_or_tool",
+          "configuration_role": "other_configuration_or_code_not_proven_active"
+        }
+      ],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": null,
+      "sibling_candidates": [
+        "models/MQ-9/MQ-9.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/OceanDemo/assumed-seabed.osgb",
+      "format": ".osgb",
+      "bytes": 904160,
+      "sha256": "2b5b46495c0607d913d8c4c0887e89dbd249f353f062cc9af10e8ec01e99d68e",
+      "risk": "usage_or_conversion_unresolved",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": null,
+      "sibling_candidates": [
+        "models/OceanDemo/assumed-seabed.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/OceanDemo/assumed-seabed.vsgb",
+      "format": ".vsgb",
+      "bytes": 2008202,
+      "sha256": "03ab360dcd747d8b1d51daa563d83aee24f151ee39e915cc8f429d58b3bd7708",
+      "risk": "referenced_without_explicit_replacement",
+      "references": [
+        {
+          "document": "config/earth/taipei-ocean-reference-boat.vscene.json",
+          "line": 38,
+          "value": "../../models/OceanDemo/assumed-seabed.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/OceanDemo/assumed-seabed.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "historical_taipei_configuration"
+        },
+        {
+          "document": "config/earth/taipei-coast-ocean-reference-boat.vscene.json",
+          "line": 52,
+          "value": "../../models/OceanDemo/assumed-seabed.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/OceanDemo/assumed-seabed.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "historical_taipei_configuration"
+        },
+        {
+          "document": "config/earth/taipei-underwater-survey.vscene.json",
+          "line": 78,
+          "value": "../../models/OceanDemo/assumed-seabed.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/OceanDemo/assumed-seabed.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "historical_taipei_configuration"
+        },
+        {
+          "document": "config/earth/taipei-service-coast.vscene.json",
+          "line": 86,
+          "value": "../../models/OceanDemo/assumed-seabed.vsgb",
+          "resolution": "exact_path",
+          "matches": [
+            "models/OceanDemo/assumed-seabed.vsgb"
+          ],
+          "scope": "configuration",
+          "configuration_role": "historical_taipei_configuration"
+        }
+      ],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": null,
+      "sibling_candidates": [
+        "models/OceanDemo/assumed-seabed.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/RealPlatforms/Alvin/alvin.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 657044,
+      "sha256": "0885d93a44686cb982c30cf1aa4bb23e308ce2baae96079d5efeabbe98d53dbe",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/RealPlatforms/Alvin/alvin.obj",
+      "sibling_candidates": [
+        "models/RealPlatforms/Alvin/alvin.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/RealPlatforms/Falcon9-SWOT/fairing-port.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 131008,
+      "sha256": "568d821e9e01be1316fb873bb065c8f0981afaf66952eb67b138978d9d54ec3a",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/RealPlatforms/Falcon9-SWOT/fairing-port.obj",
+      "sibling_candidates": [
+        "models/RealPlatforms/Falcon9-SWOT/fairing-port.obj",
+        "models/RealPlatforms/Falcon9-SWOT/fairing-starboard.obj",
+        "models/RealPlatforms/Falcon9-SWOT/falcon9-stage1.obj",
+        "models/RealPlatforms/Falcon9-SWOT/falcon9-stage2.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-bus.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-solar-left.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-solar-right.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/RealPlatforms/Falcon9-SWOT/fairing-starboard.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 131008,
+      "sha256": "570e14098d4e965f7aa6dea7f2a819de40afeb7a4175878aa3a5393659558912",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/RealPlatforms/Falcon9-SWOT/fairing-starboard.obj",
+      "sibling_candidates": [
+        "models/RealPlatforms/Falcon9-SWOT/fairing-port.obj",
+        "models/RealPlatforms/Falcon9-SWOT/fairing-starboard.obj",
+        "models/RealPlatforms/Falcon9-SWOT/falcon9-stage1.obj",
+        "models/RealPlatforms/Falcon9-SWOT/falcon9-stage2.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-bus.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-solar-left.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-solar-right.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/RealPlatforms/Falcon9-SWOT/falcon9-stage1.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 3300610,
+      "sha256": "3d685cf0b434d5a065714c3dfde306d8759afacdf6704c3b52b395af69a9f49e",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/RealPlatforms/Falcon9-SWOT/falcon9-stage1.obj",
+      "sibling_candidates": [
+        "models/RealPlatforms/Falcon9-SWOT/fairing-port.obj",
+        "models/RealPlatforms/Falcon9-SWOT/fairing-starboard.obj",
+        "models/RealPlatforms/Falcon9-SWOT/falcon9-stage1.obj",
+        "models/RealPlatforms/Falcon9-SWOT/falcon9-stage2.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-bus.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-solar-left.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-solar-right.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/RealPlatforms/Falcon9-SWOT/falcon9-stage2.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 2310819,
+      "sha256": "339750c04d9548f3bfd144f43401693e2e6cde7088b35ced4bdb557c1764d3c1",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/RealPlatforms/Falcon9-SWOT/falcon9-stage2.obj",
+      "sibling_candidates": [
+        "models/RealPlatforms/Falcon9-SWOT/fairing-port.obj",
+        "models/RealPlatforms/Falcon9-SWOT/fairing-starboard.obj",
+        "models/RealPlatforms/Falcon9-SWOT/falcon9-stage1.obj",
+        "models/RealPlatforms/Falcon9-SWOT/falcon9-stage2.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-bus.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-solar-left.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-solar-right.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/RealPlatforms/Falcon9-SWOT/swot-bus.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 1797667,
+      "sha256": "4f8f698bb7b7c82fae91c649472c40e967c5cd22bacfb46618295deb871a9c65",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/RealPlatforms/Falcon9-SWOT/swot-bus.obj",
+      "sibling_candidates": [
+        "models/RealPlatforms/Falcon9-SWOT/fairing-port.obj",
+        "models/RealPlatforms/Falcon9-SWOT/fairing-starboard.obj",
+        "models/RealPlatforms/Falcon9-SWOT/falcon9-stage1.obj",
+        "models/RealPlatforms/Falcon9-SWOT/falcon9-stage2.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-bus.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-solar-left.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-solar-right.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/RealPlatforms/Falcon9-SWOT/swot-solar-left.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 362417,
+      "sha256": "81ecb957d7ae4860de76f60be31c3b305763b0d39394b55d54bbd4bc0a3908c0",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/RealPlatforms/Falcon9-SWOT/swot-solar-left.obj",
+      "sibling_candidates": [
+        "models/RealPlatforms/Falcon9-SWOT/fairing-port.obj",
+        "models/RealPlatforms/Falcon9-SWOT/fairing-starboard.obj",
+        "models/RealPlatforms/Falcon9-SWOT/falcon9-stage1.obj",
+        "models/RealPlatforms/Falcon9-SWOT/falcon9-stage2.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-bus.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-solar-left.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-solar-right.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    },
+    {
+      "path": "models/RealPlatforms/Falcon9-SWOT/swot-solar-right.obj.vsgb",
+      "format": ".vsgb",
+      "bytes": 362417,
+      "sha256": "216aa63566dc72cd95b1b3de6cb48f7591754fc42b69ec72893c3b30d39129dc",
+      "risk": "derived_cache_with_source_candidate",
+      "references": [],
+      "native_replacement": null,
+      "replacement_route": null,
+      "original_mesh_candidate": "models/RealPlatforms/Falcon9-SWOT/swot-solar-right.obj",
+      "sibling_candidates": [
+        "models/RealPlatforms/Falcon9-SWOT/fairing-port.obj",
+        "models/RealPlatforms/Falcon9-SWOT/fairing-starboard.obj",
+        "models/RealPlatforms/Falcon9-SWOT/falcon9-stage1.obj",
+        "models/RealPlatforms/Falcon9-SWOT/falcon9-stage2.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-bus.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-solar-left.obj",
+        "models/RealPlatforms/Falcon9-SWOT/swot-solar-right.obj"
+      ],
+      "acceptance_required": [
+        "units_axis_bounds",
+        "component_hierarchy_animation_mounts",
+        "textures_uv_normals_alpha",
+        "voxel_material_optical_thermal_radar",
+        "collision_and_sensor_correspondence"
+      ],
+      "equivalence_verified": false
+    }
+  ],
+  "counts": {
+    ".vsgb": 21,
+    ".osg": 1,
+    ".osgb": 6,
+    ".ive": 1
+  },
+  "risk_counts": {
+    "derived_cache_with_source_candidate": 17,
+    "usage_or_conversion_unresolved": 8,
+    "referenced_without_explicit_replacement": 4
+  },
+  "documents_scanned": 1806,
+  "skipped_large_documents": [],
+  "unresolved_reference_literals": [
+    {
+      "document": "app/voxel_workshop/main.cpp",
+      "line": 86,
+      "value": "*.vsg",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "app/voxel_workshop/main.cpp",
+      "line": 86,
+      "value": "*.vsgt",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "app/voxel_workshop/main.cpp",
+      "line": 86,
+      "value": "*.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "gui/SceneDesignerWindow.cpp",
+      "line": 743,
+      "value": "*.vsgt",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "gui/voxel/SceneAuthoringPanel.cpp",
+      "line": 478,
+      "value": "*.vsg",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "gui/voxel/SceneAuthoringPanel.cpp",
+      "line": 478,
+      "value": "*.vsgt",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "gui/voxel/SceneAuthoringPanel.cpp",
+      "line": 478,
+      "value": "*.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "gui/voxel/SceneAuthoringPanel.cpp",
+      "line": 478,
+      "value": "*.osg",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "gui/voxel/SceneAuthoringPanel.cpp",
+      "line": 478,
+      "value": "*.osgt",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "gui/voxel/SceneAuthoringPanel.cpp",
+      "line": 478,
+      "value": "*.osgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "gui/voxel/SceneAuthoringPanel.cpp",
+      "line": 478,
+      "value": "*.ive",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "src/layer5_vis/Visualizer.cpp",
+      "line": 120,
+      "value": "models/sphere.vsgt",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "src/earth/VoxelModelVoxelizer.h",
+      "line": 22,
+      "value": ".vsg/.vsgt",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "src/earth/VoxelModelVoxelizer.h",
+      "line": 23,
+      "value": ".osg/.osgt",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "src/earth/VoxelModelVoxelizer.h",
+      "line": 23,
+      "value": "/.osgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "src/earth/VoxelModelVoxelizer.h",
+      "line": 23,
+      "value": "/.ive",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "service/ModelLibrary.cpp",
+      "line": 223,
+      "value": ".obj.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "code_literal",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/voxel_asset_import_tests.cpp",
+      "line": 41,
+      "value": "cube.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/voxel_asset_import_tests.cpp",
+      "line": 42,
+      "value": "paged.vsgt",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/voxel_asset_import_tests.cpp",
+      "line": 43,
+      "value": "paged.vsgt",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/voxel_asset_import_tests.cpp",
+      "line": 49,
+      "value": "cube.vsgt",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/voxel_asset_import_tests.cpp",
+      "line": 49,
+      "value": "cube.vsg",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/voxel_asset_import_tests.cpp",
+      "line": 49,
+      "value": "cube.vsg",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/voxel_asset_import_tests.cpp",
+      "line": 188,
+      "value": "painted-material.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/voxel_asset_import_tests.cpp",
+      "line": 314,
+      "value": "cube.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/voxel_asset_import_tests.cpp",
+      "line": 331,
+      "value": "contact.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/assimp_voxel_import_tests.cpp",
+      "line": 124,
+      "value": "archived.ive",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/assimp_voxel_import_tests.cpp",
+      "line": 124,
+      "value": "archived.osgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/assimp_voxel_import_tests.cpp",
+      "line": 124,
+      "value": "archived.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/assimp_voxel_import_tests.cpp",
+      "line": 156,
+      "value": "missing.ive",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/native_asset_pages_tests.cpp",
+      "line": 45,
+      "value": "panel.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/migration/test_legacy_audit.py",
+      "line": 98,
+      "value": "ship.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/migration/test_legacy_audit.py",
+      "line": 104,
+      "value": "ship.osgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/migration/test_legacy_audit.py",
+      "line": 107,
+      "value": "ship.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/migration/test_legacy_audit.py",
+      "line": 111,
+      "value": "models/a/ship.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/migration/test_legacy_audit.py",
+      "line": 111,
+      "value": "models/a/ship.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/migration/test_legacy_audit.py",
+      "line": 111,
+      "value": "models/b/ship.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/migration/test_legacy_audit.py",
+      "line": 111,
+      "value": "models/b/ship.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tests/migration/test_legacy_audit.py",
+      "line": 112,
+      "value": "ship.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    },
+    {
+      "document": "tools/migration/legacy_assets.py",
+      "line": 112,
+      "value": "`*.obj.vsgb",
+      "resolution": "basename_candidate",
+      "matches": [],
+      "scope": "test_or_tool",
+      "configuration_role": "other_configuration_or_code_not_proven_active"
+    }
+  ],
+  "limitations": [
+    "Text references in code are candidates, not proof that the branch executes.",
+    "Historical Taipei configurations are compatibility inputs, not the current Kaikoura acceptance scene.",
+    "References assembled dynamically or stored externally are not exhaustively resolved.",
+    "A native sidecar exists does not establish equivalent geometry, materials, animation or sensor properties.",
+    "No model was deleted, converted or automatically redirected."
+  ]
+}

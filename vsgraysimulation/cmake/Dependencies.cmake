@@ -17,6 +17,10 @@ set(_engine_packages "${CMAKE_BINARY_DIR}/cmake/local-packages")
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(_verify_arguments --repo "${CMAKE_SOURCE_DIR}")
+if(NOT VSGRAYSIM_ENABLE_VSG)
+    list(APPEND _verify_arguments --without-vsg)
+    set(CMAKE_DISABLE_FIND_PACKAGE_vsg TRUE)
+endif()
 if(VSGRAYSIM_ALLOW_LOCAL_DEPENDENCY_CHANGES)
     list(APPEND _verify_arguments --allow-local-changes)
 endif()
@@ -32,7 +36,7 @@ add_custom_target(vsgraysim_verify_dependencies ALL
     COMMENT "Verifying locked engine source snapshots" VERBATIM)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/third_party/upstream.lock.json")
 
-foreach(_component vsg vsgXchange vsgImGui vsgBullet rocky bullet openusd assimp)
+foreach(_component bullet openusd assimp)
     if(NOT IS_DIRECTORY "${_engine_sources}/${_component}")
         message(FATAL_ERROR "Locked dependency source is missing: third_party/${_component}. Restore repository sources; configure never downloads or uses preinstalled engines.")
     endif()
@@ -78,7 +82,6 @@ _vsgraysim_source_package(EnTT EnTT::EnTT 3.13.2 "")
 
 include("${CMAKE_CURRENT_LIST_DIR}/ThirdPartyBase.cmake")
 vsgraysim_prepare_base()
-set(ROCKY_EARTH3P_DIR "${VSGRAYSIM_BASE_ROOT}")
 set(VSGRAYSIM_BASE_LIB_DIRS "${VSGRAYSIM_BASE_ROOT}/lib" "${VSGRAYSIM_BASE_ROOT}/lib/x86_64-linux-gnu"
     "${VSGRAYSIM_BASE_ROOT}/oneTBB/lib/intel64/gcc4.8")
 list(PREPEND CMAKE_PREFIX_PATH "${VSGRAYSIM_BASE_ROOT}")
@@ -109,107 +112,26 @@ set(PROJ_DIR "${VSGRAYSIM_BASE_ROOT}/lib/cmake/proj" CACHE PATH "Bundled PROJ co
 find_package(PROJ CONFIG REQUIRED)
 set(OpenEXR_DIR "${VSGRAYSIM_BASE_ROOT}/lib/x86_64-linux-gnu/cmake/OpenEXR" CACHE PATH "Bundled OpenEXR config" FORCE)
 set(IlmBase_DIR "${VSGRAYSIM_BASE_ROOT}/lib/x86_64-linux-gnu/cmake/IlmBase" CACHE PATH "Bundled IlmBase config" FORCE)
-find_package(glslang CONFIG REQUIRED)
-find_package(SPIRV-Tools-opt CONFIG REQUIRED)
 
-# Feature policy is fixed, rather than following whichever optional packages
-# happen to be installed on the configuring machine.
-set(VSG_SUPPORTS_ShaderCompiler ON CACHE BOOL "Runtime shader compilation is required" FORCE)
-set(VSG_SUPPORTS_ShaderOptimizer ON CACHE BOOL "Pinned shader optimizer feature" FORCE)
-set(VSG_SUPPORTS_Windowing ON CACHE BOOL "Native product windows" FORCE)
-set(VSG_USE_dynamic_cast OFF CACHE BOOL "Pinned VSG casting implementation" FORCE)
-add_subdirectory("${_engine_sources}/vsg" "${_engine_binary}/vsg" EXCLUDE_FROM_ALL)
-_vsgraysim_source_package(vsg vsg::vsg 1.1.15 "include(\"${_engine_sources}/vsg/cmake/vsgMacros.cmake\")")
-include("${_engine_sources}/vsg/cmake/vsgMacros.cmake")
-
-foreach(_feature GDAL curl freetype ktx OSG meshoptimizer draco)
-    set(vsgXchange_${_feature} OFF CACHE BOOL "Pinned vsgXchange feature" FORCE)
-endforeach()
-set(vsgXchange_assimp ON CACHE BOOL "Build the source-managed Assimp reader" FORCE)
-set(vsgXchange_openexr ON CACHE BOOL "Preserve existing OpenEXR reader" FORCE)
-find_package(OpenEXR REQUIRED)
-add_subdirectory("${_engine_sources}/vsgXchange" "${_engine_binary}/vsgXchange" EXCLUDE_FROM_ALL)
-set_property(TARGET vsgXchange APPEND PROPERTY BUILD_RPATH "${VSGRAYSIM_BASE_LIB_DIRS}")
-target_link_options(vsgXchange PRIVATE "-Wl,--disable-new-dtags")
-_vsgraysim_source_package(vsgXchange vsgXchange::vsgXchange 1.1.14 "")
-
-# Nested ImGui/ImPlot sources must already be present: no configure-time git.
-foreach(_header src/imgui/imgui.h src/implot/implot.h)
-    if(NOT EXISTS "${_engine_sources}/vsgImGui/${_header}")
-        message(FATAL_ERROR "Missing locked vsgImGui nested source: ${_header}")
-    endif()
-endforeach()
-set(SHOW_DEMO_WINDOW OFF CACHE BOOL "No third-party demo UI in products" FORCE)
-include("${CMAKE_CURRENT_LIST_DIR}/VsgImGui.cmake")
-_vsgraysim_source_package(vsgImGui vsgImGui::vsgImGui 0.7.0 "")
-
-include("${CMAKE_CURRENT_LIST_DIR}/VsgBullet.cmake")
-
-option(VSGRAYSIM_WITH_ROCKY "Build the legacy Rocky globe and standalone Rocky viewer" ON)
-if(VSGRAYSIM_WITH_ROCKY)
-set(ROCKY_BUILD_SHARED_LIBS "${BUILD_SHARED_LIBS}" CACHE BOOL "Shared Rocky ABI policy" FORCE)
-set(ROCKY_RENDERER_VSG ON CACHE BOOL "Rocky VSG backend" FORCE)
-set(ROCKY_SUPPORTS_GDAL ON CACHE BOOL "Offline geospatial datasets" FORCE)
-foreach(_feature HTTPLIB CURL HTTPS MBTILES AZURE BING IMGUI QT)
-    set(ROCKY_SUPPORTS_${_feature} OFF CACHE BOOL "Pinned offline Rocky feature" FORCE)
-endforeach()
-add_subdirectory("${_engine_sources}/rocky" "${_engine_binary}/rocky" EXCLUDE_FROM_ALL)
-# The external GDAL shared library does not carry a search path for its
-# sibling GEOS libraries. Pass Rocky's selected SDK directory to the loader
-# for transitive dependencies, including consumers loading Rocky directly.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set_property(TARGET rocky APPEND PROPERTY BUILD_RPATH "${VSGRAYSIM_BASE_LIB_DIRS}")
-    target_link_options(rocky PRIVATE "-Wl,--disable-new-dtags")
-endif()
-if(NOT TARGET rocky::rocky)
-    add_library(rocky::rocky ALIAS rocky)
-endif()
-# Upstream Rocky does not publish build-tree include usage requirements.
-target_include_directories(rocky PUBLIC
-    $<BUILD_INTERFACE:${_engine_sources}/rocky/src>
-    $<BUILD_INTERFACE:${_engine_binary}/rocky/build_include>)
-set(ROCKY_ROOT "${_engine_binary}/rocky" CACHE PATH "Locally built Rocky resources" FORCE)
-set(VSGRAYSIM_ROCKY_RESOURCE_DIR "${_engine_sources}/rocky/src/rocky/vsg" CACHE INTERNAL "Local Rocky resource source")
-set(VSGRAYSIM_ROCKY_TARGET rocky::rocky)
-endif()
-set(VSGRAYSIM_ROCKY_FILE_PATH "${CMAKE_BINARY_DIR}/share/rocky")
-set(VSGRAYSIM_PROJ_DATA_PATH "${ROCKY_EARTH3P_DIR}/share/proj")
-set(VSGRAYSIM_GDAL_DATA_PATH "${ROCKY_EARTH3P_DIR}/share/gdal")
+include("${CMAKE_CURRENT_LIST_DIR}/NativeImGui.cmake")
+set(VSGRAYSIM_PROJ_DATA_PATH "${VSGRAYSIM_BASE_ROOT}/share/proj")
+set(VSGRAYSIM_GDAL_DATA_PATH "${VSGRAYSIM_BASE_ROOT}/share/gdal")
 add_compile_definitions(
-    VSGRAYSIM_ROCKY_FILE_PATH="${VSGRAYSIM_ROCKY_FILE_PATH}"
     VSGRAYSIM_PROJ_DATA_PATH="${VSGRAYSIM_PROJ_DATA_PATH}"
     VSGRAYSIM_GDAL_DATA_PATH="${VSGRAYSIM_GDAL_DATA_PATH}")
-if(VSGRAYSIM_WITH_ROCKY)
-file(MAKE_DIRECTORY "${VSGRAYSIM_ROCKY_FILE_PATH}/data")
-file(COPY "${_engine_sources}/rocky/src/rocky/vsg/shaders" DESTINATION "${VSGRAYSIM_ROCKY_FILE_PATH}")
-file(COPY "${_engine_sources}/rocky/data/fonts/times.vsgb" DESTINATION "${VSGRAYSIM_ROCKY_FILE_PATH}/data")
-add_custom_target(vsgraysim_dependency_resources ALL
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory
-        "${_engine_sources}/rocky/src/rocky/vsg/shaders" "${VSGRAYSIM_ROCKY_FILE_PATH}/shaders"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        "${_engine_sources}/rocky/data/fonts/times.vsgb" "${VSGRAYSIM_ROCKY_FILE_PATH}/data/times.vsgb"
-    COMMENT "Synchronizing repository-owned Rocky shader resources")
-add_dependencies(rocky vsgraysim_dependency_resources)
-endif()
 
 # The build tree is the only engine library search domain. External SDK
 # directories remain explicit until their separate source-management phase.
 set(VSGRAYSIM_ENGINE_RPATH_DIRS
-    "$<TARGET_FILE_DIR:vsg>" "$<TARGET_FILE_DIR:vsgXchange>"
-    "$<TARGET_FILE_DIR:vsgImGui>"
-    "$<TARGET_FILE_DIR:vsgbDynamics>" "$<TARGET_FILE_DIR:vsgbCollision>"
     "$<TARGET_FILE_DIR:BulletDynamics>" "$<TARGET_FILE_DIR:BulletCollision>"
     "$<TARGET_FILE_DIR:LinearMath>" "$<TARGET_FILE_DIR:BulletSoftBody>"
     "$<TARGET_FILE_DIR:BulletWorldImporter>" "$<TARGET_FILE_DIR:BulletFileLoader>"
     "$<TARGET_FILE_DIR:ConvexDecomposition>"
     "$<TARGET_FILE_DIR:assimp>")
-if(VSGRAYSIM_WITH_ROCKY)
-    list(APPEND VSGRAYSIM_ENGINE_RPATH_DIRS "$<TARGET_FILE_DIR:rocky>")
-    add_dependencies(rocky vsgraysim_verify_dependencies)
+if(TARGET vsg)
+    list(PREPEND VSGRAYSIM_ENGINE_RPATH_DIRS "$<TARGET_FILE_DIR:vsg>")
 endif()
-foreach(_target vsg vsgXchange vsgImGui vsgbDynamics vsgbCollision)
-    add_dependencies(${_target} vsgraysim_verify_dependencies)
-endforeach()
+add_dependencies(vsgraysim_imgui vsgraysim_verify_dependencies)
 
 function(_vsgraysim_json_quote output value)
     string(REPLACE "\\" "\\\\" value "${value}")
@@ -217,19 +139,36 @@ function(_vsgraysim_json_quote output value)
     string(REPLACE "\n" "\\n" value "${value}")
     set(${output} "\"${value}\"" PARENT_SCOPE)
 endfunction()
+# Record real target paths, including OUTPUT_NAME overrides and child tools.
+# Timestamped comparison binaries from old builds can coexist in build/gui.
+function(_product_executables directory result)
+    get_property(_targets DIRECTORY "${directory}" PROPERTY BUILDSYSTEM_TARGETS)
+    set(_paths "")
+    foreach(_target IN LISTS _targets)
+        get_target_property(_kind "${_target}" TYPE)
+        if(_kind STREQUAL "EXECUTABLE")
+            string(APPEND _paths "$<TARGET_FILE:${_target}>\n")
+        endif()
+    endforeach()
+    get_property(_children DIRECTORY "${directory}" PROPERTY SUBDIRECTORIES)
+    foreach(_child IN LISTS _children)
+        if(NOT _child MATCHES "/third_party/")
+            _product_executables("${_child}" _nested)
+            string(APPEND _paths "${_nested}")
+        endif()
+    endforeach()
+    set("${result}" "${_paths}" PARENT_SCOPE)
+endfunction()
+
 function(vsgraysim_write_dependency_report)
+    _product_executables("${CMAKE_SOURCE_DIR}" _executables)
+    file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/product-executables.txt" CONTENT "${_executables}")
     set(_report "{\"schema\":\"vsgraysim.dependencies\",\"version\":1,\"mode\":\"vendored\"}")
     _vsgraysim_json_quote(_value "${CMAKE_SOURCE_DIR}")
     string(JSON _report SET "${_report}" source_root "${_value}")
-    if(VSGRAYSIM_WITH_ROCKY)
-        set(_rocky_json true)
-    else()
-        set(_rocky_json false)
-    endif()
-    string(JSON _report SET "${_report}" rocky_enabled "${_rocky_json}")
     set(_dependencies "[]")
     set(_index 0)
-    foreach(_record "vsg|vsg|1.1.15" "vsgXchange|vsgXchange|1.1.14" "vsgImGui|vsgImGui|0.7.0" "vsgBullet|vsgbCollision|3.00.00" "vsgBullet|vsgbDynamics|3.00.00" "rocky|rocky|1.1.0" "bullet|BulletDynamics|3.25"
+    foreach(_record "bullet|BulletDynamics|3.25"
             "bullet|BulletCollision|3.25" "bullet|LinearMath|3.25" "bullet|BulletSoftBody|3.25"
             "bullet|BulletWorldImporter|3.25" "bullet|BulletFileLoader|3.25"
             "bullet|ConvexDecomposition|3.25" "assimp|assimp|5.4.3")
@@ -237,9 +176,6 @@ function(vsgraysim_write_dependency_report)
         list(GET _record 0 _component)
         list(GET _record 1 _target)
         list(GET _record 2 _version)
-        if(_target STREQUAL "rocky" AND NOT VSGRAYSIM_WITH_ROCKY)
-            continue()
-        endif()
         get_target_property(_type "${_target}" TYPE)
         set(_entry "{\"managed\":true}")
         foreach(_field name target version source_dir binary_dir artifact type)
@@ -314,7 +250,13 @@ function(vsgraysim_write_dependency_report)
         string(JSON _external SET "${_external}" "${_field}" "${_value}")
     endforeach()
     string(JSON _report SET "${_report}" external_dependencies "${_external}")
-    string(JSON _report SET "${_report}" features "{\"vsg_shader_compiler\":true,\"vsg_shader_optimizer\":true,\"xchange_openexr\":true,\"xchange_assimp\":true,\"xchange_gdal\":false,\"xchange_curl\":false,\"xchange_freetype\":false,\"rocky_gdal\":${_rocky_json},\"rocky_http\":false}")
+    if(VSGRAYSIM_ENABLE_VSG)
+        set(_legacy_enabled true)
+    else()
+        set(_legacy_enabled false)
+    endif()
+    string(JSON _report SET "${_report}" features
+        "{\"legacy_vsg\":${_legacy_enabled},\"vsg_shader_compiler\":${_legacy_enabled},\"vsg_shader_optimizer\":${_legacy_enabled},\"xchange_openexr\":false,\"xchange_assimp\":false,\"xchange_gdal\":false,\"xchange_curl\":false,\"xchange_freetype\":false}")
     if(VSGRAYSIM_ALLOW_LOCAL_DEPENDENCY_CHANGES)
         string(JSON _report SET "${_report}" allow_local_changes true)
     else()

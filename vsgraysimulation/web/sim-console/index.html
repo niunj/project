@@ -14,9 +14,10 @@
 
   <header class="glass topbar">
     <div class="brand"><span class="brand-mark" aria-hidden="true">V</span><div><strong>VSG 场景设计</strong></div></div>
-    <nav aria-label="工作模式">
+    <nav aria-label="应用入口">
       <a id="tab-design" aria-current="page" href="/design">场景设计</a>
-      <a id="tab-simulation" href="/simulation">仿真控制</a>
+      <a id="tab-simulation" href="/simulation">仿真主控</a>
+      <a id="tab-display" href="/display">显控</a>
     </nav>
     <div class="top-actions"><span id="connection">连接中</span><button id="toggle-panels" type="button" aria-pressed="false">隐藏面板</button></div>
   </header>
@@ -55,6 +56,15 @@
       </div>
       <div class="panel-section project-actions">
         <button id="run-layout" type="button" disabled>启动场景仿真 <span aria-hidden="true">↗</span></button>
+        <div class="version-actions">
+          <button id="publish-layout" type="button" disabled>发布草稿</button>
+          <button id="show-layout-history" type="button" disabled>版本历史</button>
+          <button id="run-published-layout" type="button" hidden>运行发布版</button>
+        </div>
+        <div id="layout-history" class="version-actions" hidden>
+          <select id="layout-history-revisions" aria-label="草稿历史版本"></select>
+          <button id="restore-layout" type="button" disabled>恢复选中版本</button>
+        </div>
         <p id="design-feedback" class="subline" role="status" aria-live="polite"></p>
       </div>
     </aside>
@@ -76,51 +86,135 @@
   </main>
 
   <main id="models" class="workspace model-workspace" aria-label="模型工作台" hidden>
-    <aside class="glass dock dock-left model-dock">
-      <div class="panel-section">
-        <a class="workbench-back" id="back-to-design" href="/design">← 返回场景设计</a>
-        <div class="section-title"><h2>模型库</h2><span id="model-count"></span></div>
-        <label for="model-search" class="sr-only">搜索模型</label>
-        <input id="model-search" type="search" placeholder="搜索型号或类别">
-        <button id="model-import" type="button">＋ 导入 GLB</button>
-        <input id="model-file" type="file" accept=".glb,model/gltf-binary" hidden>
-        <div id="model-list" class="model-list" aria-label="模型列表"></div>
-      </div>
-    </aside>
-    <aside class="glass dock dock-right">
-      <div class="panel-section">
-        <h2>模型档案</h2>
-        <h3 id="model-name">请选择模型</h3>
-        <p id="model-description" class="subline"></p>
+    <section class="glass model-stage" aria-label="三维模型">
+      <header class="model-panel-heading">
+        <div><a class="workbench-back" id="back-to-design" href="/design">← 场景设计</a>
+          <h1 id="studio-title">三维模型</h1><p class="subline" id="studio-subtitle">拖动观察 · Shift 拖动改姿态 · 滚轮缩放</p>
+        </div>
         <div class="model-modes" id="model-modes" hidden>
-          <button type="button" data-representation="original" aria-pressed="true">原模型</button>
-          <button type="button" data-representation="voxel" aria-pressed="false">体素表面</button>
+          <label id="model-rays-toggle" class="model-rays" title="显示当前方向的入射射线和表面交点"><input id="model-rays" type="checkbox" checked>雷达射线</label>
+          <button type="button" id="model-pick" aria-pressed="false" title="在体素表面点击，按实际单元索引编辑">拾取体素</button>
+          <button type="button" data-representation="voxel" aria-pressed="true">体素表面</button>
+          <button type="button" data-representation="original" aria-pressed="false">原模型</button>
+        </div>
+      </header>
+      <div id="model-viewport">
+        <div class="glass model-sweep">
+          <button type="button" id="model-sweep" aria-pressed="false" title="从当前方位绕目标扫描 360°，保持仰角和视距，约 12 秒">自动扫一圈</button>
+          <span id="model-sweep-status" aria-live="off"></span>
         </div>
       </div>
-      <form id="model-profile" class="panel-section" hidden>
-        <label>显示名称<input id="model-label" maxlength="64" required></label>
-        <fieldset><legend>档案姿态 (°)</legend>
-          <div class="coord-inputs">
-            <label>俯仰<input type="number" min="-180" max="180" step="any" required id="model-pitch"></label>
-            <label>航向<input type="number" min="-180" max="180" step="any" required id="model-yaw"></label>
-            <label>横滚<input type="number" min="-180" max="180" step="any" required id="model-roll"></label>
+      <div class="model-catalog">
+        <div class="model-catalog-tools">
+          <div class="library-types" aria-label="资产分类">
+            <button type="button" data-library="model" aria-pressed="true">模型库</button>
+            <button type="button" data-library="terrain" aria-pressed="false">地形库</button>
           </div>
+          <span id="model-count" class="subline"></span>
+          <label for="model-search" class="sr-only">搜索模型</label>
+          <input id="model-search" type="search" placeholder="搜索型号或类别">
+          <button id="model-import" type="button">＋ 导入 GLB</button>
+          <input id="model-file" type="file" accept=".glb,model/gltf-binary" hidden>
+        </div>
+        <div id="model-list" class="model-list" aria-label="资产列表"></div>
+      </div>
+    </section>
+    <section class="glass model-parameters" aria-label="模型特征实验室">
+      <header class="model-panel-heading">
+        <div><h2>模型特征实验室</h2><p id="model-description" class="subline"></p></div>
+        <button class="primary" type="submit" form="model-profile" id="model-save" disabled>保存档案</button>
+      </header>
+      <form id="model-profile" class="panel-section" hidden>
+        <fieldset id="model-experiment-controls"><legend>特征实验</legend>
+          <label class="sr-only" for="model-experiment">实验类型</label>
+          <select id="model-experiment">
+            <option value="electromagnetic">电磁特征</option><option value="dynamics">动力学</option>
+            <option value="optical">光学特征</option><option value="infrared">红外特征</option>
+          </select>
+          <p id="model-experiment-hint" class="subline"></p>
+          <label id="model-chamber-control" class="model-rays"><input id="model-chamber" type="checkbox" checked> 显示吸波暗室</label>
+          <div id="model-flow-controls" hidden>
+            <div class="coord-inputs">
+              <label>来流方位 (°)<input type="number" id="model-wind-azimuth" min="0" max="360" value="90" step="any"></label>
+              <label>来流速度 (m/s)<input type="number" id="model-wind-speed" min="0" max="80" value="18" step="any"></label>
+            </div>
+            <label class="model-rays"><input id="model-jet" type="checkbox" checked> 显示下游喷气</label>
+          </div>
+          <div id="model-lamp-controls" hidden></div>
         </fieldset>
+        <div class="model-draft-basics">
+          <label>显示名称<input id="model-label" maxlength="64" required></label>
+          <fieldset><legend>模型姿态 (°)</legend>
+            <div class="coord-inputs">
+              <label>俯仰<input type="number" min="-180" max="180" step="any" required id="model-pitch"></label>
+              <label>航向<input type="number" min="-180" max="180" step="any" required id="model-yaw"></label>
+              <label>横滚<input type="number" min="-180" max="180" step="any" required id="model-roll"></label>
+            </div>
+          </fieldset>
+        </div>
         <fieldset class="sensor-fields"><legend>传感材质</legend>
-          <div class="sensor-inputs">
+          <div class="model-scope">
+            <label>赋值范围<select id="model-scope"><option value="-1">整模</option></select></label>
+            <button type="button" id="model-region-add">新增</button>
+            <button type="button" id="model-region-remove" disabled>删除</button>
+          </div>
+          <div id="model-region" hidden>
+            <label>名称<input id="model-region-name" maxlength="64"></label>
+            <p id="model-cell-info" class="subline" hidden></p>
+            <div id="model-region-bounds">
+              <p class="subline">局部米制坐标。赋值按列表顺序叠加。</p>
+              <div class="sensor-inputs">
+              <label>X 最小<input id="model-x-min" type="number" min="-100000" max="100000" step="any"></label>
+              <label>X 最大<input id="model-x-max" type="number" min="-100000" max="100000" step="any"></label>
+              <label>Y 最小<input id="model-y-min" type="number" min="-100000" max="100000" step="any"></label>
+              <label>Y 最大<input id="model-y-max" type="number" min="-100000" max="100000" step="any"></label>
+              <label>Z 最小<input id="model-z-min" type="number" min="-100000" max="100000" step="any"></label>
+              <label>Z 最大<input id="model-z-max" type="number" min="-100000" max="100000" step="any"></label>
+              </div>
+            </div>
+          </div>
+          <div class="sensor-inputs" id="model-ir-fields">
             <label>参考温度 (K)<input type="number" min="1" max="5000" step="any" placeholder="沿用材质" id="model-temperature"></label>
             <label>可见光反射率<input type="number" min="0" max="1" step="any" placeholder="沿用材质" id="model-visible"></label>
+            <label>短波红外反射率<input type="number" min="0" max="1" step="any" placeholder="沿用材质" id="model-swir"></label>
             <label>中波红外发射率<input type="number" min="0" max="1" step="any" placeholder="沿用材质" id="model-mwir"></label>
             <label>长波红外发射率<input type="number" min="0" max="1" step="any" placeholder="沿用材质" id="model-lwir"></label>
-            <label>RCS 功率倍率<input type="number" min="0" max="100000000" step="any" placeholder="沿用材质" id="model-rcs"></label>
           </div>
-          <p class="subline">保存后，可在场景对象上采用此档案。</p>
+          <label id="model-rcs-field">RCS 功率倍率<input type="number" min="0" max="100000000" step="any" placeholder="沿用材质" id="model-rcs"></label>
+          <details id="model-radar-parameters"><summary>介电与散射参数</summary>
+            <div class="sensor-inputs">
+              <label>介电模型<select id="model-dielectric-mode">
+                <option value="">沿用材质</option><option value="0">固定</option><option value="1">海水</option>
+                <option value="2">理想导体</option><option value="3">频率缩放</option>
+              </select></label>
+              <label>归一化粗糙度<input type="number" min="0" max="1" step="any" placeholder="沿用材质" id="model-roughness"></label>
+              <label>介电常数实部<input type="number" min="1" max="100000000" step="any" placeholder="沿用材质" id="model-dielectric-real"></label>
+              <label>介电损耗项<input type="number" min="0" max="100000000" step="any" placeholder="沿用材质" id="model-dielectric-imag"></label>
+              <label>散射系数 σ⁰ (dB)<input type="number" min="-120" max="120" step="any" placeholder="沿用材质" id="model-sigma"></label>
+            </div>
+          </details>
         </fieldset>
-        <button class="primary" type="submit">保存模型档案</button>
       </form>
       <div class="panel-section" id="model-feedback" role="status" aria-live="polite" hidden></div>
-    </aside>
-    <section class="glass scene-title"><h1 id="studio-title">独立模型预览</h1><p id="studio-subtitle">拖动检查表面 · 滚轮缩放</p></section>
+    </section>
+    <section class="glass model-results" aria-label="传感测量">
+      <header class="model-panel-heading">
+        <h2 id="model-result-title">传感测量</h2>
+        <div class="measurement-controls">
+          <label class="sr-only" for="model-product">结果类型</label>
+          <select id="model-product">
+            <option value="rcs">RCS 圆环图</option><option value="echo">雷达回波 I/Q</option>
+          </select>
+          <label class="sr-only" for="model-band">测量波段</label>
+          <select id="model-band"></select>
+        </div>
+      </header>
+      <div class="model-result-frame">
+        <canvas id="model-result-image" role="img" aria-label="模型的 GPU 传感测量结果" hidden></canvas>
+        <div id="model-flow-detail" hidden><strong>气流示踪</strong><p class="subline">青色来流绕过模型包络。橙色喷气沿下游输运并扩散。</p></div>
+      </div>
+      <p id="model-result-status" class="subline" role="status">请选择模型</p>
+    </section>
   </main>
 
   <div id="view-tools" class="glass view-tools" aria-label="地球相机">
@@ -137,7 +231,7 @@
   <footer class="glass statusbar">
     <span id="data-source">台北 · Sentinel-2B 10 m · GLO-30 DSM</span>
     <span id="render-status" aria-live="off">等待 Vulkan 帧</span>
-    <span>拖动旋转 · Shift 拖动平移 · 滚轮缩放</span>
+    <span id="view-interaction-hint">拖动旋转 · Shift 拖动平移 · 滚轮缩放</span>
   </footer>
 </body>
 </html>

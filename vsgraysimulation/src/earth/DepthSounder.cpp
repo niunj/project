@@ -4,14 +4,15 @@
 #include <algorithm>
 
 namespace vsgraysim::model_packages {
+using earth::operator*;
 
-std::optional<vsg::dvec3> DepthSounder::origin(const earth::VoxelSceneSnapshot& scene) const {
+std::optional<glm::dvec3> DepthSounder::origin(const earth::VoxelSceneSnapshot& scene) const {
     const auto host=scene.objects.find(hostObject);
     if(host==scene.objects.end()||!host->second.volume||!host->second.volume->occupiedCount())return {};
     return host->second.pose(scene.tick,scene.fixedStep)*localPosition;
 }
 
-SonarFrame DepthSounder::sample(const earth::VoxelSceneSnapshot& scene, const vsg::dvec3& p) const {
+SonarFrame DepthSounder::sample(const earth::VoxelSceneSnapshot& scene, const glm::dvec3& p) const {
     SonarFrame frame;
     frame.sensor_id=equipment.equipment_id;
     frame.platform_id=equipment.platform_id;
@@ -26,7 +27,7 @@ SonarFrame DepthSounder::sample(const earth::VoxelSceneSnapshot& scene, const vs
     frame.transducer_draft_m=std::max(0.,scene.ocean->surface(p.x,p.z,frame.sim_time).height-p.y);
     if(frame.transducer_draft_m<.02||scene.ocean->densityAt(p,frame.sim_time)<=0.)return frame;
     frame.bottom=BottomReturn::NoBottom;
-    const vsg::dvec3 down{0,-1,0};
+    const glm::dvec3 down{0,-1,0};
     const auto hit=earth::raycastVoxelScene(scene,p,down,rangeMetres,true,seabedObject);
     if(waterColumnReturns&&p.y>scene.ocean->bottom){
         const double limit=std::min({rangeMetres,p.y-scene.ocean->bottom,hit?hit->distance:rangeMetres});

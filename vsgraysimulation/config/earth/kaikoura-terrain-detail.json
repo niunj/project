@@ -1,0 +1,38 @@
+{
+  "format": "vsgraysim-terrain-detail-v1",
+  "ground_material_detail": true,
+  "terrain_recipe": "../../../../../config/earth/kaikoura-terrain-region.json",
+  "osm": {
+    "source": "features/terrain-semantics.osm",
+    "catalog": "https://www.openstreetmap.org/copyright"
+  },
+  "recognition": {
+    "unmapped_buildings": "review",
+    "grass": {"density_m2": 0.045, "max_tufts": 9500},
+    "max_vehicles": 20
+  },
+  "vehicle_detector": {
+    "source": "../../shared/recognition/yolo11n-obb.pt",
+    "catalog": "https://docs.ultralytics.com/models/yolo11/",
+    "confidence": 0.48
+  },
+  "buildings": {
+    "source": "../detail/sources/buildings.geojson",
+    "catalog": "https://data.linz.govt.nz/layer/101290-nz-building-outlines/",
+    "id_field": "building_id",
+    "cell_m": 0.38
+  },
+  "roads": {
+    "source": "../detail/sources/roads.geojson",
+    "catalog": "https://data.linz.govt.nz/layer/123110-nz-addresses-roads/",
+    "class_field": "road_name_type"
+  },
+  "surface": {
+    "source": "features/surface.tif",
+    "mode": "paired-dsm",
+    "catalog": "https://registry.opendata.aws/linz-nz-elevation/"
+  },
+  "shoreline": {
+    "wet_band_m": 7.5
+  }
+}

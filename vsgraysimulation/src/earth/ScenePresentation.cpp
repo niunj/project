@@ -1,4 +1,5 @@
 #include <vsgraysim/earth/ScenePresentation.h>
+#include <vsgraysim/earth/NativeSnapshotMath.h>
 #include <vsgraysim/earth/VoxelOcean.h>
 #include <vsgraysim/broker/SimDataBroker.h>
 #include <vsgraysim/earth/VoxelEquipmentRuntime.h>
@@ -15,12 +16,13 @@
 #include <set>
 
 namespace vsgraysim::earth {
+using vsgraysim::earth::operator*;
 namespace {
 using Json=nlohmann::json;
 using model_packages::SoundProfile;
 
 auto position(const VoxelSceneSnapshot& scene,const VoxelSceneObject& object) {
-    return object.pose(scene.tick,scene.fixedStep)*vsg::dvec3{};
+    return object.pose(scene.tick,scene.fixedStep)*glm::dvec3{};
 }
 
 bool isGround(const VoxelSceneSnapshot& scene,const std::string& id) {
@@ -43,9 +45,9 @@ const VoxelContact* groundContact(const VoxelSceneSnapshot& scene,const std::str
 using ContactPair=std::pair<std::string_view,std::string_view>;
 ContactPair contactPair(const VoxelContact& contact) {return std::minmax(std::string_view(contact.a),std::string_view(contact.b));}
 
-vsg::dvec3 offset(const model_sdk::Vec3& local) {return {local[0],local[1],local[2]};}
+glm::dvec3 offset(const model_sdk::Vec3& local) {return {local[0],local[1],local[2]};}
 
-void attach(Json& emitter,std::string_view name,const std::string& id,const vsg::dvec3& velocity) {
+void attach(Json& emitter,std::string_view name,const std::string& id,const glm::dvec3& velocity) {
     emitter["mount_name"]=name;emitter["mount_object"]=id;
     emitter["velocity_mps"]={velocity.x,velocity.y,velocity.z};
 }
@@ -81,7 +83,7 @@ AuthoredPhase authoredPhase(const VoxelSceneObject& object,double seconds) {
     return phase;
 }
 
-Json sound(std::string key,SoundProfile profile,const vsg::dvec3& point) {
+Json sound(std::string key,SoundProfile profile,const glm::dvec3& point) {
     Json row={{"key",std::move(key)},{"cue",profile.cue},{"position_m",{point.x,point.y,point.z}},
         {"reference_m",profile.referenceDistance},{"gain",profile.gain},{"pitch",profile.pitch}};
     // Illustrative reference spectra. Model packages can override them with a
@@ -110,7 +112,7 @@ void platformEmitters(Json& loops,const VoxelSceneSnapshot& scene,const VoxelEqu
     using K=model_sdk::SoundMountKind;
     const auto key="platform:"+std::to_string(platform.id);
     const auto pose=body.pose(scene.tick,scene.fixedStep);
-    const auto root=pose*vsg::dvec3{};
+    const auto root=pose*glm::dvec3{};
     if(scene.ocean&&scene.ocean->contains(root.x,root.z)&&
         (model.family==F::Surface||model.family==F::Submersible)){
         const auto& water=*scene.ocean;
@@ -120,8 +122,8 @@ void platformEmitters(Json& loops,const VoxelSceneSnapshot& scene,const VoxelEqu
         const double seaLoad=std::clamp(.10*water.waveHeight+.05*water.swellHeight,0.,.28);
         const double load=std::clamp(speed/6.,0.,1.);
         const double level=water.surface(root.x,root.z,time).height;
-        const auto emit=[&](const std::string& name,SoundProfile cue,const vsg::dvec3& point,
-                            const vsg::dvec3& velocity,const std::string& object){
+        const auto emit=[&](const std::string& name,SoundProfile cue,const glm::dvec3& point,
+                            const glm::dvec3& velocity,const std::string& object){
             auto row=sound(key+"/"+name,cue,point);
             row["velocity_mps"]={velocity.x,velocity.y,velocity.z};
             row["mount_object"]=object;row["water_speed_mps"]=speed;
@@ -132,10 +134,10 @@ void platformEmitters(Json& loops,const VoxelSceneSnapshot& scene,const VoxelEqu
             profile.gain*=throttle*(1.+seaLoad);
             profile.pitch*=.68+.61*load+.14*seaLoad;
             const auto bounds=body.localBounds();
-            auto upper=pose*vsg::dvec3{0.,std::max(.9,(bounds.max.y-bounds.min.y)*.14),0.};
+            auto upper=pose*glm::dvec3{0.,std::max(.9,(bounds.max.y-bounds.min.y)*.14),0.};
             upper.y=std::max(upper.y,water.surface(upper.x,upper.z,time).height+.35);
             emit("engine",profile,upper,body.velocity,body.id);
-            const vsg::dvec3 immersed{root.x,level-.85,root.z};
+            const glm::dvec3 immersed{root.x,level-.85,root.z};
             emit("hull",{"sea_ship_water",30.,profile.gain*.63,profile.pitch},immersed,body.velocity,body.id);
             return;
         }
@@ -191,31 +193,31 @@ void platformEmitters(Json& loops,const VoxelSceneSnapshot& scene,const VoxelEqu
         const auto point=followRotor?position(scene,*rotor):pose*local;
         auto emitter=sound(key+"/"+std::string(mount.name),partProfile,point);
         attach(emitter,mount.name,followRotor?rotor->id:body.id,
-            body.velocity+vsg::cross(body.angularVelocity,point-root));
+            body.velocity+glm::cross(body.angularVelocity,point-root));
         if(rotor)emitter["rpm"]=rpm;
         loops.push_back(std::move(emitter));
     }
 }
 
 double closingSpeed(const VoxelSceneSnapshot& before,const VoxelContact& contact) {
-    const auto velocityAt=[&](const std::string& id,const vsg::dvec3& p){
+    const auto velocityAt=[&](const std::string& id,const glm::dvec3& p){
         const auto it=before.objects.find(id);
-        if(it==before.objects.end())return vsg::dvec3{};
+        if(it==before.objects.end())return glm::dvec3{};
         const auto& body=it->second;
-        return body.velocity+vsg::cross(body.angularVelocity,p-position(before,body));
+        return detail::snapshotVector(body.velocity)+glm::cross(detail::snapshotVector(body.angularVelocity),p-detail::snapshotVector(position(before,body)));
     };
     const auto relative=velocityAt(contact.a,contact.pointA)-velocityAt(contact.b,contact.pointB);
-    return std::max(0.,-vsg::dot(relative,contact.normalOnB));
+    return std::max(0.,-glm::dot(relative,contact.normalOnB));
 }
 
 Json contactSound(const VoxelSceneSnapshot& scene,const VoxelContact& contact,bool touchdown,
-    const vsg::dvec3& point,double approachMps=0.) {
+    const glm::dvec3& point,double approachMps=0.) {
     const auto [a,b]=contactPair(contact);
     const auto kind=touchdown?"touchdown":"impact";
     const auto soundStrength=std::max(contact.impulseNs,1.5*approachMps);
     const double gain=touchdown?.54:std::clamp(.18+.12*std::log1p(soundStrength),.18,.8);
     auto event=sound(std::string(kind)+":"+std::to_string(scene.tick)+":"+std::to_string(a.size())+":"+
-        std::string(a)+std::string(b),{kind,35.,gain,1.},point);
+        std::string(a)+std::string(b),{kind,35.,gain,1.},{point.x,point.y,point.z});
     event["duration_s"]=touchdown?.40:.55;
     event["contact"]={{"a",contact.a},{"b",contact.b},{"impulse_ns",contact.impulseNs},{"approach_mps",approachMps}};
     return event;
@@ -262,7 +264,7 @@ nlohmann::json scenePresentation(const VoxelEquipmentConfig& config,const VoxelS
         if(!model||found==scene.objects.end())continue;
         const auto& body=found->second;
         const auto point=position(scene,body);
-        const auto speed=vsg::length(body.velocity);
+        const auto speed=glm::length(body.velocity);
         const auto phase=authoredPhase(body,time);
         std::string state="idle";
         auto profile=model_packages::platformSound(*model);
@@ -316,7 +318,8 @@ nlohmann::json scenePresentation(const VoxelEquipmentConfig& config,const VoxelS
             state=speed>.35?"driving":"idle";
             if(speed<=.35)profile.gain*=.34;
         }
-        platforms.push_back({{"id",item.id},{"model_id",model->id},{"state",state}});
+        platforms.push_back({{"id",item.id},{"scene_object",item.object},{"model_id",model->id},{"state",state},
+            {"flight_trail",voxelPlatformTrailVisual(item)}});
         if(!profile.cue.empty())platformEmitters(loops,scene,item,*model,body,profile,state);
     }
     if(consecutive){
@@ -356,16 +359,16 @@ nlohmann::json scenePresentation(const VoxelEquipmentConfig& config,const VoxelS
         const auto mount=model_packages::equipmentFanMount(*model);
         if(mount.name.empty())continue;
         const auto& aperture=item.at("aperture");
-        const auto forward=vsg::normalize(offset(aperture.at("forward").get<model_sdk::Vec3>()));
-        const auto right=vsg::normalize(vsg::cross(offset(aperture.at("up").get<model_sdk::Vec3>()),forward));
-        const auto up=vsg::cross(forward,right);
+        const auto forward=glm::normalize(offset(aperture.at("forward").get<model_sdk::Vec3>()));
+        const auto right=glm::normalize(glm::cross(offset(aperture.at("up").get<model_sdk::Vec3>()),forward));
+        const auto up=glm::cross(forward,right);
         const auto point=offset(aperture.at("origin").get<model_sdk::Vec3>())+
             right*mount.position[0]+up*mount.position[1]+forward*mount.position[2];
-        vsg::dvec3 velocity{};std::string owner;
+        glm::dvec3 velocity{};std::string owner;
         const auto spec=std::find_if(config.equipment.begin(),config.equipment.end(),[&](const auto& row){return row.sensor.id==id;});
         if(spec!=config.equipment.end())if(const auto body=scene.objects.find(spec->mountObject);body!=scene.objects.end()){
             owner=body->first;
-            velocity=body->second.velocity+vsg::cross(body->second.angularVelocity,point-position(scene,body->second));
+            velocity=body->second.velocity+glm::cross(body->second.angularVelocity,point-position(scene,body->second));
         }
         auto emitter=sound("equipment:"+std::to_string(id)+"/"+std::string(mount.name),model_packages::equipmentSound(*model),point);
         attach(emitter,mount.name,owner,velocity);

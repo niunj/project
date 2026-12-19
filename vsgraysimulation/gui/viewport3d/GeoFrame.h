@@ -1,6 +1,6 @@
 #pragma once
 // Compatibility facade: earth-frame mathematics belongs to the shared kernel.
-#include <simcore/GeoFrame.h>
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 namespace vsgraysim::viewport3d {
 using simcore::geo::GeoAnchor;
 using simcore::geo::deg2rad;

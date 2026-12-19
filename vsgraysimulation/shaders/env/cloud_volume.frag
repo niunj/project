@@ -36,6 +36,16 @@ layout(location = 0) out vec4 outColor;
 
 const float PI = 3.14159265;
 
+// Henyey-Greenstein lobe with unit spherical mean (4*pi factor omitted,
+// same convention as the native voxel cloud path). Mixing a strong forward
+// lobe with a weak backward lobe reproduces both the silver lining toward
+// the sun and the soft backscatter of a shaded cloud side.
+float hgPhase(float cosine, float g) {
+    float g2 = g * g;
+    float base = max(1.0 + g2 - 2.0 * g * cosine, .01);
+    return (1.0 - g2) / (base * sqrt(base));
+}
+
 // ===========================================================================
 // 3D 值噪声 (与 CloudModule.cpp hash3/vnoise3/cloudf3 逐公式同源)
 // ===========================================================================
@@ -209,8 +219,15 @@ void main() {
         sunDepth += cloudDensityField(p, coverage, densityK, ltype) * 0.03 * lightStep;
     }
     float selfShadow = exp(-min(sunDepth, 16.0));
+    // View-dependent dual-lobe phase. The unit spherical mean keeps the
+    // average cloud brightness unchanged; the forward lobe brightens the
+    // sun-facing rim (silver lining) and the backward lobe lifts the
+    // shaded side. Previously the shading ignored the view direction.
+    float cosTheta = dot(rd, sunDir);
+    float viewPhase = min(5.8, mix(hgPhase(cosTheta, -.24), hgPhase(cosTheta, .68), .79));
+    float phaseWeight = mix(1.0, viewPhase, .55);
     float silver = powderAccum * 0.3 * sunH;
-    vec3 col = albedo * (env.sunLight.rgb * selfShadow * 0.8 + env.ambient.rgb);
+    vec3 col = albedo * (env.sunLight.rgb * selfShadow * 0.8 * phaseWeight + env.ambient.rgb);
     col += env.sunLight.rgb * silver;
 
     float dist = length(vWorldPos - camPos);

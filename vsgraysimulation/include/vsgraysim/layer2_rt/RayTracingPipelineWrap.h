@@ -4,7 +4,7 @@
 ///        ray-tracing dispatch (vkCmdTraceRaysKHR).
 ///
 /// Owns:
-///   - the TLAS / BLAS acceleration structures built from the VSG scene;
+///   - a lease on the published native Vulkan ray scene;
 ///   - the ray-tracing pipeline (raygen / miss / closesthit shader stages);
 ///   - the Vulkan SSBOs that mirror the Layer-0 CPU buffers;
 ///   - the shader binding table (SBT) for vkCmdTraceRaysKHR.
@@ -16,38 +16,28 @@
 #include <memory>
 #include <vector>
 #include <string>
-#include <vsg/core/ref_ptr.h>
-#include <vsg/vk/Device.h>
+#include <rocky_env/SensorDevice.h>
 #include "vsgraysim/core/RayPayload.h"
 #include "vsgraysim/core/GeoUnitPhysParams.h"
 #include "vsgraysim/core/AtmLayerParams.h"
 #include "vsgraysim/core/SensorTypes.h"
 #include "vsgraysim/layer0_phys/CrossInductionRules.h"
 
-namespace vsg {
-    class TopLevelAccelerationStructure;
-    class BottomLevelAccelerationStructure;
-    class RayTracingPipeline;
-    class Buffer;
-    class Image;
-    class DescriptorSet;
-    class CommandBuffer;
-    class Node;
-}
+namespace vsgraysim::render { class VulkanRayScene; }
 
 namespace vsgraysim {
 
 struct RTPipelineDescriptor {
-    VkDevice          device = VK_NULL_HANDLE;
-    VkPhysicalDevice  physical_device = VK_NULL_HANDLE;
-    VkQueue           queue = VK_NULL_HANDLE;
-    uint32_t          queue_family = 0;
-    VkCommandPool     command_pool = VK_NULL_HANDLE;
+    std::shared_ptr<const render::VulkanRayScene> scene;
+    // Scene-bound inputs for explicit Vulkan clients. Storage buffers use
+    // the SPIR-V layouts of bindings 0 and 4. The output stays in GENERAL.
+    std::shared_ptr<const void> bindingLease;
+    VkDescriptorBufferInfo camera{},sensorIds{};
+    VkImageView output{};
     uint32_t          width = 0;
     uint32_t          height = 0;
     std::string       shader_dir = "shaders";  ///< Directory containing .spv files
-    vsg::ref_ptr<vsg::Device> vsg_device;      ///< VSG device for AS builds
-    vsg::ref_ptr<vsg::Node> scene_node;        ///< VSG scene for TLAS
+    rockyenv::sensor::SensorDevicePtr sensorDevice;
 };
 
 class RayTracingPipelineWrap {
@@ -56,8 +46,7 @@ public:
     ~RayTracingPipelineWrap();
 
     /// Initialize device, descriptor set, pipeline and acceleration structures.
-    bool initialise(const RTPipelineDescriptor& desc,
-                    vsg::ref_ptr<vsg::Node> scene);
+    bool initialise(const RTPipelineDescriptor& desc);
 
     /// Upload (or partially update) the geo-phys SSBO.
     void uploadGeoPhys(const std::vector<GeoUnitPhysParams>& params,
@@ -144,12 +133,6 @@ public:
 
     /// Whether the Vulkan RT pipeline is actually available (not stub mode).
     bool isRTAvailable() const;
-
-    /// Build a bottom-level acceleration structure from a VSG node.
-    bool buildBLAS(vsg::ref_ptr<vsg::Node> node);
-
-    /// Build the top-level acceleration structure.
-    bool buildTLAS();
 
 private:
     struct Impl;

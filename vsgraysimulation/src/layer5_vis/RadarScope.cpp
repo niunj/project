@@ -4,8 +4,8 @@
 #include <cmath>
 #include <cstdio>
 
-#include <vsgImGui/imgui.h>
-#include <vsgImGui/implot.h>
+#include <imgui.h>
+#include <implot.h>
 
 namespace vsgraysim {
 

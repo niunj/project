@@ -9,11 +9,11 @@ class VoxelSensorSession {
 public:
     using Aperture=std::function<rockyenv::sensor::GpuAperture(uint32_t,double)>;
     VoxelSensorSession(VoxelScene&,const std::vector<rockyenv::sensor::GpuSensorSpec>&,
-                       vsg::Device* sharedDevice=nullptr,const std::string& participant="voxel-sensors",
-                       std::shared_ptr<rockyenv::CloudSceneBinding> cloud={});
+                       rockyenv::sensor::SensorDevicePtr sharedDevice=nullptr,const std::string& participant="voxel-sensors",
+                       std::shared_ptr<rockyenv::sensor::SensorCloudSource> cloud={});
     VoxelSensorSession(VoxelSceneReader,const std::vector<rockyenv::sensor::GpuSensorSpec>&,
-                       vsg::Device* sharedDevice=nullptr,const std::string& participant="voxel-sensors",
-                       std::shared_ptr<rockyenv::CloudSceneBinding> cloud={});
+                       rockyenv::sensor::SensorDevicePtr sharedDevice=nullptr,const std::string& participant="voxel-sensors",
+                       std::shared_ptr<rockyenv::sensor::SensorCloudSource> cloud={});
     ~VoxelSensorSession();
     void advanceTo(double time,const Aperture&,const rockyenv::sensor::GpuSensorRuntime::Environment&,
                    const rockyenv::sensor::GpuSensorRuntime::Sink&,
@@ -27,6 +27,7 @@ public:
         rockyenv::sensor::GpuSensorRuntime::SceneBuildStatistics gpu;
     };
     TopologyBuild latestTopologyBuild()const;
+    void setTopologyBuildDemand(std::function<bool(uint32_t)>);
 private:
     struct Impl;std::unique_ptr<Impl> impl_;
 };

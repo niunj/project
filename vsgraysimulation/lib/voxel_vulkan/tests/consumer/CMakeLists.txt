@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(GpuBackendConsumer LANGUAGES CXX)
+find_package(VoxelGpuBackend CONFIG REQUIRED)
+include(CTest)
+add_executable(gpu_consumer ../contracts.cpp)
+target_link_libraries(gpu_consumer PRIVATE vsgraysim::gpu_backend)
+add_test(NAME consume_gpu_backend COMMAND gpu_consumer)

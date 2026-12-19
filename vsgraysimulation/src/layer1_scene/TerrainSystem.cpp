@@ -8,9 +8,6 @@
 
 #include <spdlog/spdlog.h>
 
-#include <vsg/maths/transform.h>
-#include <vsg/state/MultisampleState.h>
-#include <vsg/utils/Builder.h>
 
 namespace vsgraysim {
 
@@ -90,7 +87,7 @@ inline double clampd(double v, double lo, double hi)
     return std::min(hi, std::max(lo, v));
 }
 
-constexpr uint32_t kTexSize = 256;
+constexpr uint32_t kTexSize = TerrainSystem::textureSize;
 
 } // anonymous namespace
 
@@ -102,8 +99,8 @@ TerrainSystem::TerrainSystem(uint32_t grid, double extent, double height_scale)
 {
     cell_size_ = extent_ / double(n_ - 1);
     heights_.assign(size_t(n_) * n_, 0.0);
-    normals_.assign(size_t(n_) * n_, vsg::vec3(0.0f, 1.0f, 0.0f));
-    buildNodes();
+    terrain_.normals.assign(size_t(n_) * n_, glm::vec3(0.0f, 1.0f, 0.0f));
+    allocateSurfaces();
     generate(TerrainType::Plains);
 }
 
@@ -113,8 +110,8 @@ void TerrainSystem::setGrid(uint32_t n)
     n_ = n;
     cell_size_ = extent_ / double(n_ - 1);
     heights_.assign(size_t(n_) * n_, 0.0);
-    normals_.assign(size_t(n_) * n_, vsg::vec3(0.0f, 1.0f, 0.0f));
-    buildNodes();
+    terrain_.normals.assign(size_t(n_) * n_, glm::vec3(0.0f, 1.0f, 0.0f));
+    allocateSurfaces();
     ++node_gen_;
 }
 
@@ -135,29 +132,29 @@ void TerrainSystem::setHeightScale(double s)
 // ===========================================================================
 // Mesh construction
 // ===========================================================================
-void TerrainSystem::buildNodes()
+void TerrainSystem::allocateSurfaces()
 {
     const size_t nv = size_t(n_) * n_;
     const size_t nc = size_t(n_ - 1) * (n_ - 1);
 
-    auto builder = vsg::Builder::create();
-    builder->options = vsg::Options::create();
-
-    // ---- terrain vertex/index arrays (DYNAMIC: CPU-edited every brush) ----
-    t_pos_ = vsg::vec3Array::create(nv);
-    t_pos_->properties.dataVariance = vsg::DYNAMIC_DATA;
-    t_nrm_ = vsg::vec3Array::create(nv);
-    t_nrm_->properties.dataVariance = vsg::DYNAMIC_DATA;
-    t_uv_  = vsg::vec2Array::create(nv);
+    const auto allocate=[&](Surface& surface) {
+        surface.positions.resize(nv);
+        surface.normals.resize(nv);
+        surface.uv.resize(nv);
+        surface.indices.resize(nc*6);
+        surface.rgba.resize(kTexSize*kTexSize);
+        surface.vertexCount=surface.indexCount=0;
+    };
+    allocate(terrain_);
+    allocate(water_);
     for (uint32_t j = 0; j < n_; ++j) {
         for (uint32_t i = 0; i < n_; ++i) {
-            (*t_uv_)[size_t(j) * n_ + i] = vsg::vec2(float(i) / (n_ - 1),
+            terrain_.uv[size_t(j) * n_ + i] = glm::vec2(float(i) / (n_ - 1),
                                                      float(j) / (n_ - 1));
         }
     }
-    t_idx_ = vsg::uintArray::create(nc * 6);
     {
-        uint32_t* idx = reinterpret_cast<uint32_t*>(t_idx_->dataPointer());
+        uint32_t* idx = terrain_.indices.data();
         size_t k = 0;
         //  (i,j)      (i+1,j)
         //  (i,j+1)    (i+1,j+1)
@@ -172,65 +169,8 @@ void TerrainSystem::buildNodes()
             }
         }
     }
-    terrain_vid_ = vsg::VertexIndexDraw::create();
-    terrain_vid_->assignArrays({t_pos_, t_nrm_, t_uv_});
-    terrain_vid_->assignIndices(t_idx_);
-    terrain_vid_->indexCount = static_cast<uint32_t>(nc * 6);
-    terrain_vid_->instanceCount = 1;
-
-    // ---- water arrays: fixed allocation, used subset varies with level ----
-    w_pos_ = vsg::vec3Array::create(nv);
-    w_pos_->properties.dataVariance = vsg::DYNAMIC_DATA;
-    w_nrm_ = vsg::vec3Array::create(nv);
-    w_nrm_->properties.dataVariance = vsg::DYNAMIC_DATA;
-    w_uv_  = vsg::vec2Array::create(nv);
-    for (uint32_t j = 0; j < n_; ++j)
-        for (uint32_t i = 0; i < n_; ++i)
-            (*w_uv_)[size_t(j) * n_ + i] = vsg::vec2(float(i) / (n_ - 1),
-                                                     float(j) / (n_ - 1));
-    w_idx_ = vsg::uintArray::create(nc * 6);
-    w_idx_->properties.dataVariance = vsg::DYNAMIC_DATA;
-    water_vid_ = vsg::VertexIndexDraw::create();
-    water_vid_->assignArrays({w_pos_, w_nrm_, w_uv_});
-    water_vid_->assignIndices(w_idx_);
-    water_vid_->indexCount = 0;   // water hidden until a water type is set
-    water_vid_->instanceCount = 1;
-
-    // ---- procedural colour textures ----
-    auto make_tex = []() -> vsg::ref_ptr<vsg::ubvec4Array2D> {
-        auto tex = vsg::ubvec4Array2D::create(
-            kTexSize, kTexSize,
-            vsg::Data::Properties{VK_FORMAT_R8G8B8A8_UNORM});
-        tex->properties.dataVariance = vsg::DYNAMIC_DATA;
-        return tex;
-    };
-    terrain_tex_ = make_tex();
-    water_tex_   = make_tex();
-
-    // ---- state groups ------------------------------------------------------
-    vsg::StateInfo si_terrain;
-    // 使用光照+纹理管线: 地形颜色来自生成的 256x256 纹理, 且场景始终带
-    // 环境光+雪效平行光 (ViewportKit::createDefaultLights)。若关灯 (unlit),
-    // Builder 的纹理着色管线缺失顶点颜色输入会退化成黑色地形, 因此保持
-    // lighting=true 与场景灯光一致 (与分析覆盖层同管)。
-    si_terrain.lighting = true;
-    si_terrain.two_sided = true;
-    si_terrain.image = terrain_tex_;
-    terrain_sg_ = builder->createStateGroup(si_terrain);
-    terrain_sg_->addChild(terrain_vid_);
-
-    vsg::StateInfo si_water;
-    si_water.lighting = true;
-    si_water.blending = true;
-    si_water.two_sided = true;
-    si_water.image = water_tex_;
-    water_sg_ = builder->createStateGroup(si_water);
-    water_sg_->addChild(water_vid_);
-
-    if (!root_) root_ = vsg::Group::create();
-    root_->children.clear();
-    root_->addChild(terrain_sg_);
-    root_->addChild(water_sg_);
+    terrain_.vertexCount=uint32_t(nv);
+    terrain_.indexCount=uint32_t(nc*6);
     ++node_gen_;
 }
 
@@ -251,30 +191,25 @@ void TerrainSystem::recomputeNormals()
                               heights_[size_t(j) * n_ + im];
             const double hz = heights_[size_t(jp) * n_ + i] -
                               heights_[size_t(jm) * n_ + i];
-            vsg::vec3 n(float(-hx / two_cell), 1.0f, float(-hz / two_cell));
+            glm::vec3 n(float(-hx / two_cell), 1.0f, float(-hz / two_cell));
             const float len = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
             if (len > 1e-12f) n /= len;
-            normals_[size_t(j) * n_ + i] = n;
+            terrain_.normals[size_t(j) * n_ + i] = n;
         }
     }
 }
 
 void TerrainSystem::updateVertices()
 {
-    if (!t_pos_ || !t_nrm_) return;
-    const float* nrm = reinterpret_cast<const float*>(normals_.data());
     for (uint32_t j = 0; j < n_; ++j) {
         for (uint32_t i = 0; i < n_; ++i) {
             const size_t k = size_t(j) * n_ + i;
-            (*t_pos_)[k] = vsg::vec3(float(i * cell_size_),
+            terrain_.positions[k] = glm::vec3(float(i * cell_size_),
                                      float(heights_[k]),
                                      float(j * cell_size_));
-            (*t_nrm_)[k] = normals_[k];
         }
     }
-    (void)nrm;
-    t_pos_->dirty();
-    t_nrm_->dirty();
+    ++terrain_.geometryRevision;
 }
 
 // ===========================================================================
@@ -282,7 +217,7 @@ void TerrainSystem::updateVertices()
 // ===========================================================================
 void TerrainSystem::refreshWaterMesh()
 {
-    if (!w_pos_ || !w_idx_ || !water_vid_) return;
+
 
     const double level = water_level_;
     std::vector<int32_t> vmap(size_t(n_) * n_, -1);
@@ -294,11 +229,11 @@ void TerrainSystem::refreshWaterMesh()
             const size_t k = size_t(j) * n_ + i;
             if (heights_[k] < level) {
                 vmap[k] = static_cast<int32_t>(vcount);
-                (*w_pos_)[vcount] = vsg::vec3(float(i * cell_size_),
+                water_.positions[vcount] = glm::vec3(float(i * cell_size_),
                                               float(level),
                                               float(j * cell_size_));
-                (*w_uv_)[vcount] = (*t_uv_)[k];
-                (*w_nrm_)[vcount] = vsg::vec3(0.0f, 1.0f, 0.0f);
+                water_.uv[vcount] = terrain_.uv[k];
+                water_.normals[vcount] = glm::vec3(0.0f, 1.0f, 0.0f);
                 ++vcount;
             }
         }
@@ -307,7 +242,7 @@ void TerrainSystem::refreshWaterMesh()
     // Pass 2: a triangle is emitted only when all 3 corners are submerged -
     // the water surface naturally follows the shoreline contour.
     size_t icount = 0;
-    uint32_t* idx = reinterpret_cast<uint32_t*>(w_idx_->dataPointer());
+    uint32_t* idx = water_.indices.data();
     for (uint32_t j = 0; j < n_ - 1; ++j) {
         for (uint32_t i = 0; i < n_ - 1; ++i) {
             const int32_t a = vmap[size_t(j) * n_ + i];
@@ -327,11 +262,9 @@ void TerrainSystem::refreshWaterMesh()
         }
     }
 
-    w_pos_->dirty();
-    w_nrm_->dirty();
-    w_uv_->dirty();
-    w_idx_->dirty();
-    water_vid_->indexCount = static_cast<uint32_t>(icount);
+    ++water_.geometryRevision;
+    water_.vertexCount=uint32_t(vcount);
+    water_.indexCount=uint32_t(icount);
 }
 
 void TerrainSystem::carveFeatures(WaterType type)
@@ -519,10 +452,7 @@ void TerrainSystem::generate(TerrainType type)
     } else {
         carveFeatures(water_type_);
     }
-    // 重建节点/状态组并 ++node_gen_: 强制宿主下一帧 requestCompile,
-    // 新建的描述符会把已填好的颜色纹理一并上传。否则 (setGrid 同尺寸早退
-    // 时) 只有 CPU 端 dirty(), GPU 端纹理/几何不刷新 → 模板打开后地形发黑。
-    buildNodes();
+    allocateSurfaces();
     recomputeNormals();
     updateVertices();
     refreshWaterMesh();
@@ -548,7 +478,7 @@ void TerrainSystem::applyWater(WaterType type)
         return;
     }
     carveFeatures(type);
-    buildNodes();   // 强制重编译 (同 generate(), 保证 GPU 纹理/几何刷新)
+    allocateSurfaces();
     recomputeNormals();
     updateVertices();
     refreshWaterMesh();
@@ -707,17 +637,17 @@ double TerrainSystem::sampleBilinear(double wx, double wz) const
            h01 * (1 - fx) * fz + h11 * fx * fz;
 }
 
-bool TerrainSystem::pick(const vsg::dvec3& origin, const vsg::dvec3& dir,
+bool TerrainSystem::pick(const glm::dvec3& origin, const glm::dvec3& dir,
                          double& world_x, double& world_z, double max_dist) const
 {
     const double len = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
     if (len < 1e-12) return false;
-    const vsg::dvec3 d = dir / len;
+    const glm::dvec3 d = dir / len;
 
     const double step = cell_size_ * 0.5;
     const double tmax = std::min(max_dist, 1.0e6);
     double t = 0.0;
-    vsg::dvec3 p = origin;
+    glm::dvec3 p = origin;
 
     while (t < tmax) {
         if (p.x < 0 || p.x > extent_ || p.z < 0 || p.z > extent_) {
@@ -733,10 +663,10 @@ bool TerrainSystem::pick(const vsg::dvec3& origin, const vsg::dvec3& dir,
             double t0 = std::max(0.0, t - step), t1 = t;
             for (int it = 0; it < 24; ++it) {
                 const double tm = 0.5 * (t0 + t1);
-                const vsg::dvec3 pm = origin + d * tm;
+                const glm::dvec3 pm = origin + d * tm;
                 if (pm.y <= sampleBilinear(pm.x, pm.z)) t1 = tm; else t0 = tm;
             }
-            const vsg::dvec3 hit = origin + d * t1;
+            const glm::dvec3 hit = origin + d * t1;
             world_x = hit.x;
             world_z = hit.z;
             return true;
@@ -756,20 +686,20 @@ double TerrainSystem::heightAtWorld(double wx, double wz) const
     return (h < -1e8) ? 0.0 : h;
 }
 
-vsg::vec3 TerrainSystem::normalAtWorld(double wx, double wz) const
+glm::vec3 TerrainSystem::normalAtWorld(double wx, double wz) const
 {
     if (wx < 0 || wx > extent_ || wz < 0 || wz > extent_)
-        return vsg::vec3(0.0f, 1.0f, 0.0f);
+        return glm::vec3(0.0f, 1.0f, 0.0f);
     const double gx = clampd(wx / cell_size_, 0.0, double(n_ - 1));
     const double gz = clampd(wz / cell_size_, 0.0, double(n_ - 1));
     const int ix = std::min(int(n_) - 2, int(std::floor(gx)));
     const int iz = std::min(int(n_) - 2, int(std::floor(gz)));
     const double fx = gx - ix, fz = gz - iz;
-    const vsg::vec3& n00 = normals_[size_t(iz) * n_ + ix];
-    const vsg::vec3& n10 = normals_[size_t(iz) * n_ + (ix + 1)];
-    const vsg::vec3& n01 = normals_[size_t(iz + 1) * n_ + ix];
-    const vsg::vec3& n11 = normals_[size_t(iz + 1) * n_ + (ix + 1)];
-    vsg::vec3 n = n00 * float((1 - fx) * (1 - fz)) + n10 * float(fx * (1 - fz)) +
+    const glm::vec3& n00 = terrain_.normals[size_t(iz) * n_ + ix];
+    const glm::vec3& n10 = terrain_.normals[size_t(iz) * n_ + (ix + 1)];
+    const glm::vec3& n01 = terrain_.normals[size_t(iz + 1) * n_ + ix];
+    const glm::vec3& n11 = terrain_.normals[size_t(iz + 1) * n_ + (ix + 1)];
+    glm::vec3 n = n00 * float((1 - fx) * (1 - fz)) + n10 * float(fx * (1 - fz)) +
                   n01 * float((1 - fx) * fz) + n11 * float(fx * fz);
     const float l = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
     if (l > 1e-12f) n /= l;
@@ -789,7 +719,7 @@ void TerrainSystem::heightRange(double& lo, double& hi) const
 // ===========================================================================
 void TerrainSystem::regenerateColorTexture()
 {
-    if (!terrain_tex_) return;
+    if (terrain_.rgba.empty()) return;
 
     // Height range of the current surface: the colour ramp below keys off
     // the normalised height so even low-relief biomes (Plains) get a visible
@@ -868,22 +798,22 @@ void TerrainSystem::regenerateColorTexture()
 
             // subtle per-texel tint variation
             const double tint = 0.93 + 0.14 * n1;
-            terrain_tex_->set(u, v, vsg::ubvec4(
+            terrain_.rgba[size_t(v)*kTexSize+u] = glm::u8vec4(
                 static_cast<uint8_t>(clampd(r * tint, 0, 1) * 255.0),
                 static_cast<uint8_t>(clampd(g * tint, 0, 1) * 255.0),
-                static_cast<uint8_t>(clampd(b * tint, 0, 1) * 255.0), 255));
+                static_cast<uint8_t>(clampd(b * tint, 0, 1) * 255.0), 255);
 
             // translucent water texture (same layout)
             const double wn = valueNoise(wx * 0.09, wz * 0.09, seed_ + 77);
-            water_tex_->set(u, v, vsg::ubvec4(
+            water_.rgba[size_t(v)*kTexSize+u] = glm::u8vec4(
                 static_cast<uint8_t>(clampd(0.05 + 0.10 * wn, 0, 1) * 255.0),
                 static_cast<uint8_t>(clampd(0.22 + 0.14 * wn, 0, 1) * 255.0),
                 static_cast<uint8_t>(clampd(0.45 + 0.22 * wn, 0, 1) * 255.0),
-                205));
+                205);
         }
     }
-    terrain_tex_->dirty();
-    water_tex_->dirty();
+    ++terrain_.textureRevision;
+    ++water_.textureRevision;
 }
 
 void TerrainSystem::flushPending()
@@ -970,8 +900,8 @@ bool TerrainSystem::loadHeightmap(const std::string& path)
     terrain_type_ = TerrainType(tt);
     cell_size_ = extent_ / double(n_ - 1);
     heights_ = std::move(data);
-    normals_.assign(size_t(n_) * n_, vsg::vec3(0.0f, 1.0f, 0.0f));
-    buildNodes();          // rebuild arrays at the loaded resolution
+    terrain_.normals.assign(size_t(n_) * n_, glm::vec3(0.0f, 1.0f, 0.0f));
+    allocateSurfaces();          // rebuild arrays at the loaded resolution
     recomputeNormals();
     updateVertices();
     refreshWaterMesh();

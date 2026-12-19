@@ -8,13 +8,16 @@
 #include "FeatureRegistry.h"
 #include "VsgQtWidget.h"
 #include "AircraftExterior.h"
-#include <simcore/Orientation.h>
+#include "CockpitHud.h"
+#include <vsgraysim/earth/NativeEarthViewSession.h>
+#include <vsgraysim/scene_adapter/Orientation.h>
 #include <vsg/all.h>
 #include "base/PlatformPresentation.h"
-#include <vsgImGui/imgui.h>
+#include <imgui.h>
 #include <algorithm>
 #include <cstdio>
 #include <cmath>
+#include <numbers>
 
 namespace vsgraysim::viewport3d {
 namespace {
@@ -27,6 +30,54 @@ std::string sceneObject(const json& s) {
     return object!=s.end()&&object->is_string()?object->get<std::string>():std::string{};
 }
 vsg::dquat attitude(const json& s){return simcore::headingRotation(value(s,"yaw"),value(s,"pitch"),value(s,"roll"));}
+
+using Vector=render::NativeEarthVector;
+constexpr double degreesToRadians=std::numbers::pi/180.;
+Vector rotateCockpit(const Vector& p,double yaw,double pitch,double roll=0.) {
+    const auto y=yaw*degreesToRadians,t=pitch*degreesToRadians,r=roll*degreesToRadians;
+    const double x=p[0]*std::cos(r)+p[1]*std::sin(r);
+    const double up=-p[0]*std::sin(r)+p[1]*std::cos(r);
+    const double south=up*std::sin(t)+p[2]*std::cos(t);
+    return {x*std::cos(y)-south*std::sin(y),up*std::cos(t)-p[2]*std::sin(t),x*std::sin(y)+south*std::cos(y)};
+}
+Vector offset(Vector position,const Vector& displacement,double scale=1.) {
+    for(size_t i=0;i<position.size();++i)position[i]+=displacement[i]*scale;
+    return position;
+}
+Vector earthDirection(const render::NativeEarthChart& chart,const Vector& v) {
+    Vector ecef{};
+    for(size_t i=0;i<ecef.size();++i)ecef[i]=chart.east[i]*v[0]+chart.up[i]*v[1]+chart.south[i]*v[2];
+    return ecef;
+}
+Vector bodyDirection(const json& state,const Vector& p) {
+    return rotateCockpit(p,value(state,"yaw"),value(state,"pitch"),value(state,"roll"));
+}
+render::NativeMatrix nativeMatrix(const vsg::dmat4& matrix) {
+    render::NativeMatrix pose{};
+    for(int c=0;c<4;++c)for(int r=0;r<4;++r)pose[size_t(c*4+r)]=float(matrix(c,r));
+    return pose;
+}
+vsg::dmat4 stickMatrix(const platform_animation::CabinPose& cabin) {
+    return vsg::translate(.59,-.56,-.33)*vsg::rotate(cabin.stickRoll,0.,0.,-1.)*vsg::rotate(cabin.stickPitch,1.,0.,0.);
+}
+vsg::dmat4 throttleMatrix(const platform_animation::CabinPose& cabin) {
+    return vsg::translate(-.60,-.55,-.33+cabin.throttleOffset);
+}
+vsg::dmat4 switchMatrix(size_t index,double angle) {
+    return vsg::translate(vsg::dvec3(fighterCabinControls()[index].center))*
+        (index==6?vsg::rotate(angle,0.,0.,1.):vsg::rotate(angle,1.,0.,0.));
+}
+const auto& photoQuad() {
+    static const auto page=[] {
+        auto quad=std::make_shared<render::NativeGeometryPage>();
+        quad->vertices={{{-.5f,.5f,0},{0,0,1},{0,0}},{{-.5f,-.5f,0},{0,0,1},{0,1}},
+            {{.5f,-.5f,0},{0,0,1},{1,1}},{{.5f,.5f,0},{0,0,1},{1,0}}};
+        quad->indices={0,1,2,0,2,3};
+        quad->sphere=render::nativePageSphere(*quad);
+        return quad;
+    }();
+    return page;
+}
 }
 bool AircraftCockpitFeature::validTelemetry(const json& s) {
     if(!s.is_object())return false;
@@ -81,12 +132,15 @@ void AircraftCockpitFeature::onDetach(ViewportContext& ctx) {
     root_=nullptr;body_=nullptr;exteriorGeometry_=nullptr;
     photoPanel_.reset();photoResources_=nullptr;
     spatial_={};stick_=nullptr;throttle_=nullptr;
+    nativeInteriorVisible_=nativePhotoActive_=nativeSpatialActive_=false;
     interiorDraw_=nullptr;interiorBody_=nullptr;mountedInterior_=nullptr;
     exteriorReady_=false;modelDirty_=true;interiorDirty_=true;
 }
 void AircraftCockpitFeature::setEnabled(bool enabled) {
+    if(enabled!=enabled_)++nativeRevision_;
     enabled_=enabled;
     if(enabled)return;
+    nativeInteriorVisible_=nativePhotoActive_=nativeSpatialActive_=false;
     if(root_)root_->children.front().mask=0;
     if(interiorDraw_)interiorDraw_->setAllChildren(false);
     if(context_) {
@@ -113,30 +167,249 @@ void AircraftCockpitFeature::configure(const json& j){const auto mode=j.value("v
     if(category!=cockpitCategory_) {
         cockpitCategory_=category;
         interior_=cockpitInterior(category);
+        nativeCabin_={};
+        nativeFighterCabin_={};
+        ++nativeRevision_;
         interiorDirty_=true;
     }
     if(j.contains("photo_panel")) {
-        photoPanel_.configure(j.at("photo_panel"));
-        if(photoPanel_.needsPrepare()) {
-            if(!interiorDirty_){pages_={};hover_=CabinAction::None;lightStep_=1;}
+        if(photoPanel_.configure(j.at("photo_panel"))) {
+            pages_={};hover_=CabinAction::None;lightStep_=1;
+            nativeInteriorVisible_=nativePhotoActive_=nativeSpatialActive_=false;
             interiorDirty_=true;
+            ++nativeRevision_;
         }
     }
-    if(mode!=mode_||lookYaw_!=yaw||lookPitch_!=pitch||fov_!=fov)hover_=CabinAction::None;
+    if(mode!=mode_||lookYaw_!=yaw||lookPitch_!=pitch||fov_!=fov||hudEnabled_!=hud) {
+        hover_=CabinAction::None;
+        ++nativeRevision_;
+    }
     mode_=mode;lookYaw_=yaw;lookPitch_=pitch;fov_=fov;hudEnabled_=hud;
 }
 void AircraftCockpitFeature::setAircraft(const json& j,bool fresh) {
-    if(j!=aircraft_)aircraft_=validTelemetry(j)?j:json::object();
+    const bool valid=validTelemetry(j);
+    const bool changed=valid?j!=aircraft_:!aircraft_.empty();
+    if(changed||fresh_!=fresh)++nativeRevision_;
+    if(changed)aircraft_=valid?j:json::object();
     fresh_=fresh;
+}
+
+bool AircraftCockpitFeature::requiresCompatibilityPresentation() const {
+    if(!enabled_||mode_=="overview")return false;
+    const bool air=gui::platformDomain(aircraft_)==gui::PlatformDomain::Air;
+    if(!air)return true; // Existing ground and marine control-deck telemetry.
+    if(mode_=="external")return !sceneExterior_;
+    return false;
+}
+
+bool AircraftCockpitFeature::readNativeCamera(earth::NativeEarthCamera& camera) const {
+    if(!enabled_||mode_=="overview"||!context_||!validTelemetry(aircraft_))return false;
+    const auto anchor=referenceAnchor(*context_);
+    if(!anchor)return false;
+    const auto chart=render::nativeEarthChart({anchor->lat_deg,anchor->lon_deg,anchor->alt_m,anchor->heading_deg});
+    const auto centre=aircraft_.at("position").get<Vector>();
+    if(mode_=="pilot") {
+        const auto eye=offset(centre,bodyDirection(aircraft_,{interior_.eye.x,interior_.eye.y,interior_.eye.z}));
+        const auto forward=bodyDirection(aircraft_,rotateCockpit({0,0,-1},lookYaw_,lookPitch_));
+        camera.eye=chart.toEcef(eye);
+        camera.target=chart.toEcef(offset(eye,forward,1000.));
+        camera.up=earthDirection(chart,bodyDirection(aircraft_,rotateCockpit({0,1,0},lookYaw_,lookPitch_)));
+    } else {
+        const double elevation=std::clamp(15.+lookPitch_,-60.,75.)*degreesToRadians;
+        const auto orbit=rotateCockpit({0,std::sin(elevation)*chaseDistance_,std::cos(elevation)*chaseDistance_},
+            value(aircraft_,"yaw")+lookYaw_,0.);
+        camera.eye=chart.toEcef(offset(centre,orbit));
+        camera.target=chart.toEcef(centre);
+        camera.up=chart.up;
+    }
+    camera.verticalFovRadians=float(fov_*degreesToRadians);
+    camera.nearM=.04;
+    camera.farM=5.e7;
+    return true;
+}
+
+void AircraftCockpitFeature::appendNativePresentation(render::NativeVoxelScene& scene,render::NativeVoxelView& view,
+    unsigned width,unsigned height) {
+    if(!enabled_||mode_!="pilot"||!validTelemetry(aircraft_)||
+       gui::platformDomain(aircraft_)!=gui::PlatformDomain::Air)return;
+    const auto object=sceneObject(aircraft_);
+    if(!object.empty()) {
+        // Apply cockpit visibility to this view's draw list only. Publication,
+        // collision and the scene seen by other viewers retain the ownship.
+        std::erase_if(scene.draws,[&](const auto& item){return item.object==object;});
+        std::erase_if(scene.solids,[&](const auto& item){return item.object==object;});
+    }
+    if(context_)if(const auto anchor=referenceAnchor(*context_))appendNativeCabin(scene,view,*anchor,width,height);
+    if(!hudEnabled_)return;
+    const FlightHudInput input{value(aircraft_,"yaw"),value(aircraft_,"pitch"),value(aircraft_,"roll"),
+        groundSpeed(aircraft_)*1.943844,value(aircraft_,"altitude_m",aircraft_["position"][1].get<double>()),
+        lookYaw_,lookPitch_,fov_,interior_.glassHalfWidth,interior_.glassCentreY,interior_.glassHalfHeight,
+        interior_.glassDepth,fresh_,aircraft_.contains("altitude_m")};
+    appendFlightHud(input,width,height,view.overlayLines);
+}
+platform_animation::CabinPose AircraftCockpitFeature::cabinPose() const {
+    if(!cabinModel_)return {};
+    const auto control=aircraft_.find("flight_control");
+    const auto fc=control!=aircraft_.end()&&control->is_object()?&*control:nullptr;
+    const auto actual=fc?fc->find("actual"):aircraft_.end();
+    const auto axis=[&](const char* name,double fallback=0.) {
+        return fc&&actual!=fc->end()&&actual->is_object()?value(*actual,name,fallback):fallback;
+    };
+    const auto systems=fc?fc->value("systems",json::object()):json::object();
+    const auto selected=[&](const char* name) {
+        const auto field=systems.find(name);
+        return field!=systems.end()&&field->is_boolean()&&field->get<bool>();
+    };
+    const bool hold=fc&&fc->value("mode",std::string{})=="altitude_hold";
+    return cabinModel_->pose({axis("throttle",.5),axis("elevator"),axis("aileron"),lightStep_,hudEnabled_,hold,
+        selected("gear_down"),selected("nav_lights"),selected("landing_light")});
+}
+
+void AircraftCockpitFeature::appendNativeCabin(render::NativeVoxelScene& scene,render::NativeVoxelView& view,
+    const simcore::geo::GeoAnchor& anchor,unsigned width,unsigned height) {
+    const auto sceneChart=render::nativeEarthChart(scene.anchor);
+    const auto aircraftChart=render::nativeEarthChart({anchor.lat_deg,anchor.lon_deg,anchor.alt_m,anchor.heading_deg});
+    const auto eye=offset(aircraft_.at("position").get<Vector>(),
+        bodyDirection(aircraft_,{interior_.eye.x,interior_.eye.y,interior_.eye.z}));
+    const auto ecef=aircraftChart.toEcef(eye);
+    const auto origin=sceneChart.toLocal(ecef);
+    render::NativeMatrix body{};
+    for(size_t c=0;c<3;++c) {
+        Vector axis{};
+        axis[c]=1.;
+        const auto tip=sceneChart.toLocal(offset(ecef,earthDirection(aircraftChart,bodyDirection(aircraft_,axis))));
+        for(size_t r=0;r<3;++r)body[4*c+r]=float(tip[r]-origin[r]);
+    }
+    for(size_t r=0;r<3;++r)body[12+r]=float(origin[r]);
+    body[15]=1.f;
+    const auto submit=[&](std::string name,const auto& geometry,const auto& texture,const vsg::dmat4& mount,
+                          bool blended=false,bool illuminated=false,float coverage=1.f,
+                          const std::shared_ptr<const render::NativeTexturePage>& finish={},
+                          const std::shared_ptr<const render::NativeTexturePage>& glow={}) {
+        if(!geometry||!texture)return;
+        render::NativeSurfaceDraw draw;
+        draw.object=std::move(name);
+        draw.geometry=uint32_t(scene.geometry.size());
+        draw.texture=uint32_t(scene.textures.size());
+        draw.pose=render::multiplyNativeMatrices(body,nativeMatrix(mount));
+        draw.transparent=blended;
+        draw.tint={1,1,1,coverage};
+        draw.surface={1,.8f,0,0};
+        if(illuminated) {
+            draw.emissiveTexture=draw.texture;
+            draw.tint={0,0,0,coverage};
+        }
+        scene.geometry.push_back(geometry);
+        scene.textures.push_back(texture);
+        if(finish) {
+            draw.surface={1,1,1,0};
+            draw.surfaceTexture=uint32_t(scene.textures.size());
+            scene.textures.push_back(finish);
+        }
+        if(glow) {
+            draw.emissiveTexture=uint32_t(scene.textures.size());
+            scene.textures.push_back(glow);
+        }
+        scene.draws.push_back(std::move(draw));
+    };
+    const auto artwork=photoPanel_.nativeArtwork();
+    const bool spatial=artwork&&photoPanel_.spatialRequested()&&interior_.interior;
+    nativePhotoActive_=nativeSpatialActive_=nativeInteriorVisible_=false;
+    const vsg::dmat4 identity(1);
+    constexpr std::array<float,3> lamps{0.f,.26f,1.f};
+    const float daylight=std::clamp((view.sunDirection[1]+.08f)*5.f,0.f,1.f);
+    const auto instruments=[&] {
+        return photoPanel_.nativeInstruments(aircraft_,fresh_,lamps[lightStep_],daylight,pages_);
+    };
+    if(spatial) {
+        if(!nativeFighterCabin_.panel)nativeFighterCabin_=makeNativeFighterCabin(interior_);
+        const auto& cabin=nativeFighterCabin_;
+        const auto part=[&](std::string name,const NativeCabinInterior& item,const vsg::dmat4& mount,bool blended=false) {
+            submit(std::move(name),item.geometry,item.palette,mount,blended,false,1.f,item.finish);
+        };
+        part("@cockpit-interior",cabin.hull,identity);
+        submit("@cockpit-photo",cabin.panel,artwork,identity,false,false,1.f,{},
+            photoPanel_.nativeLegendLight(lightStep_,lamps[lightStep_]));
+        submit("@cockpit-instruments",cabin.instruments,instruments(),identity,true,true);
+        part("@cockpit-combiner",cabin.pane,identity,true);
+        const auto pose=cabinPose();
+        part("@cockpit-stick",cabin.stick,stickMatrix(pose));
+        part("@cockpit-throttle",cabin.throttle,throttleMatrix(pose));
+        const std::array angles{pose.lamp,pose.hud,pose.hold,pose.gear,pose.navLight,pose.landingLight};
+        for(size_t i=0;i<cabin.switches.size();++i) {
+            part("@cockpit-switch-"+std::to_string(i),cabin.switches[i],switchMatrix(i+6,angles[i]));
+        }
+        nativePhotoActive_=nativeSpatialActive_=nativeInteriorVisible_=true;
+        if(hover_!=CabinAction::None&&width&&height)for(const auto& control:fighterCabinControls()) {
+            if(control.action!=hover_)continue;
+            const auto head=vsg::inverse(vsg::rotate(simcore::headingRotation(lookYaw_,lookPitch_)));
+            const auto p=head*vsg::dvec3(control.center);
+            if(p.z>=-.04)break;
+            const double focal=height*.5/std::tan(fov_*degreesToRadians*.5);
+            const float x=float(width*.5-p.x/p.z*focal),y=float(height*.5+p.y/p.z*focal);
+            if(x<0||y<0||x>=width||y>=height)break;
+            constexpr int steps=20;
+            constexpr float radius=10.f;
+            for(int i=0;i<steps;++i) {
+                const auto point=[&](int j) {
+                    const double angle=2*std::numbers::pi*j/steps;
+                    return std::array{float(x+radius*std::cos(angle)),float(y+radius*std::sin(angle)),0.f};
+                };
+                view.overlayLines.push_back({point(i),point(i+1),{.62f,.83f,.46f,.82f},1.25f,
+                    render::NativeVoxelOverlaySpace::Pixels});
+            }
+            break;
+        }
+    } else if(artwork) {
+        // A non-spatial profile retains its feathered, head-dependent photo
+        // panel. Its live instruments and grip sprites share the same mount.
+        const double opacity=std::clamp((63.-std::abs(lookYaw_))/30.,0.,1.);
+        if(width<250||height<160||opacity<=0.)return;
+        const double aspect=double(artwork->width)/artwork->height;
+        const double w=std::min(width*.97,height*.72*aspect),h=w/aspect;
+        const double x=width*.5-std::sin(lookYaw_*degreesToRadians)*w*.51;
+        const double top=height-h*.75+lookPitch_*height*.009;
+        if(top>=height)return;
+        const double focal=height*.5/std::tan(fov_*degreesToRadians*.5);
+        const auto head=vsg::rotate(simcore::headingRotation(lookYaw_,lookPitch_));
+        const auto mount=[&](double depth) {
+            const auto projection=depth/focal;
+            return head*vsg::translate((x-width*.5)*projection,(height*.5-top-h*.5)*projection,-depth)*
+                vsg::scale(w*projection,h*projection,1.);
+        };
+        submit("@cockpit-photo",photoQuad(),artwork,mount(.60),true,true,float(opacity));
+        submit("@cockpit-instruments",photoQuad(),instruments(),mount(.59),true,true,float(opacity));
+        nativePhotoActive_=true;
+    } else if(interior_.interior) {
+        if(!nativeCabin_.geometry)nativeCabin_=makeNativeCockpitInterior(interior_);
+        submit("@cockpit-interior",nativeCabin_.geometry,nativeCabin_.palette,identity);
+        nativeInteriorVisible_=bool(nativeCabin_.geometry);
+    }
+}
+
+std::optional<vsg::dmat4> AircraftCockpitFeature::cabinStickTransform() const {
+    if(!spatialPanelActive())return {};
+    if(nativeSpatialActive_)return stickMatrix(cabinPose());
+    return stick_?std::optional<vsg::dmat4>(stick_->matrix):std::nullopt;
+}
+size_t AircraftCockpitFeature::cabinTriangles() const {
+    if(!nativeSpatialActive_)return spatial_.triangleCount;
+    const auto& cabin=nativeFighterCabin_;
+    size_t count=cabin.hull.geometry->indices.size()+cabin.panel->indices.size()+cabin.pane.geometry->indices.size()+
+        cabin.throttle.geometry->indices.size()+cabin.stick.geometry->indices.size();
+    for(const auto& part:cabin.switches)count+=part.geometry->indices.size();
+    return count/3;
 }
 CabinAction AircraftCockpitFeature::cabinPick(double x,double y,double width,double height) const {
     if(!spatialPanelActive()||width<=0||height<=0||x<0||y<0||x>=width||y>=height)return CabinAction::None;
     const double focal=height*.5/std::tan(vsg::radians(fov_*.5));
     const auto view=vsg::rotate(simcore::headingRotation(lookYaw_,lookPitch_));
     const auto ray=view*vsg::dvec3((x-width*.5)/focal,(height*.5-y)/focal,-1);
-    return spatial_.pick(vsg::vec3(vsg::normalize(ray)));
+    const auto direction=vsg::vec3(vsg::normalize(ray));
+    return nativeSpatialActive_?pickFighterCabin(direction,nativeFighterCabin_.occluders):spatial_.pick(direction);
 }
 void AircraftCockpitFeature::selectCabinPage(CabinAction action) {
+    const auto previous=pages_;
     switch(action) {
     case CabinAction::LeftFlight:pages_[0]="FLT";break;
     case CabinAction::LeftControl:pages_[0]="CTRL";break;
@@ -146,8 +419,9 @@ void AircraftCockpitFeature::selectCabinPage(CabinAction action) {
     case CabinAction::RightEngine:pages_[1]="ENG";break;
     default:break;
     }
+    if(previous!=pages_)++nativeRevision_;
 }
-void AircraftCockpitFeature::cycleCabinLight(){lightStep_=(lightStep_+1)%3;}
+void AircraftCockpitFeature::cycleCabinLight(){lightStep_=(lightStep_+1)%3;++nativeRevision_;}
 
 void AircraftCockpitFeature::drawPilotHud() const {
     if(!validTelemetry(aircraft_))return;
@@ -381,13 +655,16 @@ void AircraftCockpitFeature::onFrame(ViewportContext& ctx,const FrameTick& tick)
         gui::platformDomain(aircraft_)==gui::PlatformDomain::Air;
     root_->children.front().mask=drawExterior?~vsg::Mask(0):vsg::Mask(0);
     const bool pilot=enabled_&&valid&&mode_=="pilot"&&gui::platformDomain(aircraft_)==gui::PlatformDomain::Air;
-    if(pilot&&ctx.window()&&ctx.widget()&&ctx.widget()->imGuiReady()&&photoPanel_.needsPrepare()) {
+    // A native viewport publishes the same cabin without asking the hidden
+    // compatibility widget to allocate ImGui descriptors or cabin pipelines.
+    const bool compatibilityPilot=pilot&&ctx.widget()&&ctx.widget()->isVisible();
+    if(compatibilityPilot&&ctx.window()&&ctx.widget()->imGuiReady()&&photoPanel_.needsPrepare()) {
         // ImGui descriptor sets can still be referenced by submitted frames.
         if(!photoResources_->children.empty()&&ctx.viewer())ctx.viewer()->deviceWaitIdle();
         if(photoPanel_.prepare(*photoResources_,ctx.window()->getOrCreateDevice()->deviceID))ctx.requestCompile();
     }
     const bool useSpatial=photoPanel_.spatialRequested()&&photoPanel_.ready();
-    if(pilot&&interiorDirty_&&interior_.interior) {
+    if(compatibilityPilot&&interiorDirty_&&interior_.interior) {
         if(!mountedInterior_->children.empty()&&ctx.viewer())ctx.viewer()->deviceWaitIdle();
         spatial_={};stick_=nullptr;throttle_=nullptr;
         mountedInterior_->children.clear();
@@ -398,10 +675,10 @@ void AircraftCockpitFeature::onFrame(ViewportContext& ctx,const FrameTick& tick)
         interiorDirty_=false;
         ctx.requestCompile();
     }
-    const bool drawInterior=pilot&&interior_.interior&&(!photoPanel_.ready()||spatial_.node);
+    const bool drawInterior=compatibilityPilot&&interior_.interior&&(!photoPanel_.ready()||spatial_.node);
     interiorDraw_->setAllChildren(drawInterior);
     if(drawExterior&&modelDirty_) {
-        auto model=loadAircraftExterior(modelPath_,modelUpAxis_,modelKind_,modelDimension_,ctx.options(),representative_,modelHeading_);
+        auto model=loadAircraftExterior(modelPath_,modelUpAxis_,modelKind_,modelDimension_,ctx.options(),missingExterior_,modelHeading_);
         if(!exteriorGeometry_->children.empty()&&ctx.viewer())ctx.viewer()->deviceWaitIdle();
         exteriorGeometry_->children.clear();
         if(model)exteriorGeometry_->addChild(model);
@@ -434,40 +711,19 @@ void AircraftCockpitFeature::onFrame(ViewportContext& ctx,const FrameTick& tick)
                     spatial_.updateLight(light.ambient_light+light.moon_light*.35f,light.sun_light,localSun,lamps[lightStep_]);
                 }
             }
-            const auto control=aircraft_.find("flight_control");
-            const auto* actual=control!=aircraft_.end()&&control->is_object()&&control->contains("actual")&&control->at("actual").is_object()
-                ?&control->at("actual"):nullptr;
-            const bool hold=control!=aircraft_.end()&&control->is_object()&&control->value("mode",std::string{})=="altitude_hold";
-            const auto moveSwitch=[&](const auto& tr,size_t index,double angle,bool knob) {
-                if(!tr)return;
-                const auto p=vsg::dvec3(fighterCabinControls()[index].center);
-                tr->matrix=vsg::translate(p)*(knob?vsg::rotate(angle,0.,0.,1.):vsg::rotate(angle,1.,0.,0.));
-            };
-            const auto systems=control!=aircraft_.end()&&control->is_object()?control->value("systems",json::object()):json::object();
-            const auto selected=[&](const char* name) {
-                const auto field=systems.find(name);
-                return field!=systems.end()&&field->is_boolean()&&field->get<bool>();
-            };
-            if(cabinModel_) {
-                const auto axis=[&](const char* name,double fallback=0.) {
-                    return actual?value(*actual,name,fallback):fallback;
-                };
-                const auto cabin=cabinModel_->pose({axis("throttle",.5),axis("elevator"),axis("aileron"),
-                    lightStep_,hudEnabled_,hold,selected("gear_down"),selected("nav_lights"),selected("landing_light")});
-                moveSwitch(spatial_.gearHandle,9,cabin.gear,false);
-                moveSwitch(spatial_.navToggle,10,cabin.navLight,false);
-                moveSwitch(spatial_.landingToggle,11,cabin.landingLight,false);
-                moveSwitch(spatial_.lightKnob,6,cabin.lamp,true);
-                moveSwitch(spatial_.hudToggle,7,cabin.hud,false);
-                moveSwitch(spatial_.holdToggle,8,cabin.hold,false);
-                if(stick_)stick_->matrix=vsg::translate(.59,-.56,-.33)*
-                    vsg::rotate(cabin.stickRoll,0.,0.,-1.)*vsg::rotate(cabin.stickPitch,1.,0.,0.);
-                if(throttle_)throttle_->matrix=vsg::translate(-.60,-.55,-.33+cabin.throttleOffset);
-            }
+            const auto cabin=cabinPose();
+            if(spatial_.gearHandle)spatial_.gearHandle->matrix=switchMatrix(9,cabin.gear);
+            if(spatial_.navToggle)spatial_.navToggle->matrix=switchMatrix(10,cabin.navLight);
+            if(spatial_.landingToggle)spatial_.landingToggle->matrix=switchMatrix(11,cabin.landingLight);
+            if(spatial_.lightKnob)spatial_.lightKnob->matrix=switchMatrix(6,cabin.lamp);
+            if(spatial_.hudToggle)spatial_.hudToggle->matrix=switchMatrix(7,cabin.hud);
+            if(spatial_.holdToggle)spatial_.holdToggle->matrix=switchMatrix(8,cabin.hold);
+            if(stick_)stick_->matrix=stickMatrix(cabin);
+            if(throttle_)throttle_->matrix=throttleMatrix(cabin);
         }
     }
     if(auto* fx=ctx.featureAs<EngagementVisualFeature>(EngagementVisualFeature::kId)) {
-        if(drawExterior&&exteriorReady_&&!representative_&&exteriorAnimation_&&aircraft_.value("alive",true)) {
+        if(drawExterior&&exteriorReady_&&!missingExterior_&&exteriorAnimation_&&aircraft_.value("alive",true)) {
             const auto fc=aircraft_.find("flight_control");
             const auto* actual=fc!=aircraft_.end()&&fc->is_object()&&fc->contains("actual")&&fc->at("actual").is_object()
                 ?&fc->at("actual"):nullptr;

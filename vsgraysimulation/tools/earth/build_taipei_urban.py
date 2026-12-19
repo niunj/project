@@ -70,7 +70,7 @@ def ground_level(tag):
             and tag.get('tunnel', 'no') == 'no' and tag.get('location') not in ('underground', 'roof'))
 
 
-def data_layers(path):
+def data_layers(path, *, road_overrides=None, road_inventory=None):
     document = ET.parse(path).getroot()
     if document.tag != 'osm':
         raise ValueError('expected an OpenStreetMap XML extract')
@@ -114,14 +114,25 @@ def data_layers(path):
                 elif green(tag):
                     greens.append(footprint)
     skipped = Counter()
+    road_overrides = road_overrides or {}
+    applied = set()
     for way_id, (line, tag) in ways.items():
         kind = tag.get('highway', '').removesuffix('_link')
         if kind in ROADS and line.length > 0:
             if ground_level(tag) and tag.get('area') != 'yes':
                 width = positive(tag.get('width'))
                 lanes = positive(tag.get('lanes'))
-                roads.append((line, kind, min(width or (3.15 * lanes if lanes else ROADS[kind]), 34.),
-                              'osm_width' if width else 'estimated_from_lanes' if lanes else 'estimated_from_class'))
+                identity = 'way-' + way_id
+                evidence = 'osm_width' if width else 'estimated_from_lanes' if lanes else 'estimated_from_class'
+                width = min(width or (3.15 * lanes if lanes else ROADS[kind]), 34.)
+                if identity in road_overrides:
+                    width = road_overrides[identity]
+                    evidence = 'authored_width'
+                    applied.add(identity)
+                road = (line, kind, width, evidence)
+                roads.append(road)
+                if road_inventory is not None:
+                    road_inventory[identity] = road
             else:
                 skipped['roads_with_layer_or_area'] += 1
         if not line.is_ring and not line.is_closed:
@@ -130,6 +141,8 @@ def data_layers(path):
             buildings.append(('way-' + way_id, Polygon(line.coords), tag))
         elif green(tag):
             greens.append(Polygon(line.coords))
+    if unknown := set(road_overrides) - applied:
+        raise ValueError(f'road width changes refer to unknown or non-ground ways: {", ".join(sorted(unknown))}')
     return buildings, greens, roads, skipped, document.find('bounds')
 
 
@@ -359,11 +372,11 @@ def floor_samples(footprint, ground, transform, local):
 
 
 def build_structures(directory, candidates, area, ground, transform, source, local, cell,
-                     max_buildings, skipped):
+                     max_buildings, skipped, *, write_mesh=write_building, write_materials=appearance):
     objects, metadata = [], []
     mesh_dir = directory / 'models'
     mesh_dir.mkdir()
-    appearance(mesh_dir)
+    write_materials(mesh_dir)
     accepted = []
     for identity, footprint, tag in candidates:
         if not footprint.intersects(area):
@@ -418,7 +431,7 @@ def build_structures(directory, candidates, area, ground, transform, source, loc
         facade = style(tag, int(sha256(identity.encode()).hexdigest()[:8], 16))
         levels = positive(tag.get('building:levels'))
         floor_pitch = height/levels if levels else 3.25
-        write_building(path, footprint, 0., y_roof-y_bottom, facade, max(2.3, min(4.6, floor_pitch)))
+        write_mesh(path, footprint, 0., y_roof-y_bottom, facade, max(2.3, min(4.6, floor_pitch)))
         location = [float(center_x), y_bottom, float(center_z)]
         roof_x, roof_z = footprint.representative_point().coords[0]
         record = {'id': identifier, 'osm_identity': identity, 'area_m2': round(shape.area, 2),

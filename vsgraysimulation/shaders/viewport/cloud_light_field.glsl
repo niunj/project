@@ -1,4 +1,4 @@
-layout(set=0,binding=15) uniform CloudLightField {vec4 data[3];} cloudLightField;
+layout(set=0,binding=15) uniform CloudLightField {vec4 data[39];} cloudLightField;
 float bulkLightDepth(vec3 p,vec3 direction,float span,int steps,float optics) {
     float tau=0.;
     for(int i=0;i<steps;++i){float a=float(i)/float(steps),b=float(i+1)/float(steps);
@@ -18,15 +18,17 @@ vec3 bulkLightDepths(vec3 p,vec3 key,vec3 side,float optics) {
 layout(set=0,binding=14,rgba16f) uniform writeonly image3D cloudLighting;
 #else
 layout(set=0,binding=14) uniform sampler3D cloudLighting;
-bool cloudLightingReady() {
-    return cloudLightField.data[1].w>.5 && all(equal(cloudLightKeys.keys[144],cloudLightField.data[0]));
+bool cloudLightingReady(int index) {
+    vec4 key=cloudLightKeys.keys[144+index];
+    return cloudLightField.data[1].w>.5 && key.w>0. && all(equal(key.xyz,cloudLightField.data[0].xyz));
 }
 vec3 objectCachedLight(vec3 p,int index) {
     vec4 centre=sparseCloud.objects[index*3],r=sparseCloud.objects[index*3+1],shape=sparseCloud.objects[index*3+2];
     vec3 q=objectShapeSpace(p-centre.xyz,r.xyz,shape.xy);
     int tile=int(cloudLightField.data[1].y),axis=int(cloudLightField.data[1].z);
     ivec3 cell=ivec3(index%axis,(index/axis)%axis,index/(axis*axis));
-    vec3 uv=(vec3(cell*tile)+1.+cloudLightField.data[1].x*(q-OBJECT_SHAPE_LO)/(OBJECT_SHAPE_HI-OBJECT_SHAPE_LO))/vec3(textureSize(cloudLighting,0));
+    float side=cloudLightKeys.keys[144+index].w;
+    vec3 uv=(vec3(cell*tile)+1.+side*(q-OBJECT_SHAPE_LO)/(OBJECT_SHAPE_HI-OBJECT_SHAPE_LO))/vec3(textureSize(cloudLighting,0));
     return max(vec3(0),textureLod(cloudLighting,uv,0).rgb);
 }
 #endif

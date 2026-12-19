@@ -21,8 +21,7 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
-#include <vsg/maths/vec3.h>
-#include <vsg/maths/quat.h>
+#include <glm/glm.hpp>
 
 namespace vsgraysim::platform {
 
@@ -66,7 +65,7 @@ inline RouteType defaultRouteType(PlatformCategory cat) {
 // =============================================================================
 struct RouteWaypoint {
     double      time_s = 0.0;     // 相对航迹起始时刻 (秒), 单调递增
-    vsg::dvec3  position = {0, 0, 0}; // 目标位置 (m)
+    glm::dvec3  position = {0, 0, 0}; // 目标位置 (m)
     double      speed = 0.0;      // 到达/途经速度 (m/s); 0=沿用上一段
     bool        has_attitude = false; // 是否指定姿态
     double      yaw_deg   = 0.0;  // 目标偏航角 (度)
@@ -99,11 +98,11 @@ public:
     /// @param speed    [输出] 插值后的目标速度 (m/s)
     /// @param hold_last 若为 true, 超过总时长后保持最后航点 (不循环时)
     /// @return 是否处于有效航迹区间内 (true = 平台应沿航迹运动)
-    bool sample(double elapsed, vsg::dvec3& pos, double& speed,
+    bool sample(double elapsed, glm::dvec3& pos, double& speed,
                 bool hold_last = true) const;
 
     /// 给定相对时刻, 采样目标位置 (便捷重载)
-    bool samplePosition(double elapsed, vsg::dvec3& pos) const;
+    bool samplePosition(double elapsed, glm::dvec3& pos) const;
 
     /// 提取时刻 t 所在航点段的下标 (用于断点/插值)
     int segmentFor(double elapsed) const;

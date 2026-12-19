@@ -17,6 +17,7 @@ public:
     virtual void bindSurface(earth::EarthSurfaceSnapshotPtr surface, bool frame) = 0;
     virtual earth::EarthSurfaceSnapshotPtr surfaceSnapshot() const = 0;
     virtual nlohmann::json earthConfiguration() const = 0;
+    virtual bool showsSceneContext() const { return true; }
     virtual const GeoAnchor& anchor() const = 0;
     virtual void setGeoAnchor(const GeoAnchor&) = 0;
 };

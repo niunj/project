@@ -1,3 +1,4 @@
+#include "native_earth/ProductViewport.h"
 #include "AircraftCockpitPanel.h"
 #include "CockpitControlSignals.h"
 #include "EarthPanel.h"
@@ -6,10 +7,6 @@
 #include "ConsoleSelector.h"
 #include "JoystickInput.h"
 #include "EquipmentSession.h"
-#include "viewport3d/AircraftCockpitFeature.h"
-#include "viewport3d/EngagementVisualFeature.h"
-#include "viewport3d/Viewport3DView.h"
-#include "viewport3d/VsgQtWidget.h"
 #include <QSignalBlocker>
 #include <QFileDialog>
 #include <QApplication>
@@ -40,7 +37,7 @@ AircraftCockpitPanel::AircraftCockpitPanel(QWidget* parent):QWidget(parent) {
     mode_=new QComboBox;mode_->setObjectName("cockpit_view_mode");mode_->addItem(tr("Qt 动态仪表"),"panel");mode_->addItem(tr("三维座舱 / HUD"),"hud");bar->addWidget(mode_);
     keyboard_=new QToolButton;keyboard_->setText(tr("键盘操纵"));keyboard_->setCheckable(true);keyboard_->setObjectName("cockpit_keyboard");keyboard_->setToolTip(tr("W/S 俯仰 · A/D 滚转 · Q/E 偏航 · Page Up/Down 油门 · Esc 释放控制"));keyboard_->setEnabled(false);bar->addWidget(keyboard_);bar->addStretch();layout->addLayout(bar);
     auto* cameraBar=new QWidget(this);auto* cameraButtons=new QHBoxLayout(cameraBar);cameraButtons->setContentsMargins(6,0,6,0);
-    camera_=new QComboBox(cameraBar);camera_->setObjectName("cockpit_camera_mode");camera_->addItem(tr("座舱第一人称"),"pilot");camera_->addItem(tr("外部跟随"),"external");camera_->setToolTip(tr("右键拖动转头，左键操作座舱，F1 回正，滚轮调整视场"));cameraButtons->addWidget(camera_);
+    camera_=new QComboBox(cameraBar);camera_->setObjectName("cockpit_camera_mode");camera_->addItem(tr("座舱第一人称"),"pilot");camera_->addItem(tr("飞行 HUD"),"flight_hud");camera_->addItem(tr("外部跟随"),"external");camera_->setToolTip(tr("右键拖动转头，左键操作座舱，F1 回正，滚轮调整视场"));cameraButtons->addWidget(camera_);
     auto* reset=new QToolButton;reset->setObjectName("cockpit_reset_view");reset->setText(tr("回正视线 F1"));cameraButtons->addWidget(reset);
     hud_=new QToolButton;hud_->setText("HUD");hud_->setCheckable(true);hud_->setChecked(true);hud_->setObjectName("cockpit_hud");cameraButtons->addWidget(hud_);
     fov_=new QSlider(Qt::Horizontal);fov_->setObjectName("cockpit_fov");fov_->setRange(40,90);fov_->setValue(55);fov_->setFixedWidth(100);fovCaption_=new QLabel(tr("视场"));cameraButtons->addWidget(fovCaption_);cameraButtons->addWidget(fov_);cameraButtons->addStretch();layout->addWidget(cameraBar);
@@ -137,12 +134,14 @@ void AircraftCockpitPanel::viewChanged(){
     earth_->setVisible(!sharedScene_&&threeD);instruments_->setVisible(!threeD);
     sharedViewStatus_->setVisible(sharedScene_&&threeD);
     const auto& profile=instruments_->profile();
-    const bool follow=mode=="pilot"||mode=="external";
+    const bool flightHud=mode=="flight_hud";
+    const bool pilot=mode=="pilot"||flightHud;
+    const bool follow=pilot||mode=="external";
     camera_->setItemText(camera_->findData("pilot"),profile.category=="uav"?tr("机载前视"):tr("座舱第一人称"));
-    const bool hasHud=profile.hudAvailable&&(mode=="pilot"||(mode=="external"&&domain_!=PlatformDomain::Air));
+    const bool hasHud=profile.hudAvailable&&(pilot||(mode=="external"&&domain_!=PlatformDomain::Air));
     hud_->setVisible(hasHud);fov_->setVisible(follow);fovCaption_->setVisible(follow);
     payloadBar_->setVisible(!threeD&&profile.category=="uav"&&platformDomain(controls_->selectedTelemetry())==PlatformDomain::Air);
-    viewSettings_={{"view_mode",follow?mode.toStdString():"overview"},{"look_yaw_deg",mode=="external"?std::remainder(lookYaw_+profile.chaseAzimuth,360.):lookYaw_},{"look_pitch_deg",lookPitch_},{"fov_deg",fov_->value()},{"hud",hasHud&&hud_->isChecked()},{"cockpit_category",profile.category.toStdString()},{"photo_panel",profile.photoPresentation()},
+    viewSettings_={{"view_mode",pilot?"pilot":follow?"external":"overview"},{"native_flight_hud",pilot},{"look_yaw_deg",mode=="external"?std::remainder(lookYaw_+profile.chaseAzimuth,360.):lookYaw_},{"look_pitch_deg",lookPitch_},{"fov_deg",fov_->value()},{"hud",hasHud&&hud_->isChecked()},{"cockpit_category",profile.category.toStdString()},{"photo_panel",flightHud?nlohmann::json::object():profile.photoPresentation()},
         {"model_id",profile.id.toStdString()},{"model_uri",profile.modelPath.toStdString()},{"model_up_axis",profile.modelUpAxis.toStdString()},{"model_kind",profile.modelKind.toStdString()},{"model_heading_deg",profile.modelHeading},{"model_max_dimension",profile.modelMaximumDimension},{"chase_distance",profile.chaseDistance}};
     updateScenePresentation();
 }
@@ -153,9 +152,10 @@ void AircraftCockpitPanel::updateScenePresentation(){
     const auto domain=platformDomain(state);
     if(domain!=PlatformDomain::Air) {
         if(settings["view_mode"]=="pilot")settings["view_mode"]="external";
+        settings["native_flight_hud"]=false;
         settings["chase_distance"]=domain==PlatformDomain::Sea?165:25;
     }
-    if(sharedScene_&&!isVisible()){settings["view_mode"]="overview";settings["hud"]=false;}
+    if(sharedScene_&&!isVisible()){settings["view_mode"]="overview";settings["hud"]=false;settings["native_flight_hud"]=false;}
     if(auto* target=sharedScene_?sharedEarth_.data():earth_) {
         target->setCockpitTelemetry(state,controls_->telemetryFresh());
         target->setCockpitView(settings);
@@ -209,7 +209,8 @@ bool AircraftCockpitPanel::eventFilter(QObject* object,QEvent* event) {
             auto* mouse=static_cast<QMouseEvent*>(event);
             if(event->type()==QEvent::MouseMove||mouse->button()==Qt::LeftButton) {
                 const auto p=mouse->position();
-                const auto action=feature->cabinPick(p.x(),p.y(),widget->width(),widget->height());
+                const auto extent=view->widget()->interactionExtent();
+                const auto action=feature->cabinPick(p.x(),p.y(),extent.width(),extent.height());
                 feature->setCabinHover(action);
                 setCabinCursor(widget,action!=Action::None);
                 if(event->type()==QEvent::MouseButtonPress&&action!=Action::None) {

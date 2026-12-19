@@ -1,0 +1,43 @@
+#version 450
+layout(local_size_x=64) in;
+struct Node {vec3 low; uint index; vec3 high; uint unbounded;};
+layout(std430,binding=0) readonly buffer SpatialIndex {Node nodes[];};
+layout(std430,binding=1) writeonly buffer Demand {uint coverage[];};
+// The four shadow matrices are the prefix of the shared frame record.
+layout(std430,binding=2) readonly buffer ShadowCameras {mat4 cascade[4];};
+layout(push_constant) uniform Camera {mat4 clip;mat4 guardClip;};
+shared uint accepted;
+
+bool outside(vec4 plane,Node n,float guard) {
+    vec3 p=plane.xyz*mix(n.low,n.high,greaterThanEqual(plane.xyz,vec3(0)));
+    return dot(p,vec3(1))+plane.w < -4e-5*(guard+dot(abs(p),vec3(1))+abs(plane.w));
+}
+bool visible(Node n,mat4 rows) {
+    if(n.unbounded!=0u)return true;
+    vec4 w=rows[3];
+    float guard=1.0+abs(w.w)+dot(abs(w.xyz),max(abs(n.low),abs(n.high)));
+    return !outside(w+rows[0],n,guard)&&!outside(w-rows[0],n,guard)&&
+           !outside(w+rows[1],n,guard)&&!outside(w-rows[1],n,guard)&&
+           !outside(rows[2],n,guard)&&!outside(w-rows[2],n,guard);
+}
+void main() {
+    uint base=gl_WorkGroupID.x*65u;
+    mat4 rows=transpose(clip);
+    if(gl_LocalInvocationIndex==0u)accepted=uint(visible(nodes[base],rows));
+    barrier();
+    uint i=base+1u+gl_LocalInvocationIndex;
+    if(i>=nodes.length())return;
+    Node n=nodes[i];
+    uint weight=0u;
+    if(accepted!=0u&&visible(n,rows)) {
+        vec3 halfSize=(n.high-n.low)*0.5;
+        float nearW=dot(rows[3],vec4(n.low+halfSize,1))-dot(abs(rows[3].xyz),halfSize);
+        float span=max(dot(abs(rows[0].xyz),halfSize),dot(abs(rows[1].xyz),halfSize));
+        weight=n.unbounded!=0u||nearW<=1e-5?65535u:1u+uint(65534.0*clamp(span/nearW,0.0,1.0));
+    }
+    // The lower half is used for primary culling only. Reserve bits
+    // 16..17 for GPU LOD and 24..28 for next frame's residency tests.
+    uint demand=uint(visible(n,transpose(guardClip)));
+    for(uint j=0u;j<4u;++j)if(visible(n,transpose(cascade[j])))demand|=2u<<j;
+    coverage[n.index]=weight|(demand<<24u);
+}

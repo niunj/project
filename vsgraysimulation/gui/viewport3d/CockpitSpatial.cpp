@@ -1,7 +1,6 @@
 #include "CockpitSpatial.h"
-#include "ViewportKit.h"
-#include <vsg/all.h>
 #include <limits>
+#include <map>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -12,22 +11,27 @@
 
 namespace vsgraysim::viewport3d {
 namespace {
-using P=vsg::vec3;
-using C=vsg::vec4;
+using P=glm::vec3;
+using C=glm::vec4;
 constexpr float pi=3.141592653589793f;
 constexpr std::array<float,4> panelSeams{0,.155f,.845f,1};
-struct Vertex { P p,n; vsg::vec2 uv; C color; };
+struct Vertex { P p,n; glm::vec2 uv; C color; };
 struct CabinMesh {
     std::vector<Vertex> vertices;
-    void quad(P a,P b,P c,P d,C color, vsg::vec2 ab={},vsg::vec2 bb={},vsg::vec2 cb={},vsg::vec2 db={}) {
-        const auto normal=vsg::normalize(vsg::cross(b-a,d-a));
+    void quad(P a,P b,P c,P d,C color, glm::vec2 ab={},glm::vec2 bb={},glm::vec2 cb={},glm::vec2 db={}) {
+        auto direction=glm::cross(b-a,d-a);
+        if(glm::length(direction)<1.e-11f)direction=glm::cross(b-a,c-a);
+        if(glm::length(direction)<1.e-11f)direction=glm::cross(c-a,d-a);
+        if(glm::length(direction)<1.e-11f)return;
+        const auto normal=glm::normalize(direction);
         vertices.insert(vertices.end(),{{a,normal,ab,color},{b,normal,bb,color},{c,normal,cb,color},
                                         {a,normal,ab,color},{c,normal,cb,color},{d,normal,db,color}});
     }
     void beam(P a,P b,float across,float thick,C color,int sides=12,float tipScale=1.f,bool cap=false) {
-        const auto axis=vsg::normalize(b-a);
-        const auto u=vsg::normalize(vsg::cross(axis,std::abs(axis.y)<.88f?P{0,1,0}:P{1,0,0}));
-        const auto v=vsg::cross(axis,u);
+        if(glm::length(b-a)<1.e-8f)return;
+        const auto axis=glm::normalize(b-a);
+        const auto u=glm::normalize(glm::cross(axis,std::abs(axis.y)<.88f?P{0,1,0}:P{1,0,0}));
+        const auto v=glm::cross(axis,u);
         const auto p=[&](int i){
             const auto angle=(i+.5f)*2*pi/sides;
             return u*(across*std::cos(angle))+v*(thick*std::sin(angle));
@@ -69,46 +73,28 @@ struct CabinMesh {
         quad(d,c,c+z,d+z,color);quad(a+z,b+z,b,a,color);
     }
 };
+struct FighterCabinMeshes {
+    CabinMesh panel, hull, pane, stick, throttle;
+    std::array<CabinMesh,6> switches;
+    std::vector<P> occluders;
+};
 
-vsg::ref_ptr<vsg::StateGroup> surface(const vsg::ShaderStages& stages, const vsg::ref_ptr<vsg::Data>& tex,
-                                      const vsg::ref_ptr<vsg::vec4Array>& light,bool glass) {
-    auto vertex=vsg::VertexInputState::create();
-    vertex->vertexBindingDescriptions={{0,sizeof(Vertex),VK_VERTEX_INPUT_RATE_VERTEX}};
-    vertex->vertexAttributeDescriptions={{0,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,p)},
-        {1,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,n)}, {2,0,VK_FORMAT_R32G32_SFLOAT,offsetof(Vertex,uv)},
-        {3,0,VK_FORMAT_R32G32B32A32_SFLOAT,offsetof(Vertex,color)}};
-    auto raster=vsg::RasterizationState::create();raster->cullMode=VK_CULL_MODE_NONE;
-    auto blend=vsg::ColorBlendState::create();
-    if(glass) {
-        auto& b=blend->attachments.front();
-        b.blendEnable=VK_TRUE;b.srcColorBlendFactor=VK_BLEND_FACTOR_SRC_ALPHA;
-        b.dstColorBlendFactor=VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+std::shared_ptr<render::NativeGeometryPage> nativePage(const CabinMesh& mesh) {
+    auto page=std::make_shared<render::NativeGeometryPage>();
+    page->vertices.reserve(mesh.vertices.size());
+    page->indices.reserve(mesh.vertices.size());
+    for(const auto& vertex:mesh.vertices) {
+        page->indices.push_back(uint32_t(page->vertices.size()));
+        page->vertices.push_back({{vertex.p.x,vertex.p.y,vertex.p.z},
+                                  {vertex.n.x,vertex.n.y,vertex.n.z},{vertex.uv.x,vertex.uv.y}});
     }
-    auto depth=vsg::DepthStencilState::create();depth->depthWriteEnable=glass?VK_FALSE:VK_TRUE;
-    auto dsl=vsg::DescriptorSetLayout::create();
-    dsl->addBinding(0,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT);
-    dsl->addBinding(1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_FRAGMENT_BIT);
-    auto layout=vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{dsl},vsg::PushConstantRanges{{VK_SHADER_STAGE_VERTEX_BIT,0,128}});
-    auto sampler=vsg::Sampler::create();
-    sampler->addressModeU=sampler->addressModeV=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;sampler->maxLod=8;
-    auto state=vsg::StateGroup::create();
-    state->add(vsg::BindGraphicsPipeline::create(vsg::GraphicsPipeline::create(layout,stages,
-        vsg::GraphicsPipelineStates{vertex,vsg::InputAssemblyState::create(),raster,blend,depth})));
-    state->add(vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,
-        vsg::Descriptors{vsg::DescriptorImage::create(sampler,tex,0),vsg::DescriptorBuffer::create(light,1)}));
-    return state;
-}
-void add(vsg::Group& group,const CabinMesh& mesh) {
-    if(mesh.vertices.empty())return;
-    auto data=vsg::ubyteArray::create(mesh.vertices.size()*sizeof(Vertex));
-    std::memcpy(data->data(),mesh.vertices.data(),data->size());
-    auto geom=vsg::Geometry::create();geom->assignArrays({data});
-    geom->commands.push_back(vsg::Draw::create(uint32_t(mesh.vertices.size()),1,0,0));
-    group.addChild(geom);
-}
+    page->sphere=render::nativePageSphere(*page);
+    return page;
 }
 
-vsg::vec3 cockpitPanelPoint(float u,float v) {
+}
+
+glm::vec3 cockpitPanelPoint(float u,float v) {
     const float x=(u-.5f)*1.53f;
     const float wrap=std::max(0.f,std::abs(u-.5f)-.345f)/.155f;
     return {x,-.127f-v*.62f-wrap*.045f,-1.16f+v*.19f+wrap*.19f};
@@ -135,73 +121,49 @@ const std::array<CabinControl,12>& fighterCabinControls() {
     return controls;
 }
 
-CabinAction SpatialCockpit::pick(P ray) const {
+CabinAction pickFighterCabin(P ray,const std::vector<P>& occluders) {
     float best=std::numeric_limits<float>::max();
     CabinAction action=CabinAction::None;
     for(const auto& item:fighterCabinControls()) {
-        const float d=vsg::dot(item.normal,ray);
+        const float d=glm::dot(item.normal,ray);
         if(d>=-.001f)continue;
-        const float t=vsg::dot(item.normal,item.center)/d;
-        if(t>.09f&&t<best&&vsg::length(ray*t-item.center)<=item.radius){best=t;action=item.action;}
+        const float t=glm::dot(item.normal,item.center)/d;
+        if(t>.09f&&t<best&&glm::length(ray*t-item.center)<=item.radius){best=t;action=item.action;}
     }
     if(action==CabinAction::None)return action;
     // Reject controls hidden behind a cockpit part. The small margin allows
     // for the actual key cap profile around the registered interaction plane.
     for(size_t i=0;i<occluders.size();i+=3) {
         const auto a=occluders[i],e1=occluders[i+1]-a,e2=occluders[i+2]-a;
-        const auto h=vsg::cross(ray,e2);const float det=vsg::dot(e1,h);
+        const auto h=glm::cross(ray,e2);const float det=glm::dot(e1,h);
         if(std::abs(det)<1e-8f)continue;
         const auto s=-a;
-        const float u=vsg::dot(s,h)/det;
+        const float u=glm::dot(s,h)/det;
         if(u<0||u>1)continue;
-        const auto q=vsg::cross(s,e1);
-        const float v=vsg::dot(ray,q)/det;
+        const auto q=glm::cross(s,e1);
+        const float v=glm::dot(ray,q)/det;
         if(v<0||u+v>1)continue;
-        const float t=vsg::dot(e2,q)/det;
+        const float t=glm::dot(e2,q)/det;
         if(t>.09f&&t<best-.028f)return CabinAction::None;
     }
     return action;
 }
 
-void SpatialCockpit::updateLight(P ambient,P sun,P localSun,float panelLamp) const {
-    if(!light)return;
-    const std::array<C,3> values{{{ambient.x,ambient.y,ambient.z,panelLamp},{sun.x,sun.y,sun.z,0},
-                                 {localSun.x,localSun.y,localSun.z,0}}};
-    if(!std::equal(values.begin(),values.end(),light->begin())) {
-        std::copy(values.begin(),values.end(),light->begin());light->dirty();
-    }
-}
 
-SpatialCockpit makeFighterCabin(const CockpitInterior& s, vsg::ref_ptr<vsg::Data> artwork,
-                              vsg::ref_ptr<vsg::MatrixTransform>& stick, vsg::ref_ptr<vsg::MatrixTransform>& throttle) {
-    if(!artwork)return {};
-    const auto dir=gui::ViewportKit::resolveAssetPath("shaders/viewport");
-    auto vert=vsg::ShaderStage::read(VK_SHADER_STAGE_VERTEX_BIT,"main",dir+"/cockpit_surface.vert");
-    auto frag=vsg::ShaderStage::read(VK_SHADER_STAGE_FRAGMENT_BIT,"main",dir+"/cockpit_surface.frag");
-    if(!vert||!frag)return {};
-    vsg::ShaderStages stages{vert,frag};
-    const auto compiler=vsg::ShaderCompiler::create();
-    if(!compiler||!compiler->supported()||!compiler->compile(stages))return {};
-    auto group=vsg::Group::create();
-    auto light=vsg::vec4Array::create(3);
-    light->properties.dataVariance=vsg::DYNAMIC_DATA;
-    SpatialCockpit result{group,light};
-    result.updateLight({.40f,.43f,.48f},{.8f,.77f,.70f},{.32f,.87f,-.38f},.45f);
-    auto white=vsg::ubvec4Array2D::create(1,1,vsg::ubvec4(255,255,255,255),vsg::Data::Properties{VK_FORMAT_R8G8B8A8_SRGB});
+namespace {
+FighterCabinMeshes makeFighterCabinMeshes(const CockpitInterior& s) {
+    FighterCabinMeshes result;
     const C coating(.042f,.048f,.053f,.66f), top(.071f,.081f,.091f,.72f), rubber(.022f,.024f,.026f,.51f);
     const C dark(.023f,.028f,.033f,.63f), seam(.10f,.116f,.125f,.82f), rivet(.27f,.29f,.30f,.97f);
 
-    auto panel=surface(stages,artwork,light,false);
-    CabinMesh face;
+    auto& face=result.panel;
     for(size_t i=1;i<panelSeams.size();++i) {
         const auto a=panelSeams[i-1], b=panelSeams[i];
         face.quad(cockpitPanelPoint(a,0),cockpitPanelPoint(b,0),cockpitPanelPoint(b,1),cockpitPanelPoint(a,1),
                   {1,1,1,.57f},{a,0},{b,0},{b,1},{a,1});
     }
-    add(*panel,face);group->addChild(panel);
 
-    auto shell=surface(stages,white,light,false);
-    CabinMesh hull;
+    auto& hull=result.hull;
     const auto brow=[&](float u) {auto p=cockpitPanelPoint(u,0);p.y+=.035f*(1.f-std::abs(u*2.f-1.f));return p;};
     const auto forward=[&](float u) {
         auto p=brow(u);p.z-=.28f;p.y-=.075f;p.x*=.89f;return p;
@@ -342,9 +304,7 @@ SpatialCockpit makeFighterCabin(const CockpitInterior& s, vsg::ref_ptr<vsg::Data
     hull.beam(glass(-1,-1),glass(1,-1),.012f,.014f,rubber);
     hull.beam(glass(-.78f,1),glass(.78f,1),.004f,.003f,seam);
     for(const auto& v:hull.vertices)result.occluders.push_back(v.p);
-    result.triangleCount=(hull.vertices.size()+face.vertices.size())/3;
-    add(*shell,hull);
-    const auto mountSwitch=[&](size_t index,auto& transform) {
+    const auto mountSwitch=[&](size_t index) {
         CabinMesh base,lever;
         const auto p=fighterCabinControls()[index].center;
         if(index==9) {
@@ -374,12 +334,10 @@ SpatialCockpit makeFighterCabin(const CockpitInterior& s, vsg::ref_ptr<vsg::Data
             lever.bevel({0,0,.022f},{.007f,.005f,.008f},.003f,rubber);
         }
         }
-        add(*shell,base);
-        transform=vsg::MatrixTransform::create();add(*transform,lever);shell->addChild(transform);
-        result.triangleCount+=(base.vertices.size()+lever.vertices.size())/3;
+        hull.vertices.insert(hull.vertices.end(),base.vertices.begin(),base.vertices.end());
+        result.switches[index-6]=std::move(lever);
     };
-    mountSwitch(6,result.lightKnob);mountSwitch(7,result.hudToggle);mountSwitch(8,result.holdToggle);
-    mountSwitch(9,result.gearHandle);mountSwitch(10,result.navToggle);mountSwitch(11,result.landingToggle);
+    for(size_t i=6;i<fighterCabinControls().size();++i)mountSwitch(i);
     {
         CabinMesh grip;
         grip.bevel({0,0,0},{.071f,.038f,.075f},.015f,rubber);
@@ -402,8 +360,7 @@ SpatialCockpit makeFighterCabin(const CockpitInterior& s, vsg::ref_ptr<vsg::Data
             const float y=.072f+.007f*i;
             grip.beam({-.027f,y,.026f},{.009f,y+.002f,.031f},.0014f,.0015f,coating,7);
         }
-        stick=vsg::MatrixTransform::create();add(*stick,grip);shell->addChild(stick);
-        result.triangleCount+=grip.vertices.size()/3;
+        result.stick=std::move(grip);
     }
     {
         CabinMesh grip,track;
@@ -420,18 +377,69 @@ SpatialCockpit makeFighterCabin(const CockpitInterior& s, vsg::ref_ptr<vsg::Data
             const float x=-.052f+i*.009f;
             grip.beam({x,.136f,-.054f},{x,.145f,-.011f},.00165f,.00165f,coating,7);
         }
-        add(*shell,track);
-        throttle=vsg::MatrixTransform::create();add(*throttle,grip);shell->addChild(throttle);
-        result.triangleCount+=(grip.vertices.size()+track.vertices.size())/3;
+        hull.vertices.insert(hull.vertices.end(),track.vertices.begin(),track.vertices.end());
+        result.throttle=std::move(grip);
     }
-    group->addChild(shell);
-    auto combiner=surface(stages,white,light,true);
-    CabinMesh pane;
+    auto& pane=result.pane;
     const C glassTint(1,1,1,.026f);
     pane.quad(glass(-1,-1),glass(1,-1),glass(1,.74f),glass(-1,.74f),glassTint);
     pane.quad(glass(-1,.74f),glass(1,.74f),glass(.78f,1),glass(-.78f,1),glassTint);
-    result.triangleCount+=pane.vertices.size()/3;
-    add(*combiner,pane);group->addChild(combiner);
     return result;
 }
+
+NativeCabinInterior nativePaletteSurface(CabinMesh& mesh) {
+    auto palette=std::make_shared<render::NativeTexturePage>();
+    auto finish=std::make_shared<render::NativeTexturePage>();
+    std::map<std::array<uint8_t,4>,uint32_t> colours;
+    palette->maximumMipLevels=1;
+    finish->maximumMipLevels=1;
+    finish->encoding=render::NativeTextureEncoding::Linear;
+    const auto byte=[](float x){return uint8_t(std::lround(255.f*std::clamp(x,0.f,1.f)));};
+    const auto srgb=[](float x){return x<=.0031308f?12.92f*x:1.055f*std::pow(x,1.f/2.4f)-.055f;};
+    const auto smooth=[](float lo,float hi,float x) {
+        const auto t=std::clamp((x-lo)/(hi-lo),0.f,1.f);
+        return t*t*(3.f-2.f*t);
+    };
+    const bool glass=std::all_of(mesh.vertices.begin(),mesh.vertices.end(),[](const auto& vertex) {
+        return vertex.color.a<.05f;
+    });
+    const auto colour=[&](const auto& vertex) {
+        return std::array<uint8_t,4>{byte(srgb(vertex.color.r)),byte(srgb(vertex.color.g)),byte(srgb(vertex.color.b)),
+            byte(vertex.color.a)};
+    };
+    for(const auto& vertex:mesh.vertices) {
+        const auto [it,inserted]=colours.try_emplace(colour(vertex),uint32_t(colours.size()));
+        if(inserted) {
+            const auto& c=it->first;
+            palette->rgba.insert(palette->rgba.end(),{c[0],c[1],c[2],glass?c[3]:uint8_t(255)});
+            const float metal=smooth(.73f,.97f,vertex.color.a);
+            const float rubber=1.f-smooth(.51f,.58f,vertex.color.a);
+            finish->rgba.insert(finish->rgba.end(),{255,byte(glass?.18f:.62f-.24f*metal+.22f*rubber),byte(metal),255});
+        }
+    }
+    palette->width=uint32_t(colours.size());
+    palette->height=1;
+    for(auto& vertex:mesh.vertices)vertex.uv={(float(colours.at(colour(vertex)))+.5f)/float(palette->width),.5f};
+    finish->width=palette->width;
+    finish->height=1;
+    return {nativePage(mesh),std::move(palette),std::move(finish)};
+}
+}
+
+NativeFighterCabin makeNativeFighterCabin(const CockpitInterior& spec) {
+    auto meshes=makeFighterCabinMeshes(spec);
+    NativeFighterCabin cabin;
+    cabin.panel=nativePage(meshes.panel);
+    // The live graphics are a second layer close to the same physical panel.
+    for(auto& vertex:meshes.panel.vertices)vertex.p.z+=.002f;
+    cabin.instruments=nativePage(meshes.panel);
+    cabin.hull=nativePaletteSurface(meshes.hull);
+    cabin.pane=nativePaletteSurface(meshes.pane);
+    cabin.stick=nativePaletteSurface(meshes.stick);
+    cabin.throttle=nativePaletteSurface(meshes.throttle);
+    for(size_t i=0;i<meshes.switches.size();++i)cabin.switches[i]=nativePaletteSurface(meshes.switches[i]);
+    cabin.occluders=std::move(meshes.occluders);
+    return cabin;
+}
+
 }

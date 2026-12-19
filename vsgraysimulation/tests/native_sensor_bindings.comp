@@ -1,0 +1,9 @@
+#version 450
+layout(local_size_x=4,local_size_y=4) in;
+layout(set=0,binding=3,std430) readonly buffer InputValues { uint values[]; };
+layout(set=2,binding=1,r32ui) writeonly uniform uimage2D target;
+layout(push_constant) uniform Params { uint offset; };
+void main() {
+    uvec2 p=gl_GlobalInvocationID.xy;
+    imageStore(target,ivec2(p),uvec4(values[4*p.y+p.x]+offset));
+}

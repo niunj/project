@@ -228,6 +228,49 @@ void radarSegments(ComputeDevice& gpu) {
     std::cout << "PASS: production radar shaders vs direct sum, multiple buckets and segment counts\n";
 }
 
+void radarDirectPropagation(ComputeDevice& gpu) {
+    constexpr uint32_t fast = 128, pulses = 2;
+    constexpr size_t m = 256 * 8;
+    constexpr float wavelength = .03f;
+    const double pi = std::acos(-1.0);
+    const auto sample = [&](float range, float loss) {
+        std::vector<float> params(m + 16);
+        params[3] = params[7] = range + 120.0f;
+        params[m] = wavelength;
+        params[m + 1] = 2.0f;
+        params[m + 2] = range;
+        params[m + 3] = 1.0f;
+        params[m + 4] = pulses;
+        params[m + 5] = fast;
+        params[m + 6] = params[m + 7] = 1.0f;
+        params[m + 14] = 1.0f;
+        params[m + 15] = loss;
+        std::vector<uint32_t> offsets(fast + 1, 1);
+        offsets[0] = 0;
+        auto output = gpu.run("radar_echo.comp", {
+            bytes(std::vector<std::array<float,4>>{{range,0,0,1}}),
+            bytes(std::vector<std::array<float,4>>{{1,0,range,0}}),
+            bytes(std::vector<float>(pulses * fast * 2)),
+            bytes(params,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+            bytes(std::vector<uint32_t>{0}),bytes(offsets),bytes(std::vector<uint32_t>{0})
+        }, 1, pulses, 1);
+        std::array<float,2> iq{};
+        std::memcpy(iq.data(),output[2].data.data(),sizeof(iq));
+        const double r = range;
+        const double amplitude = std::pow(10.0, -loss * r / 10000.0) / (4.0 * pi * r * r);
+        const auto expected = std::polar(amplitude, -4.0 * pi * r / double(wavelength));
+        const std::complex<double> actual(iq[0],iq[1]);
+        require(std::abs(actual-expected)<amplitude*2e-4,"direct GPU phase or round-trip loss differs from analytic result");
+        return std::abs(actual);
+    };
+    const auto near = sample(64.f,0.f), far = sample(128.f,0.f);
+    require(std::abs(far / near - .25) < 1e-5,"point scatterer did not follow voltage R^-2");
+    require(std::abs(sample(1000.f,3.f) / sample(1000.f,0.f) - std::pow(10.,-.3)) < 1e-5,
+            "configured 3 dB one-way loss did not give 6 dB two-way power loss");
+    sample(75000.015625f,0.f);
+    std::cout << "PASS: coherent GPU direct path range, round-trip voltage and phase reduction\n";
+}
+
 void radarNoise(ComputeDevice& gpu) {
     constexpr uint32_t cells=8192;
     std::vector<float> zero(cells*2),params(256*8+16);
@@ -261,6 +304,7 @@ int main() {
         cloudPaths(gpu);
         if (!gpu.atomicFloat) { std::cout << "SKIP: radar requires shared float atomics\n"; return 77; }
         radarSegments(gpu);
+        radarDirectPropagation(gpu);
         radarNoise(gpu);
         return 0;
     } catch (const std::exception& e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }

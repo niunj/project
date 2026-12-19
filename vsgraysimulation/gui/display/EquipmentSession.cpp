@@ -1,6 +1,4 @@
 #include "EquipmentSession.h"
-#include "vsgraysim/broker/BrokerNet.h"
-#include "vsgraysim/broker/EquipmentInfo.h"
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -11,15 +9,15 @@ EquipmentSession::EquipmentSession(EquipmentChannelSpec spec):spec_(std::move(sp
 EquipmentSession::~EquipmentSession() { unbind(); }
 bool EquipmentSession::bind(uint32_t id,const std::string& name) {
     unbind();
-    if(!id || !SimDataBroker::instance().subscribe(id)) return false;
+    binding_=engine::equipment().subscribe(id,spec_.sensor_type);
+    if(!binding_)return false;
     static std::atomic<uint64_t> nextBinding{1};
     binding_generation_=nextBinding.fetch_add(1,std::memory_order_relaxed);
-    const auto info=EquipmentRegistry::instance().findById(id);
-    bound_remote_=info && info->remote;
+    bound_remote_=binding_->remote();
     equipment_id_=id; name_=name; return true;
 }
 void EquipmentSession::unbind() {
-    if(equipment_id_) SimDataBroker::instance().unsubscribe(equipment_id_);
+    binding_.reset();
     radar_view_.reset();sar_view_.reset();ir_view_.reset();vis_view_.reset();sonar_view_.reset();
     equipment_id_=0; binding_generation_=0; name_.clear(); frames_=0; last_frame_id_=0; last_sim_time_=0;
     has_frame_=false; connected_=false; active_=false; paused_=false; powered_=false;
@@ -51,11 +49,11 @@ void EquipmentSession::noteFrame(uint64_t id,double time,uint8_t stage) {
 }
 void EquipmentSession::tick(std::optional<uint64_t> surface,bool surfaceReady,bool localPaused) {
     if(!bound()) return;
-    auto& broker=SimDataBroker::instance();
-    const auto info=EquipmentRegistry::instance().findById(equipment_id_);
+    const auto link=binding_->status(localPaused);
+    const auto& info=link.info;
     const bool remote=bound_remote_;
-    connected_=info && (remote ? BrokerNet::instance().simOnline()&&BrokerNet::instance().leaseActive(equipment_id_) : broker.isServerOnline());
-    paused_=connected_ && (remote ? !BrokerNet::instance().lastSimMeta().running : localPaused);
+    connected_=link.connected;
+    paused_=link.paused;
     if(info && std::isfinite(info->frame_rate) && info->frame_rate>0)
         stale_after_s_=std::max(3.,4./info->frame_rate);
     if(power_request_) {
@@ -68,8 +66,7 @@ void EquipmentSession::tick(std::optional<uint64_t> surface,bool surfaceReady,bo
         if(power_request_ && control_timer_.elapsed()>5000) {
             power_request_.reset(); control_status_=QStringLiteral("控制请求未确认，请检查链路后重试");
         }
-    } else if(info) powered_=info->powered;
-    else powered_=broker.isEquipmentPowered(equipment_id_);
+    } else powered_=link.powered;
     active_=false;
     if(expected_surface_!=surface || (!surfaceReady && has_frame_)) {
         ++binding_generation_; // clear the panel's cached image on the same refresh
@@ -79,64 +76,35 @@ void EquipmentSession::tick(std::optional<uint64_t> surface,bool surfaceReady,bo
     waiting_surface_=!surfaceReady;
     if(!connected_ || !powered_) return;
     if(!surfaceReady) return;
-    auto accepts=[&](uint64_t actual) {
-        if(!surface || actual==*surface) return true;
+    auto result=binding_->latest(surface);
+    if(result.surfaceMismatch){
         waiting_surface_=true;
-        if(has_frame_) ++binding_generation_;
+        if(has_frame_)++binding_generation_;
         has_frame_=false;
         radar_on_gpu_=false;
         radar_gpu_handle_={};
-        return false;
+        return;
+    }
+    const auto receive=[&](auto& view,auto& frame){
+        if(!frame)return;
+        noteFrame(frame->frame_id,frame->sim_time,frame->stage);
+        view=std::move(frame);
     };
-    if(remote){
-        auto accept=[&](const auto& frame){if(frame&&!frame->empty()&&accepts(frame->surface_revision)){noteFrame(frame->frame_id,frame->sim_time,frame->stage);active_=true;return true;}return false;};
-        if(spec_.sensor_type==SensorType::RADAR){auto frame=broker.radarSnapshot(equipment_id_);if(accept(frame)){radar_view_=std::move(frame);radar_on_gpu_=false;return;}}
-        if(spec_.sensor_type==SensorType::IR){auto frame=broker.irSnapshot(equipment_id_);if(accept(frame)){ir_view_=std::move(frame);return;}}
-        if(spec_.sensor_type==SensorType::VIS){auto frame=broker.visSnapshot(equipment_id_);if(accept(frame)){vis_view_=std::move(frame);return;}}
-        if(spec_.sensor_type==SensorType::SAR){auto frame=broker.sarSnapshot(equipment_id_);if(accept(frame)){sar_view_=std::move(frame);return;}}
+    if(result.radar){
+        radar_gpu_handle_=result.gpu;
+        radar_on_gpu_=result.gpu.device_ptr!=nullptr;
     }
-    switch(spec_.sensor_type) {
-    case SensorType::RADAR: {
-        RadarFrame frame; bool got=broker.latestRadarMeta(equipment_id_,&frame);
-        radar_on_gpu_=false; radar_gpu_handle_={};
-        if(got && !frame.empty()) {
-            auto handle=broker.channelHandle(equipment_id_);
-            const auto bytes=size_t(frame.range_bins)*frame.doppler_bins*sizeof(std::complex<float>);
-            if(handle.device_ptr && handle.size_bytes>=bytes) { radar_gpu_handle_=handle; radar_on_gpu_=true; }
-            else got=broker.latestRadar(equipment_id_,&frame);
-        }
-        if(got && !frame.empty() && accepts(frame.surface_revision)) { noteFrame(frame.frame_id,frame.sim_time,frame.stage); radar_=std::move(frame); }
-        break;
-    }
-    case SensorType::IR: {
-        IrFrame frame; if(broker.latestIr(equipment_id_,&frame) && !frame.empty() && accepts(frame.surface_revision)) { noteFrame(frame.frame_id,frame.sim_time,frame.stage); ir_=std::move(frame); } break;
-    }
-    case SensorType::SAR: {
-        SarFrame frame; if(broker.latestSar(equipment_id_,&frame) && !frame.empty() && accepts(frame.surface_revision)) { noteFrame(frame.frame_id,frame.sim_time,frame.stage); sar_=std::move(frame); } break;
-    }
-    case SensorType::VIS: {
-        VisFrame frame; if(broker.latestVis(equipment_id_,&frame) && !frame.empty() && accepts(frame.surface_revision)) { noteFrame(frame.frame_id,frame.sim_time,frame.stage); vis_=std::move(frame); } break;
-    }
-    case SensorType::SONAR: {
-        const auto frame=broker.sonarSnapshot(equipment_id_);
-        if(frame&&accepts(frame->surface_revision)){
-            noteFrame(frame->frame_id,frame->sim_time,frame->stage);
-            sonar_view_=frame;
-        }
-        break;
-    }
-    case SensorType::LASER: break;
-    }
+    receive(radar_view_,result.radar);
+    receive(ir_view_,result.ir);
+    receive(vis_view_,result.vis);
+    receive(sar_view_,result.sar);
+    receive(sonar_view_,result.sonar);
     active_=has_frame_ && !paused_ && !stale();
 }
 bool EquipmentSession::setPowered(bool on) {
     if(!bound() || !connected_ || power_request_) { control_status_=QStringLiteral("设备未连接或请求仍待确认"); return false; }
-    ControlCommand command; command.type=on ? ControlCommand::Type::PowerOn : ControlCommand::Type::PowerOff;
-    command.equipment_type=spec_.sensor_type; command.equipment_id=equipment_id_;
-    const auto info=EquipmentRegistry::instance().findById(equipment_id_);
-    request_seen_ms_=info ? info->last_seen_ms : 0;
+    request_seen_ms_=binding_->requestPower(on);
     power_request_=on; control_timer_.restart(); control_status_=QStringLiteral("已发送电源请求，等待仿真端回报");
-    BrokerNet::instance().sendControl(command);
     return true;
 }
 bool EquipmentSession::setRadarMode(int) {

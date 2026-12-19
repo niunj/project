@@ -1,0 +1,90 @@
+#version 450
+// One workgroup owns the 2048 physical slots. Never spin on another group.
+// Packet: header, completed feedback, request tokens, logical aliases, keys,
+// candidate texels. Commands: indirect arguments, counters, jobs, scratch.
+layout(local_size_x=128) in;
+layout(std430,binding=0) readonly buffer Packet {uint src[];};
+struct Slot {uvec4 key; uint installed; uint used; uint sampled; uint previous;};
+layout(std430,binding=1) coherent buffer Cache {Slot slots[];};
+layout(std430,binding=2) coherent buffer Jobs {uint cmd[];};
+layout(std430,binding=3) writeonly buffer Directory {uint address[];};
+shared uint head[1024],links[2048],reserved[64],misses,evictions;
+shared uvec4 prefix[128];
+const uint invalid=0xffffffffu, scratch=4104u, tokens=72u;
+uint bucket(uvec4 k){return (k.x^k.y^k.z^k.w)&1023u;}
+uvec4 loadKey(uint at){return uvec4(src[at],src[at+1],src[at+2],src[at+3]);}
+void main(){
+    uint i=gl_LocalInvocationIndex,cap=src[1],n=src[2],serial=src[5];
+    bool reset=src[3]!=0u;
+    if(i==0u){misses=0;evictions=0;}
+    if(i<64u)reserved[i]=0;
+    for(uint j=i;j<1024u;j+=128u)head[j]=invalid;
+    barrier();
+    for(uint j=i;j<cap;j+=128u) {
+        if(reset){slots[j].installed=0;slots[j].sampled=0;}
+        else if(slots[j].installed!=0u) {
+            links[j]=atomicExchange(head[bucket(slots[j].key)],j);
+            if(src[6]>=slots[j].installed&&(src[8u+j/32u]&(1u<<(j%32u)))!=0u)
+                slots[j].sampled=src[6];
+        }
+    }
+    memoryBarrierBuffer();barrier();
+    for(uint j=i;j<n;j+=128u){
+        uint at=src[tokens+j],id=invalid;
+        if((at&0x80000000u)!=0u)id=slots[at&2047u].previous;
+        else {
+            uvec4 key=loadKey(at);
+            for(uint p=head[bucket(key)];p!=invalid;p=links[p])
+                if(all(equal(slots[p].key,key))){id=p;break;}
+        }
+        if(id==invalid)atomicAdd(misses,1u);
+        else atomicOr(reserved[id/32u],1u<<(id%32u));
+        cmd[scratch+j]=id;
+    }
+    memoryBarrierBuffer();barrier();
+    if(misses!=0u){
+        // Recycle the hash links as a stable list of free, cold, warm and
+        // actually sampled slots. Never evict an alias of a current hit.
+        uvec4 counts=uvec4(0),bits=uvec4(0);
+        for(uint k=0u;k<16u;k++) {
+            uint p=16u*i+k;
+            if(p>=cap||(reserved[p/32u]&(1u<<(p%32u)))!=0u)continue;
+            uint rank=slots[p].installed==0u?0u:
+                slots[p].sampled!=0u&&serial-slots[p].sampled<=32u?3u:serial-slots[p].used<=8u?2u:1u;
+            counts[rank]++;bits[rank]|=1u<<k;
+        }
+        prefix[i]=counts;barrier();
+        for(uint d=1u;d<128u;d<<=1u){
+            uvec4 extra=i>=d?prefix[i-d]:uvec4(0);
+            barrier();prefix[i]+=extra;barrier();
+        }
+        uvec4 total=prefix[127];
+        uvec4 outPos=prefix[i]-counts+uvec4(0,total.x,total.x+total.y,total.x+total.y+total.z);
+        for(uint r=0u;r<4u;r++)while(bits[r]!=0u){
+            links[outPos[r]++]=16u*i+uint(findLSB(bits[r]));
+            bits[r]&=bits[r]-1u;
+        }
+        if(i==0u)misses=0;
+        barrier();
+        for(uint j=i;j<n;j+=128u)if(cmd[scratch+j]==invalid){
+            uint index=atomicAdd(misses,1u),id=links[index],at=src[tokens+j];
+            if(slots[id].installed!=0u)atomicAdd(evictions,1u);
+            slots[id].key=loadKey(at);slots[id].installed=serial;slots[id].sampled=0;
+            cmd[scratch+j]=id;
+            cmd[8u+2u*index]=src[7]+4096u*src[at+4u];
+            cmd[9u+2u*index]=id;
+        }
+        memoryBarrierBuffer();barrier();
+    }
+    for(uint j=i;j<n;j+=128u){
+        uint id=cmd[scratch+j];
+        slots[j].previous=id;
+        slots[id].used=serial;
+    }
+    for(uint j=2u*i;j<src[4];j+=256u){
+        uint at=tokens+n+j;
+        uint lo=cmd[scratch+src[at]],hi=j+1u<src[4]?cmd[scratch+src[at+1u]]:0u;
+        address[src[0]+j/2u]=lo|(hi<<16u);
+    }
+    if(i==0u){cmd[0]=misses;cmd[1]=1u;cmd[2]=1u;cmd[3]=evictions;}
+}

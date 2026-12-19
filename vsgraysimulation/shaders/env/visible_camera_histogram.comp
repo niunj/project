@@ -1,0 +1,61 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "visible_camera_params.glsl"
+#include "visible_camera_signal.glsl"
+layout(local_size_x=256) in;
+layout(set=0,binding=1) uniform sampler2D shortRaw;
+layout(set=0,binding=2,std430) buffer Histogram { uint bins[]; } histogram;
+layout(set=0,binding=3,rgba32f) uniform writeonly image2D bounds;
+layout(set=0,binding=4) uniform sampler2D longRaw;
+layout(set=0,binding=5,rgba32f) uniform writeonly image2D transferCurve;
+shared uint blockCount[256];
+shared uint lowBin,highBin;
+void main() {
+    uint index=gl_GlobalInvocationID.x, lane=gl_LocalInvocationID.x;
+#if HISTOGRAM_PASS == 0
+    histogram.bins[index]=0;
+#elif HISTOGRAM_PASS == 1
+    ivec2 size=textureSize(shortRaw,0);
+    uint pixel=index*4;
+    if(pixel>=uint(size.x*size.y))return;
+    ivec2 p=ivec2(pixel%uint(size.x),pixel/uint(size.x));
+    float signal=cameraMergedSignal(texelFetch(shortRaw,p,0),texelFetch(longRaw,p,0)).r;
+    uint bin=cameraHistogramBin(signal);
+    atomicAdd(histogram.bins[(gl_WorkGroupID.x%4)*65536+bin],1);
+#else
+    uint counts[256],sum=0;
+    for(uint i=0;i<256;++i) {
+        uint count=0;
+        for(uint shard=0;shard<4;++shard)count+=histogram.bins[shard*65536+lane*256+i];
+        counts[i]=count;sum+=count;
+    }
+    blockCount[lane]=sum;
+    if(lane==0){lowBin=65535;highBin=65535;}
+    barrier();
+    // Inclusive workgroup prefix, then a bounded serial scan of 256 local bins.
+    for(uint offset=1;offset<256;offset*=2) {
+        uint value=lane>=offset?blockCount[lane-offset]:0;
+        barrier();blockCount[lane]+=value;barrier();
+    }
+    uint total=blockCount[255],prefix=lane==0?0:blockCount[lane-1];
+    uint lowRank=uint(float(total)*.005),highRank=uint(float(total)*.995);
+    for(uint i=0;i<256;++i) {
+        uint next=prefix+counts[i];
+        if(prefix<=lowRank&&next>lowRank)atomicMin(lowBin,lane*256+i);
+        if(prefix<=highRank&&next>highRank)atomicMin(highBin,lane*256+i);
+        // Global monotonic histogram transfer; this is display mapping, never
+        // local contrast, spatial sharpening or a modification of radiance/RAW.
+        imageStore(transferCurve,ivec2(i,lane),vec4(float(prefix)/float(total),float(next)/float(total),0,1));
+        prefix=next;
+    }
+    barrier();
+    if(lane==0) {
+        float low=cameraHistogramValue(lowBin),high=cameraHistogramValue(highBin);
+        float maxDn=exp2(camera.det2.z)-1.;
+        float span=max(high-low,max(32./((maxDn-camera.readout.y)*max(1.,camera.qe.w)),.02*max(high,.01/max(1.,camera.qe.w))));
+        float centre=(low+high)*.5;
+        low=max(0.,centre-span*.5);high=min(1.,max(low+span,centre+span*.5));
+        imageStore(bounds,ivec2(0),vec4(low,high,float(total),1));
+    }
+#endif
+}

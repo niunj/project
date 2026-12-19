@@ -79,8 +79,8 @@ int main(int argc, char** argv) {
     app.setApplicationName("vsgraysim_scene_designer");
     app.setOrganizationName("vsgraysim");
     app.setApplicationDisplayName("VSG Scene Designer");
-    if (app.arguments().contains("--model-library")) {
-        vsgraysim::gui::ModelLibraryDialog library;
+    if (const auto index=app.arguments().indexOf("--model-library"); index>=0) {
+        vsgraysim::gui::ModelLibraryDialog library(nullptr,{},app.arguments().value(index+1));
         library.show();
 #ifdef VSGRAYSIM_FORMAL_VALIDATION
         if (const auto screenshot=qEnvironmentVariable("VSGRAYSIM_MODEL_LIBRARY_PROBE"); !screenshot.isEmpty()) {
@@ -172,6 +172,10 @@ int main(int argc, char** argv) {
     try {
         vsgraysim::gui::SceneDesignerWindow window(terrain_template, open_scenario, nullptr,scene_topic);
         window.setTelemetryManager(telemetry.get());
+#ifdef VSGRAYSIM_FORMAL_VALIDATION
+        if(qEnvironmentVariableIsSet("VSGRAYSIM_NATIVE_PRODUCT_PROBE"))
+            window.setAttribute(Qt::WA_ShowWithoutActivating);
+#endif
         window.show();
 #ifdef VSGRAYSIM_FORMAL_VALIDATION
         vsgraysim::gui::installFormalValidation(window);

@@ -242,6 +242,7 @@ IrFrame deserializeIr(Reader& r)
     return f;
 }
 
+constexpr uint32_t visibleCameraExtension = 0x314d4143; // CAM1
 void serializeVis(Writer& w, const VisFrame& f)
 {
     w.put(f.frame_id); w.put(f.sim_time); w.put(f.timestamp_ns);
@@ -252,6 +253,23 @@ void serializeVis(Writer& w, const VisFrame& f)
     w.put(f.width); w.put(f.height);
     w.put(f.quality_flags); w.put(f.stage);
     w.putVec(f.intensity);
+    if (f.hasLinearRgb()) w.putVec(f.linear_rgb);
+    if (const auto& camera = f.camera) {
+        w.put(visibleCameraExtension);
+        w.putStr(camera->profile_id);
+        w.put(camera->profile_revision);
+        w.put(camera->exposure_start_ns);
+        w.put(camera->exposure_samples);
+        w.put(camera->channels);
+        w.put(camera->adc_bits);
+        w.put(camera->black_level_dn);
+        w.put(camera->analog_gain);
+        w.put(camera->focal_length_mm);
+        w.put(camera->focus_distance_m);
+        w.putVec(camera->raw_dn);
+        w.putVec(camera->srgb);
+        w.putVec(camera->aperture_rgb);
+    }
 }
 
 VisFrame deserializeVis(Reader& r)
@@ -269,7 +287,42 @@ VisFrame deserializeVis(Reader& r)
     f.quality_flags = r.get<uint32_t>();
     f.stage = r.get<uint8_t>();
     f.intensity.clear();
-    r.getVec(f.intensity, uint64_t(f.width) * f.height);
+    const uint64_t pixels = uint64_t(f.width) * f.height;
+    r.getVec(f.intensity, pixels);
+    if (r.ok && r.off < r.n && f.stage == 0) {
+        const auto offset = r.off;
+        const auto tag = r.get<uint32_t>();
+        r.off = offset;
+        if (r.ok && tag != visibleCameraExtension) {
+            if (!pixels || pixels > VisFrame::max_rgb_pixels) r.ok = false;
+            else r.getVec(f.linear_rgb, 3*pixels);
+        }
+    }
+    if (r.ok && r.off < r.n) {
+        if (r.get<uint32_t>() != visibleCameraExtension || !pixels || pixels > VisibleCameraCapture::maxPixels) {
+            r.ok = false;
+            return f;
+        }
+        auto& camera = f.camera.emplace();
+        camera.profile_id = r.getStr();
+        camera.profile_revision = r.get<uint32_t>();
+        camera.exposure_start_ns = r.get<uint64_t>();
+        camera.exposure_samples = r.get<uint32_t>();
+        camera.channels = r.get<uint8_t>();
+        camera.adc_bits = r.get<uint8_t>();
+        camera.black_level_dn = r.get<uint16_t>();
+        camera.analog_gain = r.get<float>();
+        camera.focal_length_mm = r.get<float>();
+        camera.focus_distance_m = r.get<float>();
+        if (camera.channels != 1 && camera.channels != 3) {
+            r.ok = false;
+            return f;
+        }
+        r.getVec(camera.raw_dn, pixels*camera.channels, true);
+        r.getVec(camera.srgb, 3*pixels, true);
+        r.getVec(camera.aperture_rgb, 3*pixels, true);
+        if (r.ok) r.ok = camera.valid(f.stage, pixels, f.timestamp_ns);
+    }
     return f;
 }
 
@@ -574,9 +627,25 @@ std::string BrokerNet::buildSnapshot() const
 // ---- 链接面服务端 ----
 void BrokerNet::refreshLeaseGateLocked(uint32_t id) {
     if(id==0)return; // world/time observers are not measurement equipment
-    bool data=false;const auto found=leases_.find(id);if(found!=leases_.end())for(const auto& [client,lease]:found->second)data|=lease.data;
-    if(data){links_.insert(id);EquipmentRegistry::instance().setSubscribed(id,true);SimDataBroker::instance().subscribe(id);}
-    else {links_.erase(id);EquipmentRegistry::instance().setSubscribed(id,false);SimDataBroker::instance().unsubscribe(id);}
+    const auto found = leases_.find(id);
+    const bool native = found != leases_.end() && std::any_of(found->second.begin(), found->second.end(),
+        [](const auto& entry) { return entry.second.data; });
+    if (native) links_.insert(id);
+    else links_.erase(id);
+    const bool demand = native || preview_links_.count(id);
+    EquipmentRegistry::instance().setSubscribed(id, demand);
+    auto& broker = SimDataBroker::instance();
+    if (demand && !broker.isSubscribed(id)) broker.subscribe(id);
+    if (!demand && broker.isSubscribed(id)) broker.unsubscribe(id);
+}
+
+void BrokerNet::setPreviewDataDemand(std::set<uint32_t> ids) {
+    std::lock_guard lock(sim_mtx_);
+    ids.swap(preview_links_);
+    for (const auto id : ids)
+        if (!preview_links_.count(id)) refreshLeaseGateLocked(id);
+    for (const auto id : preview_links_)
+        if (!ids.count(id)) refreshLeaseGateLocked(id);
 }
 void BrokerNet::expireLeases(){
     bool changed=false;const auto now=flightMonotonicMs();
@@ -646,7 +715,7 @@ void BrokerNet::clearLinks()
     {
         std::lock_guard<std::mutex> lock(sim_mtx_);
         changed = !links_.empty();
-        links_.clear();leases_.clear();
+        links_.clear();leases_.clear();preview_links_.clear();
         earth_json_="{}";
     }
     for (const auto& e : EquipmentRegistry::instance().listOnline())
@@ -1327,7 +1396,14 @@ void BrokerNet::stop()
 {
     setEarthContext("{}");
     setFlightControlAvailable(false);
-    if(flight_send_running_.exchange(false)) {
+    // Change each predicate while holding the waiter's mutex. An atomic flag
+    // alone can lose a shutdown notification between the test and wait().
+    bool stopFlight;
+    {
+        std::lock_guard lock(flight_mtx_);
+        stopFlight=flight_send_running_.exchange(false);
+    }
+    if(stopFlight) {
         flight_cv_.notify_all();
         if(flight_thread_&&flight_thread_->joinable())flight_thread_->join();
         flight_thread_.reset();
@@ -1338,7 +1414,12 @@ void BrokerNet::stop()
     }
     lease_cv_.notify_all();
     // 先停转发线程并排空队列 (此时 tp_ 仍存活)
-    if (fwd_running_.exchange(false)) {
+    bool stopForwarding;
+    {
+        std::lock_guard lock(fwd_mtx_);
+        stopForwarding=fwd_running_.exchange(false);
+    }
+    if (stopForwarding) {
         fwd_cv_.notify_all();
         if (fwd_thread_ && fwd_thread_->joinable()) fwd_thread_->join();
         fwd_thread_.reset();

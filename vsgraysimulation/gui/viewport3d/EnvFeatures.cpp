@@ -11,7 +11,6 @@
 
 #include <vsg/maths/transform.h>
 #include <vsg/maths/vec4.h>
-#include <vsg/app/Viewer.h>
 #include <vsg/commands/Command.h>
 
 #include <spdlog/spdlog.h>
@@ -53,12 +52,12 @@ void EnvFeatureBase::setAtmosphereParams(const nlohmann::json& j)
 }
 
 rockyenv::EnvFrame EnvFeatureBase::makeFrame(ViewportContext& ctx,
-                                             const FrameTick& tick) const
+                                             const FrameTick& tick, bool skyInput) const
 {
     rockyenv::EnvFrame f;
     gui::ViewportKit::cameraMatrices(ctx.camera(), f.view_proj, f.cam_pos_world);
     auto* earth=ctx.featureAs<EarthViewFeature>(EarthView::kId);
-    const auto* planet=earth ? earth->weather() : nullptr;
+    const auto* planet=earth && !skyInput ? earth->weather() : nullptr;
     f.model = planet ? earth->weatherModel() : ctx.contentModel();                       // ENU→ECEF (平面模式=单位阵)
     const vsg::dmat4 inv = vsg::inverse(f.model);
     const vsg::dvec4 ce = inv * vsg::dvec4(f.cam_pos_world, 1.0);
@@ -67,33 +66,41 @@ rockyenv::EnvFrame EnvFeatureBase::makeFrame(ViewportContext& ctx,
 
     // 当前 UTC 时刻: 优先取 SkyFeature 的仿真时钟 (基准 + dt*time_scale 推进,
     // 云/海/天空共享同一时刻); 无天空时用 configure 基准值 (平面模式)。
-    if (auto* sky = ctx.featureAs<SkyFeature>(SkyFeature::kId)) {
+    auto* sky = ctx.featureAs<SkyFeature>(SkyFeature::kId);
+    f.year = year_;
+    f.month = month_;
+    f.day = day_;
+    f.hours_utc = hours_utc_;
+    if (sky && skyInput) {
         sky->currentDateTime(tick, f.year, f.month, f.day, f.hours_utc);
         f.time_sec=sky->clockSeconds();
-    } else {
-        f.year = year_;
-        f.month = month_;
-        f.day = day_;
-        f.hours_utc = hours_utc_;
+    }
+    const auto* shared = sky && !skyInput ? sky->lightingFrame(ctx,tick) : nullptr;
+    if (shared) {
+        f.year = shared->year;
+        f.month = shared->month;
+        f.day = shared->day;
+        f.hours_utc = shared->hoursUtc;
+        f.time_sec = shared->seconds;
     }
     f.time_scale = time_scale_;
 
     // 太阳方向: 优先取 rocky_sky 的星历单一真值源 (与 SkyNode 同一 DateTime/Ephemeris);
     // 查询前先同步本帧时刻, 避免特性 onFrame 顺序导致云/海拿到上一帧太阳。
     // 天空未挂载/无 rocky 时回退到手工 sun_el/sun_az 参数 (平面模式)。
-    bool sunFromEphemeris = false;
-    if (auto* sky = ctx.featureAs<SkyFeature>(SkyFeature::kId)) {
-        if (rockyenv::ISunProvider* sp = sky->sunProvider()) {
-            sp->syncDateTime(f.year, f.month, f.day, f.hours_utc);
-            rockyenv::EnvSunInfo si;
-            if (sp->sunInfo(f.model, si)) {
-                f.sun_dir_enu = si.dirENU;
-                f.sun_el_deg  = si.elevationDeg;
-                sunFromEphemeris = true;
-            }
-        }
-    }
-    if (!sunFromEphemeris) {
+    if (shared) {
+        const auto light = shared->inLocalFrame(f.model);
+        f.sun_dir_enu = light.sun_dir_enu;
+        f.sun_el_deg = light.sun_el_deg;
+        f.sun_light = light.sun_light;
+        f.is_day = light.is_day;
+        f.ambient_light = light.ambient_light;
+        f.horizon_color = light.horizon_color;
+        f.zenith_color = light.zenith_color;
+        f.moon_dir_enu = light.moon_dir_enu;
+        f.moon_phase = light.moon_phase;
+        f.extinction_coeff = light.extinction_coeff;
+    } else {
         // 太阳方向 (方位角北=0 顺时针, ENU: x=东 y=上 z=南=-北)。
         const float elr = static_cast<float>(vsg::radians(sun_el_));
         const float azr = static_cast<float>(vsg::radians(sun_az_));
@@ -104,33 +111,24 @@ rockyenv::EnvFrame EnvFeatureBase::makeFrame(ViewportContext& ctx,
         f.sun_el_deg = sun_el_;
     }
 
-    // 大气光照真值: 太阳直射色/天光环境色/天顶-地平线天色。云/海 shader 据此
-    // 照明与上雾, 保证暮光变红、夜间转暗与天空渲染一致; 无天空时用 EnvFrame 默认值。
-    if (auto* sky = ctx.featureAs<SkyFeature>(SkyFeature::kId)) {
-        if (rockyenv::ILightingProvider* lp = sky->lightingProvider()) {
-            rockyenv::AtmosphereState st;
-            if (lp->getAtmosphereState(st)) {
-                f.sun_light     = st.sun_light;
-                f.is_day        = st.is_day;
-                f.ambient_light = st.ambient_light;
-                f.horizon_color = st.horizon_color;
-                f.zenith_color  = st.zenith_color;
-                f.moon_dir_enu = st.moon_dir_enu;
-                f.moon_phase = st.moon_phase;
-                f.extinction_coeff = st.extinction_coeff;
-            }
-        }
-    }
-
     // 水平风方向 (x=东, z=南)。
     const float waz = static_cast<float>(vsg::radians(wind_az_));
     f.wind_dir_enu = vsg::normalize(vsg::vec3(std::sin(waz), 0.0f, -std::cos(waz)));
     f.wind_speed = wind_speed_;
     f.cloud_cover = cover_;
-    f.visibility = visibility_;
+    f.visibility = shared ? shared->atmosphere.visibility : visibility_;
     f.precipitation = precipitation_;
-    if (auto* cloud=ctx.featureAs<CloudFeature>(CloudFeature::kId))
+    if (auto* cloud=ctx.featureAs<CloudFeature>(CloudFeature::kId)) {
         if (auto* query=cloud->cloudQuery()) query->cloudBase(f.cloud_base_m);
+        if (skyInput && earth && earth->weather()) {
+            const auto* control = cloud->cloudControl();
+            f.cloud_cover = control ? control->getCoverage() : cloud->sceneCover();
+            f.wind_speed = cloud->windSpeed();
+            f.precipitation = cloud->rain();
+            f.visibility = cloud->visibility();
+            f.cloud_base_m += float(earth->anchor().alt_m);
+        }
+    }
     if(planet && vsg::length(f.cam_pos_world)>1.) {
         const auto& w=*planet;
         const auto llh=ecefToGeodetic(w.eye.x,w.eye.y,w.eye.z);
@@ -145,8 +143,7 @@ rockyenv::EnvFrame EnvFeatureBase::makeFrame(ViewportContext& ctx,
         f.cloudEnvelope=w.cover>0.f ? f.cloud_cover/w.cover : 0.f;
         f.detailWeight=w.detail;
         f.detailRadius=std::string_view(id())==OceanFeature::kId ? w.seaRadius : w.cloudRadius;
-        f.time_sec=w.seconds;
-        if(auto cloud=ctx.featureAs<CloudFeature>(CloudFeature::kId)) f.visibility=cloud->visibility();
+        if(!shared)f.time_sec=w.seconds;
     }
     if(auto* scene=ctx.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);scene&&scene->snapshot()&&scene->snapshot()->weather.enabled) {
         const auto state=scene->snapshot()->weather.sample(f.time_sec);
@@ -284,10 +281,12 @@ void SkyFeature::currentDateTime(const FrameTick& tick,
 
 void SkyFeature::onAttach(ViewportContext& ctx)
 {
+    preparedLightingFrame_.reset();
+    lightingFrame_.reset();
     // The Earth backend may change during playback. Keep one map-independent
     // ECEF atmosphere and shared illumination clock across those transitions.
-    sky_.voxel_earth=true;
-    module_ = rockyenv::createSkyModule(sky_);
+    const auto* earth=ctx.featureAs<EarthViewFeature>(EarthViewFeature::kId);
+    module_ = rockyenv::createSkyModule(sky_,earth?earth->cloudResources()->atmosphere:nullptr);
     if (module_) {
         root_node_ = module_->rootNode();
         const bool to_world = module_->mountInWorldRoot();
@@ -304,10 +303,52 @@ void SkyFeature::onAttach(ViewportContext& ctx)
 
 void SkyFeature::onDetach(ViewportContext& ctx)
 {
+    preparedLightingFrame_.reset();
+    lightingFrame_.reset();
     if (auto* lf = ctx.featureAs<LightsFeature>(LightsFeature::kId)) {
         lf->surrenderToSky(false);  // 归还默认灯光
     }
     EnvFeatureBase::onDetach(ctx);
+}
+
+void SkyFeature::onFrame(ViewportContext& ctx, const FrameTick& tick)
+{
+    lightingFrame(ctx,tick);
+}
+
+const EnvironmentLightingFrame* SkyFeature::lightingFrame(ViewportContext& ctx, const FrameTick& tick)
+{
+    if (preparedLightingFrame_==tick.frame_index) return currentLightingFrame();
+    preparedLightingFrame_ = tick.frame_index;
+    lightingFrame_.reset();
+    if (!module_) return nullptr;
+
+    const auto frame = makeFrame(ctx,tick,true);
+    module_->onFrame(frame);
+    auto* provider = lightingProvider();
+    EnvironmentLightingFrame result;
+    if (!provider || !provider->getAtmosphereState(result.atmosphere)) return nullptr;
+    auto worldDirection = [&](const vsg::vec3& d) {
+        const auto ecef = frame.model*vsg::dvec4(d.x,d.y,d.z,0.);
+        return vsg::vec3(ecef.x,ecef.y,ecef.z);
+    };
+    result.sunECEF = worldDirection(result.atmosphere.sun_dir_enu);
+    result.moonECEF = worldDirection(result.atmosphere.moon_dir_enu);
+    result.frameIndex = tick.frame_index;
+    result.seconds = frame.time_sec;
+    result.year = frame.year;
+    result.month = frame.month;
+    result.day = frame.day;
+    result.hoursUtc = frame.hours_utc;
+    if (const auto* celestial = sunProvider()) {
+        result.sunEnabled = celestial->solarEnabled();
+        result.moonEnabled = celestial->lunarEnabled();
+    }
+    auto* control = skyControl();
+    result.lutTurbidity = control ? control->getTurbidity() : sky_.turbidity;
+    result.displayAtmosphere = enabled_ && (control ? control->getShowAtmosphere() : sky_.show_atmosphere);
+    lightingFrame_ = std::move(result);
+    return currentLightingFrame();
 }
 
 rockyenv::ISunProvider* SkyFeature::sunProvider()
@@ -507,7 +548,7 @@ void OceanFeature::onAttach(ViewportContext& ctx)
         if (auto* command=module_->fftCommands()) {
             compute_switch_=vsg::Switch::create();
             compute_switch_->addChild(enabled_,vsg::ref_ptr<vsg::Node>(command));
-            if (ctx.preRenderRoot()) ctx.preRenderRoot()->addChild(compute_switch_);
+            if (auto* pass=ctx.environmentCompute()) pass->addChild(compute_switch_);
         }
         root_node_ = module_->rootNode();
         attachNode(ctx, /*to_world=*/false);  // 海面为锚点 ENU 海平面
@@ -534,7 +575,7 @@ void OceanFeature::setEnabled(bool on) {
 }
 void OceanFeature::onDetach(ViewportContext& ctx) {
     if (ctx.viewer()) ctx.viewer()->deviceWaitIdle();
-    if (auto* root=ctx.preRenderRoot()) {
+    if (auto* root=ctx.environmentCompute()) {
         auto& nodes=root->children;
         nodes.erase(std::remove(nodes.begin(),nodes.end(),compute_switch_),nodes.end());
     }

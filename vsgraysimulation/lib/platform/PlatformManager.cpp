@@ -15,6 +15,27 @@
 #include "MissileMotion.h"
 
 namespace vsgraysim::platform {
+namespace {
+void readPlatform(const PlatformPhysicsBridge& bridge,uint32_t id,MotionState& state) {
+    simcore::RigidState body;
+    if(!bridge.readMotionState(id,body))return;
+    state.position=body.position;
+    state.rotation=body.orientation;
+    state.velocity=body.velocity;
+    const auto angles=simcore::bodyHeadingAngles(state.rotation);
+    state.yaw=angles.x;state.pitch=angles.y;state.roll=angles.z;
+    const auto rate=glm::degrees(body.angular_velocity);
+    state.yaw_rate=-rate.y;state.pitch_rate=rate.x;state.roll_rate=-rate.z;
+}
+simcore::RigidState bodyCommand(const MotionState& motion) {
+    simcore::RigidState body;
+    body.position=motion.position;
+    body.orientation=motion.rotation;
+    body.velocity=motion.velocity;
+    return body;
+}
+}
+
 
 // =============================================================================
 PlatformManager::~PlatformManager() {
@@ -92,7 +113,7 @@ void PlatformManager::onPostTick(const TimeTick& tick) {
             if (!platform->alive) continue;
 
             // 读取物理引擎结果
-            physics_bridge_->readMotionState(id, platform->state);
+            readPlatform(*physics_bridge_,id, platform->state);
 
             // 估算加速度
             auto prev_it = prev_velocities_.find(id);
@@ -204,11 +225,11 @@ uint32_t PlatformManager::createPlatform(
         physics_bridge_->createBody(
             id, name, category,
             initial_state.position,
-            vsg::dvec3{initial_state.yaw, initial_state.pitch, initial_state.roll},
+            glm::dvec3{initial_state.yaw, initial_state.pitch, initial_state.roll},
             PlatformPhysicsBridge::defaultExtents(category));
         physics_bridge_->setAuthority(id,platforms_[id]->kinematic);
         if(!existing) physics_bridge_->applyVelocity(id,initial_state.velocity);
-        physics_bridge_->readMotionState(id,platforms_[id]->state);
+        readPlatform(*physics_bridge_,id,platforms_[id]->state);
         if (platforms_[id]->motion_model)
             static_cast<IPlatformMotion*>(platforms_[id]->motion_model)->initialize(motion_config,platforms_[id]->state);
     }
@@ -358,7 +379,7 @@ void PlatformManager::stabilizeFlight(uint32_t id,FlightState& control) {
     const auto& state=it->second->state;
     control.mode="stabilized";control.owner.clear();control.failsafe=true;
     control.command.elevator=control.command.aileron=control.command.rudder=0;
-    control.command.target_speed=vsg::length(state.velocity);
+    control.command.target_speed=glm::length(state.velocity);
     const auto model=motion_models_.find(id);
     if(model!=motion_models_.end()) if(const auto* aircraft=dynamic_cast<AircraftMotion*>(model->second.get())) {
         const auto& limits=aircraft->params();
@@ -396,7 +417,7 @@ nlohmann::json PlatformManager::flightSnapshot(const PlatformInstance& platform)
         {"mode",has_route ? "route" : "autonomous"},{"owner",""},{"owner_client_id",""},{"revision",uint64_t(0)},{"last_request_id",""},{"failsafe",false},{"lease_remaining_ms",0}};
     snapshot["actual"]=model ? model->controlInputs() : nlohmann::json::object();
     vsgraysim::FlightControlCommand command;
-    command.target_speed=vsg::length(platform.state.velocity);command.target_altitude=platform.state.position.y;command.target_heading=platform.state.yaw;
+    command.target_speed=glm::length(platform.state.velocity);command.target_altitude=platform.state.position.y;command.target_heading=platform.state.yaw;
     if(model) {
         const auto& limits=model->params();
         command.throttle=std::clamp((command.target_speed-limits.min_speed)/std::max(.001,limits.max_speed-limits.min_speed),0.,1.);
@@ -515,7 +536,7 @@ int PlatformManager::platformFaction(uint32_t platform_id) const {
 // =============================================================================
 // 交战闭环: 制导雷达请求发射 -> 指派红方地空导弹拦截蓝方飞行目标
 // =============================================================================
-uint32_t PlatformManager::requestEngagement(const vsg::dvec3& target_pos,
+uint32_t PlatformManager::requestEngagement(const glm::dvec3& target_pos,
                                             double gate_m, double sim_time)
 {
     std::lock_guard<std::mutex> lock(mtx_);
@@ -528,7 +549,7 @@ uint32_t PlatformManager::requestEngagement(const vsg::dvec3& target_pos,
         if (!p->alive || p->faction != 1) continue;                 // 蓝方 & 存活
         if (p->category != PlatformCategory::MISSILE &&
             p->category != PlatformCategory::AIRCRAFT) continue;    // 仅拦截飞行目标
-        const double d = vsg::length(p->state.position - target_pos);
+        const double d = glm::length(p->state.position - target_pos);
         if (d <= best_d) { best_d = d; target_id = id; }
     }
     if (target_id == 0) {
@@ -548,7 +569,7 @@ uint32_t PlatformManager::requestEngagement(const vsg::dvec3& target_pos,
         if (mit == motion_models_.end()) continue;
         auto* mm = dynamic_cast<MissileMotion*>(mit->second.get());
         if (!mm || mm->hasExpired()) continue;                    // 须为可发射导弹
-        const double d = vsg::length(p->state.position - target_pos);
+        const double d = glm::length(p->state.position - target_pos);
         if (d < ibest) { ibest = d; interceptor_id = id; }
     }
     if (interceptor_id == 0) {
@@ -654,7 +675,7 @@ nlohmann::json PlatformManager::engagementsSnapshot() const {
         j["impacted"] = rec.impacted;
         j["target_destroyed"] = rec.target_destroyed;
         if (iit != platforms_.end() && tit != platforms_.end() && tit->second->alive) {
-            j["range_km"] = vsg::length(iit->second->state.position -
+            j["range_km"] = glm::length(iit->second->state.position -
                                         tit->second->state.position) / 1000.0;
         } else {
             j["range_km"] = 0.0;
@@ -723,12 +744,13 @@ void PlatformManager::updateAllPlatformsMotion(double dt, const EnvironmentConte
         MotionState desired=platform->state;
         for (int s = 0; s < n_sub; ++s) {
             auto local_env=env;
-            if (physics_) physics_->groundAt(desired.position.x,desired.position.z,
-                                             local_env.terrain_height,local_env.terrain_normal);
+            glm::dvec3 normal;
+            if(physics_&&physics_->groundAt(desired.position.x,desired.position.z,local_env.terrain_height,normal))
+                local_env.terrain_normal=normal;
             it->second->update(sub_dt, local_env, cmd, desired);
         }
         if (physics_bridge_ && physics_bridge_->bodyExists(id))
-            physics_bridge_->applyMotionCommand(id,desired,end_time,dt,platform->kinematic);
+            physics_bridge_->applyMotionCommand(id,bodyCommand(desired),end_time,dt,platform->kinematic);
         else platform->state=desired;
     }
 }
@@ -786,7 +808,7 @@ nlohmann::json PlatformManager::getPlatformSnapshot(uint32_t platform_id) const 
     j["health"] = p.health;
     j["position"] = {p.state.position.x, p.state.position.y, p.state.position.z};
     j["velocity"] = {p.state.velocity.x, p.state.velocity.y, p.state.velocity.z};
-    j["speed"] = vsg::length(p.state.velocity);
+    j["speed"] = glm::length(p.state.velocity);
     j["yaw"] = p.state.yaw;
     j["pitch"] = p.state.pitch;
     j["roll"] = p.state.roll;
@@ -825,7 +847,7 @@ nlohmann::json PlatformManager::getAllPlatformsSnapshot() const {
         j["health"] = platform.health;
         j["position"] = {platform.state.position.x, platform.state.position.y, platform.state.position.z};
         j["velocity"] = {platform.state.velocity.x, platform.state.velocity.y, platform.state.velocity.z};
-        j["speed"] = vsg::length(platform.state.velocity);
+        j["speed"] = glm::length(platform.state.velocity);
         j["yaw"] = platform.state.yaw;   // 航向 (度, 3D 位姿下发用)
         j["pitch"]=platform.state.pitch; j["roll"]=platform.state.roll;
         j["rotation"]={platform.state.rotation.x,platform.state.rotation.y,platform.state.rotation.z,platform.state.rotation.w};
@@ -901,7 +923,7 @@ ControlCommand PlatformManager::makeRouteCommand(uint32_t platform_id,
     // Fixed-wing aircraft cannot stop in mid-air before/after a timed route.
     if(aircraft && (elapsed<0 || (!route.loop && elapsed>=route.totalDuration()))) {
         cmd.flight_mode="route";cmd.auto_control=false;
-        cmd.desired_speed=vsg::length(state.velocity);cmd.desired_altitude=state.position.y;cmd.target_heading=state.yaw;
+        cmd.desired_speed=glm::length(state.velocity);cmd.desired_altitude=state.position.y;cmd.target_heading=state.yaw;
         return cmd;
     }
     // 尚未到达启动时刻: 保持静止/悬停
@@ -912,7 +934,7 @@ ControlCommand PlatformManager::makeRouteCommand(uint32_t platform_id,
     }
 
     // 采样目标位置/速度
-    vsg::dvec3 target;
+    glm::dvec3 target;
     double speed = 0.0;
     bool on_route = route.sample(elapsed, target, speed, !route.loop);
 
@@ -935,7 +957,7 @@ ControlCommand PlatformManager::makeRouteCommand(uint32_t platform_id,
     cmd.desired_speed = target_speed;
 
     // 目标方位 (世界坐标, 偏航: atan2(dx, -dz), 与平台 yaw 定义一致)
-    vsg::dvec3 delta = target - state.position;
+    glm::dvec3 delta = target - state.position;
     double dx = delta.x, dz = delta.z;
     double target_yaw = std::atan2(dx, -dz) * 180.0 / M_PI;
     double yaw_err = wrapAngle(target_yaw - state.yaw);
@@ -950,8 +972,8 @@ ControlCommand PlatformManager::makeRouteCommand(uint32_t platform_id,
         cmd.flight_mode="route";cmd.auto_control=false;
         cmd.desired_altitude=target.y;
         cmd.target_heading=std::fmod(target_yaw+360.,360.);
-        if(vsg::length(delta)<1e-6)cmd.target_heading=state.yaw;
-        if(speed<=0)cmd.desired_speed=vsg::length(state.velocity);
+        if(glm::length(delta)<1e-6)cmd.target_heading=state.yaw;
+        if(speed<=0)cmd.desired_speed=glm::length(state.velocity);
     }
 
     return cmd;

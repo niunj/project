@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>电波传播分析</title>
+<style>
+:root{color-scheme:dark;--base:#0b1723;--panel:#142432;--edge:#294153;--text:#eaf4f7;--muted:#a6bdca;--green:#81ded0;--amber:#ffc779}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(ellipse at 22% 0,#1a3447 0%,var(--base) 54%);color:var(--text);font:15px/1.55 system-ui,"Noto Sans CJK SC",sans-serif;min-height:100vh}
+main{max-width:1340px;margin:auto;padding:32px clamp(16px,4vw,62px) 30px}
+header,.choices,.legend,.heading{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header,.heading{justify-content:space-between}
+.tabs{display:flex;gap:8px;margin-top:19px}
+.tabs button{color:var(--muted);min-height:36px;padding:5px 12px}
+.tabs button[aria-pressed="true"]{color:var(--green);background:#244452;border-color:#558b96}
+h1{font-size:clamp(24px,4vw,35px);font-weight:650;letter-spacing:.06em;margin:0}
+h2{font-size:17px;font-weight:650;margin:0}
+header p,.caption{color:var(--muted);margin:5px 0 0}
+.choices{margin:23px 0 16px;gap:12px;align-items:end}
+label{color:var(--muted);font-size:12px;display:grid;gap:4px;flex:1;min-width:180px}
+select,button{color:var(--text);background:#122530;border:1px solid #3c586a;border-radius:8px;font:inherit;padding:8px 12px;min-height:42px;cursor:pointer}
+select:focus-visible,button:focus-visible{outline:2px solid var(--green);outline-offset:2px}
+button{color:var(--green)}
+.layout{display:grid;grid-template-columns:minmax(0,2.35fr) minmax(230px,1fr);gap:14px}
+.card{background:var(--panel);border:1px solid var(--edge);border-radius:12px;padding:17px 18px;min-width:0}
+.plot{padding:16px 16px 12px}
+canvas{display:block;width:100%;height:370px}
+.legend{gap:12px;font-size:12px;color:var(--muted);margin-top:5px}
+.legend span::before{content:"";display:inline-block;margin-right:6px;width:12px;height:3px;border-radius:2px;vertical-align:middle;background:var(--legend)}
+dl{margin:10px 0 0;font-variant-numeric:tabular-nums}
+dl div{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid #2b3e4d}
+dt{color:var(--muted);font-size:13px}
+dd{margin:0;text-align:right}
+.key-value{font-size:35px;line-height:1.35;color:var(--green);font-variant-numeric:tabular-nums;margin:17px 0 2px}
+.status{font-size:12px;color:var(--amber);min-height:22px}
+.caption{font-size:12px;overflow-wrap:anywhere}
+#sample{font-variant-numeric:tabular-nums;min-height:19px}
+#curve-readout{min-height:20px;font-variant-numeric:tabular-nums}
+#standard-source{color:var(--green)}
+#components{margin-top:14px}
+.bar-row{display:grid;grid-template-columns:minmax(82px,auto) minmax(0,1fr) minmax(64px,auto);gap:10px;align-items:center;margin:11px 0 0;font-size:13px}
+.track{height:9px;border-radius:6px;background:#263e50;overflow:hidden}
+.bar{height:100%;background:#76c8e4}
+.bar.excess{background:var(--amber)}
+.value{text-align:right;font-variant-numeric:tabular-nums}
+footer{margin:13px 0 0;color:var(--muted);font-size:12px}
+@media(max-width:790px){.layout{grid-template-columns:1fr}canvas{height:320px}main{padding-top:20px}}
+</style>
+<main>
+<header>
+  <div><h1>电波传播分析</h1><p id="scene"></p></div>
+  <button id="export" type="button">导出当前响应 JSON</button>
+</header>
+<nav class="tabs" aria-label="分析页面">
+  <button id="show-profile" type="button" aria-pressed="true">链路剖面</button>
+  <button id="show-library" type="button" aria-pressed="false">模型库</button>
+</nav>
+<div id="link-panel">
+<section class="choices" aria-label="分析配置">
+  <label>链路<select id="links"></select></label>
+  <label>传播模型<select id="models"></select></label>
+</section>
+<div class="layout">
+  <section class="card plot">
+    <div class="heading"><h2>地形与传播剖面</h2><span class="caption" id="profile-info"></span></div>
+    <canvas id="profile" aria-label="地形、直达参考线、衍射障碍或液态水层的二维剖面" role="img"></canvas>
+    <div id="legend" class="legend"></div>
+    <p class="caption" id="sample"></p>
+  </section>
+  <section class="card" aria-live="polite">
+    <h2>单程响应</h2>
+    <p class="key-value" id="total"></p>
+    <p class="status" id="status"></p>
+    <dl id="details"></dl>
+    <p class="caption" id="note"></p>
+  </section>
+</div>
+<section class="card" id="components"><h2>损耗分量</h2><div id="bars"></div></section>
+</div>
+<div id="library-panel" hidden>
+  <section class="choices">
+    <label>模型<select id="library-model"></select></label>
+  </section>
+  <div class="layout">
+    <section class="card plot">
+      <div class="heading"><h2 id="curve-title">参数曲线</h2><a id="standard-source" target="_blank" rel="noopener noreferrer">标准来源</a></div>
+      <canvas id="curve" role="img" aria-label="同一计算库生成的参数响应曲线"></canvas>
+      <p class="caption" id="curve-readout"></p>
+    </section>
+    <section class="card">
+      <h2>算例与诊断</h2>
+      <p class="key-value" id="curve-value"></p>
+      <p class="status" id="curve-section"></p>
+      <dl id="curve-details"></dl>
+      <p class="caption" id="curve-scope"></p>
+    </section>
+  </div>
+</div>
+<footer>ITU-R 建议书算例 · 高程采用场景局部坐标 · 天气层采用输入物理参数</footer>
+</main>
+<script id="report" type="application/json"><!--REPORT--></script>
+<script>
+"use strict";
+const report = JSON.parse(document.getElementById("report").textContent);
+const byId = id => document.getElementById(id);
+const links = byId("links"), models = byId("models"), canvas = byId("profile");
+const librarySelect=byId("library-model"), curveCanvas=byId("curve");
+const modelInfo = {
+  p525_free: { title: "P.525-5 · 自由空间", term: "附加损耗", note: "各向同性点到点自由空间基准。图中直达线用于几何参考。" },
+  p526_edge: { title: "P.526-16 · 单刀刃衍射", term: "附加衍射损耗", note: "由剖面上的主导地形样点估算。适用于单理想刀刃，其余障碍与多径需要其他模型。" },
+  p840_liquid: { title: "P.840-9 · 液态云雾衰减", term: "附加云雾损耗", layer: "液态水层", note: "在直达线上按相交距离使用液态水比衰减。" },
+  p838_rain: { title: "P.838-3 · 雨衰", term: "附加雨衰", layer: "雨带", note: "使用输入雨强、极化角和路径仰角计算穿越雨带的附加损耗。" },
+  p676_gas: { title: "P.676-13 · 气体吸收", term: "附加气体损耗", layer: "气体层", note: "逐谱线计算干空气和水汽比衰减，按直达路径长度积分。" },
+  direct_weather: { title: "直达天气组合", term: "合计天气损耗", note: "沿同一直达线组合气体、非降水液态云和雨的损耗。缺少任一分量时保留空值。" }
+};
+const statusText = {
+  ok: "计算有效", reference_only: "自由空间基准",
+  incomplete_terrain_profile: "地形剖面不完整", no_usable_profile_samples: "无有效障碍样点",
+  obstruction_not_resolved_by_profile: "剖面采样漏过相交障碍",
+  outside_knife_edge_geometry: "超出当前刀刃近似的几何范围", direct_path_blocked: "直达路径被地形阻断",
+  missing_weather_inputs: "缺少天气层物理输入", outside_frequency_range: "超出模型频率范围",
+  incomplete_gas_profile: "气体层覆盖不完整", outside_gas_fit: "气体参数超出可用拟合区间",
+  incomplete_weather_components: "天气分量未齐全",
+  input_out_of_range: "输入超出模型范围"
+};
+const color = { earth:"#6893ab", axis:"#95e6da", edge:"#ffc779", cloud:"#79bafa", tx:"#f2f9fb" };
+const layerColor = {p676_gas:"#a1b4cd",p840_liquid:color.cloud,p838_rain:"#c39bf5"};
+const num = (value, digits=2) => value == null ? "—" : value.toFixed(digits);
+const display = (value, unit, digits=2) => value == null ? "—" : num(value,digits)+" "+unit;
+const active = () => {
+  const link = report.links.find(item => item.id === links.value);
+  return [link, link.responses.find(item => item.model_code === models.value)];
+};
+
+const utc = report.utc_origin;
+const utcEpoch = Date.UTC(utc.year, utc.month-1, utc.day) + (utc.hours_utc*3600 + report.simulation_seconds)*1000;
+byId("scene").textContent = report.scene.split("/").at(-1) + " · " + new Date(utcEpoch).toISOString().slice(0,19).replace("T"," ") + " UTC";
+for (const link of report.links) links.add(new Option(link.name,link.id));
+for (const [code,info] of Object.entries(modelInfo)) models.add(new Option(info.title,code));
+models.value = "p526_edge";
+for (const model of report.catalog.models) {
+  librarySelect.add(new Option(model.recommendation.replace("ITU-R ","")+" · "+model.title,model.model_id));
+}
+librarySelect.value="p676_gas";
+
+function addLegend(text, hue) {
+  const span = document.createElement("span");
+  span.textContent = text;
+  span.style.setProperty("--legend",hue);
+  byId("legend").append(span);
+}
+function drawProfile(link, response) {
+  const context = canvas.getContext("2d");
+  const width = canvas.clientWidth, height = canvas.clientHeight, scale = window.devicePixelRatio || 1;
+  canvas.width = Math.round(width*scale);canvas.height = Math.round(height*scale);
+  context.setTransform(scale,0,0,scale,0,0);
+  const margin = {left:56, right:14, top:23, bottom:39};
+  const innerWidth = width-margin.left-margin.right, innerHeight = height-margin.top-margin.bottom;
+  const samples = link.profile;
+  const values = samples.flatMap(sample => [sample.axis_y_m,sample.terrain_y_m]).filter(value => value !== null);
+  const media = response.status !=="ok" ? [] : response.model_code==="direct_weather"
+    ? ["p676_gas","p840_liquid","p838_rain"].map(id=>link.responses.find(item=>item.model_code===id))
+    : response.intersections ? [response] : [];
+  for (const mode of link.responses) {
+    if (mode.status!=="ok") continue;
+    for (const slab of mode.intersections??[]) values.push(slab.base_y_m,slab.top_y_m);
+  }
+  const low = Math.min(...values), high = Math.max(...values);
+  const interval = Math.max(20, Math.ceil((high-low)/220)*50);
+  const bottom = Math.floor((low-interval*.2)/interval)*interval;
+  const top = Math.ceil((high+interval*.2)/interval)*interval;
+  const distance = link.horizontal_distance_m;
+  const x = value => margin.left + innerWidth*value/distance;
+  const y = value => margin.top + innerHeight*(top-value)/(top-bottom);
+  context.font = "12px system-ui";
+  context.fillStyle = "#a6bdca";
+  context.fillText("局部高度 (m)", 3, 13);
+  context.textAlign="right";
+  for (let value=bottom;value<=top;value+=interval) {
+    context.strokeStyle="#2b4353";context.beginPath();context.moveTo(x(0),y(value));context.lineTo(x(distance),y(value));context.stroke();
+    context.fillText(num(value,0),x(0)-7,y(value)+4);
+  }
+  context.textAlign="center";
+  for (let tick=0;tick<=5;++tick) {
+    const value = distance*tick/5;
+    context.strokeStyle="#263d4d";context.beginPath();context.moveTo(x(value),y(bottom));context.lineTo(x(value),y(top));context.stroke();
+    context.fillText(num(value/1000,2),x(value)-(tick===5?10:0),y(bottom)+17);
+  }
+  context.fillText("水平距离 (km)", x(distance/2),height-3);
+  context.save();
+  context.beginPath();context.rect(x(0),y(top),innerWidth,innerHeight);context.clip();
+  let run = [];
+  function drawTerrain() {
+    if (!run.length) return;
+    context.beginPath();context.moveTo(x(run[0].distance_m),y(bottom));
+    for (const sample of run) context.lineTo(x(sample.distance_m),y(sample.terrain_y_m));
+    context.lineTo(x(run.at(-1).distance_m),y(bottom));context.closePath();
+    context.fillStyle="#38586a";context.fill();
+    context.beginPath();context.moveTo(x(run[0].distance_m),y(run[0].terrain_y_m));
+    for (const sample of run.slice(1)) context.lineTo(x(sample.distance_m),y(sample.terrain_y_m));
+    context.strokeStyle=color.earth;context.lineWidth=1.5;context.stroke();
+    run = [];
+  }
+  for (const sample of samples) {
+    if (sample.terrain_y_m === null) drawTerrain();
+    else run.push(sample);
+  }
+  drawTerrain();
+  for (const layer of media) {
+    const hue=layerColor[layer.model_code];
+    for (const slab of layer.intersections) {
+      context.fillStyle=hue+"2e";context.fillRect(x(0),y(slab.top_y_m),innerWidth,y(slab.base_y_m)-y(slab.top_y_m));
+      context.strokeStyle=hue;context.lineWidth=6;
+      const lineY = d => samples[0].axis_y_m+(samples.at(-1).axis_y_m-samples[0].axis_y_m)*d/distance;
+      context.beginPath();context.moveTo(x(slab.start_distance_m),y(lineY(slab.start_distance_m)));
+      context.lineTo(x(slab.end_distance_m),y(lineY(slab.end_distance_m)));context.stroke();
+    }
+  }
+  context.strokeStyle=color.axis;context.lineWidth=2;context.setLineDash(link.terrain_line_of_sight===true?[]:[6,6]);
+  context.beginPath();context.moveTo(x(0),y(samples[0].axis_y_m));context.lineTo(x(distance),y(samples.at(-1).axis_y_m));context.stroke();
+  context.setLineDash([]);context.restore();
+  const dominant = samples[response.dominant_sample_index];
+  if (dominant && response.excess_db>0) {
+    context.strokeStyle=color.edge;context.fillStyle=color.edge;context.lineWidth=1.5;
+    context.beginPath();context.moveTo(x(dominant.distance_m),y(dominant.axis_y_m));
+    context.lineTo(x(dominant.distance_m),y(dominant.terrain_y_m));context.stroke();
+    context.beginPath();context.arc(x(dominant.distance_m),y(dominant.terrain_y_m),4,0,Math.PI*2);context.fill();
+  }
+  context.fillStyle=color.tx;context.font="600 12px system-ui";
+  context.textAlign="left";context.fillText("发射点",x(0)+5,y(samples[0].axis_y_m)-7);
+  context.textAlign="right";context.fillText("接收点",x(distance)-5,y(samples.at(-1).axis_y_m)-7);
+  byId("legend").replaceChildren();
+  addLegend("体素地形",color.earth);
+  addLegend(link.terrain_line_of_sight===true?"直达路径":"直达参考线",color.axis);
+  for (const layer of media) {
+    if (layer.intersections.length) addLegend(modelInfo[layer.model_code].layer+" / 穿越段",layerColor[layer.model_code]);
+  }
+  if (dominant && response.excess_db>0) addLegend("主导地形样点",color.edge);
+  byId("sample").textContent = "在剖面上移动指针可查看样点";
+  canvas.onpointermove = event => {
+    const u = (event.clientX-canvas.getBoundingClientRect().left-margin.left)/innerWidth;
+    if (u<0 || u>1) return;
+    const hit = samples[Math.round(u*(samples.length-1))];
+    byId("sample").textContent = "水平距离 "+display(hit.distance_m,"m",1)+"　地表 "+display(hit.terrain_y_m,"m",1)+"　直达线 "+display(hit.axis_y_m,"m",1);
+  };
+}
+
+function detail(name,value,target=byId("details")) {
+  const row=document.createElement("div"), term=document.createElement("dt"), data=document.createElement("dd");
+  term.textContent=name;data.textContent=value;row.append(term,data);target.append(row);
+}
+function drawResponses(link,response) {
+  const info=modelInfo[response.model_code];
+  byId("total").textContent=display(response.path_loss_db,"dB");
+  byId("status").textContent=response.model_code==="p526_edge" && response.status==="ok" && response.excess_db>0
+    ? "单刀刃近似" : statusText[response.status]??response.status;
+  byId("profile-info").textContent=link.valid_samples+" / "+link.total_samples+" 地形样点 · "+display(link.profile_step_m,"m",1);
+  byId("details").replaceChildren();
+  if (response.model_code==="direct_weather") detail("组合方式","自由空间与三项天气损耗相加");
+  else detail("标准条款",response.section);
+  detail("频率",display(link.frequency_hz/1e9,"GHz"));
+  detail("链路几何斜距",display(link.slant_distance_m,"m",1));
+  detail("直达参考时延",display(link.geometric_delay_ns/1000,"µs",3));
+  detail("直达地形判定",link.terrain_line_of_sight===null?"数据不足":link.terrain_line_of_sight?"通视":"遮挡");
+  if (response.fresnel_parameter!=null && response.excess_db>0) detail("菲涅耳参数 ν",num(response.fresnel_parameter,3));
+  if (response.status==="ok" && response.intersections) {
+    const length=response.intersections.reduce((total,hit)=>total+hit.path_length_m,0);
+    detail(info.layer+"穿越长度",display(length,"m",1));
+  }
+  if (response.model_code==="p676_gas" && response.components_db) {
+    detail("干空气损耗",display(response.components_db.dry_air,"dB",3));
+    detail("水汽损耗",display(response.components_db.water_vapour,"dB",3));
+  }
+  const note=info.note+(response.weather_source?" "+response.weather_source+"。":"");
+  byId("note").textContent=note;
+  const bars=byId("bars");bars.replaceChildren();
+  const lossScale=Math.max(1,...link.responses.map(item=>item.path_loss_db??item.free_space_db));
+  const components = response.model_code==="direct_weather" && response.components_db
+    ? Object.entries(response.components_db).map(([key,value])=>[modelInfo[key].term,value,"excess"])
+    : [[info.term,response.excess_db,"excess"]];
+  for (const [name,value,style] of [["自由空间基准",response.free_space_db,""],...components]) {
+    const row=document.createElement("div");row.className="bar-row";
+    const label=document.createElement("span");label.textContent=name;
+    const track=document.createElement("div");track.className="track";
+    const bar=document.createElement("div");bar.className="bar "+style;track.append(bar);
+    bar.style.width=(value==null ? 0:100*value/lossScale)+"%";
+    const readout=document.createElement("span");readout.className="value";readout.textContent=display(value,"dB");
+    row.append(label,track,readout);bars.append(row);
+  }
+}
+function render() {
+  const [link,response]=active();
+  drawResponses(link,response);drawProfile(link,response);
+}
+const parameterLabels = {
+  distance_m:"距离", height_m:"刀刃相对高度", before_m:"障碍前距离", after_m:"障碍后距离",
+  frequency_hz:"频率", frequency_ghz:"频率", temperature_k:"温度", liquid_water_g_m3:"液态水密度",
+  liquid_column_kg_m2:"液态水柱含量", elevation_deg:"仰角", tilt_deg:"极化倾角",
+  rain_rate_mm_h:"雨强", dry_pressure_hpa:"干气压", vapour_pressure_hpa:"水汽分压",
+  earth_radius_km:"地球半径", gradient_n_km:"折射度梯度", geopotential_height_km:"位势高度",
+  dry_db_km:"干气比衰减", vapour_db_km:"水汽比衰减", dry_n_units:"干折射度", wet_n_units:"湿折射度",
+  refractive_index:"折射率", total_pressure_hpa:"总气压", effective_radius_km:"等效半径",
+  fresnel_parameter:"菲涅耳参数", diffraction_angle_rad:"衍射角", geometric_delay_ns:"几何时延",
+  isotropic_power_ratio:"功率比", liquid_coefficient:"液态水衰减系数", column_coefficient:"云水柱衰减系数",
+  zenith_loss_db:"天顶损耗", k:"系数 k", alpha:"指数 α"
+};
+const displayQuantity = (n,unit) => (n===0 || Math.abs(n)>=.001 ? num(n,4) : n.toExponential(4))+" "+unit;
+function drawCurve() {
+  if (byId("library-panel").hidden) return;
+  const model=report.catalog.models.find(item=>item.model_id===librarySelect.value);
+  const curve=report.model_curves.find(item=>item.model_id===model.model_id);
+  const example=curve.example, info=example.primary, details=byId("curve-details");
+  byId("curve-title").textContent=model.title;
+  byId("standard-source").href=model.source;
+  byId("curve-value").textContent=displayQuantity(info.value,info.unit);
+  byId("curve-section").textContent=model.recommendation+" · "+model.section;
+  byId("curve-scope").textContent=model.scope;
+  details.replaceChildren();
+  for (const input of model.inputs)
+    detail(parameterLabels[input.key]??input.key,displayQuantity(example.inputs[input.key],input.unit),details);
+  if (example.profile) detail("地面剖面",`示例 · ${example.profile.length} 点`,details);
+  for (const [key,term] of Object.entries(example.diagnostics))
+    detail(parameterLabels[key]??key,displayQuantity(term.value,term.unit),details);
+  const ratio=window.devicePixelRatio||1, w=curveCanvas.clientWidth,h=curveCanvas.clientHeight;
+  curveCanvas.width=w*ratio;curveCanvas.height=h*ratio;
+  const ctx=curveCanvas.getContext("2d");
+  ctx.setTransform(ratio,0,0,ratio,0,0);
+  const left=64,right=w-16,top=26,bottom=h-55;
+  const data=curve.points, ys=data.filter(p=>p.value!==null).map(p=>p.value);
+  const lo=Math.min(...ys),hi=Math.max(...ys);
+  const pad=Math.max(1e-9,(hi-lo)*.065);
+  const lower=Math.max(0,lo-pad), upper=hi+pad;
+  const transform=curve.axis==="log"?Math.log10:x=>x;
+  const start=transform(data[0].x),end=transform(data.at(-1).x);
+  const x=f=>left+(right-left)*(transform(f)-start)/(end-start);
+  const y=v=>bottom-(bottom-top)*(v-lower)/(upper-lower);
+  ctx.font="12px system-ui";ctx.fillStyle="#a6bdca";
+  ctx.fillText(model.title+" ("+info.unit+")",5,15);
+  for (let i=0;i<=5;++i) {
+    const v=lower+(upper-lower)*i/5,px=left+(right-left)*i/5;
+    ctx.strokeStyle="#294153";ctx.beginPath();ctx.moveTo(left,y(v));ctx.lineTo(right,y(v));ctx.stroke();
+    ctx.beginPath();ctx.moveTo(px,top);ctx.lineTo(px,bottom);ctx.stroke();
+    ctx.textAlign="right";ctx.fillText(num(v,Math.abs(hi-lo)<.1?4:2),left-7,y(v)+4);
+    const u=start+(end-start)*i/5;
+    ctx.textAlign="center";ctx.fillText(num(curve.axis==="log"?10**u:u,1),Math.min(px,right-7),bottom+18);
+  }
+  ctx.fillText((parameterLabels[curve.variable]??curve.variable)+" ("+curve.unit+")"+(curve.axis==="log"?" · 对数轴":""),
+    (left+right)/2,bottom+40);
+  ctx.strokeStyle=color.axis;ctx.lineWidth=2;ctx.beginPath();
+  let continuous=false;
+  for (const point of data) {
+    if (point.value===null) {continuous=false;continue;}
+    if (continuous) ctx.lineTo(x(point.x),y(point.value));
+    else ctx.moveTo(x(point.x),y(point.value));
+    continuous=true;
+  }
+  ctx.stroke();
+  byId("curve-readout").textContent=data.length+" 个计算点 · 在曲线上移动指针可读数";
+  curveCanvas.onpointermove=event=>{
+    const fraction=(event.clientX-curveCanvas.getBoundingClientRect().left-left)/(right-left);
+    if (fraction<0 || fraction>1) return;
+    const point=data[Math.round(fraction*(data.length-1))];
+    byId("curve-readout").textContent=displayQuantity(point.x,curve.unit)+" · "+
+      (point.value==null ? statusText[point.status]??point.status : displayQuantity(point.value,info.unit));
+  };
+}
+function showLibrary(library) {
+  byId("library-panel").hidden=!library;byId("link-panel").hidden=library;
+  byId("show-profile").setAttribute("aria-pressed",String(!library));
+  byId("show-library").setAttribute("aria-pressed",String(library));
+  byId("export").textContent=library?"导出模型与曲线 JSON":"导出当前响应 JSON";
+  if (library) drawCurve();
+  else render();
+}
+links.addEventListener("change",render);
+models.addEventListener("change",render);
+librarySelect.addEventListener("change",drawCurve);
+byId("show-profile").addEventListener("click",()=>showLibrary(false));
+byId("show-library").addEventListener("click",()=>showLibrary(true));
+new ResizeObserver(()=>{if (!byId("link-panel").hidden) render();}).observe(canvas.parentElement);
+new ResizeObserver(drawCurve).observe(curveCanvas.parentElement);
+function download(data,name) {
+  const address=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)+"\n"],{type:"application/json"}));
+  const anchor=document.createElement("a");anchor.href=address;anchor.download=name+".json";anchor.click();
+  setTimeout(()=>URL.revokeObjectURL(address),3000);
+}
+byId("export").addEventListener("click",() => {
+  if (!byId("library-panel").hidden) {
+    const model=report.catalog.models.find(item=>item.model_id===librarySelect.value);
+    const curve=report.model_curves.find(item=>item.model_id===librarySelect.value);
+    download({format:"radio-model-curve-v1",model,curve},model.model_id+"-curve");
+    return;
+  }
+  const [link,response]=active();
+  const data={format:"radio-study-selection-v1", scene:report.scene, scene_tick:report.scene_tick,
+    utc_origin:report.utc_origin, simulation_seconds:report.simulation_seconds, content_revision:report.content_revision,
+    height_reference:report.height_reference, response_kind:report.response_kind, ...link};
+  delete data.responses;data.response=response;
+  download(data,link.id+"-"+response.model_code);
+});
+render();
+</script>
+</html>

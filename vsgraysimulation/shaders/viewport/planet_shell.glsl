@@ -3,6 +3,7 @@ layout(location=0) in vec3 rayECEF;
 layout(location=1) flat in vec2 depthCoefficients;
 layout(set=0,binding=0) uniform Weather {
     vec4 eyeCover, advection, sunWind, detail, sea, cloud, wave, windAxis, optics, moon, lighting, cloudBase, air, fog, fogLight;
+    vec4 waterAbsorption, waterScattering;
 } w;
 layout(set=0,binding=1) uniform sampler2D field;
 layout(location=0) out vec4 color;

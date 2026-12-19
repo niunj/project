@@ -7,7 +7,12 @@ import pathlib
 import re
 import sys
 
-source = pathlib.Path(sys.argv[1]).read_text()
+shader = pathlib.Path(sys.argv[1])
+source = shader.read_text()
+viewport = shader.parent.parent / "viewport"
+cloud = (viewport / "native_voxel_volume_cloud.glsl").read_text().replace(
+    '#include "native_voxel_cloud_types.glsl"', (viewport / "native_voxel_cloud_types.glsl").read_text())
+
 
 def function(name):
     start = re.search(r"^(?:bool|void) " + name + r"\(", source, re.M).start()
@@ -22,8 +27,15 @@ def function(name):
 prefix = """#version 460
 layout(local_size_x=16) in;
 layout(set=0,binding=0) buffer Result { vec2 result[]; };
-struct Band { vec4 band2; vec4 band3; };
-const Band bb = Band(vec4(0,0,100,1), vec4(200,1,1,0));
+""" + cloud + """
+struct Band {
+    vec4 band, band2, band3, nativeCloudInfo;
+    mat4 sceneToCloud;
+    NativeCloudObject nativeClouds[1];
+};
+const NativeCloudObject emptyCloud = NativeCloudObject(vec4(0),vec4(0),vec4(0),vec4(0));
+const Band bb = Band(vec4(0), vec4(0,0,100,1), vec4(200,1,1,0),
+                     vec4(0), mat4(1), NativeCloudObject[1](emptyCloud));
 struct Env { vec4 env; vec4 env2; };
 const Env ub = Env(vec4(0),vec4(0,1,0,0));
 const float PI=3.14159265359;

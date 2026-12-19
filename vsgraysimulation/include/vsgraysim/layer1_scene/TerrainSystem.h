@@ -1,13 +1,11 @@
 #pragma once
 /// @file TerrainSystem.h
-/// @brief Editable procedural terrain for the VSG scene (Layer 1).
+/// @brief Editable procedural terrain for simulation and rendering (Layer 1).
 ///
 /// Data model
 /// ----------
 /// A CPU height-field grid (N x N samples, world extent `extent` meters)
-/// is the single source of truth.  It is rendered as a dynamic
-/// `vsg::VertexIndexDraw` whose vertex buffer is re-uploaded to the GPU on
-/// every edit via `vsg::DYNAMIC_DATA` + `dirty()` (vsg::TransferTask).
+/// is the single source of truth.  The two surface streams are versioned independently.
 ///
 /// Features
 /// --------
@@ -37,14 +35,7 @@
 #include <string>
 #include <vector>
 
-#include <vsg/core/ref_ptr.h>
-#include <vsg/core/Data.h>
-#include <vsg/maths/vec2.h>
-#include <vsg/maths/vec3.h>
-#include <vsg/nodes/Group.h>
-#include <vsg/nodes/Node.h>
-#include <vsg/nodes/StateGroup.h>
-#include <vsg/nodes/VertexIndexDraw.h>
+#include <glm/glm.hpp>
 
 namespace vsgraysim {
 
@@ -106,7 +97,7 @@ public:
 
     /// Ray cast (world space) against the height-field.  Returns the
     /// world hit coordinates.  Step-based DDA with bisection refinement.
-    bool pick(const vsg::dvec3& origin, const vsg::dvec3& dir,
+    bool pick(const glm::dvec3& origin, const glm::dvec3& dir,
               double& world_x, double& world_z,
               double max_dist = 2.0e4) const;
 
@@ -115,23 +106,32 @@ public:
     // ------------------------------------------------------------------
     double heightAtWorld(double wx, double wz) const;  ///< bilinear sample
     void   heightRange(double& lo, double& hi) const;
-    vsg::vec3 normalAtWorld(double wx, double wz) const;
+    glm::vec3 normalAtWorld(double wx, double wz) const;
 
     // ------------------------------------------------------------------
     // Scene integration
     // ------------------------------------------------------------------
-    /// Root group: {terrain StateGroup, water StateGroup}.  The object is
-    /// stable across regenerations; only the arrays inside are replaced.
-    vsg::ref_ptr<vsg::Node> node() const { return root_; }
-    /// Incremented when the mesh is rebuilt (grid change).  The host app
-    /// must call viewer->compile() when this changes.
+    // The authoring thread publishes active ranges after flushPending().
+    // Consumers must copy them before yielding to another edit.
+    struct Surface {
+        std::vector<glm::vec3> positions, normals;
+        std::vector<glm::vec2> uv;
+        std::vector<uint32_t> indices;
+        std::vector<glm::u8vec4> rgba;
+        uint32_t indexCount=0, vertexCount=0;
+        uint64_t geometryRevision=0, textureRevision=0;
+    };
+    static constexpr uint32_t textureSize=256;
+    const Surface& terrainSurface() const { return terrain_; }
+    const Surface& waterSurface() const { return water_; }
+    /// A generation change invalidates both streams, including texture storage.
     uint64_t nodeGeneration() const { return node_gen_; }
 
     /// Rebuild height->normals->water from the internal heights, and mark
     /// the procedural colour texture dirty.  Cheap; call after brushing.
-    void touch() { updateVertices(); refreshWaterMesh(); tex_dirty_ = true; }
+    void touch() { recomputeNormals(); updateVertices(); refreshWaterMesh(); tex_dirty_ = true; }
 
-    /// Called once per frame by the host: uploads the colour texture if a
+    /// Called once per frame by the host: regenerates the colour texture if a
     /// brush stroke dirtied it.  (Cost: 256x256 texel regen, <1ms.)
     void flushPending();
 
@@ -142,7 +142,7 @@ public:
     bool loadHeightmap(const std::string& path);
 
 private:
-    void   buildNodes();                    ///< (re)create StateGroups + arrays
+    void   allocateSurfaces();                    ///< resize surface arrays
     void   updateVertices();                ///< heights_ -> vertex buffer + normals
     void   recomputeNormals();
     void   refreshWaterMesh();              ///< water contour at water_level_
@@ -161,25 +161,7 @@ private:
     double         water_level_ = 6.0;
 
     std::vector<double>      heights_;      ///< row-major, index = z*n + x, metres
-    std::vector<vsg::vec3>   normals_;      ///< per-vertex world normals
-
-    vsg::ref_ptr<vsg::Group>              root_;
-    vsg::ref_ptr<vsg::StateGroup>         terrain_sg_;
-    vsg::ref_ptr<vsg::StateGroup>         water_sg_;
-    vsg::ref_ptr<vsg::VertexIndexDraw>    terrain_vid_;
-    vsg::ref_ptr<vsg::VertexIndexDraw>    water_vid_;
-    vsg::ref_ptr<vsg::vec3Array>          t_pos_;
-    vsg::ref_ptr<vsg::vec3Array>          t_nrm_;
-    vsg::ref_ptr<vsg::vec2Array>          t_uv_;
-    vsg::ref_ptr<vsg::uintArray>          t_idx_;
-    vsg::ref_ptr<vsg::vec3Array>          w_pos_;
-    vsg::ref_ptr<vsg::vec3Array>          w_nrm_;
-    vsg::ref_ptr<vsg::vec2Array>          w_uv_;
-    vsg::ref_ptr<vsg::uintArray>          w_idx_;
-
-    vsg::ref_ptr<vsg::ubvec4Array2D>      terrain_tex_;   ///< 256x256, DYNAMIC
-    vsg::ref_ptr<vsg::ubvec4Array2D>      water_tex_;     ///< 256x256
-
+    Surface terrain_, water_;
     uint64_t   node_gen_ = 0;
     bool       tex_dirty_ = false;
 

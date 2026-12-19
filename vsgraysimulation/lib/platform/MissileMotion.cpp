@@ -11,9 +11,9 @@ namespace vsgraysim::platform {
 static double deg2rad(double deg) { return deg * M_PI / 180.0; }
 static double rad2deg(double rad) { return rad * 180.0 / M_PI; }
 static double clamp(double v, double lo, double hi) { return std::max(lo, std::min(hi, v)); }
-static vsg::dvec3 normalizeOrZero(const vsg::dvec3& v) {
-    double len = vsg::length(v);
-    return len > 1e-10 ? v / len : vsg::dvec3{0, 0, 0};
+static glm::dvec3 normalizeOrZero(const glm::dvec3& v) {
+    double len = glm::length(v);
+    return len > 1e-10 ? v / len : glm::dvec3{0, 0, 0};
 }
 
 static double normalizeAngle(double a) {
@@ -77,21 +77,21 @@ MotionState& MissileMotion::update(double dt,
     }
     target_speed = clamp(target_speed, params_.min_speed, params_.max_speed);
 
-    double current_speed = vsg::length(state.velocity);
+    double current_speed = glm::length(state.velocity);
     double speed_diff = target_speed - current_speed;
     double max_accel_this_frame = params_.boost_accel * dt;
     double new_speed = current_speed + clamp(speed_diff, -max_accel_this_frame, max_accel_this_frame);
     new_speed = clamp(new_speed, params_.min_speed, params_.max_speed);
 
     // 3. 制导计算 (如果有目标)
-    vsg::dvec3 guidance_accel = {0, 0, 0};
+    glm::dvec3 guidance_accel = {0, 0, 0};
     distance_to_target_ = 0.0;
 
     if (cmd.has_target) {
-        vsg::dvec3 target_pos = cmd.target_position;
-        vsg::dvec3 target_vel = cmd.auto_control ? vsg::dvec3{0, 0, 0} : vsg::dvec3{0, 0, 0};
+        glm::dvec3 target_pos = cmd.target_position;
+        glm::dvec3 target_vel = cmd.auto_control ? glm::dvec3{0, 0, 0} : glm::dvec3{0, 0, 0};
 
-        distance_to_target_ = vsg::length(target_pos - state.position);
+        distance_to_target_ = glm::length(target_pos - state.position);
 
         // 检查目标是否在导引头视场内
         bool in_fov = targetInSeekerFOV(state.position, state.velocity, target_pos);
@@ -126,7 +126,7 @@ MotionState& MissileMotion::update(double dt,
         }
 
         // 限制横向过载
-        double lateral_mag = vsg::length(guidance_accel);
+        double lateral_mag = glm::length(guidance_accel);
         if (lateral_mag > params_.max_lateral_accel) {
             guidance_accel = (guidance_accel / lateral_mag) * params_.max_lateral_accel;
         }
@@ -150,10 +150,10 @@ MotionState& MissileMotion::update(double dt,
     }
 
     // 5. 更新速度方向 (制导加速度 + 当前速度)
-    vsg::dvec3 velocity_dir = normalizeOrZero(state.velocity);
-    if (vsg::length(guidance_accel) > 0.01) {
-        vsg::dvec3 new_dir = normalizeOrZero(state.velocity + guidance_accel * dt);
-        if (vsg::length(new_dir) > 0.5) {
+    glm::dvec3 velocity_dir = normalizeOrZero(state.velocity);
+    if (glm::length(guidance_accel) > 0.01) {
+        glm::dvec3 new_dir = normalizeOrZero(state.velocity + guidance_accel * dt);
+        if (glm::length(new_dir) > 0.5) {
             velocity_dir = new_dir;
         }
     }
@@ -172,7 +172,7 @@ MotionState& MissileMotion::update(double dt,
     state.roll = 0.0; // 导弹通常不关心滚转
 
     // 更新四元数
-    state.rotation = simcore::headingRotation(state.yaw,state.pitch,state.roll);
+    state.rotation = simcore::bodyHeading(state.yaw,state.pitch,state.roll);
 
     state.accel = (state.velocity - initial_state_.velocity) / std::max(dt, 1e-6);
     initial_state_.velocity = state.velocity;
@@ -182,28 +182,28 @@ MotionState& MissileMotion::update(double dt,
 
 // =============================================================================
 // 比例导引律
-vsg::dvec3 MissileMotion::proportionalNavigation(
-    const vsg::dvec3& pos, const vsg::dvec3& vel,
-    const vsg::dvec3& target_pos, const vsg::dvec3& target_vel) const
+glm::dvec3 MissileMotion::proportionalNavigation(
+    const glm::dvec3& pos, const glm::dvec3& vel,
+    const glm::dvec3& target_pos, const glm::dvec3& target_vel) const
 {
-    vsg::dvec3 los = target_pos - pos;
-    double R = vsg::length(los);
+    glm::dvec3 los = target_pos - pos;
+    double R = glm::length(los);
     if (R < 1.0) return {0, 0, 0};
 
-    vsg::dvec3 los_unit = los / R;
+    glm::dvec3 los_unit = los / R;
 
     // 视线角速度 = (r × v) / r^2
-    vsg::dvec3 rel_vel = vel - target_vel;
-    vsg::dvec3 los_rate = vsg::cross(los, rel_vel) / (R * R);
+    glm::dvec3 rel_vel = vel - target_vel;
+    glm::dvec3 los_rate = glm::cross(los, rel_vel) / (R * R);
 
     // 比例导引: a_cmd = N * Vc * (los_unit × los_rate)
-    double Vc = -vsg::dot(rel_vel, los_unit); // 接近速度
+    double Vc = -glm::dot(rel_vel, los_unit); // 接近速度
     Vc = std::max(Vc, 1.0);
 
-    vsg::dvec3 a_cmd = params_.nav_constant * Vc * vsg::cross(los_unit, los_rate);
+    glm::dvec3 a_cmd = params_.nav_constant * Vc * glm::cross(los_unit, los_rate);
 
     // 限制
-    double a_mag = vsg::length(a_cmd);
+    double a_mag = glm::length(a_cmd);
     if (a_mag > params_.max_lateral_accel) {
         a_cmd = (a_cmd / a_mag) * params_.max_lateral_accel;
     }
@@ -213,18 +213,18 @@ vsg::dvec3 MissileMotion::proportionalNavigation(
 
 // =============================================================================
 // 增广比例导引
-vsg::dvec3 MissileMotion::augmentedPN(
-    const vsg::dvec3& pos, const vsg::dvec3& vel,
-    const vsg::dvec3& target_pos, const vsg::dvec3& target_vel,
-    const vsg::dvec3& target_accel) const
+glm::dvec3 MissileMotion::augmentedPN(
+    const glm::dvec3& pos, const glm::dvec3& vel,
+    const glm::dvec3& target_pos, const glm::dvec3& target_vel,
+    const glm::dvec3& target_accel) const
 {
-    vsg::dvec3 base = proportionalNavigation(pos, vel, target_pos, target_vel);
+    glm::dvec3 base = proportionalNavigation(pos, vel, target_pos, target_vel);
 
     // 增广项: (N/2) * a_T
-    vsg::dvec3 aug = params_.nav_constant * 0.5 * target_accel;
+    glm::dvec3 aug = params_.nav_constant * 0.5 * target_accel;
 
-    vsg::dvec3 result = base + aug;
-    double a_mag = vsg::length(result);
+    glm::dvec3 result = base + aug;
+    double a_mag = glm::length(result);
     if (a_mag > params_.max_lateral_accel) {
         result = (result / a_mag) * params_.max_lateral_accel;
     }
@@ -233,22 +233,22 @@ vsg::dvec3 MissileMotion::augmentedPN(
 
 // =============================================================================
 // 纯追踪法
-vsg::dvec3 MissileMotion::pursuitGuidance(
-    const vsg::dvec3& pos, const vsg::dvec3& target_pos) const
+glm::dvec3 MissileMotion::pursuitGuidance(
+    const glm::dvec3& pos, const glm::dvec3& target_pos) const
 {
-    vsg::dvec3 to_target = target_pos - pos;
-    double dist = vsg::length(to_target);
+    glm::dvec3 to_target = target_pos - pos;
+    double dist = glm::length(to_target);
     if (dist < 1.0) return {0, 0, 0};
 
     // 速度指向目标
-    vsg::dvec3 desired_dir = to_target / dist;
-    vsg::dvec3 current_dir = normalizeOrZero(initial_state_.velocity);
+    glm::dvec3 desired_dir = to_target / dist;
+    glm::dvec3 current_dir = normalizeOrZero(initial_state_.velocity);
 
     // 加速度 = 比例 * (期望方向 - 当前方向) * 速度
-    double speed = vsg::length(initial_state_.velocity);
-    vsg::dvec3 a_cmd = (desired_dir - current_dir) * speed * 2.0;
+    double speed = glm::length(initial_state_.velocity);
+    glm::dvec3 a_cmd = (desired_dir - current_dir) * speed * 2.0;
 
-    double a_mag = vsg::length(a_cmd);
+    double a_mag = glm::length(a_cmd);
     if (a_mag > params_.max_lateral_accel) {
         a_cmd = (a_cmd / a_mag) * params_.max_lateral_accel;
     }
@@ -257,14 +257,14 @@ vsg::dvec3 MissileMotion::pursuitGuidance(
 
 // =============================================================================
 // 末端机动
-vsg::dvec3 MissileMotion::terminalManeuver(double dt, double distance_to_target) const
+glm::dvec3 MissileMotion::terminalManeuver(double dt, double distance_to_target) const
 {
     // 蛇形机动: 垂直于视线方向的周期性加速度
     double phase = 2.0 * M_PI * params_.maneuver_frequency * flight_time_;
     double amplitude = params_.maneuver_amplitude;
 
     // 机动方向: 侧向 (简化为在水平面内左右摆动)
-    vsg::dvec3 maneuver = {
+    glm::dvec3 maneuver = {
         amplitude * std::cos(phase),
         amplitude * 0.3 * std::sin(phase * 0.7),
         amplitude * std::sin(phase)
@@ -275,10 +275,10 @@ vsg::dvec3 MissileMotion::terminalManeuver(double dt, double distance_to_target)
 
 // =============================================================================
 // 引信检测
-bool MissileMotion::checkFuze(const vsg::dvec3& pos,
-                               const vsg::dvec3& target_pos) const
+bool MissileMotion::checkFuze(const glm::dvec3& pos,
+                               const glm::dvec3& target_pos) const
 {
-    double dist = vsg::length(target_pos - pos);
+    double dist = glm::length(target_pos - pos);
 
     // 触发引信: 距离 < 1m 视为碰撞
     if (params_.impact_fuze && dist < 1.0) {
@@ -295,18 +295,18 @@ bool MissileMotion::checkFuze(const vsg::dvec3& pos,
 
 // =============================================================================
 // 导引头视场检查
-bool MissileMotion::targetInSeekerFOV(const vsg::dvec3& pos,
-                                       const vsg::dvec3& vel,
-                                       const vsg::dvec3& target_pos) const
+bool MissileMotion::targetInSeekerFOV(const glm::dvec3& pos,
+                                       const glm::dvec3& vel,
+                                       const glm::dvec3& target_pos) const
 {
-    vsg::dvec3 to_target = target_pos - pos;
-    double dist = vsg::length(to_target);
+    glm::dvec3 to_target = target_pos - pos;
+    double dist = glm::length(to_target);
     if (dist < 1.0) return true;
 
-    vsg::dvec3 los_dir = to_target / dist;
-    vsg::dvec3 body_dir = normalizeOrZero(vel);
+    glm::dvec3 los_dir = to_target / dist;
+    glm::dvec3 body_dir = normalizeOrZero(vel);
 
-    double cos_angle = vsg::dot(los_dir, body_dir);
+    double cos_angle = glm::dot(los_dir, body_dir);
     double half_fov = deg2rad(params_.seeker_fov * 0.5);
 
     return cos_angle >= std::cos(half_fov);

@@ -1,0 +1,12 @@
+#version 450
+layout(local_size_x=128) in;
+layout(std430,binding=0) readonly buffer Packet {uint src[];};
+layout(std430,binding=1) readonly buffer Jobs {uint cmd[];};
+layout(rgba8,binding=2) writeonly uniform image2D atlas;
+void main(){
+    uint job=8u+2u*gl_WorkGroupID.x,at=cmd[job],id=cmd[job+1];
+    uint width=uint(imageSize(atlas).x)/64u;
+    ivec2 origin=ivec2(id%width,id/width)*64;
+    for(uint i=gl_LocalInvocationIndex;i<4096u;i+=128u)
+        imageStore(atlas,origin+ivec2(i%64u,i/64u),unpackUnorm4x8(src[at+i]));
+}

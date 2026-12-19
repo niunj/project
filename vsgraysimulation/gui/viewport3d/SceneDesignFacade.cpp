@@ -353,6 +353,7 @@ void SceneDesignFacade::refreshTrajectories()
         tracks.push_back({e.waypoints, factionColor(e.faction)});
     }
     traj->setTracks(tracks);
+    view_->markActivity();
 }
 
 // ---------------------------------------------------------------------------

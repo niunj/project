@@ -1,0 +1,4 @@
+add_library(vsgraysim_voxel_scene_graph STATIC VoxelSceneGraph.cpp)
+target_include_directories(vsgraysim_voxel_scene_graph PUBLIC "${PROJECT_SOURCE_DIR}/include")
+target_compile_features(vsgraysim_voxel_scene_graph PUBLIC cxx_std_20)
+target_link_libraries(vsgraysim_voxel_scene_graph PRIVATE vsgraysim::voxel)

@@ -3,9 +3,9 @@ void cloudLightFieldChecks(sensor::GpuContext& context,VoxelWeatherFrame frame,
     vsg::ref_ptr<vsg::vec4Array> packed,CloudLightCache& bulk,const std::string& production) {
     frame.moonPhase=0;auto parameters=vsg::vec4Array::create(15,vsg::vec4{});
     parameters->properties.dataVariance=vsg::DYNAMIC_DATA;(*parameters)[2]=vsg::vec4(frame.sun,0);(*parameters)[8].x=frame.opticalDepth;
-    CloudLightField field(context.device(),packed,parameters,bulk);
+    CloudLightField field(recordingDevice(context),packed,parameters,bulk);
     const auto original=frame;frame.clouds=false;field.update(frame);
-    auto bake=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(context.device()),context.device()->getPhysicalDevice()->getQueueFamily(VK_QUEUE_GRAPHICS_BIT));
+    auto bake=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(recordingDevice(context)),context.queueFamily());
     bake->addChild(field.commands);context.compile(bake);context.execute(bake);frame=original;field.update(frame);
     const auto block=production.find("layout(set=CLOUD_DESCRIPTOR_SET,binding=6)"),end=production.find("} sparseCloud;",block);
     const auto funcs=production.find("const int OBJECT_BIN_SIDE"),functionsEnd=production.find("float cloudRadius",funcs);
@@ -16,8 +16,8 @@ void cloudLightFieldChecks(sensor::GpuContext& context,VoxelWeatherFrame frame,
 layout(set=0,binding=0,std430)buffer Output{vec4 result[];};
 layout(set=0,binding=1)uniform Frame{vec4 weather[15];};
 void main(){int i=int(gl_GlobalInvocationID.x),index=i%int(sparseCloud.objectOriginCount.w);
-if(!cloudLightingReady()){result[i]=vec4(-1,-1,-1,0);return;}
-int side=int(cloudLightField.data[1].x);
+if(!cloudLightingReady(index)){result[i]=vec4(-1,-1,-1,0);return;}
+int side=int(cloudLightKeys.keys[144+index].w);
 vec3 q=OBJECT_SHAPE_LO+(vec3(i%side,(i/side)%side,(i*7)%side)+.5)/float(side)*(OBJECT_SHAPE_HI-OBJECT_SHAPE_LO);
 vec4 c=sparseCloud.objects[index*3],r=sparseCloud.objects[index*3+1],s=sparseCloud.objects[index*3+2];
 vec2 horizontal=s.xy*((q.x-.20*q.y)*r.x)+vec2(-s.y,s.x)*(q.z*r.z);
@@ -26,7 +26,7 @@ vec3 reference=bulkLightDepths(p,key,normalize(vec3(key.x*2.,1.,key.z*2.)),weath
 result[i]=vec4(abs(objectCachedLight(p,index)-reference),1);})";
     auto shader=vsg::ShaderStage::create(VK_SHADER_STAGE_COMPUTE_BIT,"main",source);vsg::ShaderStages stages{shader};
     check(vsg::ShaderCompiler::create()->compile(stages),"cloud lighting field reader compile");
-    HostBuffer output(*context.device(),512*sizeof(vsg::vec4),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    HostBuffer output(*recordingDevice(context),512*sizeof(vsg::vec4),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     auto dsl=vsg::DescriptorSetLayout::create(vsg::DescriptorSetLayoutBindings{
         {0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
         {1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
@@ -42,7 +42,7 @@ result[i]=vec4(abs(objectCachedLight(p,index)-reference),1);})";
         vsg::DescriptorBuffer::create(parameters,1),vsg::DescriptorBuffer::create(packed,6),vsg::DescriptorImage::create(bulk.image,11),
         vsg::DescriptorBuffer::create(bulk.state,12),vsg::DescriptorBuffer::create(vsg::BufferInfoList{bulk.bakedKeyBuffer},13,0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorImage::create(field.image,14),vsg::DescriptorBuffer::create(field.state,15)});
-    auto reader=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(context.device()),context.device()->getPhysicalDevice()->getQueueFamily(VK_QUEUE_GRAPHICS_BIT));
+    auto reader=vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(recordingDevice(context)),context.queueFamily());
     reader->addChild(vsg::BindComputePipeline::create(vsg::ComputePipeline::create(layout,shader)));
     reader->addChild(vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,descriptors));reader->addChild(vsg::Dispatch::create(8,1,1));
     reader->addChild(vsg::PipelineBarrier::create(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,
@@ -52,7 +52,13 @@ result[i]=vec4(abs(objectCachedLight(p,index)-reference),1);})";
     context.execute(bake);context.execute(reader);float error=0;
     for(const auto& v:output.values<vsg::vec4>(512)){check(v.w==1&&std::isfinite(v.x),"same-frame lighting field not resident");error=std::max({error,v.x,v.y,v.z});}
     check(error<.035f,"lighting field grid-centre depth exceeds half-float error budget");
-    field.update(frame);check(!field.commands->children.at(1).node.cast<vsg::Switch>()->children[0].mask,"frozen lighting kept rebaking");
+    field.update(frame);
+    for(int pass=0;field.baking()&&pass<18;++pass) {
+        check((*field.state)[2].x<=8.f,"a lighting refinement frame exceeded its tile budget");
+        context.execute(bake);
+        field.update(frame);
+    }
+    check(!field.baking(),"frozen lighting kept rebaking");
     frame.sun=vsg::normalize(vsg::vec3(.7f,.2f,.4f));(*parameters)[2]=vsg::vec4(frame.sun,0);parameters->dirty();field.update(frame);
     context.execute(reader);check(output.values<vsg::vec4>(512)[0].w==0,"sun change retained stale lighting field");
     context.execute(bake);context.execute(reader);check(output.values<vsg::vec4>(512)[0].w==1,"changed-sun field failed publication");

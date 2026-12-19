@@ -1,0 +1,14 @@
+{
+  "anchor": [22.319905692, 114.1706334, -2.736, 0],
+  "hk1980_anchor_en": [835625, 820100],
+  "estimated_vertical_offset_m": 3.0,
+  "building_data_url": "https://data.gov.hk/en-data/dataset/hk-landsd-openmap-development-hkms-digital-3d-bit00",
+  "buildings": [
+    {"id": 1108246338, "style": "curtain", "street_level": true, "voxel_cell_m": 0.32},
+    {"id": 1108235104, "style": "curtain", "street_level": false, "voxel_cell_m": 0.60},
+    {"id": 1108246297, "style": "stone", "street_level": true, "voxel_cell_m": 0.32},
+    {"id": 1109261367, "style": "stone", "street_level": false, "voxel_cell_m": 0.60},
+    {"id": 1108246331, "style": "concrete", "street_level": true, "voxel_cell_m": 0.38},
+    {"id": 1108234995, "style": "concrete", "street_level": false, "voxel_cell_m": 0.65}
+  ]
+}

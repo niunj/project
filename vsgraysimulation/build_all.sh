@@ -60,11 +60,8 @@ fi
 BUILD_PATH="${BUILD_OVERRIDE:-$SCRIPT_DIR/build/$PRESET}"
 if [[ "$BUILD_PATH" != /* ]]; then BUILD_PATH="$PWD/$BUILD_PATH"; fi
 
-VERIFY_ARGS=(--repo "$SCRIPT_DIR")
-if [ "$ALLOW_LOCAL_CHANGES" = ON ]; then VERIFY_ARGS+=(--allow-local-changes); fi
-python3 "$SCRIPT_DIR/tools/dependencies/verify_sources.py" "${VERIFY_ARGS[@]}"
-
 cd "$SCRIPT_DIR"
+# Configuration verifies the locked sources selected by this product profile.
 env -u LD_LIBRARY_PATH "$CMAKE_BIN" --preset "$PRESET" -B "$BUILD_PATH" \
     "${CMAKE_ARGS[@]}" \
     -DVSGRAYSIM_ALLOW_LOCAL_DEPENDENCY_CHANGES="$ALLOW_LOCAL_CHANGES"

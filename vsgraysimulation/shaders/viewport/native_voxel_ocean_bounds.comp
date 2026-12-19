@@ -1,0 +1,35 @@
+#version 450
+// The ocean samples the exact opaque depth snapshot, including mesh and
+// voxel receivers. A group bounds a 32x32 block, in reverse clip space.
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform sampler2D sceneDepth;
+layout(binding=1,rgba32f) writeonly uniform image2D depthBounds;
+shared uint nearBits;
+shared uint farBits;
+void main() {
+    if(gl_LocalInvocationIndex==0u){nearBits=0u;farBits=floatBitsToUint(1.0);}
+    barrier();
+    ivec2 origin=ivec2(gl_GlobalInvocationID.xy)*4;
+    ivec2 extent=textureSize(sceneDepth,0);
+    if(all(lessThan(origin,extent))) {
+        vec4 lo=vec4(1),hi=vec4(0);
+        for(int i=0;i<4;++i) {
+            vec2 uv=vec2(origin+ivec2(1+2*(i&1),1+(i&2)))/vec2(extent);
+            vec4 d=textureGather(sceneDepth,uv);
+            hi=max(hi,d);
+            lo=min(lo,mix(vec4(1),d,greaterThan(d,vec4(0))));
+        }
+        float nearest=max(max(hi.x,hi.y),max(hi.z,hi.w));
+        if(nearest>0.) {
+            atomicMax(nearBits,floatBitsToUint(nearest));
+            atomicMin(farBits,floatBitsToUint(min(min(lo.x,lo.y),min(lo.z,lo.w))));
+        }
+    }
+    barrier();
+    if(gl_LocalInvocationIndex==0u) {
+        float nearZ=uintBitsToFloat(nearBits);
+        float guard=max(4.e-8,.0026*nearZ);
+        imageStore(depthBounds,ivec2(gl_WorkGroupID.xy),
+            vec4(uintBitsToFloat(farBits)-guard,nearZ>0.?nearZ+guard:0.,nearZ,0.));
+    }
+}

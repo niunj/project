@@ -21,6 +21,10 @@
 #endif
 
 #include "surface_thermal.glsl"
+float sensorExhaustWeight(int index);
+#define EXHAUST_RESPONSE_WEIGHT(i) sensorExhaustWeight(i)
+#include "../viewport/native_voxel_exhaust.glsl"
+#include "../viewport/native_voxel_volume_cloud.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -30,7 +34,7 @@ layout(set = 0, binding = 7, rgba32f) uniform readonly image2D inG1;   // (pos.x
 layout(set = 0, binding = 8, rgba32f) uniform readonly image2D inG2;   // hit: 法线 / miss: 视线方向
 
 layout(set = 0, binding = 2) uniform EnvUbo {
-    vec4 env;    // sigma_per_km, sky_radiance(标量回退), sun_irradiance(Esun_band), night
+    vec4 env;    // sigma_per_km, sky_radiance(标量回退), sun_irradiance(Esun_band), sky map published
     vec4 env2;   // sunDir ENU xyz (单位, 指向太阳), pad
 } ub;
 
@@ -44,6 +48,19 @@ layout(set = 0, binding = 3) uniform BandUbo {
     vec4 thermal;        // #6 热演化: x=dayRelax y=nightRelax z=nightDrop K w=云影降温 K
     vec4 band5;          // x cloud type, y environmental cloud coverage
     vec4 thermalState;   // local solar hour, air anomaly K, wetness, scene seconds
+    mat4 sceneToCloud;
+    vec4 nativeCloudInfo;
+    NativeCloudObject nativeClouds[64];
+    vec4 exhaustInfo;
+    OpticalExhaust exhaustMedia[16];
+    vec4 foamInfo;
+    vec4 foamDeposits[576];
+    vec4 exhaustResponse[2];
+    vec4 sceneOceanPhase[16]; // omega, phase; oceanWave = A,k,dx,dz in this mode
+    vec4 sceneOcean; // count, time, wind, enabled
+    vec4 spectralAir; // sea-level K, lapse K/m, extinction/m, scale height m
+    vec4 spectralOptions; // enabled, cloud single-scattering albedo
+    vec4 sceneOceanWakes[48];
 } bb;
 
 layout(set = 0, binding = 4) uniform sampler2D lutTex;    // 波段出射度 LUT (512×1)
@@ -64,6 +81,8 @@ layout(set = 0, binding = 10, rgba32f) uniform readonly image2D inG3;
 layout(set = 0, binding = 11) uniform sampler2DArray albedoTex;
 layout(set = 0, binding = 12) buffer TexSlotBuf { vec4 texSlots[]; };  // (Kd.rgb, hasTex)
 // #5: 旧 2D 云覆盖图 (binding 13) 已删除 —— 云体由 3D 密度场 slab ray march 实时渲染
+
+float sensorExhaustWeight(int index) { return bb.exhaustResponse[index/4][index%4]; }
 
 const float PI = 3.14159265;
 const float SUN_ANG_RAD = 0.267 * PI / 180.0;   // 太阳角半径 (0.267°)
@@ -87,11 +106,13 @@ vec2 skyUv(vec3 dir) {
 
 /// 纯天图采样 (不含太阳盘; IR 路径标量基准)
 float skyMapL(vec3 dir) {
+    if (ub.env.w < 0.5) return max(ub.env.y, 0.0);
     return texture(skyTex, skyUv(dir)).r;
 }
 
 /// #1: TV 物理天空取色 (RGB 天空图, bandSky 三子带真值; IR 路径不使用)
 vec3 skyRGB(vec3 dir) {
+    if (ub.env.w < 0.5) return vec3(max(ub.env.y, 0.0));
     // 天空图数据序 [0]=低λ(蓝)/[2]=高λ(红), swizzle 为显示通道序 (R=红光)
     return texture(skyTex, skyUv(dir)).bgr;
 }
@@ -206,6 +227,13 @@ float continuousCloudDensity(vec3 P, float base, float top, float coverage,
     return smoothstep(threshold, threshold + 0.12, shape) * clamp(density * 1.6, 0.4, 1.0);
 }
 float cloudDensityCore(vec3 P, float dist) {
+    if(bb.nativeCloudInfo.w>0.5) {
+        vec3 point=(bb.sceneToCloud*vec4(P,1)).xyz;
+        float density=0;
+        for(int i=0;i<int(bb.nativeCloudInfo.x);++i)
+            density+=nativeCloudDensity(bb.nativeClouds[i],point,max(1.,dist*bb.oceanOpt.z));
+        return nativeCloudExtinction(density);
+    }
 #ifdef USE_VOXEL_CLOUD_FIELD
     return voxelSensorExtinction(P);
 #else
@@ -221,6 +249,16 @@ float cloudDensity(vec3 P, float dist) {
 }
 /// 视线-云 slab 交段 (pos 起点, dir 方向; t0/t1 为段端点 m, 相机前方)
 bool cloudSlab(vec3 pos, vec3 dir, out float t0, out float t1) {
+    if(bb.nativeCloudInfo.w>0.5) {
+        vec3 point=(bb.sceneToCloud*vec4(pos,1)).xyz;
+        vec3 direction=mat3(bb.sceneToCloud)*dir;
+        t0=1e6;t1=0;
+        for(int i=0;i<int(bb.nativeCloudInfo.x);++i) {
+            vec2 span=nativeCloudInterval(bb.nativeClouds[i],point,direction,1e5);
+            if(span.y>span.x){t0=min(t0,span.x);t1=max(t1,span.y);}
+        }
+        return t1>t0;
+    }
 #ifdef USE_VOXEL_CLOUD_FIELD
     return voxelSensorSlab(pos,dir,t0,t1);
 #else
@@ -247,6 +285,7 @@ bool cloudSlab(vec3 pos, vec3 dir, out float t0, out float t1) {
 /// 10-30/km 量级, 旧值使仰视薄层 OD~0.5 云被晴空淹没 (高仰角无云主因)。
 /// r10: per 云型因子 (卷云冰晶光学薄 ×0.12 / 积雨云深厚 ×1.8)
 float cloudExtPerKm() {
+    if(bb.nativeCloudInfo.w>0.5)return 1000.;
 #ifdef USE_VOXEL_CLOUD_FIELD
     return 1000.;
 #else
@@ -257,6 +296,13 @@ float cloudExtPerKm() {
 /// 用简化密度 (Core, 无 3D 侵蚀) —— 遮蔽深度只需量级正确; 太阳低于地平
 /// 附近 / 云底未配置 → 恒 0 (照明不受遮蔽)。
 float cloudSunOD(vec3 Ps) {
+    if(bb.nativeCloudInfo.w>0.5) {
+        vec3 direction=normalize(ub.env2.xyz);
+        float start,end;if(!cloudSlab(Ps,direction,start,end))return 0.;
+        float step=(end-start)/4.,od=0.;
+        for(int i=0;i<4;++i)od+=cloudDensityCore(Ps+direction*(start+(float(i)+.5)*step),step)*step;
+        return od;
+    }
 #ifdef USE_VOXEL_CLOUD_FIELD
     return voxelSensorSunOD(Ps,normalize(ub.env2.xyz));
 #else
@@ -325,7 +371,7 @@ void cloudMarch(vec3 pos, vec3 dir, int steps, float maxDistance, out float tauC
     const float kExt = cloudExtPerKm() * 1e-3;
     // 太阳散射波段 (TV/SWIR 白天): 云内照明随入柱深度上升 —— 云底被上方
     // 云层遮蔽 (暗), 越往上直射/天空照明越强 (9.6-① 结构修复)。
-    const bool solarBand = ub.env.z > 0.0;
+    const bool solarBand = bb.band.w < 1.5 && ub.env.z > 0.0;
     const float baseM = bb.band2.z, topM = bb.band3.x;
     // r9 亮度语义重构: cloud = 路径平均照明 × 总遮挡 (1-τC)。
     // 旧式把照明权重乘进积累, 光学厚云柱 cl 被 ph·illum·powder (~0.25) 二次
@@ -365,7 +411,8 @@ void cloudMarch(vec3 pos, vec3 dir, int steps, float maxDistance, out float tauC
         segmentBegin += stepLen;
         stepLen *= ratio;
     }
-    if (wsum > 1.0e-4) cloud = litW / wsum * (1.0 - tauC);
+    if (bb.band.w >= 1.5) cloud = 1.0 - tauC;
+    else if (wsum > 1.0e-4) cloud = litW / wsum * (1.0 - tauC);
     // r10 大气透视 (远场平板感修复之三): 远云贡献按入云距离衰减。起点 8km
     // (近中场不衰减) 长度 30km: t0=15km→0.78, 20km→0.61, 30km→0.37。
     // r10b 黑线修复: 消光必须与发射同步淡出 —— 旧式只压 cloud (发光) 而
@@ -451,9 +498,59 @@ void waveAccum(vec2 xz, float t, float dist, out vec2 slope,
 /// N 就地更新为解析波法线 (远场向 facet 几何法线回收), foam 返回白沫覆盖率,
 /// slopeVar 返回被滤波删除的斜率方差 (供 IR Cox-Munk 记账)。
 /// isWater = 材质水标记 (specB.z, 打包自 dielectric_model==1 海水 Debye)。
+float persistentOceanFoam(vec2 point) {
+    float transparent=1.0;
+    for(int i=0;i<int(bb.foamInfo.x);++i) {
+        vec4 place=bb.foamDeposits[3*i],shape=bb.foamDeposits[3*i+1],life=bb.foamDeposits[3*i+2];
+        float age=bb.foamInfo.y-place.z;
+        if(age<0.0||age>=life.x)continue;
+        vec2 offset=point-place.xy-bb.foamInfo.zw*age;
+        vec2 axis=shape.yz;
+        vec2 span=vec2(place.w+age*.16,shape.x+age*.09);
+        vec2 q=vec2(dot(offset,axis),dot(offset,vec2(-axis.y,axis.x)))/span;
+        float r=dot(q,q);if(r>=1.0)continue;
+        float breakup=mix(.25,1.5,smoothstep(.2,.8,cNoise(point*vec2(.6,1.3)+life.y)));
+        float density=shape.w*exp(-3.0*r)*pow(1.0-age/life.x,2.0)*breakup;
+        density*=place.w*shape.x/(span.x*span.y);
+        transparent*=1.0-clamp(density,0.0,.94);
+    }
+    return 1.0-transparent;
+}
+
 float seaShade(inout vec3 N, vec3 pos, float isWater, out float slopeVar) {
     slopeVar = 0.0;
-    if (isWater <= 0.5 || bb.oceanOpt.x <= 0.0) return 0.0;
+    if (isWater <= 0.5) return 0.0;
+    float deposited=persistentOceanFoam(pos.xz);
+    if(bb.sceneOcean.w>.5) {
+        vec2 fine=vec2(0);float variance=0,totalVariance=0;
+        float footprint=max(.01,length(pos-cb.cam.xyz)*bb.oceanOpt.z);
+        for(int i=0;i<int(bb.sceneOcean.x);++i) {
+            vec4 h=bb.oceanWave[i];
+            float phase=h.y*dot(h.zw,pos.xz)-bb.sceneOceanPhase[i].x*bb.sceneOcean.y+bb.sceneOceanPhase[i].y;
+            float pixelWeight=exp(-.5*pow(h.y*footprint,2.));
+            fine-=pixelWeight*h.x*h.y*h.zw*sin(phase);
+            variance+=(1.-pixelWeight*pixelWeight)*.5*pow(h.x*h.y,2.);
+            totalVariance+=.5*pow(h.x*h.y,2.);
+        }
+        // The authoritative long-wave slopes are resolved per fragment. The
+        // unresolvable variance broadens the BRDF, never randomizes temperature.
+        slopeVar=variance+max(0.,.003+.00512*bb.sceneOcean.z-totalVariance);
+        for(int i=0;i<int(bb.sceneOceanPhase[0].z);++i) {
+            vec4 a=bb.sceneOceanWakes[i*2],b=bb.sceneOceanWakes[i*2+1];
+            float age=bb.sceneOcean.y-a.z;if(age<=0.||age>=b.z)continue;
+            vec2 q=pos.xz-a.xy-bb.foamInfo.zw*age;
+            float r=sqrt(dot(q,q)+.04*b.x*b.x),d=r-(.55*b.x+b.y*age),R=3.*b.x;
+            if(abs(d)>=R)continue;
+            float A=a.w*(1.-exp(-6.*age))*exp(-.38*age)*pow(1.-age/b.z,3.);
+            float v=1.-d*d/(R*R),E=v*v*v,Er=-6.*d/(R*R)*v*v;
+            fine+=q/r*A*(Er*cos(b.w*d)-b.w*E*sin(b.w*d))*exp(-.5*pow(b.w*footprint,2.));
+        }
+        // Curvature of the local sea chart; fine geoid displacement remains in
+        // the authoritative intersection mesh, not in synthetic wave heights.
+        N=normalize(vec3(pos.x/6371000.-fine.x,1,pos.z/6371000.-fine.y));
+        return deposited;
+    }
+    if(bb.oceanOpt.x<=0.0)return deposited;
     const float dist = length(pos - cb.cam.xyz);
     vec2 slope; float jxx, jzz, jxz, vT, vK;
     waveAccum(pos.xz, bb.band4.z, dist, slope, jxx, jzz, jxz, vT, vK);
@@ -477,7 +574,7 @@ float seaShade(inout vec3 N, vec3 pos, float isWater, out float slopeVar) {
     float foam = 1.0 - clamp((J - 0.62) / (0.82 - 0.62), 0.0, 1.0);
     foam *= 0.75 + 0.5 * cNoise(pos.xz / 43.0);
     if (bb.band3.w > 6.5) foam += 0.0035 * (bb.band3.w - 6.5);
-    return clamp(foam, 0.0, 1.0);
+    return 1.0-(1.0-clamp(foam,0.0,1.0))*(1.0-deposited);
 }
 
 /// 太阳盘因子 (盘界 0.85ω..1.4ω soft smoothstep; 盘外 0)
@@ -503,7 +600,9 @@ float cloudBandL(float cl) {
 
 /// #5 IR 方向辐射 (云底混合): 晴空+太阳盘 × τ_c + 云辐亮度 cloudBandL
 /// (pos 为 march 起点: 相机→视线 / 目标点→反射方向)
+float spectralSky(vec3 pos,vec3 dir);
 float skyCloudL(vec3 pos, vec3 dir, int steps) {
+    if(bb.spectralOptions.x>.5 && bb.band.w>.5)return spectralSky(pos,dir);
     float tauC, cl;
     cloudMarch(pos, dir, steps, 1.0e6, tauC, cl);
     return skyRadiance(dir) * tauC + cloudBandL(cl);
@@ -534,6 +633,26 @@ float ggxSun(vec3 N, vec3 L, vec3 V, float rough, float strength, float esun) {
     return D * Vis * F * NdotL * esun * strength;
 }
 
+#include "spectral_environment.glsl"
+
+void writeSceneRadiance(ivec2 pixel,vec4 value) {
+    vec4 hit=imageLoad(inG0,pixel);
+    vec3 direction=hit.w>.5?normalize(imageLoad(inG1,pixel).xyz-cb.cam.xyz):normalize(imageLoad(inG2,pixel).xyz);
+    float maximumRange=hit.w>.5?hit.z:1.e8;
+    [[dont_unroll]] for(int i=0;i<int(bb.exhaustInfo.x);++i) {
+        OpticalExhaust jet=bb.exhaustMedia[i];
+        int band=int(bb.band.w+.5);
+        vec3 lower=band==0?vec3(.59,.50,.38):vec3(bb.exhaustInfo.y);
+        vec3 upper=band==0?vec3(.78,.59,.50):vec3(bb.exhaustInfo.z);
+        vec3 scatter=vec3(.08*(ub.env.z*.25/PI+ub.env.y));
+        vec4 volume=integrateOpticalMedium(jet,cb.cam.xyz,direction,maximumRange,lower,upper,jet.extinction[band],scatter);
+        float air=exp(-ub.env.x*length(jet.nozzleRadius.xyz-cb.cam.xyz)*.001);
+        if(band==0)value.rgb=value.rgb*(1.0-volume.a)+volume.rgb*air;
+        else value.r=value.r*(1.0-volume.a)+volume.r*air;
+    }
+    imageStore(outP0,pixel,value);
+}
+
 void main() {
     const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     const ivec2 size = imageSize(outP0);
@@ -547,6 +666,9 @@ void main() {
         const vec3 dir = length(viewDir) > 0.5 ? normalize(viewDir) : vec3(0.0, 1.0, 0.0);
         // #5 天空段体积云 march: τ_c 衰减晴空背景与太阳盘 (云遮日), 云量积累
         // cl 按波段换算云辐亮度 (TV=散射白光锚, IR=云发射 band4.w)
+        if(bb.spectralOptions.x>.5 && bb.band.w>.5) {
+            writeSceneRadiance(px,vec4(spectralSky(cb.cam.xyz,dir)+ub.env.z*sunDisk(dir)*1.47e4*cloudShadow(cb.cam.xyz,dir),0,0,1.e6));return;
+        }
         float tauC, cl;
         cloudMarch(cb.cam.xyz, dir, 24, 1.0e6, tauC, cl);
         if (bb.band.w < 0.5) {
@@ -562,11 +684,11 @@ void main() {
             const vec3 white = SUN_WHITE * (dot(skyRGB(vec3(0.0, 1.0, 0.0)), LUMA_W) * 9.5);
             const vec3 Lrgb = skyRGB(dir) * tauC + cl * white
                             + diskL * tauC * vec3(1.0, 0.96, 0.88);
-            imageStore(outP0, px, vec4(Lrgb, 1.0e6));
+            writeSceneRadiance(px, vec4(Lrgb, 1.0e6));
         } else {
             // #5 IR 天空: 晴空辐射+太阳盘 × τ_c + 云辐亮度 (SWIR 太阳散射锚 /
             // MWIR、LWIR 热发射, 见 cloudBandL)
-            imageStore(outP0, px, vec4(skyRadiance(dir) * tauC + cloudBandL(cl), 0.0, 0.0, 1.0e6));
+            writeSceneRadiance(px, vec4(skyRadiance(dir) * tauC + cloudBandL(cl), 0.0, 0.0, 1.0e6));
         }
         return;
     }
@@ -590,7 +712,8 @@ void main() {
         // ---- TV 彩色路径: P0 = (Lr, Lg, Lb, range_km), 下游彩色 AGC 消费 ----
         const vec4 g3 = imageLoad(inG3, px);
         vec3 albedo = tvAlbedo(g3.xy, uint(g3.z + 0.5));
-        const vec3 N0 = imageLoad(inG2, px).xyz;
+        const vec4 surfaceNormal = imageLoad(inG2, px);
+        const vec3 N0 = unpackThermalNormal(surfaceNormal.w,surfaceNormal.xyz);
         const vec3 Nraw = length(N0) > 0.5 ? normalize(N0) : vec3(0.0, 1.0, 0.0);
         const vec3 V = -pathDir;                        // 目标点 → 相机
         vec3 N = dot(Nraw, V) < 0.0 ? -Nraw : Nraw;   // 两面着色 (CCW 绕序保障)
@@ -621,7 +744,7 @@ void main() {
                                      vec3(0.25, 0.26, 0.28), foam);     // 白沫面组同值
             const float cosV = max(dot(N, V), 0.0);
             const float rhoSky = 0.02 + 0.98 * pow(1.0 - cosV, 5.0);
-            const float specR = sqrt(0.003 + 5.12e-3 * max(bb.band3.w, 0.0));  // Cox-Munk σ_rms
+            const float specR = (bb.sceneOcean.w>.5?sqrt(max(.0001,sVarTv)):sqrt(.003+.00512*max(bb.band3.w,0.)));  // unresolved RMS slope
             const float smoothW = clamp(1.0 / (1.0 + specR * 1.24), 0.0, 1.0); // 镜像权重 (IR 同式)
             const vec3 R = reflect(pathDir, N);
             float rTau, rCl;
@@ -651,7 +774,7 @@ void main() {
         // 看目标的核心语义 (晴空下 τ_c=1/cl=0 退化与旧式逐位一致)
         float vTau, vCl;
         cloudMarch(cb.cam.xyz, pathDir, 24, rangeM, vTau, vCl);
-        imageStore(outP0, px, vec4(vCl * white + vTau * (Ltarget * tau + Lpath), rangeKm));
+        writeSceneRadiance(px, vec4(vCl * white + vTau * (Ltarget * tau + Lpath), rangeKm));
         return;
     }
 
@@ -661,7 +784,7 @@ void main() {
     float shadowF = 1.0;   // #6: 直射云影因子 (L_solar 与云影降温同源复用)
     // B2/C1: 法线上提 (太阳朝向温差与天空反射共用; 两面着色 CCW 绕序保障)
     const vec4 pointNormal = imageLoad(inG2, px);
-    const vec3 N0 = pointNormal.xyz;
+    const vec3 N0 = unpackThermalNormal(pointNormal.w,pointNormal.xyz);
     const vec3 Nraw = length(N0) > 0.5 ? normalize(N0) : vec3(0.0, 1.0, 0.0);
     const vec3 V = -pathDir;                        // 目标点 → 相机
     vec3 N = dot(Nraw, V) < 0.0 ? -Nraw : Nraw;
@@ -672,7 +795,9 @@ void main() {
     float slopeVar;
     const float foam = seaShade(N, g1.xyz, specB.z, slopeVar);
     const vec4 response = mats[matId * 4 + 2];
-    const bool diffuseLand = response.x > 1.5;
+    // A material with no specular lobe is diffuse. Treating painted airframes
+    // as mirrors sampled the unresolved solar disc and created huge false IR glints.
+    const bool diffuseSurface = response.x > 1.5 || (specB.z < .5 && specB.x <= 0.0);
     const float wetEmissivity = wetSurfaceEmissivity(eps, response, bb.thermalState.z);
     const float epsE = mix(wetEmissivity, 1.0, foam);
     // Cox-Munk 风驱斜率统计 (水面): σ²_cm = 0.003 + 5.12e-3·U10 —— 太阳耀斑
@@ -682,12 +807,13 @@ void main() {
     const bool isSea = specB.z > 0.5; // explicit water material, not high emissivity
     // Cox-Munk 风速真值 = bb.band3.w (band3=[云顶,覆盖率,密度,风速], 此前误用
     // band3.y=覆盖率 → 展宽从不随风速)
-    const float specR = isSea ? sqrt(0.003 + 5.12e-3 * max(bb.band3.w, 0.0)) : specB.y;
+    const float specR = isSea ? (bb.sceneOcean.w>.5?sqrt(max(.0001,slopeVar)):sqrt(.003+.00512*max(bb.band3.w,0.))) : specB.y;
     if (ub.env.z > 0.0) {
         const vec3 Ldir = normalize(ub.env2.xyz);
         const vec4 specA = mats[matId * 4 + 0];
-        // ρ_band 列选择: TV→ρ_tv / SWIR→ρ_swir / MWIR|LWIR→0 (热主导, Esun≈0 双保险)
-        const float rho = bb.band.w < 0.5 ? specA.x : (bb.band.w < 1.5 ? specA.y : 0.0);
+        // Opaque thermal surfaces reflect the remaining in-band irradiance (Kirchhoff).
+        // MWIR sunlight can matter on cool surfaces; do not force it to zero.
+        const float rho = bb.band.w < 0.5 ? specA.x : (bb.band.w < 1.5 ? specA.y : 1.0-epsE);
         NdotL = max(dot(N, Ldir), 0.0);
         // Teff 热项 N·L: 水体用波场平均法线 (竖直, E[坡度]=0) —— 波面朝向吸热差
         // 被水体热混合抹平 (真实海面热纹理来自反射物理而非波相温度, 波相锁定
@@ -695,8 +821,11 @@ void main() {
         NdotLc = isSea ? max(Ldir.y, 0.0) : NdotL;
         L_solar = rho * ub.env.z * NdotL / PI
                 + ggxSun(N, Ldir, V, specR, specB.x, ub.env.z);
-        shadowF = cloudShadow(g1.xyz, Ldir);   // #3: 云影调制直射 (SWIR 受益; MWIR/LWIR 本块不进入)
-        L_solar *= shadowF;
+        shadowF = cloudShadow(g1.xyz, Ldir);   // Direct in-band reflection shares the cloud shadow.
+        if(isSea && bb.spectralOptions.x>.5)
+            L_solar=ggxSun(N,Ldir,V,specR,specB.x*(1.-foam),ub.env.z)*shadowF
+                + foam*(bb.band.w<1.5?.4:0.)*ub.env.z*NdotL/PI*shadowF;
+        else L_solar *= shadowF;
     }
 
     // B2 朝向温差 + #6 热演化 (一阶热惯性工程式):
@@ -721,18 +850,19 @@ void main() {
         float exposure = 0.0;
         if (daylight > 0.0) {
             const float heatShadow = ub.env.z > 0.0 ? shadowF : cloudShadow(g1.xyz, solarDir);
-            const vec3 thermalNormal = diffuseLand ? unpackThermalNormal(pointNormal.w,Nraw) : Nraw;
+            const vec3 thermalNormal = diffuseSurface ? unpackThermalNormal(pointNormal.w,Nraw) : Nraw;
             exposure = (max(dot(thermalNormal, solarDir),0.0) * heatShadow - max(solarDir.y,0.0)) * daylight;
         }
         Teff = surfaceTemperature(T, response, mats[matId * 4 + 3], bb.thermalState, bb.band5.y, exposure);
     }
+    if(isSea && bb.spectralOptions.x>.5)Teff=T; // input skin temperature; no invented wave-phase heating
     // C1 天空反射 (Kirchhoff 能量守恒): ρ(θ)=ρ0+(1-ρ0)·(1-cosθ)^5 (Schlick,
     // ρ0=1-ε) —— 掠射反射增强, 海面 LWIR 地平线亮带/天空镜像来源; 反射方向按
     // GGX 粗糙度混合 (光滑面→镜像天图方向, 粗糙面→朝天半球均值近似)。
     // 发射项相应降为 (1-ρSky) 保持能量守恒; 夜间天空图仍有效 (大气热辐射)。
     const float r0 = clamp(1.0 - epsE, 0.0, 1.0);   // #4: 白沫 ε→1 ⇒ ρ0→0 (反射减弱)
     const float cosV = max(dot(N, V), 0.0);
-    const float rhoSky = diffuseLand ? r0 : r0 + (1.0 - r0) * pow(1.0 - cosV, 5.0);
+    const float rhoSky = diffuseSurface ? r0 : r0 + (1.0 - r0) * pow(1.0 - cosV, 5.0);
     // 反射展开权重: 水面由 Cox-Munk α 映射 1/(1+1.24α) (α=0.18 → 0.82 与旧
     // 材质标签行为标定一致; α 随风速增大 → 混入更多朝天均值 = 展开变宽),
     // 非水材质仍用 specB.y (恒等回归)。
@@ -740,11 +870,14 @@ void main() {
                                 : clamp(1.0 - specB.y, 0.0, 1.0);
     // #5 天空反射混合云体 (march 起点=目标点, 反射射线离面向上): 晴空 × τ_c
     //    + 云发射 band4.w —— 海面 LWIR 云底镜像/亮带随云态变化
-    const float Lsky = skyCloudL(g1.xyz, vec3(0.0, 1.0, 0.0), 10);
-    const float LskyR = diffuseLand ? Lsky
+    const float Lsky = isSea&&bb.spectralOptions.x>.5?spectralDiffuseSky():skyCloudL(g1.xyz, vec3(0.0, 1.0, 0.0), 10);
+    const float LskyR = diffuseSurface ? Lsky
         : mix(Lsky, skyCloudL(g1.xyz, reflect(pathDir, N), 10), smoothW);
     const float L_target = (1.0 - rhoSky) * bandExitance(Teff) / PI
-                         + L_solar + rhoSky * LskyR;   // 目标辐亮度
+                         + L_solar + rhoSky * LskyR + (isSea&&bb.spectralOptions.x>.5&&bb.band.w<1.5?foam*.4*Lsky:0.);
+    if(bb.spectralOptions.x>.5) {
+        writeSceneRadiance(px,vec4(spectralTransport(cb.cam.xyz,pathDir,rangeM,L_target),Teff,1.-rhoSky,rangeKm));return;
+    }   // 目标辐亮度
     // For authored thermal surfaces approximate the intervening air as a
     // uniform emitting layer. A downward ray must not use the dark sky below
     // the horizon as the source term of a warm and opaque path.
@@ -758,5 +891,5 @@ void main() {
     float vTau, vCl;
     cloudMarch(cb.cam.xyz, pathDir, 12, rangeM, vTau, vCl);
     const float cloudEmission = (thermalPath ? 1.0 - vTau : vCl) * bb.band4.w;
-    imageStore(outP0, px, vec4(cloudEmission + vTau * (L_target * tau + L_path), Teff, epsE, rangeKm));
+    writeSceneRadiance(px, vec4(cloudEmission + vTau * (L_target * tau + L_path), Teff, epsE, rangeKm));
 }

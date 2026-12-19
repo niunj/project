@@ -3,6 +3,7 @@
 #include "viewport3d/ViewportConfig.h"
 #include "viewport3d/EarthViewFeature.h"
 #include "viewport3d/SensorFovFeature.h"
+#include "viewport3d/TrailFeature.h"
 #include "viewport3d/VoxelSceneFeature.h"
 #include "viewport3d/EnvFeatures.h"
 #include "viewport3d/VsgQtWidget.h"
@@ -14,9 +15,9 @@
 #undef slots
 #include <vsgraysim/earth/VoxelEquipmentRuntime.h>
 #pragma pop_macro("slots")
-#include <simcore/Orientation.h>
+#include <vsgraysim/scene_adapter/Orientation.h>
 #include <vsgraysim/earth/VoxelOceanOptics.h>
-#include <simcore/GeoFrame.h>
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 #include <vsg/all.h>
 #include <QApplication>
 #include <QMainWindow>
@@ -40,7 +41,10 @@ void runEarthOceanCapture(const QString& output,bool interactive){
  using namespace vsgraysim;using namespace vsgraysim::earth;using namespace vsgraysim::viewport3d;using json=nlohmann::json;
  check(QApplication::platformName()=="xcb","ocean acceptance needs a native Vulkan surface");const auto directory=std::filesystem::absolute(output.isEmpty()?"build/voxel-ocean/interactive":output.toStdString());std::filesystem::create_directories(directory);
  const bool coastal=std::getenv("VSGRAYSIM_OCEAN_ISOLATED")==nullptr;const char* customScene=std::getenv("VSGRAYSIM_OCEAN_SCENE");const char* topicPath=std::getenv("VSGRAYSIM_SCENE_TOPIC");
- const bool equipmentCheck=std::getenv("VSGRAYSIM_EQUIPMENT_VISUAL_CHECK")!=nullptr;
+ const bool equipmentSweep=std::getenv("VSGRAYSIM_EQUIPMENT_SWEEP_CAPTURE")!=nullptr;
+ const bool equipmentCheck=equipmentSweep||std::getenv("VSGRAYSIM_EQUIPMENT_VISUAL_CHECK")!=nullptr;
+ const bool radarGroundCheck=std::getenv("VSGRAYSIM_RADAR_GROUND_VISUAL_CHECK")!=nullptr;
+ const bool curtainCheck=std::getenv("VSGRAYSIM_FLIGHT_CURTAIN_CHECK")!=nullptr;
  const bool civilCheck=std::getenv("VSGRAYSIM_CIVIL_MODEL_CHECK")!=nullptr;
  const bool missionCheck=std::getenv("VSGRAYSIM_FALCON_SWOT_CHECK")!=nullptr;
  const bool audioCheck=std::getenv("VSGRAYSIM_SCENE_AUDIO_CHECK")!=nullptr;
@@ -50,17 +54,27 @@ void runEarthOceanCapture(const QString& output,bool interactive){
  const bool mountsCheck=std::getenv("VSGRAYSIM_NAMED_SOUND_MOUNTS_CHECK")!=nullptr;
  if(mountsCheck)check(topicPath,"named sound mounts require the acceptance topic");
  if(equipmentCheck&&!topicPath)topicPath="config/topics/taipei-ship-visual-preview.vtopic.json";
+ if(radarGroundCheck&&!topicPath)topicPath="config/topics/taipei-ground-radar.vtopic.json";
+ if(curtainCheck&&!topicPath)topicPath="config/topics/taipei-service-coast.vtopic.json";
  if(civilCheck&&!topicPath)topicPath="config/topics/taipei-civil-aviation.vtopic.json";
  if(missionCheck&&!topicPath)topicPath="config/topics/taipei-falcon9-swot.vtopic.json";
  if(audioCheck&&!topicPath)topicPath="config/topics/taipei-falcon9-swot.vtopic.json";
  if(surveyCheck&&!topicPath)topicPath="config/topics/taipei-underwater-survey.vtopic.json";
  if(acousticsCheck&&!topicPath)topicPath="config/topics/taipei-acoustic-flyover.vtopic.json";
  auto config=topicPath?ViewportConfig::fromTopicFile(topicPath):ViewportConfig::fromPreset("earth_display");
+ if(equipmentSweep){
+  const auto project=VoxelSceneProject::open(topicPath);
+  auto preview=project.equipmentDocument;
+  preview["topic"]=project.path;
+  for(auto& spec:preview.at("equipment"))
+   if(spec.at("band")!="RADAR")spec["visual"]["enabled"]=false;
+  config.add(SensorFovFeature::kId,{{"preview_equipment",std::move(preview)}});
+ }
  if(!topicPath&&(interactive||oceanAudioCheck))config.add("scene_audio");
  std::string scenePath=customScene?customScene:coastal?"config/earth/taipei-coast-ocean.vscene.json":"config/earth/taipei-ocean.vscene.json";if(topicPath)for(const auto& entry:config.entries())if(entry.id==VoxelSceneFeature::kId)scenePath=entry.params.at("scene_json");
  json declaration;std::ifstream(scenePath)>>declaration;const auto& geo=declaration.at("geo_anchor");simcore::geo::GeoAnchor anchor;anchor.lat_deg=geo.at("lat");anchor.lon_deg=geo.at("lon");anchor.alt_m=geo.at("alt");anchor.heading_deg=geo.value("heading_deg",0.);const auto chart=simcore::geo::makeEnuToWorldMatrix(anchor);
 
- QMainWindow window;window.setFixedSize(960,540);window.setWindowTitle(QStringLiteral("体素海洋 — 1 水面 / 2 水线 / 3 水下 / 4 斯涅尔窗口 / 5 地球海岸 / 空格 暂停"));auto* view=new Viewport3DView(&window);window.setCentralWidget(view);bool ready=false;QString error;
+ QMainWindow window;window.setFixedSize(equipmentSweep?QSize(1600,900):QSize(960,540));window.setWindowTitle(QStringLiteral("体素海洋 — 1 水面 / 2 水线 / 3 水下 / 4 斯涅尔窗口 / 5 地球海岸 / 空格 暂停"));auto* view=new Viewport3DView(&window);window.setCentralWidget(view);bool ready=false;QString error;
  QObject::connect(view,&Viewport3DView::vsgReady,&window,[&]{ready=true;view->setAutoFrame(false);});QObject::connect(view->widget(),&gui::VsgQtWidget::initializationFailed,&window,[&](const QString& s){error=s;});
  if(!topicPath){config.remove(OceanFeature::kId);if(!std::getenv("VSGRAYSIM_OCEAN_WEATHER_PASS"))config.remove(CloudFeature::kId);else config.add(CloudFeature::kId,{{"cover",.65},{"volume",true},{"cumulus_count",36},{"cumulus_altitude",1200},{"stratus_altitude",1800},{"wind_speed",6},{"wind_az",70}});}if(!topicPath)config.add(EarthView::kId,{{"map_json",std::filesystem::absolute("config/earth/default.map.json").string()},{"lat",anchor.lat_deg},{"lon",anchor.lon_deg},{"alt",anchor.alt_m},{"view_height",400},{"cloud_objects",true},{"scene_context",coastal}});config.add(VoxelSceneFeature::kId,{{"scene_json",scenePath},{"background_loading",bool(topicPath)},{"paused",true},{"advance_from_frames",false},{"frame_scene",false}});view->applyConfig(config);window.show();QElapsedTimer deadline;deadline.start();while(!ready&&error.isEmpty()&&deadline.elapsed()<45000)pump(10);check(ready&&error.isEmpty(),"ocean viewport failed to initialise");
  auto* feature=view->featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);size_t preparationFrames=0;QElapsedTimer preparing;preparing.start();while(!feature->runtime()&&feature->lastError().empty()&&preparing.elapsed()<600000){const auto before=view->context().viewer()->getFrameStamp()->frameCount;view->markActivity();view->renderFrame();if(view->context().viewer()->getFrameStamp()->frameCount!=before)++preparationFrames;pump(5);}view->setProperty("topicPreparationMs",double(preparing.elapsed()));view->setProperty("topicPreparationFrames",qulonglong(preparationFrames));if(!feature->runtime())throw std::runtime_error("topic preparation failed: "+feature->lastError());auto& scene=*feature->runtime();const auto initial=scene.snapshot();const bool naval=initial->objects.count("vessel")&&(initial->objects.at("vessel").localBounds().max.z-initial->objects.at("vessel").localBounds().min.z)>80.;view->setAutoFrame(false);view->setIdleSuspend(false);
@@ -77,7 +91,7 @@ void runEarthOceanCapture(const QString& output,bool interactive){
   auto* sea=new QShortcut(QKeySequence("6"),&window);QObject::connect(sea,&QShortcut::activated,&window,[&]{seaState=(seaState+1)%3;auto o=scene.snapshot()->ocean->encode();o["wave_height_m"]=heights[seaState];o["wave_length_m"]=seaState==2?42:24;o["wind_speed_mps"]=winds[seaState];o.erase("harmonics");oceanEdit(o);});
   auto* fog=new QShortcut(QKeySequence("7"),&window);QObject::connect(fog,&QShortcut::activated,&window,[&]{auto o=scene.snapshot()->ocean->encode();o["sea_fog"]={{"visibility_m",scene.snapshot()->ocean->fogVisibility>0?0:1600},{"height_m",45}};oceanEdit(o);});
   auto* utc=new QShortcut(QKeySequence("8"),&window);QObject::connect(utc,&QShortcut::activated,&window,[&]{timeOfDay=(timeOfDay+1)%3;if(auto* sky=view->featureAs<SkyFeature>(SkyFeature::kId))sky->configure({{"year",2026},{"month",9},{"day",26},{"hours_utc",timeOfDay==0?4.:timeOfDay==1?9.5:16.}});});
-  int detailIndex=0;auto* details=new QShortcut(QKeySequence("9"),&window);QObject::connect(details,&QShortcut::activated,&window,[&]{if(!naval)return;const vsg::dvec3 eyes[4]={{32,17,-87},{27,25,-12},{24,41,-12},{28,23,75}},targets[4]={{0,7,-60},{0,20,-12},{0,34,-12},{0,10,52}};const auto state=scene.snapshot();const auto matrix=state->objects.at("vessel").pose(state->tick,state->fixedStep);camera(matrix*eyes[detailIndex],matrix*targets[detailIndex]);detailIndex=(detailIndex+1)%4;});
+  int detailIndex=0;auto* details=new QShortcut(QKeySequence("9"),&window);QObject::connect(details,&QShortcut::activated,&window,[&]{if(!naval)return;const vsg::dvec3 eyes[4]={{32,17,-87},{27,25,-12},{24,41,-12},{28,23,75}},targets[4]={{0,7,-60},{0,20,-12},{0,34,-12},{0,10,52}};const auto state=scene.snapshot();const auto matrix=simcore::toScene(state->objects.at("vessel").pose(state->tick,state->fixedStep));camera(matrix*eyes[detailIndex],matrix*targets[detailIndex]);detailIndex=(detailIndex+1)%4;});
   auto* widget=view->widget();
   widget->setProperty("sceneAudioRequested",true);
   auto* audio=new QShortcut(QKeySequence("M"),&window);
@@ -124,12 +138,12 @@ void runEarthOceanCapture(const QString& output,bool interactive){
   widget->setProperty("sceneAcousticProbe",QStringLiteral("mount-check"));
   camera({-25.,20.,-27.},{2.,25.,-1.});
   const auto project=VoxelSceneProject::open(topicPath);
-  VoxelEquipmentRuntime sensors(scene,project.equipmentConfig(),view->context().window()->getDevice());
+  VoxelEquipmentRuntime sensors(scene,project.equipmentConfig(),view->context().sensorDevice());
   auto& broker=SimDataBroker::instance();
   check(broker.subscribe(887),"could not subscribe actual optics fixture");
   const vsg::dvec3 listener={4.,9.,-12.};
   const auto vec=[](const json& value){const auto p=value.get<std::array<double,3>>();return vsg::dvec3{p[0],p[1],p[2]};};
-  const auto coords=[](const vsg::dvec3& p){return json::array({p.x,p.y,p.z});};
+  const auto coords=[](const auto& p){return json::array({p.x,p.y,p.z});};
   const std::array<std::string,4> names{"platform:880/engine","platform:883/main_rotor","platform:883/tail_rotor","equipment:887/fan"};
   std::vector<std::array<vsg::dvec3,4>> recorded;
   json paths=json::object(),impact,contactOnset,heardImpact;
@@ -144,7 +158,7 @@ void runEarthOceanCapture(const QString& output,bool interactive){
    const auto target=std::min(3.30,clock.elapsed()*.001);
    while(scene.snapshot()->timeSeconds()+1e-8<target){
     const auto state=scene.snapshot();
-    const auto pose=[&](const char* name){return state->objects.at(name).pose(state->tick,state->fixedStep);};
+    const auto pose=[&](const char* name){return simcore::toScene(state->objects.at(name).pose(state->tick,state->fixedStep));};
     if(recorded.size()==state->tick)recorded.push_back({pose("flyover")*vsg::dvec3{0.,0.,.6},
         pose("main-rotor")*vsg::dvec3{},pose("tail-rotor")*vsg::dvec3{},pose("body")*vsg::dvec3{.72,-.14,1.975}});
     scene.advanceTo(state->timeSeconds()+state->fixedStep,1);
@@ -160,10 +174,10 @@ void runEarthOceanCapture(const QString& output,bool interactive){
      }
      if(c.a=="crate"){
       impulses[c.b]=std::max(impulses[c.b],c.impulseNs);
-      if(c.b=="contact-pad"||c.b=="taipei-terrain")contacts[current->tick].push_back(c.pointB);
+      if(c.b=="contact-pad"||c.b=="taipei-terrain")contacts[current->tick].emplace_back(c.pointB.x,c.pointB.y,c.pointB.z);
      }else if(c.b=="crate"){
       impulses[c.a]=std::max(impulses[c.a],c.impulseNs);
-      if(c.a=="contact-pad"||c.a=="taipei-terrain")contacts[current->tick].push_back(c.pointA);
+      if(c.a=="contact-pad"||c.a=="taipei-terrain")contacts[current->tick].emplace_back(c.pointA.x,c.pointA.y,c.pointA.z);
      }
     }
     if(!off&&current->timeSeconds()>=2.25){
@@ -215,7 +229,7 @@ void runEarthOceanCapture(const QString& output,bool interactive){
     {"paths",paths},{"impact",impact},{"working_vis_frames",broker.channelStats(887).published_frames},
     {"rejected_sensor_windows",stats.rejectedWindows},{"reading_count",readingCount},{"collision_ticks",contacts.size()},
     {"crate_contact_max_impulse_ns",impulses},{"contact_onset",contactOnset},{"last_impact_path",heardImpact},
-    {"crate_position_final_m",coords(scene.snapshot()->objects.at("crate").pose(scene.snapshot()->tick,scene.snapshot()->fixedStep)*vsg::dvec3{})},
+    {"crate_position_final_m",coords(simcore::toScene(scene.snapshot()->objects.at("crate").pose(scene.snapshot()->tick,scene.snapshot()->fixedStep))*vsg::dvec3{})},
     {"fan_silent_after_power_off",fanSilent},{"playback_active",device}};
   std::ofstream(directory/"named-mounts-validation.json")<<report.dump(2)<<'\n';
   check(scene.snapshot()->timeSeconds()>=3.30&&readingCount>20&&device,"native named-mount scene did not produce audio");
@@ -287,7 +301,7 @@ void runEarthOceanCapture(const QString& output,bool interactive){
   check(!scene.advanceTo(18.,1000).pendingSteps,"underwater scene did not reach sampling tick");
   scene.setPaused(true);
   const auto state=scene.snapshot();
-  const auto target=state->objects.at("alvin").pose(state->tick,state->fixedStep)*vsg::dvec3{};
+  const auto target=simcore::toScene(state->objects.at("alvin").pose(state->tick,state->fixedStep))*vsg::dvec3{};
   camera(target+vsg::dvec3{-7.2,1.6,2.7},target);
   capture("alvin-underwater");
   std::ofstream(directory/"underwater.json")<<json{{"tick",state->tick},{"seconds",state->timeSeconds()},
@@ -321,7 +335,7 @@ void runEarthOceanCapture(const QString& output,bool interactive){
  if(missionCheck) {
   const auto matrix=[&](const char* id){
    const auto state=scene.snapshot();
-   return state->objects.at(id).pose(state->tick,state->fixedStep);
+   return simcore::toScene(state->objects.at(id).pose(state->tick,state->fixedStep));
   };
   const auto position=[&](const char* id){return matrix(id)*vsg::dvec3{};};
   const auto spacing=[&](const char* a,const char* b){return vsg::length(position(a)-position(b));};
@@ -342,9 +356,9 @@ void runEarthOceanCapture(const QString& output,bool interactive){
    json geometry=json::object();
    for(const auto& [id,object]:state->objects){
     check(object.volume==initial->objects.at(id).volume&&object.volume->occupiedCount()>0&&
-       feature->display().placements.at(id)->matrix==object.pose(state->tick,state->fixedStep),
+       feature->display().placements.at(id)->matrix==simcore::toScene(object.pose(state->tick,state->fixedStep)),
        "mission component geometry or viewport diverged from the voxel snapshot");
-    const auto p=object.pose(state->tick,state->fixedStep)*vsg::dvec3{};
+    const auto p=simcore::toScene(object.pose(state->tick,state->fixedStep))*vsg::dvec3{};
     geometry[id]={{"position_m",{p.x,p.y,p.z}},{"occupied_voxels",object.volume->occupiedCount()}};
    }
    cases.push_back({{"file",name},{"tick",state->tick},{"seconds",state->timeSeconds()},{"objects",std::move(geometry)}});
@@ -375,7 +389,7 @@ void runEarthOceanCapture(const QString& output,bool interactive){
   shot("07-swot-deployed",position("swot-spacecraft"),{21,16,22});
   const auto state=scene.snapshot();
   const auto retained=scene.sample(state->timeSeconds()-.5*state->fixedStep);
-  check(retained->timeSeconds()<state->timeSeconds()&&retained->objects.at("swot-spacecraft").basePose!=matrix("swot-spacecraft"),
+  check(retained->timeSeconds()<state->timeSeconds()&&retained->objects.at("swot-spacecraft").basePose!=simcore::toBody(matrix("swot-spacecraft")),
       "fractional sensor sampling did not follow the authored track");
   const auto saved=(directory/"mission-checkpoint.json").string();
   scene.saveCheckpoint(saved);
@@ -392,7 +406,7 @@ void runEarthOceanCapture(const QString& output,bool interactive){
   const auto configuration=VoxelSceneProject::open(topicPath).equipmentConfig();
   const auto pose=[&](std::string_view id){
    const auto state=scene.snapshot();
-   return state->objects.at(std::string(id)).pose(state->tick,state->fixedStep)*vsg::dvec3{};
+   return simcore::toScene(state->objects.at(std::string(id)).pose(state->tick,state->fixedStep))*vsg::dvec3{};
   };
   const auto captureDetail=[&](const char* id,const char* label,const vsg::dvec3& offset){
    const auto point=pose(id);
@@ -425,7 +439,7 @@ void runEarthOceanCapture(const QString& output,bool interactive){
       "civil platform poses differ from the authored scene motion");
   render();
   for(const auto& [id,object]:state->objects)
-   check(feature->display().placements.at(id)->matrix==object.pose(state->tick,state->fixedStep),
+   check(feature->display().placements.at(id)->matrix==simcore::toScene(object.pose(state->tick,state->fixedStep)),
       "civil model display differs from the frozen world pose");
   check(first.at(1).at("rotors").at("quad-prop-1")!=rows.at(1).at("rotors").at("quad-prop-1"),
       "quadrotor animation did not advance");
@@ -438,35 +452,214 @@ void runEarthOceanCapture(const QString& output,bool interactive){
   std::cout<<"PASS: native Taipei civil models, scheduled rotor pose, navigation tick and paused scene\n";
   window.hide();pump(20);return;
  }
+ if(curtainCheck) {
+  auto* trail=view->featureAs<TrailFeature>(TrailFeature::kId);
+  check(trail&&initial->objects.count("survey-wing"),"flight curtain requires the Taipei survey aircraft");
+  camera({128.,81.,-71.},{17.,23.,-68.});
+  const auto fixedStep=initial->fixedStep;
+  for(int i=0;i<=40;++i) {
+   const double seconds=initial->timeSeconds()+i*5*fixedStep;
+   scene.setPaused(false);
+   scene.advanceTo(seconds,5);
+   scene.setPaused(true);
+   render();
+  }
+  const auto tick=scene.snapshot()->tick;
+  const auto segments=trail->curtainSegmentCount();
+  check(segments>=30,"observed Taipei flights did not produce a ground-projected curtain");
+  const auto state=scene.snapshot();
+  const auto sceneToContent=vsg::inverse(view->context().contentModel())*chart;
+  const auto root=simcore::toScene(state->objects.at("survey-wing").pose(tick,fixedStep));
+  const auto head=trail->displayedTrackHead("survey-wing");
+  check(head&&vsg::length(*head-sceneToContent*(root*vsg::dvec3(0.,0.,.45)))<1e-8&&
+      vsg::length(*head-sceneToContent*(root*vsg::dvec3{}))>.4,"flight curtain does not follow the authored aircraft tail mount");
+  view->setFeatureEnabled(TrailFeature::kId,false);
+  capture("01-flight-curtain-off");
+  view->setFeatureEnabled(TrailFeature::kId,true);
+  capture("02-flight-curtain-on");
+  pump(260);render();
+  check(scene.snapshot()->tick==tick&&trail->curtainSegmentCount()==segments,"wall time advanced a paused flight curtain");
+  scene.setPaused(false);
+  scene.advanceTo((tick+1)*fixedStep,1);
+  scene.setPaused(true);
+  render();
+  check(scene.snapshot()->tick==tick+1&&trail->curtainSegmentCount()>segments,"single-step did not extend the curtain");
+  const auto steppedSegments=trail->curtainSegmentCount();
+  const auto landAt=[&](double x,double z) {
+   return raycastVoxelScene(*initial,{x,1000.,z},{0.,-1.,0.},1100.,true,"taipei-coast");
+  };
+  std::optional<vsg::dvec3> land;
+  double bestSlope=0.;
+  for(int x=-9000;x<=9000;x+=500)for(int z=-9000;z<=9000;z+=500){
+   const auto from=landAt(x,z),to=landAt(x,z-120);
+   if(!from||!to||from->position.y<22.||to->position.y<22.||from->position.y>170.||to->position.y>170.)continue;
+   const double slope=std::abs(from->position.y-to->position.y);
+   if(slope>bestSlope&&slope<45.){land=simcore::toScene(from->position);bestSlope=slope;}
+  }
+  check(land.has_value(),"could not select a Taipei land profile for the flight curtain");
+  const double altitude=std::max(land->y,landAt(land->x,land->z-120)->position.y)+100.;
+  scene.edit(json::array({{{"kind","place"},{"object","survey-wing"},{"position_m",{land->x,altitude,land->z}},
+       {"velocity_mps",{0,0,-28}}}}),scene.snapshot()->revision);
+  trail->clear();
+  camera({land->x+222.,altitude+63.,land->z-125.},{land->x,altitude-48.,land->z-57.});
+  const double landStart=scene.snapshot()->timeSeconds();
+  for(int i=0;i<=40;++i){
+   scene.setPaused(false);scene.advanceTo(landStart+i*5*fixedStep,5);scene.setPaused(true);render();
+  }
+  check(trail->curtainSegmentCount()>=30,"Taipei terrain did not receive the projected flight curtain");
+  view->setFeatureEnabled(TrailFeature::kId,false);
+  capture("03-flight-over-land-off");
+  view->setFeatureEnabled(TrailFeature::kId,true);
+  capture("04-flight-over-land-on");
+  std::ofstream(directory/"flight-curtain.json")<<json{{"tick",tick},{"paused_segments",segments},
+      {"single_step_segments",steppedSegments},{"land_segments",trail->curtainSegmentCount()},
+      {"land_height_change_m",bestSlope},{"utc",initial->utcOrigin}}.dump(2)<<'\n';
+  std::cout<<"PASS: native Taipei flight curtain, paused history and single-step projection\n";
+  window.hide();pump(20);return;
+ }
+ if(radarGroundCheck) {
+  const auto equipment=VoxelSceneProject::open(topicPath).equipmentConfig();
+  check(!equipment.visualOnly&&equipment.equipment.size()==1,"expected one active ground radar");
+  const auto& spec=equipment.equipment.front();
+  const auto radarId=spec.sensor.id;
+  auto* equipmentView=view->featureAs<SensorFovFeature>(SensorFovFeature::kId);
+  check(equipmentView,"ground radar overlay missing");
+  equipmentView->configure(json::object());
+  auto& broker=SimDataBroker::instance();
+  broker.enableHostFrameCache(true);
+  VoxelEquipmentRuntime runtime(scene,equipment,view->context().sensorDevice());
+  check(broker.subscribe(radarId),"ground radar subscription failed");
+  scene.setPaused(false);
+  const auto targetTime=initial->timeSeconds()+2.*spec.sensor.period_seconds;
+  while(scene.snapshot()->timeSeconds()<targetTime-1.e-9){
+   const auto next=scene.snapshot()->timeSeconds()+initial->fixedStep;
+   scene.advanceTo(next,1);
+   runtime.advanceMeasurements();
+  }
+  scene.setPaused(true);
+  const auto state=scene.snapshot();
+  const auto frame=broker.radarSnapshot(radarId);
+  check(frame&&frame->ground&&!frame->ground->empty(),"actual GPU terrain returns missing");
+  const auto strongest=std::max_element(frame->ground->begin(),frame->ground->end(),
+   [](const auto& a,const auto& b){return a.power_relative<b.power_relative;});
+  const auto aperture=voxelEquipmentAperture(spec,*state);
+  const auto obstruction=raycastVoxelScene(*state,aperture.position,aperture.forward,frame->range_max,true);
+  check(obstruction&&obstruction->distance<frame->range_max,"Taipei reference beam should intersect the terrain");
+  const auto data=voxelEquipmentVisualTelemetry(equipment,*state,true,[&](double seconds){return scene.sample(seconds);});
+  const auto& observation=data.at("items").front().at("radar_observation");
+  check(observation.at("frame_id")==frame->frame_id && observation.at("slant_range_m")==strongest->slant_range_m,
+        "3D range label and actual radar ground frame disagree");
+  const auto range=frame->range_max;
+  const auto centre=simcore::toScene(aperture.position)+vsg::normalize(simcore::toScene(aperture.forward))*(.52*obstruction->distance);
+  const auto side=vsg::normalize(vsg::cross(simcore::toScene(aperture.up),simcore::toScene(aperture.forward)));
+  camera(centre+side*(.46*range)+vsg::dvec3(0.,.26*range,.09*range),centre);
+  equipmentView->setEnabled(false);
+  render();
+  capture("01-overlay-off");
+  equipmentView->setEnabled(true);
+  feature->setEquipmentVisuals(data);
+  for(int i=0;i<3;++i)render();
+  const auto shown=equipmentView->displayedEquipmentPose(radarId);
+  check(shown&&shown->observedGroundRangeMetres==strongest->slant_range_m&&shown->terrainOnAxisMetres&&
+        std::abs(*shown->terrainOnAxisMetres-obstruction->distance)<1.e-8,
+        "displayed shadow and observation diverged from their truth sources");
+  capture("02-terrain-shadow-and-ground-return");
+  broker.unsubscribe(radarId);
+  auto noObservation=voxelEquipmentVisualTelemetry(equipment,*state,true,[&](double seconds){return scene.sample(seconds);});
+  check(!noObservation.at("items").front().contains("radar_observation"),"stale echo retained after unsubscribe");
+  feature->setEquipmentVisuals(std::move(noObservation));
+  render();
+  check(!equipmentView->displayedEquipmentPose(radarId)->observedGroundRangeMetres &&
+        equipmentView->equipmentGeometryBuilds()==1,"echo expiry removed or rebuilt the gate");
+  std::ofstream(directory/"radar-ground-visual.json")<<json{{"scene",scenePath},{"utc",initial->utcOrigin},
+   {"range_gate_m",frame->range_max},{"central_terrain_intersection_m",obstruction->distance},
+   {"ground_sample_count",frame->ground->size()},{"observation",observation}}.dump(2)<<'\n';
+  std::cout<<"PASS: native Taipei terrain shadow and GPU ground observation, gate "<<range
+           <<" m, terrain "<<obstruction->distance<<" m, echo "<<strongest->slant_range_m<<" m\n";
+  window.hide();pump(20);return;
+ }
  if(equipmentCheck) {
   auto* equipmentView=view->featureAs<SensorFovFeature>(SensorFovFeature::kId);
   check(equipmentView&&initial->objects.count("vessel"),"equipment overlay capture requires a vessel and the sensor viewport feature");
   const auto equipment=VoxelSceneProject::open(topicPath).equipmentConfig();
-  check(equipment.equipment.size()==4,"equipment capture needs the four authored preview models");
+  check(equipment.equipment.size()==3&&initial->objects.count("sps49-antenna"),
+      "CG-57 capture requires the SPS-49 assembly and the two bridge cameras");
   const uint32_t radarId=equipment.equipment.front().sensor.id;
-  const vsg::dvec3 eye(37.,29.,40.),target(0.,2.,0.);
+  const vsg::dvec3 eye(108.,76.,150.),target(0.,18.,-10.);
   camera(eye,target);
+  const auto inspect=[&](const VoxelSceneSnapshot& state){
+   const auto pose=simcore::toScene(state.objects.at("vessel").pose(state.tick,state.fixedStep));
+   check(feature->display().placements.at("vessel")->matrix==pose,"ship visual differs from authoritative pose");
+   for(const auto& spec:equipment.equipment){
+    const auto shown=equipmentView->displayedEquipmentPose(spec.sensor.id);
+    if(equipmentSweep&&spec.sensor.id!=radarId){
+     check(!shown,"the radar capture contains a bridge camera overlay");
+     continue;
+    }
+    check(shown.has_value()&&shown->simulationSeconds==state.timeSeconds(),"equipment pose did not use snapshot time");
+    const auto& mount=state.objects.at(spec.mountObject);
+    const auto mountPose=simcore::toScene(mount.pose(state.tick,state.fixedStep));
+    check(feature->display().placements.at(spec.mountObject)->matrix==mountPose&&
+        vsg::length(shown->origin-mountPose*simcore::toScene(spec.aperture.position))<1e-8,"equipment moved off its rendered mount");
+    const auto aperture=voxelEquipmentAperture(spec,state);
+    const double expected=spec.scan?spec.scan->angleDegrees(state.timeSeconds()):
+        mount.rotor?vsg::degrees(mount.rotor->angleAt(state.timeSeconds())):0.;
+    check(std::abs(std::remainder(shown->azimuthDegrees-expected,360.))<1e-9,"model scan phase differs from simulation time");
+    check(vsg::length(shown->direction-vsg::normalize(simcore::toScene(aperture.forward)))<1e-8,"beam direction differs from equipment aperture");
+   }
+  };
+  if(equipmentSweep){
+   const auto& drive=*initial->objects.at("sps49-antenna").rotor;
+   const double period=60./std::abs(drive.rpm);
+   constexpr int ticksPerFrame=2;
+   const double frameSeconds=initial->fixedStep*ticksPerFrame;
+   const auto intervalCount=std::llround(period/frameSeconds);
+   check(intervalCount>0&&std::abs(period-intervalCount*frameSeconds)<1e-9,"full sweep requires integral fixed-step frame intervals");
+   const double range=equipment.equipment.front().sensor.radar->range_max_m;
+   const vsg::dvec3 captureEye(range*.78,range*2.35,range*.78),captureTarget(0.,16.,0.);
+   camera(captureEye,captureTarget);
+   for(int i=0;i<4;++i)render();
+   const auto frames=directory/"frames";
+   std::filesystem::create_directories(frames);
+   json samples=json::array();
+   double previousAngle=0.,travel=0.;
+   vsg::dvec3 firstDirection;
+   for(int i=0;i<=intervalCount;++i){
+    const auto tick=initial->tick+uint64_t(i)*ticksPerFrame;
+    if(i>0){
+     scene.setPaused(false);
+     const auto next=scene.advanceTo(tick*initial->fixedStep,ticksPerFrame);
+     scene.setPaused(true);
+     check(!next.pendingSteps&&scene.snapshot()->tick==tick,"sweep capture lost fixed steps");
+    }
+    const auto snapshot=scene.snapshot();
+    view->context().setSimulationTime(snapshot->timeSeconds());
+    view->markActivity();
+    const auto image=view->renderAndGrabFrame();
+    check(!image.isNull(),"could not read the Vulkan sweep frame");
+    inspect(*snapshot);
+    const auto shown=*equipmentView->displayedEquipmentPose(radarId);
+    if(i==0)firstDirection=shown.direction;
+    else travel+=std::remainder(shown.azimuthDegrees-previousAngle,360.);
+    previousAngle=shown.azimuthDegrees;
+    samples.push_back({{"frame",i},{"tick",tick},{"seconds",shown.simulationSeconds},{"azimuth_deg",travel}});
+    const auto filename=QStringLiteral("frame-%1.png").arg(i,4,10,QLatin1Char('0'));
+    check(image.save(QString::fromStdString((frames/filename.toStdString()).string()),"PNG",78),"could not save the sweep frame");
+    if(i==intervalCount)check(vsg::length(shown.direction-firstDirection)<1e-8,"antenna did not return to its initial direction");
+   }
+   check(std::abs(std::abs(travel)-360.)<1e-8&&equipmentView->equipmentGeometryBuilds()==1,
+       "expected one complete antenna revolution without rebuilding the overlays");
+   std::ofstream(directory/"sweep.json")<<json{{"scene",scenePath},{"utc",initial->utcOrigin},
+       {"eye_m",{captureEye.x,captureEye.y,captureEye.z}},{"target_m",{captureTarget.x,captureTarget.y,captureTarget.z}},
+       {"sim_seconds",period},{"fps",1./frameSeconds},{"rotation_deg",travel},{"frames",std::move(samples)}}.dump(2)<<'\n';
+   std::cout<<"PASS: CG-57 Vulkan capture, "<<period<<" simulation seconds, "
+       <<intervalCount+1<<" frames, "<<travel<<" degrees\n";
+   window.hide();pump(20);return;
+  }
   equipmentView->setEnabled(false);
   for(int i=0;i<3;++i)render();
   capture("01-overlay-off");
   equipmentView->setEnabled(true);
-  const auto inspect=[&](const VoxelSceneSnapshot& state){
-   const auto pose=state.objects.at("vessel").pose(state.tick,state.fixedStep);
-   check(feature->display().placements.at("vessel")->matrix==pose,"ship visual differs from authoritative pose");
-   for(const auto& spec:equipment.equipment){
-    const auto shown=equipmentView->displayedEquipmentPose(spec.sensor.id);
-    check(shown.has_value()&&shown->simulationSeconds==state.timeSeconds(),"equipment pose did not use snapshot time");
-    check(vsg::length(shown->origin-pose*spec.aperture.position)<1e-8,"equipment moved off its ship mount");
-    const double expected=spec.visual->previewPeriodSeconds==0.?0.:
-        std::remainder(spec.visual->phaseDegrees+state.timeSeconds()*360./spec.visual->previewPeriodSeconds,360.);
-    check(std::abs(shown->azimuthDegrees-expected)<1e-9,"model scan phase differs from simulation time");
-    const auto base=spec.aperture.forward;
-    const auto right=vsg::normalize(vsg::cross(spec.aperture.up,base));
-    const double radians=vsg::radians(expected);
-    const auto world=pose*vsg::dvec4(base*std::cos(radians)+right*std::sin(radians),0.);
-    check(vsg::length(shown->direction-vsg::dvec3(world.x,world.y,world.z))<1e-8,"beam direction differs from equipment pose");
-   }
-  };
   render();
   inspect(*initial);
   capture("02-overlay-start");
@@ -499,7 +692,13 @@ void runEarthOceanCapture(const QString& output,bool interactive){
   step(initial->timeSeconds()+25*initial->fixedStep,25);
   const auto later=*equipmentView->displayedEquipmentPose(radarId);
   capture("03-overlay-after-25-steps");
-  check(equipmentView->equipmentGeometryBuilds()==4,"phase or movement rebuilt static equipment geometry");
+  check(equipmentView->equipmentGeometryBuilds()==3,"phase or movement rebuilt static equipment geometry");
+  const auto aperture=voxelEquipmentAperture(equipment.equipment.front(),*scene.snapshot());
+  const double range=equipment.equipment.front().sensor.radar->range_max_m;
+  const auto centre=simcore::toScene(aperture.position)+simcore::toScene(aperture.forward)*(.50*range);
+  const auto side=vsg::normalize(vsg::cross(simcore::toScene(aperture.up),simcore::toScene(aperture.forward)));
+  camera(centre+side*(.94*range)+vsg::dvec3(0.,.67*range,0.),centre);
+  capture("04-parameter-scale");
   equipmentView->configure(json::object());
   auto stale=voxelEquipmentVisualTelemetry(equipment,*initial);
   feature->setEquipmentVisuals(std::move(stale));
@@ -507,12 +706,13 @@ void runEarthOceanCapture(const QString& output,bool interactive){
   check(!equipmentView->displayedEquipmentPose(radarId).has_value(),"stale equipment data remained attached to a newer snapshot");
   std::ofstream(directory/"equipment-visual.json")<<json{
       {"scene",scenePath},{"utc",initial->utcOrigin},{"position_local_m",{eye.x,eye.y,eye.z}},
-      {"target_local_m",{target.x,target.y,target.z}},{"model_count",4},
-      {"radar_1_initial_deg",-15.},{"radar_1_after_one_step_deg",oneStep.azimuthDegrees},
+      {"target_local_m",{target.x,target.y,target.z}},{"model_count",3},
+      {"radar_1_initial_deg",0.},{"radar_1_after_one_step_deg",oneStep.azimuthDegrees},
       {"radar_1_after_25_steps_deg",later.azimuthDegrees},{"seconds",later.simulationSeconds},
+      {"radar_parameters",voxelEquipmentVisualTelemetry(equipment,*scene.snapshot()).at("items").at(0)},
       {"geometry_builds",equipmentView->equipmentGeometryBuilds()},
       {"native_render_ms_disabled",baselineRender},{"native_render_ms_enabled",enabledRender}}.dump(2)<<'\n';
-  std::cout<<"PASS: native Taipei equipment mounts, four models, paused phase, exact single step and stale snapshot rejection\n";
+  std::cout<<"PASS: native Taipei CG-57, source antenna and wave lobe, paused phase, single step and stale snapshot rejection\n";
   window.hide();pump(20);return;
  }
  if(std::getenv("VSGRAYSIM_SURFACE_MOTION_CHECK")) {
@@ -524,7 +724,7 @@ void runEarthOceanCapture(const QString& output,bool interactive){
    scene.setPaused(false);scene.advanceTo(initial->timeSeconds()+i*initial->fixedStep);scene.setPaused(true);
    render();renderMs.push_back(lastNativeRenderMs);
    const auto state=scene.snapshot();const auto& boat=state->objects.at("vessel");
-   const auto pose=boat.pose(state->tick,state->fixedStep);
+   const auto pose=simcore::toScene(boat.pose(state->tick,state->fixedStep));
    check(feature->display().placements.at("vessel")->matrix==pose,"ship view did not use the authoritative rigid pose");
    const auto packets=voxelEquipmentPlatformTelemetry(telemetry,state);check(packets.size()==1,"ship telemetry missing");
    const auto& packet=packets.front();
@@ -555,19 +755,19 @@ void runEarthOceanCapture(const QString& output,bool interactive){
  for(int frame=0;frame<80;++frame){QElapsedTimer time;time.start();scene.setPaused(false);auto advance=scene.advanceTo(3.02+frame*.1,16);scene.setPaused(true);check(!advance.pendingSteps,"ocean capture lost simulation time");const double ms=time.nsecsElapsed()/1e6;
   const double u=double(frame%20)/19.;auto mix=[](vsg::dvec3 a,vsg::dvec3 b,double u){return a*(1-u)+b*u;};
   if(frame<20)camera(mix({22,7,24},{12,2.2,18},u),{0,.2,0});else if(frame<40)camera(mix({12,2.2,18},{9,-2,14},u),{-2,-2,-2});else if(frame<60)camera(mix({9,-2,14},{3,-5,11},u),{-5,-5,-3});else camera(mix({3,-5,11},{1,-9,13},u),{-1,-12,0});
-  const double renderMs=render(),nativeRenderMs=lastNativeRenderMs;advances.push_back(ms);renders.push_back(renderMs);complete.push_back(ms+renderMs);const auto s=scene.snapshot();const auto& vessel=s->objects.at("vessel");const auto pose=vessel.pose(s->tick,s->fixedStep);const auto centre=pose*vessel.localCentreOfMass();minHeave=std::min(minHeave,centre.y);maxHeave=std::max(maxHeave,centre.y);maxRoll=std::max(maxRoll,std::acos(std::clamp(pose[1][1],-1.,1.))*180/vsg::PI);check(std::abs(vessel.massKg()-initialMass)<1e-6,"water coupling changed voxel mass");
-  for(const auto& [id,o]:s->objects)check(feature->display().placements.at(id)->matrix==o.pose(s->tick,s->fixedStep),"water display and published physical poses differ");
-  for(int z=-2;z<=2;++z)for(int x=-2;x<=2;++x){const vsg::dvec3 p(x*2.+18.,8.,z*2.+18.);double distance;check(s->ocean->intersectSurface(p,{0,-1,0},s->timeSeconds(),20,distance),"water surface ray missed");rangeError=std::max(rangeError,std::abs((8.-distance)-s->ocean->sample(p.x,p.z,s->timeSeconds()).height));}
+  const double renderMs=render(),nativeRenderMs=lastNativeRenderMs;advances.push_back(ms);renders.push_back(renderMs);complete.push_back(ms+renderMs);const auto s=scene.snapshot();const auto& vessel=s->objects.at("vessel");const auto pose=simcore::toScene(vessel.pose(s->tick,s->fixedStep));const auto centre=pose*simcore::toScene(vessel.localCentreOfMass());minHeave=std::min(minHeave,centre.y);maxHeave=std::max(maxHeave,centre.y);maxRoll=std::max(maxRoll,std::acos(std::clamp(pose[1][1],-1.,1.))*180/vsg::PI);check(std::abs(vessel.massKg()-initialMass)<1e-6,"water coupling changed voxel mass");
+  for(const auto& [id,o]:s->objects)check(feature->display().placements.at(id)->matrix==simcore::toScene(o.pose(s->tick,s->fixedStep)),"water display and published physical poses differ");
+  for(int z=-2;z<=2;++z)for(int x=-2;x<=2;++x){const vsg::dvec3 p(x*2.+18.,8.,z*2.+18.);double distance;check(s->ocean->intersectSurface(simcore::toBody(p),{0,-1,0},s->timeSeconds(),20,distance),"water surface ray missed");rangeError=std::max(rangeError,std::abs((8.-distance)-s->ocean->sample(p.x,p.z,s->timeSeconds()).height));}
   const auto underwater=traceVoxelOceanScene(*s,{20,-4,20},{0,-1,0},30);check(underwater.hit&&underwater.hit->object=="assumed-bed"&&underwater.waterLength>5,"underwater optical query lost the physical seabed");
   const auto floor=scene.rigidRaycast({20,0,20},{0,-1,0},30);check(floor&&floor->distance>10,"DSM sea surface became a solid water collider");
-  capture(QString("route-%1").arg(frame,3,10,QChar('0')).toStdString());report["frames"].push_back({{"seconds",s->timeSeconds()},{"advance_simulation_ms",frame?100:20},{"buoyancy_wall_ms",advance.buoyancyMs},{"water_drag_wall_ms",advance.waterDragMs},{"water_total_wall_ms",advance.waterMs},{"advance_wall_ms",ms},{"render_submit_wait_ms",nativeRenderMs},{"render_wall_ms",renderMs},{"complete_wall_ms",ms+renderMs},{"heave_m",centre.y},{"speed_mps",vsg::length(vessel.velocity)}});
+  capture(QString("route-%1").arg(frame,3,10,QChar('0')).toStdString());report["frames"].push_back({{"seconds",s->timeSeconds()},{"advance_simulation_ms",frame?100:20},{"buoyancy_wall_ms",advance.buoyancyMs},{"water_drag_wall_ms",advance.waterDragMs},{"water_total_wall_ms",advance.waterMs},{"advance_wall_ms",ms},{"render_submit_wait_ms",nativeRenderMs},{"render_wall_ms",renderMs},{"complete_wall_ms",ms+renderMs},{"heave_m",centre.y},{"speed_mps",glm::length(vessel.velocity)}});
  }
  // An additional fixed camera watches a controlled propulsion impulse.
  // The preceding 80 frames retain the original route/camera/UTC comparison.
- const auto start=scene.snapshot();const auto& ship=start->objects.at("vessel");const auto centre=ship.pose(start->tick,start->fixedStep)*ship.localCentreOfMass();
+ const auto start=scene.snapshot();const auto& ship=start->objects.at("vessel");const auto centre=simcore::toScene(ship.pose(start->tick,start->fixedStep))*simcore::toScene(ship.localCentreOfMass());
  camera({centre.x+10,5,centre.z+14},{centre.x,.2,centre.z-3});
  report["wake_pass"]=json::array();std::vector<double> wakeAdvance,wakeRender,wakeComplete;
- for(int i=0;i<40;++i){QElapsedTimer clock;clock.start();scene.setPaused(false);const auto advance=scene.advanceTo(11.02+i*.1,16);scene.setPaused(true);check(!advance.pendingSteps,"wake pass lost simulation steps");const double ms=clock.nsecsElapsed()/1e6,renderMs=render();const auto state=scene.snapshot();for(const auto& [id,o]:state->objects)check(feature->display().placements.at(id)->matrix==o.pose(state->tick,state->fixedStep),"wake pass display/physics pose mismatch");wakeAdvance.push_back(ms);wakeRender.push_back(renderMs);wakeComplete.push_back(ms+renderMs);report["wake_pass"].push_back({{"seconds",state->timeSeconds()},{"advance_simulation_ms",100},{"buoyancy_wall_ms",advance.buoyancyMs},{"water_drag_wall_ms",advance.waterDragMs},{"water_total_wall_ms",advance.waterMs},{"advance_wall_ms",ms},{"render_submit_wait_ms",lastNativeRenderMs},{"render_wall_ms",renderMs},{"complete_wall_ms",ms+renderMs},{"wake_packets",state->ocean->wakes.size()}});capture(QString("wake-%1").arg(i,3,10,QChar('0')).toStdString());}
+ for(int i=0;i<40;++i){QElapsedTimer clock;clock.start();scene.setPaused(false);const auto advance=scene.advanceTo(11.02+i*.1,16);scene.setPaused(true);check(!advance.pendingSteps,"wake pass lost simulation steps");const double ms=clock.nsecsElapsed()/1e6,renderMs=render();const auto state=scene.snapshot();for(const auto& [id,o]:state->objects)check(feature->display().placements.at(id)->matrix==simcore::toScene(o.pose(state->tick,state->fixedStep)),"wake pass display/physics pose mismatch");wakeAdvance.push_back(ms);wakeRender.push_back(renderMs);wakeComplete.push_back(ms+renderMs);report["wake_pass"].push_back({{"seconds",state->timeSeconds()},{"advance_simulation_ms",100},{"buoyancy_wall_ms",advance.buoyancyMs},{"water_drag_wall_ms",advance.waterDragMs},{"water_total_wall_ms",advance.waterMs},{"advance_wall_ms",ms},{"render_submit_wait_ms",lastNativeRenderMs},{"render_wall_ms",renderMs},{"complete_wall_ms",ms+renderMs},{"wake_packets",state->ocean->wakes.size()}});capture(QString("wake-%1").arg(i,3,10,QChar('0')).toStdString());}
  // A real-time pacing test has no screenshot/encoding sleeps and never
  // drops physics ticks. All 60 frames must actually reach the native viewer.
  const double liveBase=scene.snapshot()->timeSeconds();QElapsedTimer liveClock;liveClock.start();report["live_frames"]=json::array();
@@ -591,7 +791,7 @@ void runEarthOceanCapture(const QString& output,bool interactive){
  // enter the same canonical water field and settle/sink under existing forces.
  json drop={{"id","entry-target"},{"role","target"},{"position_m",{8,3,4}},{"velocity_mps",{.5,-3,0}},{"source",{{"type","box"},{"dimensions",{12,6,12}},{"cell_size_m",.1}}},{"material",{{"density_kg_m3",1400},{"color_rgba",{.7,.28,.08,1}}}},{"physics",{{"motion","dynamic"},{"fracture",true},{"support","none"}}}};
  scene.edit(json::array({{{"kind","add"},{"object",drop}}}),scene.snapshot()->revision);const uint64_t breakTick=scene.snapshot()->tick+1;scene.schedule({{"kind","fracture"},{"object","entry-target"},{"tick",breakTick},{"space","object"},{"point_m",{.6,.3,.6}},{"normal",{1,0,0}},{"radius_m",5},{"energy_j",1e7}});const double entryBase=scene.snapshot()->timeSeconds();camera({14,3,13},{8,0,4});report["entry_frames"]=json::array();size_t maxSpray=0;
- for(int j=1;j<=45;++j){QElapsedTimer timer;timer.start();scene.setPaused(false);const auto step=scene.advanceTo(entryBase+j*.04,8);scene.setPaused(true);check(!step.pendingSteps,"water-entry capture lost physics ticks");const double ms=timer.nsecsElapsed()/1e6,rm=render();const auto state=scene.snapshot();maxSpray=std::max(maxSpray,state->ocean->splashes.size());for(const auto& [id,o]:state->objects)check(feature->display().placements.at(id)->matrix==o.pose(state->tick,state->fixedStep),"entry fragment display/physics pose mismatch");report["entry_frames"].push_back({{"seconds",state->timeSeconds()},{"advance_simulation_ms",40},{"advance_wall_ms",ms},{"render_wall_ms",rm},{"complete_wall_ms",ms+rm},{"buoyancy_wall_ms",step.buoyancyMs},{"water_drag_wall_ms",step.waterDragMs},{"water_total_wall_ms",step.waterMs},{"splash_events",state->ocean->splashes.size()}});capture(QString("entry-%1").arg(j,3,10,QChar('0')).toStdString());}
+ for(int j=1;j<=45;++j){QElapsedTimer timer;timer.start();scene.setPaused(false);const auto step=scene.advanceTo(entryBase+j*.04,8);scene.setPaused(true);check(!step.pendingSteps,"water-entry capture lost physics ticks");const double ms=timer.nsecsElapsed()/1e6,rm=render();const auto state=scene.snapshot();maxSpray=std::max(maxSpray,state->ocean->splashes.size());for(const auto& [id,o]:state->objects)check(feature->display().placements.at(id)->matrix==simcore::toScene(o.pose(state->tick,state->fixedStep)),"entry fragment display/physics pose mismatch");report["entry_frames"].push_back({{"seconds",state->timeSeconds()},{"advance_simulation_ms",40},{"advance_wall_ms",ms},{"render_wall_ms",rm},{"complete_wall_ms",ms+rm},{"buoyancy_wall_ms",step.buoyancyMs},{"water_drag_wall_ms",step.waterDragMs},{"water_total_wall_ms",step.waterMs},{"splash_events",state->ocean->splashes.size()}});capture(QString("entry-%1").arg(j,3,10,QChar('0')).toStdString());}
  check(maxSpray>0,"falling fractured target produced no impact spray");report["maximum_entry_splash_events"]=maxSpray;report["spray_scope"]="deterministic visual ballistic droplets from swept body-bounds entry; no added liquid mass or rigid collision particles";scene.saveCheckpoint((directory/"entry-checkpoint.json").string());
  std::ofstream(directory/"ocean-acceptance.json")<<report.dump(2)<<'\n';check(maxHeave-minHeave>.03,"wind waves did not produce physical vessel heave");std::cout<<"PASS: native voxel ocean, physical heave/righting, wave ranges, seabed collision and underwater optical queries\n";window.hide();pump(20);
 }

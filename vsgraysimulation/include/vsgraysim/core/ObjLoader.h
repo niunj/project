@@ -1,48 +1,26 @@
 #pragma once
 /// @file ObjLoader.h
-/// @brief Minimal Wavefront .obj loader that produces a vsg::Node.
+/// @brief Wavefront OBJ parsing and a compatibility viewport adapter.
 ///
-/// vsgXchange ships with an `assimp` reader that would normally handle
-/// .obj/.fbx/.dae/etc.  However, the vsgXchange library installed in
-/// this environment was compiled **without** assimp support, so the
-/// `assimp` reader is a stub whose `read()` always returns `nullptr`
-/// (see `assimp_fallback.cpp.o` inside `libvsgXchange.a`).  As a
-/// consequence `vsg::read_cast<vsg::Node>("foo.obj")` silently fails
-/// for every .obj file.
-///
-/// This loader is a self-contained fallback that supports the subset
-/// of Wavefront .obj actually used by the project's models:
-///   * `v`            vertex positions
-///   * `vn`           vertex normals (used directly when present)
-///   * `vt`           texture coordinates (accepted but not textured -
-///                    a flat per-material diffuse colour is used instead)
-///   * `f v/vt/vn`     faces (fan-triangulated; missing vt/vn tolerated)
-///   * `mtllib`       material library (.mtl) reference
-///   * `usemtl`       active material assignment
-///   * `o`/`g`        object/group names (ignored)
-///
-/// The .mtl parser understands `newmtl`, `Kd` (diffuse colour) and
-/// `map_Kd` (diffuse texture - accepted but not loaded as a texture;
-/// the Kd colour is used as a flat material instead).  Each material
-/// becomes its own vsg::StateGroup + vsg::VertexIndexDraw so faces
-/// with different materials render with their correct colours.
-///
-/// The resulting node is wrapped in a Group containing one StateGroup
-/// per material, each using vsg::Builder's Phong shader with the
-/// material's diffuse colour.  When the .obj has no .mtl or the
-/// referenced material is missing, a default mid-grey material is
-/// used so the geometry is always visible.
+/// Geometry and material slots are parsed once in source order. The CPU
+/// path is suitable for voxel baking, while the viewport adapter builds
+/// VSG nodes and maintains its existing fingerprinted binary cache.
 
 #include <string>
+#include <cstdint>
+#include <optional>
 #include <vector>
 
 #include <vsg/core/ref_ptr.h>
 #include <vsg/io/Options.h>
+#include <vsg/maths/vec2.h>
+#include <vsg/maths/vec3.h>
 #include <vsg/maths/vec4.h>
 
 namespace vsg { class Node; class Options; }
 
 namespace vsgraysim {
+struct ObjMeshPart;
 
 /// Per-material-slot info (one slot per output StateGroup/VertexIndexDraw,
 /// in root-child order).  Consumed by the sensor chain to bind diffuse
@@ -68,11 +46,13 @@ struct ObjMaterialSlot
 ///                 missing the cache is considered stale and the source
 ///                 is re-parsed (so slots are always consistent with
 ///                 the returned geometry).
+/// @param parsed Optional native geometry already decoded for physics.
 /// @return A vsg::Node containing the triangulated geometry, or
 ///         null on failure (file not readable, no geometry, etc.).
 vsg::ref_ptr<vsg::Node>
 loadObjNode(const std::string& path,
             vsg::ref_ptr<vsg::Options> options,
-            std::vector<ObjMaterialSlot>* out_slots = nullptr);
+            std::vector<ObjMaterialSlot>* out_slots = nullptr,
+            const std::vector<ObjMeshPart>* parsed = nullptr);
 
 } // namespace vsgraysim

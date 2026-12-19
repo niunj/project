@@ -1,0 +1,21 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define CLOUD_COMPUTE
+#include "planet_cloud_shadow.glsl"
+
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=1) uniform Weather {vec4 advection,properties;} weather;
+layout(set=0,binding=9) uniform ShadowChart {vec4 origin,east,north,up,sun,moon;} field;
+layout(set=0,binding=10,rgba16f) uniform writeonly image2D transmittance;
+
+void main() {
+    ivec2 pixel=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size=imageSize(transmittance);
+    if(any(greaterThanEqual(pixel,size)))return;
+    vec2 offset=((vec2(pixel)+.5)/vec2(size)-.5)/field.origin.w;
+    vec3 point=field.origin.xyz+field.east.xyz*offset.x+field.north.xyz*offset.y;
+    vec2 light=vec2(1.);
+    if(field.sun.w>0.)light.x=cloudVisibilityFromPoint(point,field.sun.xyz,weather.advection,weather.properties,field.east.w);
+    if(field.moon.w>0.)light.y=cloudVisibilityFromPoint(point,field.moon.xyz,weather.advection,weather.properties,field.east.w);
+    imageStore(transmittance,pixel,vec4(light,0.,1.));
+}

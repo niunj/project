@@ -99,7 +99,7 @@ bool TerrainProduct::tryHeightAt(double wx, double wz, double& out_height) const
 // ---- Factory methods ----
 
 std::shared_ptr<TerrainProduct> TerrainProduct::create(const CRSInfo& crs,
-                                                       const vsg::dbox& bounds,
+                                                       const TerrainBounds& bounds,
                                                        double resolution,
                                                        uint32_t tile_size) {
     auto product = std::make_shared<TerrainProduct>();

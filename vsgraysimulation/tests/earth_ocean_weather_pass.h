@@ -1,4 +1,5 @@
 #pragma once
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 #include <functional>
 #include <vsgraysim/earth/SurfaceQuality.h>
 // Native Earth-program acceptance. Frozen draw and fixed-step coupled timings
@@ -226,12 +227,12 @@ inline void runOceanWeatherPass(vsgraysim::earth::VoxelScene &scene,
                     render();const double whole=total.nsecsElapsed()*1e-6;
                     const auto state=scene.snapshot();
                     for(const auto& [id,o]:state->objects)
-                        require(feature.display().placements.at(id)->matrix==o.pose(state->tick,state->fixedStep),"weather full cycle display/body pose mismatch");
+                        require(feature.display().placements.at(id)->matrix==simcore::toScene(o.pose(state->tick,state->fixedStep)),"weather full cycle display/body pose mismatch");
                     if(i%10==0&&state->objects.count("vessel")) {
                         const auto& body=state->objects.at("vessel");
-                        const auto centre=body.pose(state->tick,state->fixedStep)*body.localCentreOfMass();
+                        const auto centre=simcore::toScene(body.pose(state->tick,state->fixedStep))*simcore::toScene(body.localCentreOfMass());
                         const auto eye=centre+vsg::dvec3(0,80,0);
-                        const auto a=scene.raycast(eye,{0,-1,0},160),b=scene.rigidRaycast(eye,{0,-1,0},160);
+                        const auto a=scene.raycast(simcore::toBody(eye),{0,-1,0},160),b=scene.rigidRaycast(simcore::toBody(eye),{0,-1,0},160);
                         require(bool(a)==bool(b),"weather complete cycle ray presence mismatch");
                         if(a&&a->object=="vessel") {
                             require(b->object==a->object&&std::abs(a->distance-b->distance)<.001,"weather complete cycle collision/range mismatch");
@@ -355,9 +356,9 @@ inline void runOceanWeatherPass(vsgraysim::earth::VoxelScene &scene,
         const double draw = native();
         const auto state = scene.snapshot();
         const auto &body = state->objects.at("vessel");
-        const auto bodyPose=body.pose(state->tick,state->fixedStep);const double inclination=std::acos(std::clamp(bodyPose[1][1],-1.,1.))*180/vsg::PI;maxInclination=std::max(maxInclination,inclination);
+        const auto bodyPose=simcore::toScene(body.pose(state->tick,state->fixedStep));const double inclination=std::acos(std::clamp(bodyPose[1][1],-1.,1.))*180/vsg::PI;maxInclination=std::max(maxInclination,inclination);
         for (const auto &[id, o] : state->objects)
-            require(feature.display().placements.at(id)->matrix == o.pose(state->tick, state->fixedStep),
+            require(feature.display().placements.at(id)->matrix == simcore::toScene(o.pose(state->tick, state->fixedStep)),
                     "ocean display/rigid pose differs");
         if (i % 5 == 0)
             for (double z : {-40., 0., 40.}) {
@@ -428,7 +429,7 @@ inline void runOceanWeatherPass(vsgraysim::earth::VoxelScene &scene,
         auto o=water;o["sea_fog"]={{"visibility_m",0},{"height_m",45}};scene.edit(json::array({{{"kind","ocean"},{"ocean",o}}}),scene.snapshot()->revision);
         cloud->setAtmosphereParams({{"cover",.65}});sky->configure({{"year",2026},{"month",9},{"day",10},{"hours_utc",4.}});
         report["long_stability"]=json::array();double peak=maxInclination;
-        for(int i=101;i<=600;++i){scene.setPaused(false);const auto step=scene.advanceTo(i*.1,8);scene.setPaused(true);require(!step.pendingSteps,"long stability lost time");render();const auto state=scene.snapshot();const auto matrix=state->objects.at("vessel").pose(state->tick,state->fixedStep);const double angle=std::acos(std::clamp(matrix[1][1],-1.,1.))*180/vsg::PI;peak=std::max(peak,angle);require(angle<15.,"cruiser lost stability in 60s native run");report["long_stability"].push_back({{"seconds",state->timeSeconds()},{"inclination_deg",angle},{"buoyancy_wall_ms",step.buoyancyMs}});if(i==200||i==400||i==600){capture("stable-"+std::to_string(i));report["long_maximum_inclination_deg"]=peak;std::ofstream(directory/"weather-ocean.partial.json")<<report.dump(2)<<'\n';}}
+        for(int i=101;i<=600;++i){scene.setPaused(false);const auto step=scene.advanceTo(i*.1,8);scene.setPaused(true);require(!step.pendingSteps,"long stability lost time");render();const auto state=scene.snapshot();const auto matrix=simcore::toScene(state->objects.at("vessel").pose(state->tick,state->fixedStep));const double angle=std::acos(std::clamp(matrix[1][1],-1.,1.))*180/vsg::PI;peak=std::max(peak,angle);require(angle<15.,"cruiser lost stability in 60s native run");report["long_stability"].push_back({{"seconds",state->timeSeconds()},{"inclination_deg",angle},{"buoyancy_wall_ms",step.buoyancyMs}});if(i==200||i==400||i==600){capture("stable-"+std::to_string(i));report["long_maximum_inclination_deg"]=peak;std::ofstream(directory/"weather-ocean.partial.json")<<report.dump(2)<<'\n';}}
         report["long_maximum_inclination_deg"]=peak;scene.saveCheckpoint((directory/"long-checkpoint.json").string());
     }
     if(std::getenv("VSGRAYSIM_OCEAN_LONG_STABILITY")){

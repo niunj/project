@@ -88,31 +88,31 @@ public:
 
 private:
     // 比例导引律
-    vsg::dvec3 proportionalNavigation(const vsg::dvec3& pos,
-                                       const vsg::dvec3& vel,
-                                       const vsg::dvec3& target_pos,
-                                       const vsg::dvec3& target_vel) const;
+    glm::dvec3 proportionalNavigation(const glm::dvec3& pos,
+                                       const glm::dvec3& vel,
+                                       const glm::dvec3& target_pos,
+                                       const glm::dvec3& target_vel) const;
 
     // 增广比例导引
-    vsg::dvec3 augmentedPN(const vsg::dvec3& pos,
-                            const vsg::dvec3& vel,
-                            const vsg::dvec3& target_pos,
-                            const vsg::dvec3& target_vel,
-                            const vsg::dvec3& target_accel) const;
+    glm::dvec3 augmentedPN(const glm::dvec3& pos,
+                            const glm::dvec3& vel,
+                            const glm::dvec3& target_pos,
+                            const glm::dvec3& target_vel,
+                            const glm::dvec3& target_accel) const;
 
     // 纯追踪法
-    vsg::dvec3 pursuitGuidance(const vsg::dvec3& pos,
-                                const vsg::dvec3& target_pos) const;
+    glm::dvec3 pursuitGuidance(const glm::dvec3& pos,
+                                const glm::dvec3& target_pos) const;
 
     // 末端机动
-    vsg::dvec3 terminalManeuver(double dt, double distance_to_target) const;
+    glm::dvec3 terminalManeuver(double dt, double distance_to_target) const;
 
     // 引信检测
-    bool checkFuze(const vsg::dvec3& pos, const vsg::dvec3& target_pos) const;
+    bool checkFuze(const glm::dvec3& pos, const glm::dvec3& target_pos) const;
 
     // 视场检查 (目标是否在导引头视场内)
-    bool targetInSeekerFOV(const vsg::dvec3& pos, const vsg::dvec3& vel,
-                           const vsg::dvec3& target_pos) const;
+    bool targetInSeekerFOV(const glm::dvec3& pos, const glm::dvec3& vel,
+                           const glm::dvec3& target_pos) const;
 
     MissileParams params_;
     MotionState initial_state_;

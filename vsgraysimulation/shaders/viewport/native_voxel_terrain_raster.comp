@@ -1,0 +1,50 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Packet {uint src[];};
+layout(std430,binding=1) readonly buffer Commands {uint cmd[];};
+struct Cell {uint rgba,normal,surface,plane,shadingNormal,emission;};
+layout(std430,binding=2) writeonly buffer Pool {Cell cells[];};
+#ifndef NATIVE_TERRAIN_NO_CHART
+layout(binding=3) uniform sampler2D charts;
+layout(std430,binding=4) readonly buffer Directory {uint address[];};
+#endif
+// Correct reciprocal rounding before quantization. The CPU reference
+// rounds the quotient to float before converting the local DEM to UNORM16.
+float quotient(float a,float b){
+    precise float q=a/b;
+    precise float correction=fma(-q,b,a);
+    precise float result=fma(correction,1./b,q);
+    return result;
+}
+uint heightAt(uint idx,float low,float dy){
+    precise float v=clamp(quotient(uintBitsToFloat(src[idx])-low,dy),0.,1.)*65535.;
+    return uint(floor(v))+uint(fract(v)>=.5);
+}
+void main(){
+    uint work=8u+2u*gl_WorkGroupID.x,request=cmd[work],base=512u*cmd[work+1];
+    uint grid=src[request+4],tile=src[request+5],chart=src[request+6],layoutWord=src[request+7];
+    uint lane=gl_LocalInvocationIndex,x=lane%8u,z=lane/8u,stride=layoutWord>>16u;
+    uint start=grid+2u+(layoutWord&65535u)+z*stride+x;
+    float low=uintBitsToFloat(src[grid]),dy=uintBitsToFloat(src[grid+1]);
+    uint h00=heightAt(start,low,dy),h10=heightAt(start+1u,low,dy);
+    uint h01=heightAt(start+stride,low,dy),h11=heightAt(start+stride+1u,low,dy);
+    uint rgba;
+#ifndef NATIVE_TERRAIN_NO_CHART
+    if((tile&0x80000000u)==0u){
+        // A complete 8x8 brick owns one physical 64x64 imagery page.
+        if(src[7]!=0u)tile=(address[src[7]-1u+tile/2u]>>(16u*(tile&1u)))&65535u;
+        uint width=uint(textureSize(charts,0).x)/64u;
+        ivec2 origin=ivec2(tile%width,tile/width)*64+ivec2(x,z)*8;
+        uvec3 sum=uvec3(0);
+        for(int v=0;v<8;v++)for(int u=0;u<8;u++)
+            sum+=uvec3(round(texelFetch(charts,origin+ivec2(u,v),0).rgb*255.));
+        uvec3 c=(sum+32u)/64u;
+        rgba=0xff000000u|c.x|(c.y<<8u)|(c.z<<16u);
+    } else
+#endif
+        rgba=src[(tile&0x7fffffffu)+lane];
+    for(uint i=lane;i<512u;i+=64u)if((i&56u)!=0u)
+        cells[base+i]=Cell(0,0,0,0,0,0);
+    cells[base+z*64u+x]=Cell(rgba,0x05000000u|h10|((h11&255u)<<16u),0xc3ff00dbu,
+        floatBitsToUint(quotient(float(h00),65535.)),h01|((h11&65280u)<<8u),chart+lane*4u);
+}

@@ -1,0 +1,34 @@
+#version 450
+// One workgroup per changed brick. The analytical normal is evaluated at
+// the hit (nativeHeightHit), using these exact four corner heights.
+layout(local_size_x=64) in;
+struct Job { uvec4 header; uvec4 columns[64]; };
+layout(std430,binding=0) readonly buffer InputJobs { Job jobs[]; };
+struct Cell { uint rgba, normal, surface, plane, shadingNormal, emission; };
+layout(std430,binding=1) writeonly buffer OutputPool { Cell cells[]; };
+void main() {
+    uint j=gl_WorkGroupID.x, lane=gl_LocalInvocationIndex;
+    uvec4 h=jobs[j].header;
+    uint x=lane&7u;
+    uint base=h.x*512u;
+    // Coalesced writes clear the unused cells too. A reused slot may
+    // previously have contained a volumetric brick or a damaged object.
+    for(uint i=lane;i<512u;i+=64u) {
+        Cell c=Cell(0,0,0,0,0,0);
+        if((i&56u)==0u && x<h.y && (i>>6u)<h.z) {
+            uint row=i>>6u;
+            uvec4 v=jobs[j].columns[row*8u+x];
+            c.rgba=v.w;
+            c.plane=v.x;
+            c.normal=(v.y&65535u)|((v.z&255u)<<16u);
+            c.shadingNormal=(v.y>>16u)|((v.z&65280u)<<8u);
+            c.surface=0x83ff00dbu;
+            if(h.w!=0u) {
+                c.normal|=0x05000000u;
+                c.surface|=0x40000000u;
+                c.emission=h.w+4u*(row*h.y+x);
+            }
+        }
+        cells[base+i]=c;
+    }
+}

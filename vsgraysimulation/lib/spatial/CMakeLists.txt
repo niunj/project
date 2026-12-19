@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.20)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    project(vsgraysim_spatial LANGUAGES CXX)
+    include(CTest)
+endif()
+if(NOT TARGET vsgraysim_base_core)
+    add_subdirectory(../core "${CMAKE_BINARY_DIR}/lib/core")
+endif()
+
+add_library(vsgraysim_spatial INTERFACE)
+add_library(vsgraysim::spatial ALIAS vsgraysim_spatial)
+target_compile_features(vsgraysim_spatial INTERFACE cxx_std_17)
+target_include_directories(vsgraysim_spatial INTERFACE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
+target_link_libraries(vsgraysim_spatial INTERFACE vsgraysim_base_core)
+target_include_directories(vsgraysim_spatial SYSTEM INTERFACE
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/support/glm>")
+
+if(BUILD_TESTING)
+    add_executable(sim_spatial_contracts tests/contracts.cpp)
+    target_link_libraries(sim_spatial_contracts PRIVATE vsgraysim_spatial)
+    add_test(NAME p0_spatial COMMAND sim_spatial_contracts)
+    set_tests_properties(p0_spatial PROPERTIES TIMEOUT 20)
+endif()
+
+if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    add_executable(sim_spatial_frame_cost EXCLUDE_FROM_ALL tests/frame_cost.cpp)
+    target_link_libraries(sim_spatial_frame_cost PRIVATE vsgraysim::spatial)
+endif()

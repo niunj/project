@@ -12,6 +12,7 @@ from time import perf_counter
 
 import numpy as np
 from PIL import Image
+from affine import Affine
 import rasterio
 from rasterio.windows import Window
 from scipy.ndimage import distance_transform_edt, gaussian_filter, map_coordinates
@@ -44,8 +45,8 @@ def interpolate(values, transform, x, y):
     return map_coordinates(values, [np.ravel(row-.5), np.ravel(col-.5)], order=1, mode='nearest').reshape(shape)
 
 
-def distance(mask):
-    return distance_transform_edt(~mask, sampling=TEXEL)
+def distance(mask, texel=TEXEL):
+    return distance_transform_edt(~mask, sampling=texel)
 
 
 def ramp(value, start, end):
@@ -102,10 +103,10 @@ def base_edge_heights(path, longitude, latitude, x, y, local, context):
     return (target-chart[..., 1]).astype(np.float32)
 
 
-def align_to_context(values, transform, dsm, center, local, context):
+def align_to_context(values, transform, dsm, center, local, context, span=SPAN):
     x, y = coords(transform, values.shape)
     px, py = WORLD.transform(*center)
-    edge = SPAN/2.-np.maximum(abs(x-px), abs(y-py))
+    edge = span/2.-np.maximum(abs(x-px), abs(y-py))
     transition = ramp(edge, 1., 38.)
     needs = transition < 1.
     if np.any(needs):
@@ -125,20 +126,22 @@ def street_masks(roads, area, buildings, shape, transform):
     pavement = burn([carriage.intersection(area)], shape, transform)
     major = burn([main.intersection(area)], shape, transform)
     exclusion = burn([buildings.buffer(.65)], shape, transform)
-    grade_distance = distance(pavement)
+    texel = float(transform.a)
+    grade_distance = distance(pavement, texel)
     paths = burn([line.buffer(width*.5).intersection(area) for line, kind, width, _ in ways
                   if kind in ('footway', 'cycleway', 'path', 'pedestrian')], shape, transform)
-    sidewalk = (distance(major)<=2.05) & ~pavement & ~exclusion
-    curb = sidewalk & (distance(major)<=.48)
+    major_distance = distance(major, texel) if major.any() else np.full(shape, np.inf)
+    sidewalk = (major_distance<=2.05) & ~pavement & ~exclusion
+    curb = sidewalk & (major_distance<=max(.48, texel))
     return ways, carriage, pavement, sidewalk, curb, paths & ~pavement & ~exclusion, grade_distance
 
 
-def construct_street(base, pavement, sidewalk, dist):
+def construct_street(base, pavement, sidewalk, dist, texel=TEXEL):
     # Use one continuous grade reference for all connecting roads to avoid
     # elevation disagreements at intersections. Crown and curb are offsets
     # to that smooth grade, not painted highlights.
-    grade = gaussian_filter(base, sigma=7./TEXEL)
-    depth = distance(~pavement)
+    grade = gaussian_filter(base, sigma=7./texel)
+    depth = distance(~pavement, texel)
     crown = np.minimum(depth*.019, .14)
     elevated_walk = .17*ramp(dist, .12, .65)
     design = grade+np.where(pavement, crown, np.where(sidewalk, elevated_walk, .17))
@@ -146,7 +149,7 @@ def construct_street(base, pavement, sidewalk, dist):
     return (base+(design-base)*mix).astype(np.float32)
 
 
-def lane_markings(ways, pavement, area, shape, transform):
+def lane_markings(ways, area):
     dashes = []
     for line, kind, width, _ in ways:
         if kind not in MAJOR or width < 6.:
@@ -158,23 +161,41 @@ def lane_markings(ways, pavement, area, shape, transform):
             # Dash lengths in metres. Leave room at way endpoints/junctions.
             for start in np.arange(6., run.length-7., 9.):
                 dashes.append(substring(run, start, min(start+3.2, run.length-5.)).buffer(.16, cap_style='flat'))
-    return burn(dashes, shape, transform)&pavement
+    return dashes
 
 
-def materials(image, transform, transition, ways, area, masks, greens, buildings, surfaces, output):
+def paint_coverage(marks, eligible, transform, filtered):
+    if not marks:
+        return np.zeros(eligible.shape, dtype=np.float32)
+    if not filtered:
+        return burn(marks, eligible.shape, transform) & eligible
+    rows, columns = eligible.shape
+    grid = burn(marks, (rows*2, columns*2), transform*Affine.scale(.5))
+    return grid.reshape(rows, 2, columns, 2).mean(axis=(1, 3), dtype=np.float32)*eligible
+
+
+def materials(image, transform, transition, ways, area, masks, greens, buildings, surfaces, output,
+              *, crosswalks=(), filtered_paint=False):
     pavement, sidewalk, curb, paths = masks
     shape = pavement.shape
+    texel = float(transform.a)
     base = sample_raster(image, shape, transform, [1, 2, 3]).transpose(1, 2, 0)
     rng = np.random.default_rng(31026)
     grain = rng.normal(0.,1.,shape).astype(np.float32)
 
     def noise(scale):
-        n = np.maximum(2, np.ceil(np.array(shape)*TEXEL/scale).astype(int))
+        n = np.maximum(2, np.ceil(np.array(shape)*texel/scale).astype(int))
         samples = rng.normal(0.,1.,n).astype(np.float32)
         return np.asarray(Image.fromarray(samples).resize(shape[::-1], Image.Resampling.BILINEAR))
 
     def fill(mask, color, amount):
         base[mask] = np.asarray(color)+amount[mask,None]
+
+    def markings(marks, color, amount):
+        coverage = paint_coverage(marks, pavement, transform, filtered_paint)
+        valid = coverage > 0.
+        weight = coverage[valid, None]
+        base[valid] += weight*(np.asarray(color)+amount[valid, None]-base[valid])
 
     blotch, macro = noise(2.4), noise(18.)
     ground_green = burn(greens, shape, transform)
@@ -185,10 +206,10 @@ def materials(image, transform, transition, ways, area, masks, greens, buildings
         if path is None or not mask.any():
             return
         with Image.open(path) as source:
-            pitch=max(8,round(tile_width/TEXEL))
+            pitch=max(8,round(tile_width/texel))
             pixels=np.asarray(source.convert('RGB').resize((pitch,pitch),Image.Resampling.BOX),dtype=np.float32)
-        values=pixels[np.remainder(np.floor(y[mask]/TEXEL).astype(int),pitch),
-                      np.remainder(np.floor(x[mask]/TEXEL).astype(int),pitch)]
+        values=pixels[np.remainder(np.floor(y[mask]/texel).astype(int),pitch),
+                      np.remainder(np.floor(x[mask]/texel).astype(int),pitch)]
         base[mask]=(1.-strength)*base[mask]+strength*values
 
     soil = ~ground_green & ~pavement & ~sidewalk & ~paths
@@ -206,22 +227,23 @@ def materials(image, transform, transition, ways, area, masks, greens, buildings
     texture('grass',ground_green & ~sidewalk & ~pavement & ~paths,6.,.65)
     texture('soil',soil,6.,.38)
     fill(curb, (163,158,143), blotch*5.+grain*2.2)
-    dashes = lane_markings(ways,pavement,area,shape,transform)
-    fill(dashes, (202,196,169), blotch*8.+grain*3.)
-    gutter = pavement & (distance(~pavement)<=.65)
+    markings(lane_markings(ways, area), (202,196,169), blotch*8.+grain*3.)
+    markings(crosswalks, (203,199,177), blotch*6.+grain*2.2)
+    gutter = pavement & (distance(~pavement, texel)<=.65)
     base[gutter] *= .93
     # Small darkening is a baked contact cue from model footprints, independent
     # of sun direction. It fades completely before the scene boundary.
-    near_wall = distance(burn([buildings],shape,transform))
+    walls = burn([buildings],shape,transform)
+    near_wall = distance(walls, texel) if walls.any() else np.full(shape, np.inf)
     factor = 1.-.19*(1.-ramp(near_wall,.30,3.1))
     base *= np.where(pavement, 1., factor)[...,None]
     # At the boundary, approach the filtered image used by the wider context.
-    far = np.stack([gaussian_filter(original[...,i],sigma=9./TEXEL) for i in range(3)],axis=-1)
+    far = np.stack([gaussian_filter(original[...,i],sigma=9./texel) for i in range(3)],axis=-1)
     base = base*transition[...,None]+far*(1.-transition[...,None])
     write_raster(output,np.clip(np.rint(base),0,255).astype(np.uint8).transpose(2,0,1),transform)
 
 
-def tree_asset(directory, template):
+def tree_asset(directory, template, canopy_detail=False):
     rng = np.random.default_rng(701+template)
     obj = directory / f'tree-{template}.obj'
     radii = (2.6, 2.15, 2.9)
@@ -265,7 +287,17 @@ def tree_asset(directory, template):
             theta=i*2.39996323
             horizontal=math.sqrt(1.-yy*yy)
             sphere.append([math.cos(theta)*horizontal*1.6,yy*height,math.sin(theta)*horizontal*1.65])
-        hull(center+np.array(sphere)*rng.uniform(.87,1.15,(69,1)),f'leaf-{k%3}')
+        shell=np.array(sphere)*rng.uniform(.87,1.15,(69,1))
+        if not canopy_detail:
+            hull(center+shell,f'leaf-{k%3}')
+            continue
+        # Split each opaque crown lobe into a trunk-supported core and
+        # irregular smaller volumes, preserving an open silhouette.
+        hull(center+shell*.71,f'leaf-{k%3}')
+        for j in range(4):
+            azimuth=angle+j*math.pi*.5+rng.uniform(-.38,.38)
+            lobe=center+np.array([math.cos(azimuth)*.59,rng.uniform(-.35,.49),math.sin(azimuth)*.59])
+            hull(lobe+shell[::2]*rng.uniform(.39,.61),f'leaf-{(k+j)%3}')
     with obj.open('w') as fout:
         print('mtllib district.mtl\ns off', file=fout)
         for x,y,z in points: print(f'v {x:.6f} {y:.6f} {z:.6f}',file=fout)
@@ -279,33 +311,49 @@ def tree_asset(directory, template):
     return obj
 
 
-def plant(directory, greens, carriage, footprints, grid, transform, local, active):
+def plant(directory, greens, carriage, footprints, grid, transform, local, active, maximum=27,
+          stable_ids=False, partitions=1, canopy_detail=False):
     model_dir=directory/'models'
     with (model_dir/'district.mtl').open('a') as f:
         f.write('\nnewmtl bark\nKd .12 .082 .046\nnewmtl leaf-0\nKd .085 .171 .045\n'
                 'newmtl leaf-1\nKd .12 .219 .053\nnewmtl leaf-2\nKd .073 .141 .038\n')
-    models=[tree_asset(model_dir,v) for v in range(3)]
+    models=[tree_asset(model_dir,v,canopy_detail) for v in range(3)]
     exclusion=carriage.buffer(4.4).union(footprints.buffer(4.4))
     planting=union_all(greens).intersection(active.buffer(-12)).difference(exclusion)
-    rng=np.random.default_rng(318)
-    west,south,east,north=planting.bounds if not planting.is_empty else active.bounds
-    records, positions=[],[]
-    for index,(x,y) in enumerate(zip(rng.uniform(west,east,4500),rng.uniform(south,north,4500))):
-        if len(records)>=27:
-            break
-        p=Point(x,y)
-        if not planting.contains(p) or any(p.distance(q)<7.0 for q in positions):
-            continue
-        target=local(x,y,float(interpolate(grid,transform,x,y)))
-        path=models[index%len(models)]
-        positions.append(p)
-        records.append({'id':f'tree-{len(records)+1:02d}','role':'structure','position_m':target.tolist(),
-                        'rotation_deg':[0,float(rng.uniform(-180,180)),0],
-                        'source':{'type':'mesh','path':str(path.relative_to(directory)),
-                                  'voxel_size_m':.45,'fill_interior':True,'surface_detail':'source_clipped',
-                                  'import_workers':1,'planting_provenance':'generated within mapped green cover'},
-                        'physics':{'motion':'static','support':'all'},
-                        'material':{'color_rgba':[1,1,1,1],'temperature_k':294.}})
+    west,south,east,north=active.bounds if stable_ids or planting.is_empty else planting.bounds
+    width,height=(east-west)/partitions,(north-south)/partitions
+    quota,extra=divmod(maximum,partitions*partitions)
+    records=[]
+    for row in range(partitions):
+        for column in range(partitions):
+            region=row*partitions+column
+            rng=np.random.default_rng(318+region)
+            left,bottom=west+column*width,south+row*height
+            margin=4. if partitions>1 else 0.
+            positions=[]
+            candidates=zip(rng.uniform(left+margin,left+width-margin,4500),
+                           rng.uniform(bottom+margin,bottom+height-margin,4500))
+            # Each partition has its own seed and quota. A road edit must
+            # not use up the remaining woodland budget in another cell.
+            headings=np.random.default_rng(2900+region).uniform(-180,180,4500) if stable_ids else None
+            for index,(x,y) in enumerate(candidates):
+                if len(positions)>=quota+(region<extra):
+                    break
+                p=Point(x,y)
+                if not planting.contains(p) or any(p.distance(q)<7.0 for q in positions):
+                    continue
+                target=local(x,y,float(interpolate(grid,transform,x,y)))
+                path=models[index%len(models)]
+                positions.append(p)
+                identifier=f'tree-{region:02d}-{index:04d}' if stable_ids else f'tree-{len(records)+1:02d}'
+                heading = float(headings[index] if stable_ids else rng.uniform(-180,180))
+                records.append({'id':identifier,'role':'structure','position_m':target.tolist(),
+                                'rotation_deg':[0,heading,0],
+                                'source':{'type':'mesh','path':str(path.relative_to(directory)),
+                                          'voxel_size_m':.45,'fill_interior':True,'surface_detail':'source_clipped',
+                                          'import_workers':1,'planting_provenance':'generated within mapped green cover'},
+                                'physics':{'motion':'static','support':'all'},
+                                'material':{'color_rgba':[1,1,1,1],'temperature_k':294.}})
     return records
 
 

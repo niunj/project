@@ -3,8 +3,7 @@
 #include <vsgraysim/earth/EarthDataService.h>
 #include "VoxelBuoyancy.h"
 #include "VoxelTerrain.h"
-#include <vsg/maths/transform.h>
-#include <vsg/maths/vec4.h>
+#include <vsgraysim/earth/VoxelSpatialMath.h>
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -16,9 +15,9 @@
 namespace vsgraysim::earth {
 namespace {
 double number(const nlohmann::json& j,const char* key,double fallback,double lo,double hi){const double v=j.value(key,fallback);if(!std::isfinite(v)||v<lo||v>hi)throw std::invalid_argument(std::string("invalid ocean.")+key);return v;}
-vsg::dvec3 vector(const nlohmann::json& j,const char* key,vsg::dvec3 fallback,double lo,double hi){if(!j.contains(key))return fallback;const auto& a=j.at(key);if(!a.is_array()||a.size()!=3)throw std::invalid_argument(std::string("invalid ocean.")+key);for(auto v:a)if(!v.is_number()||!std::isfinite(v.get<double>())||v.get<double>()<lo||v.get<double>()>hi)throw std::invalid_argument(std::string("invalid ocean.")+key);return {a[0].get<double>(),a[1].get<double>(),a[2].get<double>()};}
-struct WakeValue {double height=0,vertical=0;vsg::dvec3 gradient{},verticalGradient{},hessian{};};
-WakeValue wakeField(const OceanWake& w,const vsg::dvec3& current,double x,double z,double seconds,bool kinematics=false,double preparedAmplitude=-1,double preparedRate=0,bool wantHessian=false){
+glm::dvec3 vector(const nlohmann::json& j,const char* key,glm::dvec3 fallback,double lo,double hi){if(!j.contains(key))return fallback;const auto& a=j.at(key);if(!a.is_array()||a.size()!=3)throw std::invalid_argument(std::string("invalid ocean.")+key);for(auto v:a)if(!v.is_number()||!std::isfinite(v.get<double>())||v.get<double>()<lo||v.get<double>()>hi)throw std::invalid_argument(std::string("invalid ocean.")+key);return {a[0].get<double>(),a[1].get<double>(),a[2].get<double>()};}
+struct WakeValue {double height=0,vertical=0;glm::dvec3 gradient{},verticalGradient{},hessian{};};
+WakeValue wakeField(const OceanWake& w,const glm::dvec3& current,double x,double z,double seconds,bool kinematics=false,double preparedAmplitude=-1,double preparedRate=0,bool wantHessian=false){
     WakeValue out;const double age=seconds-w.birth;if(age<=0||age>=w.lifetime)return out;
     const double qx=x-w.x-current.x*age,qz=z-w.z-current.z*age,reach=.55*w.width+w.speed*age+3*w.width;
     if(std::abs(qx)>reach||std::abs(qz)>reach)return out;
@@ -28,11 +27,11 @@ WakeValue wakeField(const OceanWake& w,const vsg::dvec3& current,double x,double
     if(A<0){const double fade=std::exp(-.38*age)*std::pow(1-age/w.lifetime,3),growth=-std::expm1(-6*age);A=w.amplitude*growth*fade;if(kinematics)rate=6*std::exp(-6*age)/growth-.38-3/(w.lifetime-age);}
     const double b=1-d*d/(R*R),E=b*b*b,Er=-6*d/(R*R)*b*b;
     const double c=std::cos(w.k*d),sn=std::sin(w.k*d),f=A*E*c,fr=A*(Er*c-w.k*E*sn);
-    const vsg::dvec3 radial(qx/r,0,qz/r);out.height=f;out.gradient=radial*fr;if(!kinematics&&!wantHessian)return out;
+    const glm::dvec3 radial(qx/r,0,qz/r);out.height=f;out.gradient=radial*fr;if(!kinematics&&!wantHessian)return out;
     const double Err=-6/(R*R)*b*b+24*d*d/std::pow(R,4)*b,frr=A*((Err-w.k*w.k*E)*c-2*w.k*Er*sn);
     if(wantHessian){const double tangent=fr/r;out.hessian={frr*radial.x*radial.x+tangent*(1-radial.x*radial.x),(frr-tangent)*radial.x*radial.z,frr*radial.z*radial.z+tangent*(1-radial.z*radial.z)};}if(!kinematics)return out;
-    out.vertical=rate*f-w.speed*fr-vsg::dot(current,out.gradient);
-    const double tangent=fr/r;const auto hCurrent=radial*(vsg::dot(current,radial)*(frr-tangent))+vsg::dvec3(current.x,0,current.z)*tangent;
+    out.vertical=rate*f-w.speed*fr-glm::dot(current,out.gradient);
+    const double tangent=fr/r;const auto hCurrent=radial*(glm::dot(current,radial)*(frr-tangent))+glm::dvec3(current.x,0,current.z)*tangent;
     out.verticalGradient=radial*(rate*fr-w.speed*frr)-hCurrent;return out;
 }
 double localWakeCurvature(const OceanWake& w,double r,double radius,double amplitude){
@@ -87,7 +86,7 @@ OceanSurfaceSample OceanPressureQuery::surface(double x,double z){
         s.height+=h;gx+=hx;gz+=hz;s.hessian={hxx,hxz,hzz};
     }
     for(const auto& packet:q.packets){const auto w=wakeField(*packet.wake,q.ocean.current,x,z,q.time,false,packet.amplitude,0,!q.reference);s.height+=w.height;s.hessian+=w.hessian;gx+=w.gradient.x;gz+=w.gradient.z;}
-    s.normal=vsg::normalize(vsg::dvec3(-gx,1,-gz));return s;
+    s.normal=glm::normalize(glm::dvec3(-gx,1,-gz));return s;
 }
 OceanSample OceanPressureQuery::sample(double x,double z,double y){
     auto& q=*impl_;++q.sampleCalls;const auto ix=int32_t(std::floor(x/q.span)),iz=int32_t(std::floor(z/q.span));const double cx=(ix+.5)*q.span,cz=(iz+.5)*q.span;const auto& tile=q.tile(ix,iz);
@@ -96,15 +95,15 @@ OceanSample OceanPressureQuery::sample(double x,double z,double y){
     OceanSample s;s.height=mean.x;s.velocity=q.ocean.current;double gx=mean.y,gz=mean.z;
     for(size_t i=0;i<q.ocean.harmonics.size();++i){const auto& h=q.ocean.harmonics[i];const double d=h.k*(h.dx*(x-cx)+h.dz*(z-cz)),d2=d*d,c=tile.c[i],sn=tile.s[i];const double ca=c*(1-d2*.5+d2*d2/24)-sn*d*(1-d2/6+d2*d2/120),sa=sn*(1-d2*.5+d2*d2/24)+c*d*(1-d2/6+d2*d2/120);s.height+=ca;
         const double D=waterDepth,a=cacheExponentials?depthExp[i]:std::exp(-h.k*depth),b=cacheExponentials&&a>1e-150?bedExp[i]/a:std::exp(-h.k*(2*D-depth)),denominator=q.ocean.referenceSize?(a*b<.99?1./(1-a*b):1./(-std::expm1(-2*h.k*D))):h.inverseDepthDenominator,horizontal=(a+b)*denominator,vertical=(a-b)*denominator;
-        s.velocity+=vsg::dvec3(h.dx*horizontal*ca,vertical*sa,h.dz*horizontal*ca)*h.omega;
-        s.velocityDx+=vsg::dvec3(-h.dx*horizontal*sa,vertical*ca,-h.dz*horizontal*sa)*(h.omega*h.k*h.dx);
-        s.velocityDz+=vsg::dvec3(-h.dx*horizontal*sa,vertical*ca,-h.dz*horizontal*sa)*(h.omega*h.k*h.dz);
-        if(y<mean.x&&y>q.ocean.bottom)s.velocityDy+=vsg::dvec3(h.dx*vertical*ca,horizontal*sa,h.dz*vertical*ca)*(h.omega*h.k);
+        s.velocity+=glm::dvec3(h.dx*horizontal*ca,vertical*sa,h.dz*horizontal*ca)*h.omega;
+        s.velocityDx+=glm::dvec3(-h.dx*horizontal*sa,vertical*ca,-h.dz*horizontal*sa)*(h.omega*h.k*h.dx);
+        s.velocityDz+=glm::dvec3(-h.dx*horizontal*sa,vertical*ca,-h.dz*horizontal*sa)*(h.omega*h.k*h.dz);
+        if(y<mean.x&&y>q.ocean.bottom)s.velocityDy+=glm::dvec3(h.dx*vertical*ca,horizontal*sa,h.dz*vertical*ca)*(h.omega*h.k);
         const double derivative=c*(-d+d*d2/6)-sn*(1-d2*.5+d2*d2/24);gx+=derivative*h.k*h.dx;gz+=derivative*h.k*h.dz;}
     for(const auto& packet:q.packets){const auto w=wakeField(*packet.wake,q.ocean.current,x,z,q.time,true,packet.amplitude,packet.rate);const double atten=std::exp(packet.wake->k*std::min(0.,y-mean.x));s.velocity.y+=w.vertical*atten;s.velocityDx.y+=w.verticalGradient.x*atten;s.velocityDz.y+=w.verticalGradient.z*atten;if(y<mean.x)s.velocityDy.y+=packet.wake->k*w.vertical*atten;s.height+=w.height;gx+=w.gradient.x;gz+=w.gradient.z;}
-    s.normal=vsg::normalize(vsg::dvec3(-gx,1,-gz));return s;
+    s.normal=glm::normalize(glm::dvec3(-gx,1,-gz));return s;
 }
-double OceanPressureQuery::curvature(double x,double z,double radius,const vsg::dvec3* hessian)const{
+double OceanPressureQuery::curvature(double x,double z,double radius,const glm::dvec3* hessian)const{
     const auto& q=*impl_;double bound=q.ocean.baseCurvatureBound,third=q.third;
     for(const auto& packet:q.packets){const auto& w=*packet.wake;const double age=q.time-w.birth,dx=x-w.x-q.ocean.current.x*age,dz=z-w.z-q.ocean.current.z*age,reach=.55*w.width+w.speed*age+3*w.width+radius;if(std::abs(dx)>reach||std::abs(dz)>reach||w.amplitude==0)continue;const double r=std::sqrt(dx*dx+dz*dz+.04*w.width*w.width);if(std::abs(r-(.55*w.width+w.speed*age))>3*w.width+radius)continue;if(q.reference||!hessian){bound+=wakeCurvature(w,r-radius)*(packet.amplitude/w.amplitude);continue;}
         const double inverse=1/std::max(.2*w.width,r-radius),scaled=packet.c1*inverse;bound+=std::min(packet.c0+scaled,localWakeCurvature(w,r,radius,packet.amplitude));third+=packet.t0+3*(packet.c0+scaled)*inverse;}
@@ -161,7 +160,7 @@ double VoxelOcean::meanKinkError(double x,double z,double r)const{
 std::pair<double,double> VoxelOcean::meanBounds(double lowX,double lowZ,double highX,double highZ)const{
     if(!referenceSize)return {seaLevel,seaLevel};std::vector<double> xs{lowX,highX},zs{lowZ,highZ};const int xa=std::max(0,int(std::ceil((lowX-referenceX)/referenceStepX))),xb=std::min(int(referenceSize)-1,int(std::floor((highX-referenceX)/referenceStepX))),za=std::max(0,int(std::ceil((lowZ-referenceZ)/referenceStepZ))),zb=std::min(int(referenceSize)-1,int(std::floor((highZ-referenceZ)/referenceStepZ)));for(int i=xa;i<=xb;++i)xs.push_back(referenceX+i*referenceStepX);for(int i=za;i<=zb;++i)zs.push_back(referenceZ+i*referenceStepZ);double lo=1e30,hi=-1e30;for(double z:zs)for(double x:xs){const double h=meanSurface(x,z).x;lo=std::min(lo,h);hi=std::max(hi,h);}return {lo,hi};
 }
-vsg::dvec3 VoxelOcean::meanSurface(double x,double z)const{
+glm::dvec3 VoxelOcean::meanSurface(double x,double z)const{
     if(!referenceSize)return {seaLevel,0,0};const double fx=std::clamp((x-referenceX)/referenceStepX,0.,double(referenceSize-1)),fz=std::clamp((z-referenceZ)/referenceStepZ,0.,double(referenceSize-1));const int ix=std::min(int(fx),int(referenceSize)-2),iz=std::min(int(fz),int(referenceSize)-2);const double u=fx-ix,v=fz-iz;const double a=referenceHeights[size_t(iz)*referenceSize+ix],b=referenceHeights[size_t(iz)*referenceSize+ix+1],c=referenceHeights[size_t(iz+1)*referenceSize+ix],d=referenceHeights[size_t(iz+1)*referenceSize+ix+1];return {seaLevel+(a*(1-u)+b*u)*(1-v)+(c*(1-u)+d*u)*v,(x<referenceX||x>referenceX+referenceStepX*(referenceSize-1))?0:((b-a)*(1-v)+(d-c)*v)/referenceStepX,(z<referenceZ||z>referenceZ+referenceStepZ*(referenceSize-1))?0:((c-a)*(1-u)+(d-b)*u)/referenceStepZ};
 }
 void VoxelOcean::refreshBounds(){
@@ -173,10 +172,10 @@ void VoxelOcean::refreshBounds(){
 }
 OceanSurfaceSample VoxelOcean::surface(double x,double z,double t,bool includeWakes)const{
     if(!std::isfinite(x)||!std::isfinite(z)||!std::isfinite(t))throw std::invalid_argument("nonfinite ocean surface query");
-    const auto mean=meanSurface(x,z);OceanSurfaceSample s;s.height=mean.x;vsg::dvec3 gradient(mean.y,0,mean.z);
+    const auto mean=meanSurface(x,z);OceanSurfaceSample s;s.height=mean.x;glm::dvec3 gradient(mean.y,0,mean.z);
     for(const auto& h:harmonics){const double phase=h.k*(h.dx*x+h.dz*z)-h.omega*t+h.phase;const double sine=std::sin(phase);s.height+=h.amplitude*std::cos(phase);gradient.x-=h.k*h.amplitude*h.dx*sine;gradient.z-=h.k*h.amplitude*h.dz*sine;}
     if(includeWakes)for(const auto& w:wakes){const auto q=wakeField(w,current,x,z,t);s.height+=q.height;gradient+=q.gradient;}
-    s.normal=vsg::normalize(vsg::dvec3(-gradient.x,1,-gradient.z));return s;
+    s.normal=glm::normalize(glm::dvec3(-gradient.x,1,-gradient.z));return s;
 }
 std::vector<OceanPropellerJet> oceanPropellerJets(const VoxelSceneSnapshot& scene){
     std::vector<OceanPropellerJet> result;
@@ -186,15 +185,15 @@ std::vector<OceanPropellerJet> oceanPropellerJets(const VoxelSceneSnapshot& scen
     for(const auto& [id,part]:scene.objects){
         if(!part.rotor||!part.rotor->waterJet||!part.volume||!part.volume->occupiedCount())continue;
         const auto& drive=*part.rotor;
-        const double spin=drive.rpmAt(time)*vsg::PI/30.;
+        const double spin=drive.rpmAt(time)*glm::pi<double>()/30.;
         if(std::abs(spin)<.01)continue;
         const auto pose=part.pose(scene.tick,scene.fixedStep);
-        const auto hub=pose*vsg::dvec3{};
+        const auto hub=pose*glm::dvec3{};
         if(water.densityAt(hub,time)<=0.)continue;
-        const auto axis=pose*vsg::dvec4(drive.axis,0.);
+        const auto axis=pose*glm::dvec4(drive.axis,0.);
         const auto bounds=part.localBounds();
         const double radius=.5*std::max(bounds.max.y-bounds.min.y,bounds.max.z-bounds.min.z);
-        const vsg::dvec3 aft{-axis.x,-axis.y,-axis.z};
+        const glm::dvec3 aft{-axis.x,-axis.y,-axis.z};
         const double age=std::clamp(time-drive.startSeconds,0.,3.2);
         const double speed=std::clamp(.21*std::abs(spin)*radius,0.,8.);
         const double birth=time-age;
@@ -202,11 +201,11 @@ std::vector<OceanPropellerJet> oceanPropellerJets(const VoxelSceneSnapshot& scen
         // RPM is cubic during spin-up and then constant. Integrate it before phase wrapping.
         const double ramp=(rampEnd-birth)/6.*(drive.rpmAt(birth)+4.*drive.rpmAt((birth+rampEnd)*.5)+drive.rpmAt(rampEnd));
         const double revolutions=(ramp+(time-rampEnd)*drive.rpm)/60.;
-        const double path=std::min(8.*age,.21*radius*std::abs(revolutions)*2.*vsg::PI);
+        const double path=std::min(8.*age,.21*radius*std::abs(revolutions)*2.*glm::pi<double>());
         // Water emitted earlier has moved with the current while the hub continued along its route.
         const auto plume=aft*path+(water.current-part.velocity)*age;
-        if(vsg::length(plume)<.04)continue;
-        result.push_back({hub,aft,plume,radius,speed,spin,age,std::remainder(drive.angleAt(time),2.*vsg::PI)});
+        if(glm::length(plume)<.04)continue;
+        result.push_back({hub,aft,plume,radius,speed,spin,age,std::remainder(drive.angleAt(time),2.*glm::pi<double>())});
         if(result.size()==maximumOceanPropellerJets)break;
     }
     return result;
@@ -221,12 +220,12 @@ void depositHullSpray(VoxelOcean& ocean,const VoxelSceneSnapshot& scene,const Vo
     const auto center=(bounds.max+bounds.min)*.5;
     const int lengthAxis=size.z>=size.x?2:0;
     const int beamAxis=2-lengthAxis;
-    const vsg::dvec3 forward{pose[lengthAxis][0],0.,pose[lengthAxis][2]};
-    const vsg::dvec3 beam{pose[beamAxis][0],0.,pose[beamAxis][2]};
-    const double beamLength=vsg::length(beam);
-    const double ahead=vsg::dot(hull.velocity-ocean.current,forward);
+    const glm::dvec3 forward{pose[lengthAxis][0],0.,pose[lengthAxis][2]};
+    const glm::dvec3 beam{pose[beamAxis][0],0.,pose[beamAxis][2]};
+    const double beamLength=glm::length(beam);
+    const double ahead=glm::dot(hull.velocity-ocean.current,forward);
     if(std::abs(ahead)<.55||beamLength<.1)return;
-    const auto origin=pose*vsg::dvec3{};
+    const auto origin=pose*glm::dvec3{};
     uint32_t seed=2166136261u;
     for(unsigned char c:hull.id)seed=(seed^c)*16777619u;
 
@@ -249,8 +248,8 @@ void depositHullSpray(VoxelOcean& ocean,const VoxelSceneSnapshot& scene,const Vo
         const auto point=contact->position;
         const auto water=ocean.sample(point.x,point.z,time,point.y);
         if(std::abs(point.y-water.height)>.12)continue;
-        const auto relative=hull.velocity+vsg::cross(hull.angularVelocity,point-origin)-water.velocity;
-        const double closing=-vsg::dot(relative,water.normal);
+        const auto relative=hull.velocity+glm::cross(hull.angularVelocity,point-origin)-water.velocity;
+        const double closing=-glm::dot(relative,water.normal);
         if(closing<.055)continue;
 
         OceanSplash burst;
@@ -279,8 +278,8 @@ void VoxelOcean::advanceWakes(VoxelSceneSnapshot& scene,const VoxelSceneSnapshot
     next->wakes.erase(std::remove_if(next->wakes.begin(),next->wakes.end(),[&](const OceanWake& w){return time-w.birth>=w.lifetime;}),next->wakes.end());
     if(previous&&previous->ocean)for(const auto& [id,body]:scene.objects){
         auto old=previous->objects.find(id);if(body.body.motion!="dynamic"||!body.volume||!body.volume->occupiedCount()||old==previous->objects.end())continue;
-        const auto bounds=body.localBounds();const auto before=old->second.pose(previous->tick,previous->fixedStep),after=body.pose(scene.tick,scene.fixedStep);vsg::dvec3 a,b;double ay=1e30,by=1e30;
-        for(int k=0;k<8;++k){const vsg::dvec3 local(k&1?bounds.max.x:bounds.min.x,k&2?bounds.max.y:bounds.min.y,k&4?bounds.max.z:bounds.min.z);const auto p=before*local,q=after*local;if(p.y<ay){a=p;ay=p.y;}if(q.y<by){b=q;by=q.y;}}
+        const auto bounds=body.localBounds();const auto before=old->second.pose(previous->tick,previous->fixedStep),after=body.pose(scene.tick,scene.fixedStep);glm::dvec3 a,b;double ay=1e30,by=1e30;
+        for(int k=0;k<8;++k){const glm::dvec3 local(k&1?bounds.max.x:bounds.min.x,k&2?bounds.max.y:bounds.min.y,k&4?bounds.max.z:bounds.min.z);const auto p=before*local,q=after*local;if(p.y<ay){a=p;ay=p.y;}if(q.y<by){b=q;by=q.y;}}
         if(!next->contains(b.x,b.z))continue;const auto water=next->sample(b.x,b.z,time,b.y);const auto oldWater=previous->ocean->surface(a.x,a.z,previous->timeSeconds());const double entry=(ay-by)/scene.fixedStep+water.velocity.y;
         if(ay>oldWater.height&&by<=water.height&&entry>.65){const auto size=bounds.max-bounds.min;OceanSplash p;p.x=b.x;p.z=b.z;p.height=water.height;p.birth=time;p.radius=std::clamp(std::sqrt(size.x*size.z)*.22,.12,3.);p.speed=std::clamp(entry*.48,.8,9.);p.lifetime=std::clamp(2*p.speed/9.80665+.7,1.,3.);uint32_t seed=2166136261u;for(unsigned char c:id)seed=(seed^c)*16777619u;p.seed=seed^uint32_t(scene.tick);next->splashes.push_back(p);
             OceanFoam f;f.x=p.x;f.z=p.z;f.birth=time;f.length=f.width=p.radius*1.4;f.strength=std::clamp(entry*.12,.1,.8);f.lifetime=18.;f.seed=p.seed;next->foam.push_back(f);
@@ -302,7 +301,7 @@ void VoxelOcean::advanceWakes(VoxelSceneSnapshot& scene,const VoxelSceneSnapshot
         const auto bounds=body.localBounds();const auto size=bounds.max-bounds.min;double verticalRadius=0;for(int a=0;a<3;++a)verticalRadius+=std::abs(pose[a][1])*size[a]*.5;
         const auto water=next->surface(centre.x,centre.z,time);const double depth=water.height-centre.y;
         if(std::abs(depth)>verticalRadius+.1)continue;
-        const auto offset=centre-pose*vsg::dvec3{};const auto velocity=body.velocity+vsg::cross(body.angularVelocity,offset)-next->current;
+        const auto offset=centre-pose*glm::dvec3{};const auto velocity=body.velocity+glm::cross(body.angularVelocity,offset)-next->current;
         const double speed=std::hypot(velocity.x,velocity.z),heave=std::abs(velocity.y);if(speed<.12&&heave<.1)continue;
         OceanWake w;w.x=centre.x;w.z=centre.z;w.birth=time;w.width=std::clamp(std::min(size.x,size.z)*.6,.6,5.);w.k=1.8/w.width;w.speed=std::sqrt(9.80665/w.k)*.65;w.amplitude=std::clamp(.012*speed+.01*heave,0.,std::min(.06,(next->seaLevel-next->bottom)*.01))*std::clamp(1.-std::abs(depth)/(verticalRadius+.1),0.,1.);
         if(speed>.12){w.dirX=velocity.x/speed;w.dirZ=velocity.z/speed;w.bodySpeed=speed;double along=0;for(int a=0;a<3;++a)along+=std::abs(w.dirX*pose[a][0]+w.dirZ*pose[a][2])*size[a]*.5;w.x-=w.dirX*along*.85;w.z-=w.dirZ*along*.85;}
@@ -310,7 +309,7 @@ void VoxelOcean::advanceWakes(VoxelSceneSnapshot& scene,const VoxelSceneSnapshot
         // Deposit side aeration and stern foam at the same fixed-time cadence.
         // Bounds approximate the waterline silhouette; they are not CFD hull flow.
         if(speed>.15||heave>.15){const auto centreShape=pose*((bounds.min+bounds.max)*.5);const bool longZ=size.z>=size.x;
-            auto axis=pose*vsg::dvec4(longZ?0.:1.,0.,longZ?1.:0.,0.);const double axisLength=std::hypot(axis.x,axis.z);
+            auto axis=pose*glm::dvec4(longZ?0.:1.,0.,longZ?1.:0.,0.);const double axisLength=std::hypot(axis.x,axis.z);
             if(axisLength>.01){const double dx=axis.x/axisLength,dz=axis.z/axisLength,along=std::max(size.x,size.z)*.48,across=std::min(size.x,size.z)*.48;
                 uint32_t seed=2166136261u;for(unsigned char c:id)seed=(seed^c)*16777619u;
                 for(int side:{-1,1}){OceanFoam f;f.x=centreShape.x-dz*across*side;f.z=centreShape.z+dx*across*side;f.birth=time;f.length=std::clamp(along,.1,1000.);f.width=std::clamp(.2+speed*.12+heave*.3,.15,2.);f.dirX=dx;f.dirZ=dz;f.strength=std::clamp(speed*.045+heave*.12,0.,.45);f.seed=seed^uint32_t(scene.tick+side);if(next->contains(f.x,f.z))next->foam.push_back(f);}
@@ -323,13 +322,13 @@ void VoxelOcean::advanceWakes(VoxelSceneSnapshot& scene,const VoxelSceneSnapshot
     next->refreshBounds();scene.ocean=std::move(next);
 }
 nlohmann::json VoxelOcean::encode()const{
-    auto v=[](vsg::dvec3 a){return nlohmann::json::array({a.x,a.y,a.z});};nlohmann::json w=nlohmann::json::array();for(const auto& h:harmonics)w.push_back({{"amplitude_m",h.amplitude},{"k",h.k},{"dx",h.dx},{"dz",h.dz},{"omega",h.omega},{"phase",h.phase}});
+    auto v=[](glm::dvec3 a){return nlohmann::json::array({a.x,a.y,a.z});};nlohmann::json w=nlohmann::json::array();for(const auto& h:harmonics)w.push_back({{"amplitude_m",h.amplitude},{"k",h.k},{"dx",h.dx},{"dz",h.dz},{"omega",h.omega},{"phase",h.phase}});
     nlohmann::json packets=nlohmann::json::array();for(const auto& q:wakes)packets.push_back({{"x",q.x},{"z",q.z},{"birth_s",q.birth},{"amplitude_m",q.amplitude},{"width_m",q.width},{"speed_mps",q.speed},{"lifetime_s",q.lifetime},{"k",q.k},{"direction_x",q.dirX},{"direction_z",q.dirZ},{"body_speed_mps",q.bodySpeed}});
     nlohmann::json spray=nlohmann::json::array();
     for(const auto& p:splashes){
         spray.push_back({{"x",p.x},{"z",p.z},{"birth_s",p.birth},{"height_m",p.height},
             {"speed_mps",p.speed},{"radius_m",p.radius},{"lifetime_s",p.lifetime},{"seed",p.seed}});
-        if(vsg::length(p.drift)>0.)spray.back()["drift_mps"]={p.drift.x,p.drift.y,p.drift.z};
+        if(glm::length(p.drift)>0.)spray.back()["drift_mps"]={p.drift.x,p.drift.y,p.drift.z};
     }
     nlohmann::json deposits=nlohmann::json::array();for(const auto& p:foam)deposits.push_back({{"x",p.x},{"z",p.z},{"birth_s",p.birth},{"length_m",p.length},{"width_m",p.width},{"direction_x",p.dirX},{"direction_z",p.dirZ},{"strength",p.strength},{"lifetime_s",p.lifetime},{"seed",p.seed}});
     nlohmann::json result={{"foam",deposits},{"splashes",spray},{"sea_fog",{{"visibility_m",fogVisibility},{"height_m",fogHeight}}},{"wakes",packets},{"enabled",true},{"sea_level_m",seaLevel},{"bottom_m",bottom},{"half_extent_m",halfExtent},{"cell_size_m",cellSize},{"density_kg_m3",density},{"drag_coefficient",drag},{"linear_drag_mps",linearDrag},{"temperature_k",temperature},{"wind_speed_mps",windSpeed},{"wind_azimuth_deg",windAzimuth},{"wave_height_m",waveHeight},{"wave_length_m",waveLength},{"swell_height_m",swellHeight},{"swell_length_m",swellLength},{"current_mps",v(current)},{"absorption_rgb_per_m",v(absorption)},{"scattering_rgb_per_m",v(scattering)},{"harmonics",w},{"provenance",provenance}};if(referenceSize)result["reference_surface"]={{"grid_size",referenceSize},{"min_x",referenceX},{"min_z",referenceZ},{"step_x",referenceStepX},{"step_z",referenceStepZ},{"heights_m",referenceHeights}};return result;
@@ -341,26 +340,26 @@ OceanSample VoxelOcean::sample(double x,double z,double t,double y)const{
     for(const auto& h:harmonics){const double phase=h.k*(h.dx*x+h.dz*z)-h.omega*t+h.phase,c=std::cos(phase),sn=std::sin(phase);s.height+=h.amplitude*c;sx-=h.k*h.amplitude*h.dx*sn;sz-=h.k*h.amplitude*h.dz*sn;
         const double waterDepth=mean.x-bottom,depth=std::clamp(mean.x-std::min(y,mean.x),0.,waterDepth),a=std::exp(-h.k*depth),b=std::exp(-h.k*(2*waterDepth-depth));
         const double denominator=referenceSize?1./(-std::expm1(-2*h.k*waterDepth)):h.inverseDepthDenominator,horizontal=(a+b)*denominator,vertical=(a-b)*denominator,aw=h.amplitude*h.omega;
-        s.velocity+=vsg::dvec3(h.dx*horizontal*c,vertical*sn,h.dz*horizontal*c)*aw;
-        s.velocityDx+=vsg::dvec3(-h.dx*horizontal*sn,vertical*c,-h.dz*horizontal*sn)*(aw*h.k*h.dx);
-        s.velocityDz+=vsg::dvec3(-h.dx*horizontal*sn,vertical*c,-h.dz*horizontal*sn)*(aw*h.k*h.dz);
-        if(y<mean.x&&y>bottom)s.velocityDy+=vsg::dvec3(h.dx*vertical*c,horizontal*sn,h.dz*vertical*c)*(aw*h.k);
+        s.velocity+=glm::dvec3(h.dx*horizontal*c,vertical*sn,h.dz*horizontal*c)*aw;
+        s.velocityDx+=glm::dvec3(-h.dx*horizontal*sn,vertical*c,-h.dz*horizontal*sn)*(aw*h.k*h.dx);
+        s.velocityDz+=glm::dvec3(-h.dx*horizontal*sn,vertical*c,-h.dz*horizontal*sn)*(aw*h.k*h.dz);
+        if(y<mean.x&&y>bottom)s.velocityDy+=glm::dvec3(h.dx*vertical*c,horizontal*sn,h.dz*vertical*c)*(aw*h.k);
     }
     for(const auto& w:wakes){const auto q=wakeField(w,current,x,z,t,true);s.height+=q.height;sx+=q.gradient.x;sz+=q.gradient.z;const double attenuation=std::exp(w.k*std::min(0.,y-mean.x));s.velocity.y+=q.vertical*attenuation;s.velocityDx.y+=q.verticalGradient.x*attenuation;s.velocityDz.y+=q.verticalGradient.z*attenuation;if(y<mean.x)s.velocityDy.y+=w.k*q.vertical*attenuation;}
-    s.normal=vsg::normalize(vsg::dvec3(-sx,1,-sz));return s;
+    s.normal=glm::normalize(glm::dvec3(-sx,1,-sz));return s;
 }
-double VoxelOcean::densityAt(const vsg::dvec3& p,double t)const{return contains(p.x,p.z)&&p.y>=bottom&&p.y<=surface(p.x,p.z,t).height?density:0.;}
+double VoxelOcean::densityAt(const glm::dvec3& p,double t)const{return contains(p.x,p.z)&&p.y>=bottom&&p.y<=surface(p.x,p.z,t).height?density:0.;}
 OceanVoxelState VoxelOcean::voxel(int64_t x,int64_t y,int64_t z,double t)const{
     OceanVoxelState out;out.temperature=temperature;out.absorption=absorption;out.scattering=scattering;
-    const vsg::dvec3 low(std::max(-halfExtent,x*cellSize),bottom+y*cellSize,std::max(-halfExtent,z*cellSize)),high(std::min(halfExtent,(x+1.)*cellSize),bottom+(y+1.)*cellSize,std::min(halfExtent,(z+1.)*cellSize));
+    const glm::dvec3 low(std::max(-halfExtent,x*cellSize),bottom+y*cellSize,std::max(-halfExtent,z*cellSize)),high(std::min(halfExtent,(x+1.)*cellSize),bottom+(y+1.)*cellSize,std::min(halfExtent,(z+1.)*cellSize));
     if(high.x<=low.x||high.z<=low.z||y<0)return out;const auto p=(low+high)*.5;const auto s=sample(p.x,p.z,t,p.y);out.velocity=s.velocity;
-    out.waterFraction=clipBuoyancyBox(high-low,vsg::translate(low),s.normal,vsg::dot(s.normal,vsg::dvec3(p.x,s.height,p.z))).fraction*(high.x-low.x)*(high.z-low.z)/(cellSize*cellSize);out.density=density*out.waterFraction;return out;
+    out.waterFraction=clipBuoyancyBox(high-low,spatial::translation(low),s.normal,glm::dot(s.normal,glm::dvec3(p.x,s.height,p.z))).fraction*(high.x-low.x)*(high.z-low.z)/(cellSize*cellSize);out.density=density*out.waterFraction;return out;
 }
-vsg::dvec3 VoxelOcean::transmission(double length)const{if(!std::isfinite(length)||length<0)throw std::invalid_argument("invalid underwater optical path");vsg::dvec3 out;for(int i=0;i<3;++i)out[i]=std::exp(-(absorption[i]+scattering[i])*length);return out;}
-bool VoxelOcean::intersectSurface(const vsg::dvec3& p,const vsg::dvec3& direction,double t,double limit,double& distance)const{
-    if(!std::isfinite(vsg::length(p))||!std::isfinite(vsg::length(direction))||vsg::length(direction)<1e-12||!std::isfinite(t)||!std::isfinite(limit)||limit<0)throw std::invalid_argument("invalid ocean ray");
-    const auto d=vsg::normalize(direction);double first=0,last=limit;
-    const vsg::dvec3 low(-halfExtent,seaLevel+referenceMin-amplitudeBound-1e-6,-halfExtent),high(halfExtent,seaLevel+referenceMax+amplitudeBound+1e-6,halfExtent);
+glm::dvec3 VoxelOcean::transmission(double length)const{if(!std::isfinite(length)||length<0)throw std::invalid_argument("invalid underwater optical path");glm::dvec3 out;for(int i=0;i<3;++i)out[i]=std::exp(-(absorption[i]+scattering[i])*length);return out;}
+bool VoxelOcean::intersectSurface(const glm::dvec3& p,const glm::dvec3& direction,double t,double limit,double& distance)const{
+    if(!std::isfinite(glm::length(p))||!std::isfinite(glm::length(direction))||glm::length(direction)<1e-12||!std::isfinite(t)||!std::isfinite(limit)||limit<0)throw std::invalid_argument("invalid ocean ray");
+    const auto d=glm::normalize(direction);double first=0,last=limit;
+    const glm::dvec3 low(-halfExtent,seaLevel+referenceMin-amplitudeBound-1e-6,-halfExtent),high(halfExtent,seaLevel+referenceMax+amplitudeBound+1e-6,halfExtent);
     for(int i=0;i<3;++i){if(std::abs(d[i])<1e-14){if(p[i]<low[i]||p[i]>high[i])return false;}else{double a=(low[i]-p[i])/d[i],b=(high[i]-p[i])/d[i];if(a>b)std::swap(a,b);first=std::max(first,a);last=std::min(last,b);}}if(first>last)return false;
     auto f=[&](double r){const auto q=p+d*r;return q.y-surface(q.x,q.z,t).height;};
     double a=first,fa=f(a);const double step=(harmonics.empty()&&wakes.empty()&&!referenceSize)?last-first+1:std::min(2.,minimumWavelength/16.);

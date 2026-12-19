@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#0d1a25">
+  <title>VSG 显控</title>
+  <script type="module" src="/src/display.ts"></script>
+</head>
+<body data-mode="display">
+  <canvas id="earth" tabindex="0" aria-label="三维地球态势" hidden></canvas>
+  <div class="earth-veil"></div>
+  <div id="earth-message" class="glass earth-message" role="status" hidden></div>
+  <header class="glass topbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">V</span><div><strong>VSG 显控</strong></div></div>
+    <nav aria-label="应用入口">
+      <a id="tab-design" href="/design">场景设计</a>
+      <a id="tab-simulation" href="/simulation">仿真主控</a>
+      <a id="tab-display" aria-current="page" href="/display">显控</a>
+    </nav>
+    <div class="top-actions">
+      <span id="connection">连接中</span>
+      <button id="toggle-panels" type="button" aria-pressed="false">隐藏面板</button>
+    </div>
+  </header>
+  <main id="display" class="workspace" aria-label="显控">
+    <aside class="glass dock dock-left display-binding" aria-label="在线会话与装备">
+      <section class="panel-section">
+        <label for="display-run">运行会话</label>
+        <select id="display-run"><option value="">选择在线会话</option></select>
+        <a id="open-simulation" class="workspace-link" href="/simulation">前往仿真主控 <span aria-hidden="true">↗</span></a>
+      </section>
+      <section id="display-binding" class="panel-section" hidden>
+        <label for="display-platform">平台</label>
+        <select id="display-platform"><option value="">所有在线平台</option></select>
+        <div id="display-platform-status" class="rows"></div>
+        <label for="display-equipment">装备</label>
+        <select id="display-equipment"><option value="">选择装备</option></select>
+      </section>
+    </aside>
+    <aside class="glass dock dock-right display-product" aria-label="装备产品">
+      <section class="panel-section">
+        <h2 id="product-name">装备产品</h2>
+        <p id="product-status" class="subline" role="status">选择运行会话和装备后查看数据</p>
+        <canvas id="product" aria-label="装备图像" hidden></canvas>
+        <div id="readings" class="rows"></div>
+      </section>
+      <section id="radio-validation" class="panel-section" aria-label="传播校验" hidden>
+        <h2 id="radio-title">传播校验</h2>
+        <p id="radio-reading" class="subline"></p>
+        <canvas id="radio-iq" width="350" height="118" aria-label="合成正交信号曲线"></canvas>
+      </section>
+    </aside>
+    <section class="glass scene-title display-title" aria-label="运行会话状态">
+      <h1 id="run-title">未连接运行会话</h1><p id="run-status"></p>
+    </section>
+  </main>
+  <div id="view-tools" class="glass view-tools" aria-label="地球相机" hidden>
+    <button type="button" data-preset="globe" title="全地球 (Home)">全地球</button>
+    <button type="button" data-preset="tb" title="定位工程 (End)">定位工程</button>
+    <span class="tool-divider"></span>
+    <button type="button" data-zoom="out" aria-label="缩小">−</button>
+    <button type="button" data-zoom="in" aria-label="放大">＋</button>
+    <input id="view-zoom" type="range" min="-2" max="2" step=".02" value="0" aria-label="视距">
+    <button type="button" id="reset-camera" aria-label="重置相机" title="重置相机">↺</button>
+    <button type="button" id="toggle-earth-renderer" title="切换 WebGPU 与 VSG 地球视图">VSG 视图</button>
+  </div>
+  <footer class="glass statusbar">
+    <span id="data-source">显控 · 在线装备</span>
+    <span id="render-status">等待运行会话</span>
+    <span>拖动旋转 · Shift 拖动平移 · 滚轮缩放</span>
+  </footer>
+</body>
+</html>

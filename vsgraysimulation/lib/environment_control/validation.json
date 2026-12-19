@@ -1,0 +1,14 @@
+{
+  "scope": "frontend-neutral environment control and adapters",
+  "cpp_contract_assertions": 45,
+  "browser_protocol_checks": 12,
+  "typescript": "5.9.3",
+  "qt_scene_authoring_panel": "syntax check passed using existing product compile flags",
+  "voxel_host_adapter": "standalone C++20 header compilation passed",
+  "legacy_symbol_check": "no VSG/Rocky bridge symbols in isolated contract executable",
+  "scene_document": "models/Terrain/Regions/kaikoura/semantic/detail.vscene.json",
+  "scene_roundtrip": "actual document data preserved; transaction test host, not a running full product",
+  "browser_http_route": "not wired; injected authenticated transport required on existing backend owner queue",
+  "full_product_build": "not run",
+  "visual_and_performance_tests": "not run"
+}

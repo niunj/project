@@ -28,7 +28,21 @@ void require(bool condition, const char* message) {
 } // namespace
 
 int main() {
-    auto unit=makeTerrain(1,1,1);VoxelTerrainPhysics single(unit);vsg::dvec3 point,face;
+    // A pinned previous snapshot, including the legacy dense view, survives
+    // multiple edits. A far page remains shared after damage and commit.
+    auto original=makeTerrain(32,8,32);
+    const auto& dense=original->occupancy();
+    VoxelTerrainPhysics writer(original);
+    const auto rev=writer.revision();
+    require(writer.damage({{.5,.5,.5},{},0.,.25})==1,"single cell damage");
+    auto first=writer.commit();
+    require(first->revision==rev+1&&dense[0]&&!first->occupancy()[0],"immutable dense view");
+    require(!first->cells().sharesPage(original->cells(),0)&&first->cells().sharesPage(original->cells(),1),
+            "commit detaches only the dirty occupancy page");
+    require(writer.damage({{1.5,.5,.5},{},0.,.25})==1&&first->cells()[1],"second edit keeps first commit immutable");
+    auto restored=VoxelTerrain::decodeVolume(first->encodeVolume());
+    require(restored->revision==first->revision&&restored->occupancy()==first->occupancy(),"page checkpoint parity");
+    auto unit=makeTerrain(1,1,1);VoxelTerrainPhysics single(unit);glm::dvec3 point,face;
     require(single.intersectLocal({-.1,.5,.5},{1,0,0},2,point,face)&&std::abs(point.x)<1e-10&&face.x==-1,"outside ray clips to grid boundary");
     require(!single.intersectLocal({.5,-.1,.5},{0,-1,0},2,point,face),"outward ray cannot hit the grid");
     require(!single.intersectLocal({-.1,2.,.5},{1,0,0},2,point,face),"parallel ray outside slab misses");
@@ -48,7 +62,7 @@ int main() {
     require(physics.voxelCount() == 16*8*16, "initial voxel count");
 
     // Ray from above must hit the top surface.
-    vsg::dvec3 hit, normal;
+    glm::dvec3 hit, normal;
     require(physics.intersectLocal({8., 20., 8.}, {0., -1., 0.}, 30., hit, normal),
             "ray intersects top surface");
     require(std::abs(hit.y - 8.0) < 1e-6, "hit at top height");

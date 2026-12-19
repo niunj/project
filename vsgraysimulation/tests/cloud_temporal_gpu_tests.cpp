@@ -1,3 +1,4 @@
+#include <rocky_env/SensorRecorderBridge.h>
 #include "../lib/voxel_earth/src/EarthShader.h"
 #include "../env_modules/src/WeatherHistory.h"
 #include <cmath>
@@ -19,7 +20,7 @@ int main() try {
     b=a;b.fogVisibility=0;require(rockyenv::weatherHistoryWeight(a,b)==0,"fog removal retained stale history");
     GpuContext context;
     context.initialize(false);
-    auto *device = context.device();
+    auto *device = recordingDevice(context);
     constexpr uint32_t side = 16;
     auto current = vsg::vec4Array2D::create(side, side), moments = vsg::vec4Array2D::create(side, side),
          old = vsg::vec4Array2D::create(side, side), oldDepth = vsg::vec4Array2D::create(side, side);

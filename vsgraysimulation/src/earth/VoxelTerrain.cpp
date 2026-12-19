@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <stdexcept>
 
 namespace vsgraysim::earth {
@@ -36,88 +37,41 @@ std::shared_ptr<VoxelTerrain> VoxelTerrain::load(const nlohmann::json& package,
     if (config.contains("coverage") || config.contains("grid_size"))
         throw std::invalid_argument("voxel coverage and resolution are defined by the volume");
 
-    vsg::dvec3 base;
+    glm::dvec3 base;
     for (int axis = 0; axis < 3; ++axis) {
         base[axis] = origin.at(axis).get<double>();
-        // Rendering and collision use local float coordinates. Reject cells
-        // that collapse when their corners are converted to that representation.
-        float previous = static_cast<float>(base[axis]);
-        for (int i = 1; i <= dims[axis]; ++i) {
-            float next = static_cast<float>(base[axis] + i * size);
-            if (!std::isfinite(previous) || !std::isfinite(next) || next <= previous)
-                throw std::invalid_argument("voxel terrain exceeds local coordinate precision");
-            previous = next;
-        }
     }
-    auto index = [&](int x, int y, int z) { return (z * dims[1] + y) * dims[0] + x; };
-    std::vector<bool> occupied(volume);
+    const voxel::Grid grid(base,size,{dims[0],dims[1],dims[2]});
+    voxel::Occupancy occupied(volume);
     for (const auto& item : cells) {
         const auto cell = integerTriple(item, 0, {dims[0]-1, dims[1]-1, dims[2]-1});
-        const auto i = index(cell[0], cell[1], cell[2]);
-        if (occupied[i]) throw std::invalid_argument("duplicate occupied voxel");
-        occupied[i] = true;
+        const auto i = grid.index(cell[0], cell[1], cell[2]);
+        if (!occupied.set(i,true)) throw std::invalid_argument("duplicate occupied voxel");
     }
 
-    auto surface = std::make_shared<VoxelTerrain>();
-    surface->strict = config.value("strict", true);
-    surface->provenance_assumed = config.value("provenance_assumed", false);
-    surface->resolution_m = size;
-    surface->columns_x_ = dims[0];
-    surface->columns_z_ = dims[2];
-    surface->min_x = base.x;
-    surface->min_z = base.z;
-    surface->max_x = base.x + size * dims[0];
-    surface->max_z = base.z + size * dims[2];
-    surface->min_height = std::numeric_limits<double>::infinity();
-    surface->max_height = -surface->min_height;
-    surface->top_.assign(dims[0] * dims[2], -surface->min_height);
-
-    // A fixed traversal and winding yield identical surfaces for reordered
-    // occupancy lists. Emit each exterior quad only once, including cave roofs.
-    for (int z = 0; z < dims[2]; ++z) for (int y = 0; y < dims[1]; ++y)
-        for (int x = 0; x < dims[0]; ++x) {
-            if (!occupied[index(x,y,z)]) continue;
-            Cell cell{x,y,z};
-            auto& top = surface->top_[z * dims[0] + x];
-            if (!std::isfinite(top)) ++surface->valid_samples;
-            top = base.y + (y + 1) * size;
-            surface->min_height = std::min(surface->min_height, base.y + y * size);
-            surface->max_height = std::max(surface->max_height, top);
-            for (int axis = 0; axis < 3; ++axis) for (int side : {-1, 1}) {
-                Cell adjacent = cell;
-                adjacent[axis] += side;
-                if (adjacent[axis] >= 0 && adjacent[axis] < dims[axis] &&
-                    occupied[index(adjacent[0], adjacent[1], adjacent[2])]) continue;
-
-                Cell corner = cell;
-                if (side > 0) ++corner[axis];
-                int u = (axis + 1) % 3, v = (axis + 2) % 3;
-                if (side < 0) std::swap(u,v);
-                const uint32_t first = static_cast<uint32_t>(surface->vertices_.size());
-                for (const auto& offset : std::array<std::array<int,2>,4>{{{0,0}, {1,0}, {1,1}, {0,1}}}) {
-                    Cell grid = corner;
-                    grid[u] += offset[0];
-                    grid[v] += offset[1];
-                    surface->vertices_.push_back(base + vsg::dvec3(grid[0],grid[1],grid[2]) * size);
-                }
-                surface->indices_.insert(surface->indices_.end(),
-                    {first,first+1,first+2,first,first+2,first+3});
-            }
-        }
-    if (surface->strict && surface->valid_samples != surface->top_.size())
+    auto surface=fromPages(grid,std::move(occupied),config.value("strict",true));
+    surface->provenance_assumed=config.value("provenance_assumed",false);
+    if(surface->strict&&surface->valid_samples!=surface->top_.size())
         throw std::invalid_argument("strict voxel terrain has uncovered ground columns");
-    surface->base_y_=base.y;surface->layers_=dims[1];surface->occupied_=std::move(occupied);
-    surface->rebuildMesh();
     return surface;
 }
 
 std::shared_ptr<VoxelTerrain> VoxelTerrain::fromOccupancy(
-    const vsg::dvec3& min, double cell, int nx, int ny, int nz,
+    const glm::dvec3& min, double cell, int nx, int ny, int nz,
     const std::vector<bool>& occupied, bool strict) {
-    if (nx < 1 || ny < 1 || nz < 1 || cell <= 0 || !std::isfinite(cell) ||
-        size_t(nx) * ny > 4'000'000ULL / nz || occupied.size() != size_t(nx) * ny * nz)
-        throw std::invalid_argument("invalid occupancy grid for voxel terrain");
+    voxel::Grid grid(min,cell,{nx,ny,nz});
+    if(grid.size()!=occupied.size())throw std::invalid_argument("invalid occupancy grid for voxel terrain");
+    return fromPages(grid,voxel::Occupancy::fromDense(occupied),strict);
+}
+
+std::shared_ptr<VoxelTerrain> VoxelTerrain::fromPages(const voxel::Grid& grid,voxel::Occupancy occupied,
+    bool strict,std::shared_ptr<const VoxelSurfaceAppearance> appearance) {
+    const auto [nx,ny,nz]=grid.dimensions();
+    const auto min=grid.origin();
+    const auto cell=grid.cellSize();
+    if(grid.size()!=occupied.size())throw std::invalid_argument("invalid voxel pages");
     const int dimensions[3]={nx,ny,nz};
+    // Rendering and collision require distinct local float corners.
     for(int axis=0;axis<3;++axis) {
         float previous=float(min[axis]);
         for(int i=1;i<=dimensions[axis];++i) {
@@ -136,22 +90,10 @@ std::shared_ptr<VoxelTerrain> VoxelTerrain::fromOccupancy(
     surface->min_z = min.z;
     surface->max_x = min.x + cell * nx;
     surface->max_z = min.z + cell * nz;
-    surface->min_height = std::numeric_limits<double>::infinity();
-    surface->max_height = -surface->min_height;
-    surface->top_.assign(size_t(nx) * nz, std::numeric_limits<double>::quiet_NaN());
-    auto at = [&](int x, int y, int z) { return (size_t(z) * ny + y) * nx + x; };
-    for (int z = 0; z < nz; ++z) for (int y = 0; y < ny; ++y) for (int x = 0; x < nx; ++x) {
-        if (!occupied[at(x, y, z)]) continue;
-        auto& top = surface->top_[size_t(z) * nx + x];
-        if (!std::isfinite(top)) ++surface->valid_samples;
-        top = min.y + (y + 1) * cell;
-        surface->min_height = std::min(surface->min_height, min.y + y * cell);
-        surface->max_height = std::max(surface->max_height, top);
-    }
-    if(!surface->valid_samples)surface->min_height=surface->max_height=min.y;
+    surface->appearance_=std::move(appearance);
     surface->base_y_ = min.y;
     surface->layers_ = ny;
-    surface->occupied_ = occupied;
+    surface->occupied_ = std::move(occupied);
     surface->rebuildMesh();
     return surface;
 }
@@ -196,24 +138,38 @@ SurfaceSample VoxelTerrain::waterBedLocal(double x,double z,double level) const 
 }
 void VoxelTerrain::rebuildMesh() {
     invalidateRayIndex();
-    occupied_count_=0;vsg::dvec3 centreSum{};
+    valid_samples=0;
+    min_height=std::numeric_limits<double>::infinity();
+    max_height=-min_height;
+    top_.assign(size_t(columns_x_)*columns_z_,-min_height);
+    occupied_count_=0;glm::dvec3 centreSum(0.);
     imagery_uv.clear();surface_normals.clear();
     if(appearance_){imagery_rgba=appearance_->rgba;imagery_width=appearance_->width;imagery_height=appearance_->height;normal_rgba=appearance_->normal_rgba;mr_rgba=appearance_->mr_rgba;}
+    material_atlas_tile_texels=appearance_?appearance_->tileTexels():0;
     emissive_rgba=appearance_?appearance_->emissive_rgba:std::vector<uint8_t>{};
+    hdrEmission=appearance_&&appearance_->hdrEmission;
     hasMaterialBlend=false;
-    for(size_t i=3;i<mr_rgba.size();i+=4)if(mr_rgba[i]==0){hasMaterialBlend=true;break;}
+    for(size_t i=3;i<mr_rgba.size();i+=4)if(mr_rgba[i]<255){hasMaterialBlend=true;break;}
     vertices_.clear();
     indices_.clear();triangle_cells_.clear();
     const double size = resolution_m;
-    const vsg::dvec3 base(min_x, base_y_, min_z);
-    for (int z = 0; z < columns_z_; ++z) for (int y = 0; y < layers_; ++y)
-        for (int x = 0; x < columns_x_; ++x) {
+    const glm::dvec3 base(min_x, base_y_, min_z);
+    // Iterate only solid intervals. Split at row ends, preserving the old
+    // z/y/x surface order and a stable triangle-to-cell mapping.
+    occupied_.visitRuns([&](size_t start,size_t count,bool) {
+        const auto row=start/columns_x_;
+        int x=int(start%columns_x_),y=int(row%layers_),z=int(row/layers_);
+        for(size_t i=0;i<count;++i) {
             const auto at=[&](int ix,int iy,int iz){
                 return (iz*layers_+iy)*columns_x_+ix;
             };
-            if (!occupied_[at(x,y,z)]) continue;
-            ++occupied_count_;centreSum+=vsg::dvec3(x+.5,y+.5,z+.5);
-            const auto centre=base+vsg::dvec3(x+.5,y+.5,z+.5)*size;
+            auto& top=top_[size_t(z)*columns_x_+x];
+            if(!std::isfinite(top))++valid_samples;
+            top=base_y_+(y+1)*size;
+            min_height=std::min(min_height,base_y_+y*size);
+            max_height=std::max(max_height,top);
+            ++occupied_count_;centreSum+=glm::dvec3(x+.5,y+.5,z+.5);
+            const auto centre=base+glm::dvec3(x+.5,y+.5,z+.5)*size;
             bool useSourcePatches=appearance_&&appearance_->detailed();
             if(useSourcePatches&&!appearance_->flatFaceCells.empty()){
                 const auto source=appearance_->cellAt(centre);
@@ -229,7 +185,7 @@ void VoxelTerrain::rebuildMesh() {
                 // Source patches already describe the original exterior. Only
                 // newly exposed voxel cuts receive neutral cell-face geometry.
                 if(useSourcePatches){
-                    const auto neighbour=base+vsg::dvec3(adjacent[0]+.5,adjacent[1]+.5,adjacent[2]+.5)*size;
+                    const auto neighbour=base+glm::dvec3(adjacent[0]+.5,adjacent[1]+.5,adjacent[2]+.5)*size;
                     const auto original=appearance_->cellAt(neighbour);
                     if(original<0||!appearance_->originalOccupancy[size_t(original)])continue;
                 }
@@ -243,40 +199,70 @@ void VoxelTerrain::rebuildMesh() {
                     std::array<int,3> grid = corner;
                     grid[u] += offset[0];
                     grid[v] += offset[1];
-                    auto point=base+vsg::dvec3(grid[0],grid[1],grid[2])*size;
-                    vsg::vec3 normal{};normal[axis]=float(side);
+                    auto point=base+glm::dvec3(grid[0],grid[1],grid[2])*size;
+                    glm::vec3 normal(0.f);normal[axis]=float(side);
                     if(appearance_&&!appearance_->corners.empty()) {
                         if(const auto* source=appearance_->corner(point)){point=source->position;
                             const auto face=appearance_->faceTiles.find(appearance_->key(int(std::floor((base.x+(x+.5)*size-appearance_->origin.x)/size)),int(std::floor((base.y+(y+.5)*size-appearance_->origin.y)/size)),int(std::floor((base.z+(z+.5)*size-appearance_->origin.z)/size)),axis*2+(side>0)));
                             if(face!=appearance_->faceTiles.end())normal=source->normal;
                         }
                     }
-                    vertices_.push_back(point);if(appearance_&&appearance_->reconstructed())surface_normals.push_back(normal);
+                    vertices_.emplace_back(point.x,point.y,point.z);if(appearance_&&appearance_->reconstructed())surface_normals.emplace_back(normal.x,normal.y,normal.z);
                 }
                 if(appearance_) {
                     const auto uv=appearance_->uv(centre,axis*2+(side>0));
-                    imagery_uv.insert(imagery_uv.end(),uv.begin(),uv.end());
+                    for (auto t : uv) imagery_uv.emplace_back(t.x,t.y);
                 }
                 indices_.insert(indices_.end(),
                     {first, first+1, first+2, first, first+2, first+3});
                 triangle_cells_.insert(triangle_cells_.end(),2,uint32_t(at(x,y,z)));
             }
+            if(++x==columns_x_) {
+                x=0;
+                if(++y==layers_) {y=0;++z;}
+            }
         }
+    });
+    // Uniform material patches use the same UV for every vertex. Reuse exact
+    // render vertices across these patches without merging triangle owners.
+    std::map<std::array<double,8>,uint32_t> sharedVertices;
     if(appearance_&&appearance_->detailed())for(const auto& patch:appearance_->patches){
         const auto& chart=*appearance_;const auto key=patch.cell;
-        const auto centre=chart.origin+vsg::dvec3(key%chart.dimensions[0]+.5,key/chart.dimensions[0]%chart.dimensions[1]+.5,key/(size_t(chart.dimensions[0])*chart.dimensions[1])+.5)*size;
+        const auto centre=chart.origin+glm::dvec3(key%chart.dimensions[0]+.5,key/chart.dimensions[0]%chart.dimensions[1]+.5,key/(size_t(chart.dimensions[0])*chart.dimensions[1])+.5)*size;
         const auto cell=(centre-base)/size;const int x=int(std::floor(cell.x)),y=int(std::floor(cell.y)),z=int(std::floor(cell.z));
         if(x<0||y<0||z<0||x>=columns_x_||y>=layers_||z>=columns_z_||!occupied_[(size_t(z)*layers_+y)*columns_x_+x])continue;
-        if(vertices_.size()+patch.vertices.size()>4'000'000)throw std::runtime_error("voxel source/cut mesh exceeds 4M detail vertex budget");
-        const uint32_t first=uint32_t(vertices_.size());for(const auto& p:patch.vertices){vertices_.push_back(p.position);surface_normals.push_back(p.normal);imagery_uv.push_back(p.uv);}
-        for(uint32_t j=1;j+1<patch.vertices.size();++j){indices_.insert(indices_.end(),{first,first+j,first+j+1});triangle_cells_.push_back(uint32_t((size_t(z)*layers_+y)*columns_x_+x));}
+        const bool uniform=std::all_of(patch.vertices.begin()+1,patch.vertices.end(),
+            [&](const auto& vertex){return vertex.uv==patch.vertices.front().uv;});
+        std::array<uint32_t,9> patchIndices;
+        for(size_t j=0;j<patch.vertices.size();++j){
+            const auto& p=patch.vertices[j];
+            const auto index=uint32_t(vertices_.size());
+            patchIndices[j]=index;
+            if(uniform){
+                const std::array<double,8> attributes{p.position.x,p.position.y,p.position.z,
+                    p.normal.x,p.normal.y,p.normal.z,p.uv.x,p.uv.y};
+                const auto [entry,added]=sharedVertices.try_emplace(attributes,index);
+                patchIndices[j]=entry->second;
+                if(!added)continue;
+            }
+            if(vertices_.size()>=4'000'000)throw std::runtime_error("voxel source/cut mesh exceeds 4M detail vertex budget");
+            vertices_.emplace_back(p.position.x,p.position.y,p.position.z);
+            surface_normals.emplace_back(p.normal.x,p.normal.y,p.normal.z);
+            imagery_uv.emplace_back(p.uv.x,p.uv.y);
+        }
+        for(size_t j=1;j+1<patch.vertices.size();++j){
+            indices_.insert(indices_.end(),{patchIndices[0],patchIndices[j],patchIndices[j+1]});
+            triangle_cells_.push_back(uint32_t((size_t(z)*layers_+y)*columns_x_+x));
+        }
     }
-    centre_of_mass_=occupied_count_?base+centreSum*(size/double(occupied_count_)):base;
+    if(!valid_samples)min_height=max_height=base_y_;
+    const auto massCentre=occupied_count_?base+centreSum*(size/double(occupied_count_)):base;
+    centre_of_mass_={massCentre.x,massCentre.y,massCentre.z};
 }
 
 std::optional<bool> VoxelTerrain::occupiedGeodetic(double lat,double lon,double height) const {
     if(!std::isfinite(lat)||std::abs(lat)>90 || !std::isfinite(lon)||!std::isfinite(height)) return std::nullopt;
-    const auto p=simcore::geo::ecefToLocal(anchor,simcore::geo::geodeticToECEF(lat,lon,height));
+    const auto p=simcore::geo::nativegeo::ecefToLocal(anchor,simcore::geo::nativegeo::geodeticToECEF(lat,lon,height));
     if(p.x<min_x || p.x>=max_x || p.z<min_z || p.z>=max_z) return std::nullopt;
     if(p.y<base_y_ || p.y>=base_y_+layers_*resolution_m) return false;
     const int x=int((p.x-min_x)/resolution_m),z=int((p.z-min_z)/resolution_m),y=int((p.y-base_y_)/resolution_m);

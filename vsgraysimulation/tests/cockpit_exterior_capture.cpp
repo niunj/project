@@ -16,7 +16,7 @@
 #include "PlatformManager.h"
 #include <vsgraysim/broker/BrokerNet.h>
 #include <vsgraysim/layer0_phys/PhysicsEngine.h>
-#include <simcore/Orientation.h>
+#include <vsgraysim/scene_adapter/Orientation.h>
 #include <vsg/maths/transform.h>
 #include <vsg/all.h>
 #include <QApplication>
@@ -76,7 +76,9 @@ void nativeCockpitExteriors(const QString& output,const QString& map){
     json results=json::array();
     for(const auto& path:CockpitProfile::builtInProfiles()){
         QString error;require(panel->loadCockpitProfile(path,error),"cannot select an exterior console profile");const auto profile=CockpitProfile::load(path);refresh();view->setAutoFrame(false);render();
-        auto* feature=view->featureAs<AircraftCockpitFeature>(AircraftCockpitFeature::kId);require(feature&&feature->exteriorReady(),"3D aircraft exterior did not become visible");require(feature->representativeExterior()==(profile.id=="a320"),"aircraft model missing or representative exterior not disclosed");
+        auto* feature=view->featureAs<AircraftCockpitFeature>(AircraftCockpitFeature::kId);
+        require(feature&&(profile.id=="a320"?feature->exteriorAssetMissing()&&!feature->exteriorReady():
+            !feature->exteriorAssetMissing()&&feature->exteriorReady()),"external camera drew a substitute or missed the supplied model");
         QImage image;QElapsedTimer capture;capture.start();while(image.isNull()&&capture.elapsed()<30000){pump(50);view->setAutoFrame(false);QThread::msleep(40);image=view->grabFrame();}image=image.convertToFormat(QImage::Format_RGB32);
         if(image.isNull()||image.width()<320||image.height()<180)std::cerr<<"Exterior capture "<<profile.id.toStdString()<<" image="<<image.width()<<'x'<<image.height()<<" viewport="<<view->width()<<'x'<<view->height()<<" visible="<<view->isVisible()<<" widgetVisible="<<view->widget()->isVisible()<<" auto="<<view->autoFrame()<<" ready="<<view->isReady()<<" status="<<panel->earthDisplay()->findChild<QLabel*>("earth_context_status")->text().toStdString()<<std::endl;
         require(!image.isNull()&&image.width()>=320&&image.height()>=180,"empty exterior framebuffer");require(image.save(output+"/"+profile.id+"-exterior.png"),"cannot save exterior framebuffer");
@@ -87,7 +89,7 @@ void nativeCockpitExteriors(const QString& output,const QString& map){
         const auto drawn=feature->displayPoseMatrix();for(int c=0;c<4;++c)for(int r=0;r<4;++r)require(std::abs(drawn[c][r]-matrix[c][r])<1e-7,"drawn aircraft matrix diverged from authoritative pose");
         const auto held=manager.getPlatformSnapshot(id);const auto compiled=view->widget()->property("graphCompilationCount").toULongLong();render();const auto after=manager.getPlatformSnapshot(id);for(const auto* key:{"position","velocity","yaw","pitch","roll"})require(held[key]==after[key],"exterior rendering integrated a second flight model");
         require(compiled==view->widget()->property("graphCompilationCount").toULongLong(),"steady exterior view recompiled the complete scene");
-        results.push_back({{"profile",profile.id.toStdString()},{"real_asset",!feature->representativeExterior()},{"camera_matches_truth",true},{"display_matrix_matches_truth",true},{"paused_render_preserved_physics",true},{"steady_graph_recompiles",0},{"frame_width",image.width()},{"frame_height",image.height()}});
+        results.push_back({{"profile",profile.id.toStdString()},{"real_asset",feature->exteriorReady()},{"camera_matches_truth",true},{"display_matrix_matches_truth",true},{"paused_render_preserved_physics",true},{"steady_graph_recompiles",0},{"frame_width",image.width()},{"frame_height",image.height()}});
         std::cout<<"PASS: native exterior "<<profile.id.toStdString()<<" / authoritative Earth + pose + console"<<std::endl;
     }
     QString error;require(panel->loadCockpitProfile("config/cockpits/f16c.json",error),"cannot restore F-16C HUD preset");

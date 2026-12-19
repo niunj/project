@@ -1,0 +1,27 @@
+# Usage: cmake -DOUT=<temporary build dir> -P lib/foundation/tests/check_standalone.cmake
+cmake_minimum_required(VERSION 3.20)
+if(NOT OUT)
+    message(FATAL_ERROR "Choose an out-of-source build directory with -DOUT=...")
+endif()
+get_filename_component(OUT "${OUT}" ABSOLUTE)
+function(run)
+    execute_process(COMMAND ${ARGV} COMMAND_ERROR_IS_FATAL ANY)
+endfunction()
+function(check name src)
+    set(dir "${OUT}/${name}")
+    run("${CMAKE_COMMAND}" -S "${src}" -B "${dir}" -DCMAKE_BUILD_TYPE=Release
+        -DBUILD_TESTING=ON ${ARGN})
+    run("${CMAKE_COMMAND}" --build "${dir}" --config Release --parallel 2)
+    run("${CMAKE_CTEST_COMMAND}" --test-dir "${dir}" -C Release --no-tests=error --output-on-failure)
+endfunction()
+foreach(module core spatial task_runtime voxel asset_runtime process_runtime resource_scheduler view_runtime nature_runtime landscape_runtime solid_compiler foundation)
+    check("${module}" "${CMAKE_CURRENT_LIST_DIR}/../../${module}")
+endforeach()
+run("${CMAKE_COMMAND}" --install "${OUT}/foundation" --config Release --prefix "${OUT}/sdk")
+check(consumer "${CMAKE_CURRENT_LIST_DIR}/consumer" "-DCMAKE_PREFIX_PATH=${OUT}/sdk")
+
+# A separate prefix prevents the consumer finding headers left by the umbrella SDK.
+check(scene_runtime "${CMAKE_CURRENT_LIST_DIR}/../../scene_runtime")
+run("${CMAKE_COMMAND}" --install "${OUT}/scene_runtime" --config Release --prefix "${OUT}/scene-sdk")
+check(scene_consumer "${CMAKE_CURRENT_LIST_DIR}/../../scene_runtime/tests/consumer" "-DCMAKE_PREFIX_PATH=${OUT}/scene-sdk")
+check(terrain_stream "${CMAKE_CURRENT_LIST_DIR}/../../terrain_stream")

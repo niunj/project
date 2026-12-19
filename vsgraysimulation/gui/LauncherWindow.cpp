@@ -1,7 +1,10 @@
 /// @file LauncherWindow.cpp
-/// @brief 进程管理器导航页实现 — 通过 QProcess 启动子进程。
+/// @brief 进程管理器导航页实现 — 通过 ProcessRuntime 启动子进程。
 
 #include "LauncherWindow.h"
+#include <vsgraysim/process/Process.h>
+#include <QTimer>
+#include <QStandardPaths>
 #include "HealthPanel.h"
 
 #include <QApplication>
@@ -284,16 +287,14 @@ void LauncherWindow::buildUi()
 
     // 第一行: 场景设计 (含地形编辑能力) / 仿真控制
     card_scene_ = new ModuleCard(
-        tr("场景设计软件"),
-        tr("程序化地形生成、笔刷雕刻、水面系统、地形分析与工程存取;\n"
-           "实体部署、变换摆放、传感器孔径/波段发射参数编辑与场景 JSON 存取。"),
+        tr("Qt 场景设计"),
+        tr("打开场景工程，在地球视口内摆放目标、编辑模型档案、提交共享修改。"),
         tr("未运行"), QColor("#3fb68b"), this);
     card_scene_->setIconGlyph(IconBadge::Glyph::Scene);
 
     card_sim_ = new ModuleCard(
-        tr("仿真控制软件"),
-        tr("装载场景 · 时序子系统驱动 · RT 射线追踪数据生成 ·\n"
-           "回波/辐射亮度经 GPU 句柄分发给各显控软件。"),
+        tr("Qt 仿真主控"),
+        tr("加载工程或接入共享会话，运行、暂停、单步仿真，查看后台任务。"),
         tr("未运行"), QColor("#4a90d9"), this);
     card_sim_->setIconGlyph(IconBadge::Glyph::Simulation);
 
@@ -302,7 +303,7 @@ void LauncherWindow::buildUi()
 
     // 第二行: 显控装配软件 (雷达/SAR/红外统一入口)
     card_ctrl_ = new ModuleCard(
-        tr("大显控软件"),
+        tr("Qt 显控"),
         tr("连接场景仿真，统一选择飞机、雷达、红外、光学显控；\n"
            "独立设备界面与综合任务台共享数据连接。"),
         tr("未运行"), QColor("#6c5ce7"), this);
@@ -324,7 +325,7 @@ void LauncherWindow::buildUi()
     // 底部版本信息
     auto* bottom_bar = new QHBoxLayout();
     auto* lbl_ver = new QLabel(
-        tr("多进程独立部署  ·  Unix Domain Socket + POSIX 共享内存 IPC  ·  QProcess 生命周期管理"), this);
+        tr("多进程独立部署  ·  Unix Domain Socket + POSIX 共享内存 IPC  ·  ProcessRuntime 生命周期管理"), this);
     lbl_ver->setStyleSheet("font-size: 11px; color: #5d6675;");
     bottom_bar->addStretch();
     bottom_bar->addWidget(lbl_ver, 0, Qt::AlignRight);
@@ -407,56 +408,35 @@ void LauncherWindow::launchProcess(const QString& process_name,
                                     ModuleCard* card,
                                     const QStringList& args)
 {
-    // 检查是否已在运行
-    if (processes_.contains(process_name) && processes_[process_name]) {
-        auto* proc = processes_[process_name];
-        if (proc->state() == QProcess::Running) {
-            // 已运行 → 激活窗口 (通过 IPC 发送激活命令, 简化跳过)
-            spdlog::info("Launcher: {} already running (PID {})",
-                         process_name.toStdString(), proc->processId());
-            return;
-        }
-        // 已退出 → 清理并重新启动
-        processes_.remove(process_name);
-    }
+    auto existing = processes_.value(process_name);
+    if (existing && existing->running()) return;
 
-    QString exec_path;
-    if (!process_dir_.isEmpty())
-        exec_path = process_dir_ + "/" + exec_name;
-    else
-        exec_path = exec_name;
-
-    auto* proc = new QProcess(this);
-
-    // 进程退出时更新状态
-    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            this, [this, process_name, card](int exit_code, QProcess::ExitStatus status) {
-        if (status == QProcess::CrashExit) {
-            updateCardStatus(card, tr("已崩溃"));
-            spdlog::warn("Launcher: {} crashed (exit code {})",
-                         process_name.toStdString(), exit_code);
-        } else {
-            updateCardStatus(card, tr("已退出"));
-            spdlog::info("Launcher: {} exited (code {})",
-                         process_name.toStdString(), exit_code);
-        }
-        processes_.remove(process_name);
-    });
-
-    // 启动进程
-    proc->start(exec_path, args);
-
-    if (proc->waitForStarted(3000)) {
-        processes_[process_name] = proc;
-        updateCardStatus(card, tr("运行中"));
-        spdlog::info("Launcher: started {} (PID {})",
-                     process_name.toStdString(), proc->processId());
-    } else {
+    process::Launch launch;
+    launch.executable = (process_dir_.isEmpty() ? QStandardPaths::findExecutable(exec_name)
+                                                : process_dir_ + "/" + exec_name).toStdString();
+    for (const auto& arg : args) launch.arguments.push_back(arg.toStdString());
+    auto child = std::make_shared<process::Child>();
+    try {
+        child->start(launch);
+    } catch (const std::exception& error) {
         updateCardStatus(card, tr("启动失败"));
-        spdlog::error("Launcher: failed to start {}: {}",
-                      process_name.toStdString(), proc->errorString().toStdString());
-        delete proc;
+        spdlog::error("Launcher: failed to start {}: {}", process_name.toStdString(), error.what());
+        return;
     }
+    processes_[process_name] = child;
+    updateCardStatus(card, tr("运行中"));
+    spdlog::info("Launcher: started {} (PID {})", process_name.toStdString(), child->pid());
+    auto* monitor = new QTimer(this);
+    connect(monitor, &QTimer::timeout, this, [this, monitor, process_name, child, card] {
+        if (child->running()) return;
+        monitor->stop();
+        monitor->deleteLater();
+        if (processes_.value(process_name) != child) return;
+        processes_.remove(process_name);
+        updateCardStatus(card, child->signal() ? tr("已崩溃") : tr("已退出"));
+        spdlog::info("Launcher: {} exited (code {})", process_name.toStdString(), child->exitCode());
+    });
+    monitor->start(200);
 }
 
 void LauncherWindow::updateCardStatus(ModuleCard* card, const QString& status)
@@ -467,18 +447,8 @@ void LauncherWindow::updateCardStatus(ModuleCard* card, const QString& status)
 
 void LauncherWindow::terminateAllProcesses()
 {
-    for (auto it = processes_.begin(); it != processes_.end(); ++it) {
-        auto* proc = it.value();
-        if (proc && proc->state() == QProcess::Running) {
-            spdlog::info("Launcher: terminating {} (PID {})",
-                         it.key().toStdString(), proc->processId());
-            proc->terminate();
-            if (!proc->waitForFinished(3000)) {
-                proc->kill();
-                proc->waitForFinished(2000);
-            }
-        }
-    }
+    for (auto& child : processes_) if (child->running()) child->terminate();
+    for (auto& child : processes_) child->stop(3000);
     processes_.clear();
 }
 

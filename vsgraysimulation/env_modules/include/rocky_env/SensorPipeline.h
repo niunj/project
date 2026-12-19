@@ -5,8 +5,7 @@
 ///   rad(P0 蓝方辐射亮度) → vis(观察口) → optics(P2) → detector(P3 raw)
 ///   → electronics(P4 image) → display(左观察口/右传感器口, swapchain)
 ///
-/// Timing is supplied by the host. env_viewer evaluates each selected exposure/
-/// CPI boundary on an event clock; its scene truth is a static/analytic fixture.
+/// Timing is supplied by the host at each exposure or CPI boundary.
 #ifndef ROCKY_ENV_SENSOR_PIPELINE_H
 #define ROCKY_ENV_SENSOR_PIPELINE_H
 
@@ -31,6 +30,7 @@ class Device;
 class Node;
 class CommandGraph;
 class RenderGraph;
+class QueryPool;
 }
 
 namespace rockyenv {
@@ -132,6 +132,14 @@ public:
     /// B3 环境注入: 每帧更新 UBO env 段 [20..23] (σ/天空/直射, 消费方
     /// sensor_rad.frag) 并转发 BandRT::setEnv (RT rchit/rmiss 同参数)。
     void setEnv(const EnvAnswer& env);
+    // Linear display-only window; disables the fixed logarithmic curve.
+    // Never modifies aperture, focal irradiance or RAW.
+    void setDisplayWindow(double low,double high);
+    vsg::ref_ptr<vsg::CommandGraph> displayOnlyGraph() const;
+    vsg::ref_ptr<vsg::ImageView> displayWindowImage() const { return displayWindow_; } // GENERAL, 1x1 RGBA32F
+    vsg::ref_ptr<vsg::ImageView> longExposureRawImage() const { return longRaw_; } // SHADER_READ_ONLY
+    void enableGpuTiming(); // offscreen diagnostic; call before compile
+    std::vector<double> gpuStageMilliseconds() const; // trace, shading, lens, detector(s), ISP/AGC on RT path
 
     vsg::ref_ptr<vsg::CommandGraph> commandGraph;
     uint32_t sensorWidth() const { return sensorW_; }
@@ -147,6 +155,8 @@ public:
     /// Offscreen execution prefix ending at the requested product. Compile this
     /// graph and read that stage; downstream stages need not execute.
     vsg::ref_ptr<vsg::CommandGraph> offscreenStageGraph(ProductStage stage)const;
+    vsg::ref_ptr<vsg::CommandGraph> exposureAccumulateGraph() const { return exposureAccumulate_; }
+    vsg::ref_ptr<vsg::CommandGraph> exposureReadoutGraph(ProductStage stage) const;
     /// 回读指定级产品 (RGBA32F 行优先, w*h*4 floats; 一次性传输命令,
     /// 自动布局往返 TRANSFER_SRC)。应在当帧 recordAndSubmit 之后调用。
     bool readbackStage(vsg::Window& window, ProductStage stage, std::vector<float>& out);
@@ -172,6 +182,10 @@ private:
     vsg::ref_ptr<vsg::ImageView> opticsColor_; ///< P2 焦平面
     vsg::ref_ptr<vsg::ImageView> detColor_;    ///< P3 full-well fraction (not calibrated electrons)
     vsg::ref_ptr<vsg::ImageView> elecColor_;   ///< P4 图像
+    vsg::ref_ptr<vsg::ImageView> displayWindow_, longRaw_;
+    vsg::ref_ptr<vsg::QueryPool> timings_;
+    double timestampPeriod_ = 0;
+    vsg::ref_ptr<vsg::CommandGraph> exposureAccumulate_;
     vsg::ref_ptr<vsg::RenderGraph> rgVis_;     ///< #2: 观察口 RG (动态 clear 色每帧更新)
     bool tvBand_ = false;
     vsg::ref_ptr<vsg::vec4Array2D> rasterSky_; ///< 256x128 linear spectral sky, shared by raster sensor/observer

@@ -1,4 +1,5 @@
 #include "SimulationWorkerClient.h"
+#include <vsgraysim/process/Process.h>
 #include <QCoreApplication>
 #include <QFile>
 #include <QFileInfo>
@@ -11,25 +12,19 @@
 #include <fstream>
 
 namespace vsgraysim::gui {
-SimulationWorkerClient::SimulationWorkerClient(QObject* parent):QObject(parent) {
-    process_.setProcessChannelMode(QProcess::ForwardedErrorChannel);
-    // Consume incidental library stdout continuously; control/status uses atomic
-    // bounded files, so blocked log pipes cannot stall the simulation owner.
-    connect(&process_,&QProcess::readyReadStandardOutput,this,[this]{process_.readAllStandardOutput();});
-    connect(&process_,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,[this](int code,QProcess::ExitStatus exit){
-        poll();if(closing_)return;
-        const bool retry=!recovery_.isEmpty()&&QFileInfo::exists(recovery_)&&crashes_<2;
-        status_["initialized"]=false;status_["running"]=false;status_["state"]="fault";
-        status_["error"]="后台仿真进程退出 (code="+std::to_string(code)+", crash="+std::to_string(exit==QProcess::CrashExit)+")";
-        status_["recovery_pending"]=retry;if(changed)changed(status_);
-        if(retry){++crashes_;QTimer::singleShot(300,this,[this]{if(!closing_)launch(true);});}
-    });
-    connect(&process_,&QProcess::errorOccurred,this,[this](QProcess::ProcessError e){
-        if(e!=QProcess::FailedToStart)return;status_["state"]="fault";status_["error"]=process_.errorString().toStdString();if(changed)changed(status_);
-    });
+struct SimulationWorkerClient::Local {
+    process::Child worker;
+    process::RestartPolicy recovery;
+    process::Monitor monitor;
+    bool launched=false;
+};
+SimulationWorkerClient::SimulationWorkerClient(QObject* parent):QObject(parent),local_(std::make_unique<Local>()) {}
+SimulationWorkerClient::~SimulationWorkerClient(){changed={};shutdown();}
+void SimulationWorkerClient::restart(){if(!serviceRun_.isEmpty()){command("recover");return;}local_->recovery.reset();
+    closing_=false;
+    local_->worker.stop(0);
+    launch(!recovery_.isEmpty()&&QFileInfo::exists(recovery_));
 }
-SimulationWorkerClient::~SimulationWorkerClient(){shutdown();}
-void SimulationWorkerClient::restart(){if(!serviceRun_.isEmpty()){command("recover");return;}crashes_=0;closing_=false;if(process_.state()!=QProcess::NotRunning)process_.kill();else launch(!recovery_.isEmpty());}
 void SimulationWorkerClient::shutdown(){
     if(closing_)return;
     closing_=true;
@@ -37,11 +32,14 @@ void SimulationWorkerClient::shutdown(){
         request("DELETE", "/sessions/" + serviceClient_, nullptr, [](auto, bool){});
         return;
     }
-    if(process_.state()!=QProcess::NotRunning){command("shutdown");process_.closeWriteChannel();if(!process_.waitForFinished(1500)){process_.kill();process_.waitForFinished(1500);}}
+    local_->recovery.cancel();
+    if(local_->worker.running())command("shutdown");
+    local_->worker.stop(1500);
+    local_->launched=false;
 }
 void SimulationWorkerClient::start(const QString& project,bool recover){
-    if(process_.state()!=QProcess::NotRunning)throw std::runtime_error("后台进程尚未退出，请先停止后再初始化");
-    project_=QFileInfo(project).absoluteFilePath();if(!recover){recovery_.clear();crashes_=0;}
+    if(local_->worker.running())throw std::runtime_error("后台进程尚未退出，请先停止后再初始化");
+    project_=QFileInfo(project).absoluteFilePath();if(!recover){recovery_.clear();local_->recovery.reset();}
     closing_=false;launch(recover);
 }
 void SimulationWorkerClient::launch(bool recover){
@@ -49,8 +47,15 @@ void SimulationWorkerClient::launch(bool recover){
     generation_=QUuid::createUuid().toString(QUuid::WithoutBraces);directory_=cache_.path()+"/"+generation_;QDir().mkdir(directory_);
     QStringList args{"--engine-worker",project_,directory_,generation_};if(recover&&!recovery_.isEmpty())args<<recovery_;
     seq_=0;stamp_=-1;changedAt_=std::chrono::steady_clock::now();
-    status_={{"generation",generation_.toStdString()},{"project",project_.toStdString()},{"state","loading"},{"stage",recover?"checkpoint_recovery":"project"},{"initialized",false},{"running",false},{"voxel_source",true},{"restart_count",crashes_},{"recovered",recover}};
-    process_.start(QCoreApplication::applicationFilePath(),args);if(changed)changed(status_);
+    status_={{"generation",generation_.toStdString()},{"project",project_.toStdString()},{"state","loading"},{"stage",recover?"checkpoint_recovery":"project"},{"initialized",false},{"running",false},{"voxel_source",true},{"restart_count",local_->recovery.attempts()},{"recovered",recover}};
+    process::Launch spec;
+    spec.cost={1,1536,256};
+    spec.executable=QCoreApplication::applicationFilePath().toStdString();
+    for(const auto& arg:args)spec.arguments.push_back(arg.toStdString());
+    local_->recovery.cancel();
+    try {local_->worker.start(spec);local_->launched=true;}
+    catch(const std::exception& e){local_->launched=false;status_["state"]="fault";status_["error"]=e.what();}
+    if(changed)changed(status_);
 }
 bool SimulationWorkerClient::command(const std::string& op){
     if(!serviceRun_.isEmpty()){
@@ -61,13 +66,16 @@ bool SimulationWorkerClient::command(const std::string& op){
         return true;
     }
     if(op!="shutdown"&&status_.contains("pending_seq"))return false;
-    if(process_.state()!=QProcess::Running||process_.bytesToWrite()>65536)return false;
+    if(!local_->worker.running())return false;
     const auto line=nlohmann::json{{"generation",generation_.toStdString()},{"seq",++seq_},{"command",op}}.dump()+"\n";
-    if(process_.write(line.data(),qint64(line.size()))<0)return false;
+    if(!local_->worker.send(line))return false;
     commandAt_=std::chrono::steady_clock::now();status_["pending_command"]=op;status_["pending_seq"]=seq_;if(changed)changed(status_);return true;
 }
 void SimulationWorkerClient::poll(){
     if(!serviceRun_.isEmpty()){pollService();return;}
+    if(closing_)return;
+    if(local_->recovery.due(process::Clock::now())){launch(true);return;}
+    if(!local_->launched)return;
     const auto file=directory_+"/status.json";QFileInfo info(file);
     if(info.exists()&&info.size()<=1024*1024) {
         // 100 ms publications may share an mtime on coarse filesystems. Always
@@ -77,13 +85,23 @@ void SimulationWorkerClient::poll(){
             if(next.at("generation")==generation_.toStdString() && next.value("uptime_ms",-1.)!=status_.value("uptime_ms",-2.)) {
                 const auto pending=status_.value("pending_seq",uint64_t(0));
                 if(pending>next.value("ack",uint64_t(0))){next["pending_seq"]=pending;next["pending_command"]=status_.value("pending_command",std::string());}
-                next["restart_count"]=crashes_;next["recovered"]=status_.value("recovered",false);next["project"]=project_.toStdString();
+                next["restart_count"]=local_->recovery.attempts();next["recovered"]=status_.value("recovered",false);next["project"]=project_.toStdString();
                 status_=std::move(next);changedAt_=std::chrono::steady_clock::now();
                 if(status_.contains("recovery_checkpoint"))recovery_=QString::fromStdString(status_.at("recovery_checkpoint").get<std::string>());
                 if(changed)changed(status_);
             }
         } catch(const std::exception&) {/* An atomic rename race is retried at the next UI tick. */}
     }
+    if(!local_->worker.running()) {
+        local_->launched=false;
+        const bool retry=local_->recovery.fail(process::Clock::now(),!recovery_.isEmpty()&&QFileInfo::exists(recovery_));
+        status_.update({{"initialized",false},{"running",false},{"state","fault"},{"recovery_pending",retry},
+                        {"error","后台仿真进程退出 (code="+std::to_string(local_->worker.exitCode())+")"}});
+        if(changed)changed(status_);
+        return;
+    }
+    const auto usage=local_->monitor.sample(local_->worker.pid());
+    status_["worker_resources"]={{"pid",local_->worker.pid()},{"cpu_percent",usage.cpuPercent},{"rss_bytes",usage.rss},{"threads",usage.threads}};
     const double stale=std::chrono::duration<double>(std::chrono::steady_clock::now()-changedAt_).count();
     // Loading has its own stage and duration; a long first import is not a
     // crashed process. A running source that stops publishing is visibly stale.
@@ -106,7 +124,7 @@ QString SimulationWorkerClient::runPath(const QString& tail) const {
 }
 
 void SimulationWorkerClient::request(const QByteArray& method, const QString& path, Json body,
-                                     Reply done, const QString& lease, const QByteArray& throughTick) {
+                                     Reply done, const QString& lease) {
     auto url = serviceUrl_;
     url.setPath("/api/v1" + path);
     QNetworkRequest request(url);
@@ -114,7 +132,6 @@ void SimulationWorkerClient::request(const QByteArray& method, const QString& pa
     request.setTransferTimeout(3500);
     request.setRawHeader("X-Client-Id", serviceClient_.toUtf8());
     if (!lease.isEmpty()) request.setRawHeader("X-Lease-Id", lease.toUtf8());
-    if (!throughTick.isEmpty()) request.setRawHeader("X-Through-Tick", throughTick);
     if (method == "POST") {
         request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
         request.setRawHeader("Idempotency-Key", QUuid::createUuid().toByteArray(QUuid::WithoutBraces));
@@ -146,7 +163,6 @@ void SimulationWorkerClient::acquire(const QString& kind, uint32_t target, std::
     }
     const auto generation = serviceGeneration_;
     Json data={{"kind",kind.toStdString()},{"expected_generation_id",generation.toStdString()}};
-    if(kind=="equipment_data")data["equipment_id"]=target;
     if(kind=="platform_control")data["platform_id"]=target;
     request("POST", runPath("/leases"), std::move(data), [this, generation, identity, done = std::move(done)](Json result, bool ok) {
         QString id;
@@ -179,15 +195,8 @@ void SimulationWorkerClient::setCourse(uint32_t platform, double heading, double
     sendServiceCommand(runPath("/platforms/" + QString::number(platform) + "/commands"), "platform_control", platform,
         {{"command_id","set_prescribed_course"},{"arguments",{{"heading_deg",heading},{"speed_mps",speed}}}});
 }
-
-void SimulationWorkerClient::selectEquipment(uint32_t id) {
-    if (selectedEquipment_ == id) return;
-    const auto old = serviceLeases_.find({"equipment_data", selectedEquipment_});
-    if (old != serviceLeases_.end()) {
-        request("DELETE", "/leases/" + old->second, nullptr, [](auto, bool){});
-        serviceLeases_.erase(old);
-    }
-    selectedEquipment_ = id;
+void SimulationWorkerClient::setRadioValidationMode(const QString& mode) {
+    sendServiceCommand(runPath("/commands"),"run_control",0,{{"command","radio_validation"},{"mode",mode.toStdString()}});
 }
 
 void SimulationWorkerClient::pollService() {
@@ -231,26 +240,6 @@ void SimulationWorkerClient::pollService() {
         if (changed) changed(status_);
         if (!status_.value("initialized", false)) return;
         acquire("world", 0, [](QString){});
-        if (!selectedEquipment_ || productReading_) return;
-        productReading_ = true;
-        const auto id = selectedEquipment_;
-        acquire("equipment_data", id, [this, id, generation](QString lease) {
-            if (lease.isEmpty() || id != selectedEquipment_ || generation != serviceGeneration_) {
-                productReading_ = false;
-                if (!lease.isEmpty() && id != selectedEquipment_) {
-                    request("DELETE", "/leases/" + lease, nullptr, [](auto, bool){});
-                    serviceLeases_.erase({"equipment_data", id});
-                }
-                return;
-            }
-            const auto tick = QByteArray::number(qulonglong(status_.value("tick", uint64_t(0))));
-            request("GET", runPath("/equipment/" + QString::number(id) + "/preview"), nullptr,
-                [this, id, generation](Json product, bool available) {
-                    productReading_ = false;
-                    if (available && id == selectedEquipment_ && generation == serviceGeneration_ &&
-                        product.value("generation_id", "") == generation.toStdString() && productChanged) productChanged(product);
-                }, lease, tick);
-        });
     });
     if (!serviceJob_.isEmpty()) {
         const auto job = serviceJob_;

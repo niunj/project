@@ -1,7 +1,9 @@
 #pragma once
 #include "EarthSurface.h"
+#include "VoxelTerrainQueries.h"
 #include <array>
-#include <vsg/maths/box.h>
+#include <functional>
+#include <vsgraysim/earth/VoxelSpatialMath.h>
 
 namespace vsgraysim::earth {
 class VoxelTerrain;
@@ -37,9 +39,11 @@ public:
     size_t residentBytes()const{return (heights_.size()+seaReference_.size())*sizeof(double)+rgba_.size();}
     std::array<double, 2> pageSplitXZ() const {return {x_+(nx_/2)*cell_,z_+(nz_/2)*cell_};}
     double cellSize() const {return cell_;}
-    vsg::dbox bounds()const{return {{x_,bottom_,z_},{x_+nx_*cell_,bottom_+ny_*cell_,z_+nz_*cell_}};}
+    VoxelBounds bounds()const{return {{x_,bottom_,z_},{x_+nx_*cell_,bottom_+ny_*cell_,z_+nz_*cell_}};}
     bool strictCoverage()const{return provenance_.at("earth").value("strict",true);}
 private:
+    friend bool visitVoxelEarthDisplayChanges(const VoxelSceneObject&,const VoxelSceneObject&,
+                                               const VoxelChangeVisitor&);
     double x_=0,z_=0,bottom_=0,cell_=1;
     int nx_=0,nz_=0,ny_=0,sub_=1;
     bool smoothVoxel_=true;
@@ -56,6 +60,6 @@ void refreshVoxelEarthObject(VoxelSceneObject&);
 /// Conservative full-frustum coverage at the explicit volume bottom. A strict
 /// Earth measurement must fit one resident working set; unknown ground beyond
 /// that window must not be returned as a fabricated sky/background product.
-void validateVoxelEarthView(const VoxelSceneSnapshot&,const vsg::dvec3& position,
-    const vsg::dvec3& forward,const vsg::dvec3& up,double horizontalFovDeg,double aspect,double range);
+void validateVoxelEarthView(const VoxelSceneSnapshot&,const glm::dvec3& position,
+    const glm::dvec3& forward,const glm::dvec3& up,double horizontalFovDeg,double aspect,double range);
 }

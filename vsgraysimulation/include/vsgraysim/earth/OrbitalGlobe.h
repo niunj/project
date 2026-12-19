@@ -8,6 +8,7 @@
 #include <vsg/nodes/StateGroup.h>
 
 namespace vsgraysim::earth {
+class OrbitalGeometry;
 class OrbitalGlobe {
 public:
     explicit OrbitalGlobe(std::shared_ptr<const OrbitalSurface> source,
@@ -21,6 +22,7 @@ public:
     vsg::ref_ptr<vsg::StateGroup> node;
     std::shared_ptr<const OrbitalSurface> source;
 private:
+    mutable std::shared_ptr<const OrbitalGeometry> query_;
     vsg::ref_ptr<vsg::vec4Array> windows_;
 };
 }

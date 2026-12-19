@@ -44,16 +44,16 @@ struct GisImportOptions {
     std::string resampling = "bilinear";   // "nearest", "bilinear", "cubic", "lanczos"
     bool fill_nodata = true;               // Interpolate NoData values
     double nodata_value = -9999.0;         // NoData marker in source
-    vsg::dbox3 clip_bounds;                // Optional clipping bounds (empty = no clip)
+    TerrainBounds clip_bounds;                // Optional clipping bounds (empty = no clip)
     std::unordered_map<std::string, std::any> custom_options;
 };
 
 /// Model import options (glTF, OBJ, FBX, OSGB, etc.)
 struct ModelImportOptions {
     std::string target_crs = "EPSG:4978";
-    vsg::dvec3 position = {0, 0, 0};       // World position override
-    vsg::dquat rotation = {0, 0, 0, 1};    // World rotation override
-    vsg::dvec3 scale = {1, 1, 1};          // Scale factor
+    glm::dvec3 position = {0, 0, 0};       // World position override
+    glm::dquat rotation = {1, 0, 0, 0};    // World rotation override
+    glm::dvec3 scale = {1, 1, 1};          // Scale factor
     bool generate_colliders = true;        // Generate physics colliders
     bool merge_meshes = false;             // Merge all meshes into one
     bool optimize_meshes = true;           // Mesh optimization (vertex cache, etc.)
@@ -70,7 +70,7 @@ struct ExportOptions {
     // Mesh export
     TerrainProduct::MeshExportFormat mesh_format = TerrainProduct::MeshExportFormat::GLTF;
     int max_lod = 0;                       // 0 = highest resolution only
-    vsg::dbox3 export_bounds;              // Empty = full extent
+    TerrainBounds export_bounds;              // Empty = full extent
     bool include_splat = true;
     bool include_normals = true;
     bool include_water = true;

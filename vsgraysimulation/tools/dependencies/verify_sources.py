@@ -75,7 +75,7 @@ def atomic_json(path: Path, value: dict) -> None:
             os.unlink(temporary)
 
 
-def load_lock(repo: Path, lock_path: Path) -> dict:
+def load_lock(repo: Path, lock_path: Path, *, without_vsg: bool = False) -> dict:
     lock = read_json(lock_path)
     if lock.get("schema") != LOCK_SCHEMA or lock.get("version") != 1:
         raise SourceError("unsupported dependency lock schema/version")
@@ -93,9 +93,18 @@ def load_lock(repo: Path, lock_path: Path) -> dict:
         names.add(name)
         source = repository_path(repo, entry.get("source_directory"), f"{name}.source_directory")
         manifest = repository_path(repo, entry.get("source_manifest"), f"{name}.source_manifest")
-        if not within(source.resolve(), vendor_root) or source.resolve() == vendor_root:
-            raise SourceError(f"{name}: source must be a directory inside third_party")
-        if source.is_symlink() or not source.is_dir():
+        # Only the still-required VSG compatibility source may live in the
+        # isolated archive. Other dependencies retain the original boundary.
+        legacy_vsg = repo / "legacy_graphics" / "sources" / "vsg"
+        archived_vsg = (name == "vsg" and
+                        entry.get("source_directory") == "legacy_graphics/sources/vsg" and
+                        source.resolve() == legacy_vsg.absolute() and
+                        not any(p.is_symlink() for p in (legacy_vsg, legacy_vsg.parent, legacy_vsg.parent.parent)))
+        if not archived_vsg and (not within(source.resolve(), vendor_root) or source.resolve() == vendor_root):
+            raise SourceError(f"{name}: source must be inside third_party or the explicit VSG compatibility archive")
+        if without_vsg and name == "vsg" and not archived_vsg:
+            raise SourceError("only the explicit VSG compatibility archive can be excluded")
+        if source.is_symlink() or (not source.is_dir() and not (without_vsg and archived_vsg)):
             raise SourceError(f"{name}: source directory missing or symlinked: {source}")
         if within(manifest.resolve(), source.resolve()):
             raise SourceError(f"{name}: manifest must be outside its own source tree")
@@ -114,6 +123,8 @@ def load_lock(repo: Path, lock_path: Path) -> dict:
             raise SourceError(f"{name}: upstream_commit must identify an exact commit")
         if not isinstance(entry.get("repository"), str) or not entry["repository"]:
             raise SourceError(f"{name}: repository provenance is missing")
+    if without_vsg:
+        lock["dependencies"] = [entry for entry in dependencies if entry["name"] != "vsg"]
     return lock
 
 
@@ -252,6 +263,7 @@ def main(argv=None) -> int:
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--initialize-manifests", action="store_true", help="explicitly initialize missing manifests; never overwrite a differing existing one")
     actions.add_argument("--record-local-changes", "--refresh", metavar="NAME", help="explicitly record reviewed local source edits for NAME (or all), retaining upstream provenance")
+    actions.add_argument("--without-vsg", action="store_true", help="verify only active dependencies of the native product build")
     parser.add_argument("--reason", default="")
     parser.add_argument("--allow-local-changes", action="store_true", help="report modified/added files as dirty without failing; missing/unsafe files still fail")
     parser.add_argument("--json", action="store_true", help="emit only the machine-readable verification report on stdout")
@@ -262,7 +274,7 @@ def main(argv=None) -> int:
         lock_path = args.lock if args.lock.is_absolute() else repo / args.lock
         if not within(lock_path.resolve(), repo):
             raise SourceError("lock path must stay within the repository")
-        lock = load_lock(repo, lock_path)
+        lock = load_lock(repo, lock_path, without_vsg=args.without_vsg)
         if args.initialize_manifests:
             initialize_manifests(repo, lock)
         if args.record_local_changes:

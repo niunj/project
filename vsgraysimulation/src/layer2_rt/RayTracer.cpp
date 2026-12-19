@@ -1,3 +1,4 @@
+#include <simcore/NativeGeodesy.h>
 #include "vsgraysim/layer2_rt/RayTracer.h"
 #include "vsgraysim/layer2_rt/SensorProcessor.h"
 #include "vsgraysim/layer0_phys/PhysicsEngine.h"
@@ -10,7 +11,6 @@
 #include <thread>
 #include <spdlog/spdlog.h>
 
-#include <vsg/maths/transform.h>   // vsg::inverse(dmat4)
 
 namespace vsgraysim {
 
@@ -216,7 +216,7 @@ void RayTracer::refreshSceneBVH() {
         if (triangles.empty()) throw std::runtime_error("ray-query geometry unavailable for body "+physics_->bodyId(i));
         body.bvh=std::make_unique<detail::SceneBVH>();
         body.bvh->build(triangles);
-        vsg::dvec3 lo(1e30,1e30,1e30),hi(-1e30,-1e30,-1e30);
+        glm::dvec3 lo(1e30,1e30,1e30),hi(-1e30,-1e30,-1e30);
         for (const auto& vertex:triangles) for(int axis=0;axis<3;++axis) {
             lo[axis]=std::min(lo[axis],double((&vertex.x)[axis]));
             hi[axis]=std::max(hi[axis],double((&vertex.x)[axis]));
@@ -224,7 +224,7 @@ void RayTracer::refreshSceneBVH() {
         const auto center=(lo+hi)*.5;
         body.local_center={float(center.x),float(center.y),float(center.z)};
         for (const auto& vertex:triangles)
-            body.local_radius=std::max(body.local_radius,float(vsg::length(vsg::dvec3(vertex.x,vertex.y,vertex.z)-center)));
+            body.local_radius=std::max(body.local_radius,float(glm::length(glm::dvec3(vertex.x,vertex.y,vertex.z)-center)));
     }
 }
 std::shared_ptr<const RayTracer::TraceScene> RayTracer::captureScene(const RayTraceConfig& config) const {
@@ -244,7 +244,7 @@ std::shared_ptr<const RayTracer::TraceScene> RayTracer::captureScene(const RayTr
         const auto center=state.point({geometry.local_center.x,geometry.local_center.y,geometry.local_center.z});
         pose.center={float(center.x),float(center.y),float(center.z)};
         pose.radius=geometry.local_radius;
-        pose.inverse=vsg::inverse(state.matrix());
+        pose.inverse=glm::inverse(state.matrix());
         scene->poses.push_back(pose);
     }
     return scene;
@@ -253,19 +253,19 @@ bool RayTracer::intersectScene(const Vec3& origin,const Vec3& direction,float ma
                               RayTraceResult& result,const TraceScene& scene) {
     if (!scene_intersect_enabled_) return false;
     float closest=max_distance;
-    const vsg::dvec3 o(origin.x,origin.y,origin.z),d(direction.x,direction.y,direction.z);
+    const glm::dvec3 o(origin.x,origin.y,origin.z),d(direction.x,direction.y,direction.z);
     for (const auto& pose:scene.poses) {
-        const auto delta=o-vsg::dvec3(pose.center.x,pose.center.y,pose.center.z);
-        const double b=vsg::dot(delta,d), c=vsg::dot(delta,delta)-double(pose.radius)*pose.radius;
+        const auto delta=o-glm::dvec3(pose.center.x,pose.center.y,pose.center.z);
+        const double b=glm::dot(delta,d), c=glm::dot(delta,delta)-double(pose.radius)*pose.radius;
         if ((c>0 && b>0) || b*b-c<0) continue;
-        const auto localOrigin=pose.inverse*vsg::dvec4(o,1);
-        const auto localDirection=pose.inverse*vsg::dvec4(d,0);
+        const auto localOrigin=pose.inverse*glm::dvec4(o,1);
+        const auto localDirection=pose.inverse*glm::dvec4(d,0);
         detail::BvhHit hit;
         if(!dyn_bodies_[pose.body].bvh->intersect(
             {float(localOrigin.x),float(localOrigin.y),float(localOrigin.z)},
             {float(localDirection.x),float(localDirection.y),float(localDirection.z)},closest,hit)) continue;
         closest=hit.t; result.hit=true;
-        const auto normal=pose.rotation*vsg::dvec3(hit.normal.x,hit.normal.y,hit.normal.z);
+        const auto normal=pose.rotation*glm::dvec3(hit.normal.x,hit.normal.y,hit.normal.z);
         result.hit_normal={float(normal.x),float(normal.y),float(normal.z)};
         result.object_name=physics_->bodyId(pose.body);
         result.primitive_id=hit.primitive_id;
@@ -425,8 +425,8 @@ std::vector<ScatterPoint> RayTracer::traceFrame(const std::vector<RayTraceConfig
            config.num_rays>1000000 ||
            !std::isfinite(config.beam_width) || config.beam_width<0 ||
            !std::isfinite(config.wavelength) || config.wavelength<=0 ||
-           !simcore::finite({config.origin.x,config.origin.y,config.origin.z}) ||
-           !simcore::finite({config.direction.x,config.direction.y,config.direction.z}) ||
+           !simcore::finiteBodyVector({config.origin.x,config.origin.y,config.origin.z}) ||
+           !simcore::finiteBodyVector({config.direction.x,config.direction.y,config.direction.z}) ||
            std::abs(length(config.direction)-1)>1e-5)
             throw std::invalid_argument("invalid ray measurement geometry or wavelength");
         const auto time=config.measurement_time ? simcore::fromSeconds(*config.measurement_time) :

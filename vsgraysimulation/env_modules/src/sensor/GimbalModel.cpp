@@ -152,12 +152,12 @@ uint32_t GimbalModel::clampCpiPulses(uint32_t nPulses, double prf_hz) const {
     return n;
 }
 
-vsg::dvec3 GimbalModel::azElToDir(double az_deg, double el_deg) {
+glm::dvec3 GimbalModel::azElToDir(double az_deg, double el_deg) {
     const double az = az_deg * kPi / 180.0, el = el_deg * kPi / 180.0;
-    return vsg::dvec3(std::cos(el) * std::cos(az), std::sin(el), std::cos(el) * std::sin(az));
+    return glm::dvec3(std::cos(el) * std::cos(az), std::sin(el), std::cos(el) * std::sin(az));
 }
 
-void GimbalModel::dirToAzEl(const vsg::dvec3& d, double& az_deg, double& el_deg) {
+void GimbalModel::dirToAzEl(const glm::dvec3& d, double& az_deg, double& el_deg) {
     const double len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
     if (len < 1e-12) { az_deg = el_deg = 0.0; return; }
     el_deg = std::asin(std::clamp(d.y / len, -1.0, 1.0)) * 180.0 / kPi;

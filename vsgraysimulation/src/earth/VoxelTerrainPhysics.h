@@ -1,8 +1,7 @@
 #pragma once
 #include "VoxelTerrain.h"
 
-#include <vsg/maths/box.h>
-#include <vsg/maths/vec3.h>
+#include <vsgraysim/earth/VoxelSpatialMath.h>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -20,8 +19,8 @@ namespace vsgraysim::earth {
 class VoxelTerrainPhysics {
 public:
     struct DamageEvent {
-        vsg::dvec3 point;       ///< impact point in local metres
-        vsg::dvec3 velocity;    ///< impact velocity in m/s
+        glm::dvec3 point;       ///< impact point in local metres
+        glm::dvec3 velocity;    ///< impact velocity in m/s
         double energy = 0.0;    ///< kinetic energy in Joules (used for crater size)
         double radius = 0.0;    ///< explicit crater radius override in metres; 0 = derive from energy
     };
@@ -31,14 +30,14 @@ public:
     /// Ray-cast against the current (possibly damaged) voxel state.
     /// Returns true and fills hit/normal when the ray intersects any
     /// occupied voxel face.
-    bool intersectLocal(const vsg::dvec3& origin, const vsg::dvec3& direction,
-                        double max_distance, vsg::dvec3& hit, vsg::dvec3& normal) const;
+    bool intersectLocal(const glm::dvec3& origin, const glm::dvec3& direction,
+                        double max_distance, glm::dvec3& hit, glm::dvec3& normal) const;
 
     /// Continuous sphere-cast: find the first voxel whose AABB intersects the swept
     /// sphere. Used for projectile impact detection.
-    bool sweepSphere(const vsg::dvec3& origin, const vsg::dvec3& direction,
+    bool sweepSphere(const glm::dvec3& origin, const glm::dvec3& direction,
                      double radius, double max_distance,
-                     vsg::dvec3& hit, vsg::dvec3& normal) const;
+                     glm::dvec3& hit, glm::dvec3& normal) const;
 
     /// Query occupancy at a local point. Returns nullopt outside coverage.
     std::optional<bool> occupiedLocal(double x, double y, double z) const;
@@ -57,12 +56,7 @@ public:
 
     /// Extract connected voxel clusters (6-neighbourhood flood fill).
     /// Returns one entry per cluster, sorted by descending size.
-    struct Cluster {
-        std::vector<std::array<int,3>> voxels;
-        vsg::dvec3 centre;          ///< local centroid
-        vsg::dvec3 halfExtents;     ///< local AABB half-extents
-        std::size_t count = 0;
-    };
+    using Cluster=voxel::Cluster;
     std::vector<Cluster> extractClusters(std::size_t minimumVoxels = 64) const;
 
     /// Commit the current state to a new immutable VoxelTerrain snapshot.
@@ -79,15 +73,14 @@ public:
     double cellSize() const { return cell_size_; }
     double baseY() const { return base_y_; }
     /// Local AABB of the voxel volume (metres). y spans [base_y_, base_y_ + layers*cell).
-    vsg::dbox bounds() const {
-        return vsg::dbox{{min_x_, base_y_, min_z_},
+    VoxelBounds bounds() const {
+        return VoxelBounds{{min_x_, base_y_, min_z_},
                          {max_x_, base_y_ + double(layers_) * cell_size_, max_z_}};
     }
 
 private:
     std::shared_ptr<const VoxelTerrain> source_;
-    std::vector<bool> occupied_;
-    std::vector<double> top_;
+    voxel::Volume volume_;
     double base_y_ = 0;
     int layers_ = 0;
     int columns_x_ = 0;
@@ -97,16 +90,6 @@ private:
     uint64_t revision_ = 1;
     std::size_t destroyed_ = 0;
 
-    int index(int x, int y, int z) const { return (z * layers_ + y) * columns_x_ + x; }
-    bool occupied(int x, int y, int z) const {
-        if (x < 0 || x >= columns_x_ || y < 0 || y >= layers_ || z < 0 || z >= columns_z_) return false;
-        return occupied_[index(x, y, z)];
-    }
-    void setOccupied(int x, int y, int z, bool value);
-    void recomputeTop(int x, int z);
-    vsg::dvec3 voxelCentre(int x, int y, int z) const;
-    bool rayVoxel(const vsg::dvec3& origin, const vsg::dvec3& ray, double max_dist,
-                  vsg::dvec3& hit, vsg::dvec3& normal) const;
 };
 
 } // namespace vsgraysim::earth

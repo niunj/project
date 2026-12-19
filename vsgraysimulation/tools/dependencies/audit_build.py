@@ -19,7 +19,7 @@ import sys
 
 from verify_sources import SourceError, atomic_json, load_lock, read_json, within, verify_dependency
 
-REQUIRED_TARGETS = {"vsg", "vsgXchange", "vsgImGui", "vsgbCollision", "vsgbDynamics", "rocky"}
+REQUIRED_TARGETS = {"vsg", "BulletDynamics", "BulletCollision", "LinearMath"}
 _MANAGED_NAMES = (
     r"vsgXchange|vsgImGui|vsgbCollision|vsgbDynamics|vsg|rocky|assimp|"
     r"BulletDynamics|BulletCollision|BulletSoftBody|BulletWorldImporter|BulletFileLoader|"
@@ -57,7 +57,8 @@ def require_local_library(path: Path, build: Path, context: str, artifacts=None)
 def validate_report(repo: Path, build: Path, report: dict, require_artifacts: bool = True) -> list:
     if report.get("schema") != "vsgraysim.dependencies" or report.get("version") != 1 or report.get("mode") != "vendored":
         raise AuditError("dependency report is not a supported vendored build report")
-    lock = load_lock(repo, repo / "third_party/upstream.lock.json")
+    lock = load_lock(repo, repo / "third_party/upstream.lock.json",
+                     without_vsg=report.get("features", {}).get("legacy_vsg") is False)
     sources = {(repo / entry["source_directory"]).resolve() for entry in lock["dependencies"]}
     dependencies = report.get("dependencies")
     if not isinstance(dependencies, list) or not dependencies:
@@ -80,13 +81,11 @@ def validate_report(repo: Path, build: Path, report: dict, require_artifacts: bo
         if require_artifacts and not artifact.is_file():
             raise AuditError(f"{target}: build artifact is missing: {artifact}")
         checked.append(dict(entry, source_dir=str(source), binary_dir=str(binary), artifact=str(artifact)))
-    required = REQUIRED_TARGETS
-    if report.get("rocky_enabled") is False:
-        cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
-        if "VSGRAYSIM_WITH_ROCKY:BOOL=OFF" not in cache.splitlines() or "rocky" in seen:
-            raise AuditError("voxel-only report disagrees with configured Rocky backend")
-        required = required - {"rocky"}
-    missing = required - seen
+    missing = REQUIRED_TARGETS - seen
+    if report.get("features", {}).get("legacy_vsg") is False:
+        if "vsg" in seen:
+            raise AuditError("native-only build unexpectedly declares VSG")
+        missing.discard("vsg")
     if missing:
         raise AuditError("dependency report omitted engine targets: " + ", ".join(sorted(missing)))
     return checked
@@ -172,7 +171,23 @@ def audit_link_tokens(tokens: list, directory: Path, build: Path, artifacts: set
 
 def link_commands(build: Path, dependencies: list, strict_artifacts: bool = True) -> tuple[int, int]:
     artifacts = {Path(entry["artifact"]).resolve() for entry in dependencies} if strict_artifacts else None
-    files = sorted(build.rglob("link.txt"))
+    # Only sibling configurations of this same project are separate builds.
+    # Do not skip nested projects such as OpenUSD, or any inputs of an active
+    # target (including links to libraries produced in another configuration).
+    def project_root(directory):
+        cache = directory / "CMakeCache.txt"
+        if not cache.is_file():
+            return None
+        settings = dict(line.split("=", 1) for line in cache.read_text(encoding="utf-8").splitlines()
+                        if line.startswith(("CMAKE_HOME_DIRECTORY:INTERNAL=", "CMAKE_CACHEFILE_DIR:INTERNAL=")))
+        if settings.get("CMAKE_CACHEFILE_DIR:INTERNAL") != str(directory.resolve()):
+            return None
+        return settings.get("CMAKE_HOME_DIRECTORY:INTERNAL")
+
+    root = project_root(build)
+    other_builds = {p.parent for p in build.rglob("CMakeCache.txt")
+                    if root and p.parent != build and project_root(p.parent) == root}
+    files = sorted(p for p in build.rglob("link.txt") if other_builds.isdisjoint(p.parents))
     if not files:
         # Ninja has no link.txt; its generated graph still contains the actual
         # linker inputs. Shell tokenization does not apply to Ninja syntax, so
@@ -242,8 +257,20 @@ def audit_runtime_search_paths(rpaths: list, binary: Path, build: Path) -> None:
 
 def elf_candidates(build: Path, dependencies: list) -> list:
     candidates = {Path(entry["artifact"]) for entry in dependencies}
-    for pattern in ("app/*", "env_modules/env_*", "gui/sim_*", "tests/sim_*"):
-        candidates.update(build.glob(pattern))
+    inventory = build / "product-executables.txt"
+    if inventory.exists():
+        executables = inventory.read_text(encoding="utf-8").splitlines()
+        if not executables:
+            raise AuditError("empty product executable inventory")
+        for line in executables:
+            binary = Path(line)
+            if not binary.is_absolute() or not within(binary.resolve(), build.resolve()):
+                raise AuditError(f"unexpected product executable outside the build: {binary}")
+            if binary.is_file():
+                candidates.add(binary)
+    else:
+        for pattern in ("app/*", "service/vsgraysim_*", "env_modules/env_*", "gui/sim_*", "tests/sim_*"):
+            candidates.update(build.glob(pattern))
     result = []
     for path in sorted(candidates):
         if not path.is_file() or path.is_symlink():
@@ -304,7 +331,8 @@ def elf_dependencies(build: Path, dependencies: list) -> list:
 
 
 def verify_current_sources(repo: Path, report: dict, allow_changes: bool = False) -> dict:
-    lock = load_lock(repo, repo / "third_party/upstream.lock.json")
+    lock = load_lock(repo, repo / "third_party/upstream.lock.json",
+                     without_vsg=report.get("features", {}).get("legacy_vsg") is False)
     results = [verify_dependency(repo, entry, allow_changes) for entry in lock["dependencies"]]
     for result in results:
         if not result["ok"]:

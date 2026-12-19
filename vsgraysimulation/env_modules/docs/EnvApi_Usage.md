@@ -1,8 +1,8 @@
-# rocky_env 接口使用指南（rocky_sky 重点）
+# 兼容视口环境模块接口
 
-> 适用版本：`EnvApi.h` v2（2026-09-17）。全产品线 **rocky 地球基座（ECEF）**
-> 单一路径——通过 `#include <rocky_env/EnvApi.h>` 集成。
-> 模块只依赖 VSG + rocky，不依赖 Qt / 业务代码。
+> 通过 `#include <rocky_env/EnvApi.h>` 接入自有 ECEF 天空、云和海洋。
+> 该接口面向兼容视口并使用 VSG 节点。原生 Vulkan 环境通道位于 `lib/rendering`，设备与资源基础设施位于 `lib/voxel_vulkan`。
+> `rocky_env`、`rockyenv` 和 `rocky_sky/cloud/ocean` 是保留的 API/配置名称，不表示依赖第三方 Rocky。星历中改编算法的来源声明见 `LICENSES/rocky-mit.txt`。
 
 ---
 
@@ -17,14 +17,13 @@ sky+cloud+ocean，模块内部保证"sky 先算出星历/光照真值，再喂�
 
 using namespace rockyenv;
 
-// 1) 创建（sky 硬依赖 rocky 上下文 —— 与 MapNode 同一 VSGContextImpl*）
+// 1) 创建环境栈
 EnvironmentStackParams sp;
-sp.sky.rocky_context = rockyContextPtr;   // rocky::VSGContextImpl* (缺失则 sky=nullptr)
 sp.sky.year = 2026; sp.sky.month = 9; sp.sky.day = 17; sp.sky.hours_utc = 4.0;
 auto stack = createEnvironmentStack(sp);
 
 // 2) 挂载（两个根，缺一个就跳过）
-if (auto* w = stack->worldRoot())   worldRoot->addChild(w);    // ECEF 世界根（rocky 天空）
+if (auto* w = stack->worldRoot())   worldRoot->addChild(w);    // ECEF 世界根（天空）
 if (auto* c = stack->contentRoot()) contentRoot->addChild(c);  // 锚点 ENU 内容根（云/海）
 
 // 3) 每帧驱动（渲染线程 tick 里）
@@ -54,22 +53,21 @@ is_day / extinction_coeff`，再喂给 cloud / ocean——云影方向、海面�
 
 ---
 
-## 2. Sky 模块详解（Rocky 单后端）
+## 2. 天空模块
 
 ```cpp
 SkyParams p;
-p.rocky_context = rockyCtx;          // 与 MapNode 同一 rocky::VSGContextImpl* (缺失 → nullptr)
 p.hours_utc = 4.0;                   // 初始 UTC 时刻
 p.use_bruneton_lut = true;           // Bruneton LUT 穹顶（默认更快更准）
 
 auto mod = createSkyModule(p);
-worldRoot->addChild(mod->rootNode());    // Rocky 后端挂 ECEF 世界根
+worldRoot->addChild(mod->rootNode());    // 挂载到 ECEF 世界根
 // 每帧: mod->onFrame(f);（f.model = 锚点 ENU→ECEF，决定太阳的 ENU 投影）
 ```
 
 要点：
 
-- **锚点随 rocky_map 走**（`f.model` 的 ENU→ECEF 矩阵即观测位置），不提供
+- **锚点随地球视口走**（`f.model` 的 ENU→ECEF 矩阵即观测位置），不提供
   运行时锚点迁移接口；换锚点 = 换 `f.model`（迁移 ENU→ECEF 矩阵即可，
   星历/暮光/月光全部随之更新）。
 - 太阳方向真值 = 星历(ECEF) 经 `EnvFrame::model` 投影到当前 ENU 锚点；
@@ -102,8 +100,7 @@ worldRoot->addChild(mod->rootNode());    // Rocky 后端挂 ECEF 世界根
 
 ## 5. 已验证
 
-`env_modules/tests/smoke_sky.cpp`（41 项断言，全 PASS）覆盖：Rocky 单后端
-创建（缺 rocky_context 拒绝）、星历正午/夜间/暮光（偏红验证）、
+`env_modules/tests/smoke_sky.cpp` 覆盖环境模块创建、星历正午/夜间/暮光（偏红验证）、
 `IAtmosphereQuery` 高低空透过率（ECEF 契约）、显隐、`ISkyControl` 全参数、
 锚点迁移（换 `f.model` ENU→ECEF：台北→新加坡）、EnvStack 聚合与真值覆写
 链路。

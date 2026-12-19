@@ -11,8 +11,6 @@
 #include "vsgraysim/terrain/BrushEngine.h"
 #include "vsgraysim/terrain/TileStore.h"
 
-#include <vsg/nodes/Group.h>
-#include <vsg/core/ref_ptr.h>
 
 #include <memory>
 #include <string>
@@ -24,7 +22,7 @@ namespace vsgraysim {
 struct TerrainConfig {
     // Terrain spec
     std::string crs = "EPSG:4978";          // Coordinate reference system
-    vsg::dbox bounds = {{-5000, -100, -5000}, {5000, 5000, 5000}};
+    TerrainBounds bounds = {{-5000, -100, -5000}, {5000, 5000, 5000}};
     double resolution = 1.0;                // Meters per sample
     uint32_t tile_size = 64;                // Tile edge vertices
 
@@ -36,7 +34,7 @@ struct TerrainConfig {
     bool tile_store_zip = false;            // Use ZIP instead of file system
 };
 
-/// CPU terrain-product editor adapter. Rendering is owned by RockyMapFeature;
+/// CPU terrain-product editor adapter. Rendering is owned by the Earth view output;
 /// the former, unimplemented TerrainChunkManager path is retired.
 class TerrainSubsystem : public IDualModeSubsystem {
 public:
@@ -102,9 +100,6 @@ public:
 
     /// Export mesh
     bool exportMesh(const std::string& path, MeshExportFormat fmt, int max_lod = 0) const;
-
-    /// No independent terrain renderer: returns null. Use RockyMapFeature.
-    vsg::ref_ptr<vsg::Group> getRootNode() const;
 
 private:
     void createDefaultLayers();

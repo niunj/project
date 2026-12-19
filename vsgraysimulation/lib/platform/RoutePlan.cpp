@@ -29,7 +29,7 @@ int RoutePlan::segmentFor(double elapsed) const {
 }
 
 // =============================================================================
-bool RoutePlan::sample(double elapsed, vsg::dvec3& pos, double& speed,
+bool RoutePlan::sample(double elapsed, glm::dvec3& pos, double& speed,
                        bool hold_last) const {
     if (waypoints.empty()) return false;
 
@@ -81,7 +81,7 @@ bool RoutePlan::sample(double elapsed, vsg::dvec3& pos, double& speed,
 }
 
 // =============================================================================
-bool RoutePlan::samplePosition(double elapsed, vsg::dvec3& pos) const {
+bool RoutePlan::samplePosition(double elapsed, glm::dvec3& pos) const {
     double speed = 0.0;
     return sample(elapsed, pos, speed, true);
 }

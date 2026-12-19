@@ -19,7 +19,6 @@ add_library(vsgraysim_platform STATIC
     PlatformManager.cpp
     PlatformEquipment.cpp
     PlatformMotionFactory.cpp
-    PlatformPhysicsBridge.cpp
     RoutePlan.cpp
     RelationshipGraph.cpp
 )
@@ -29,8 +28,6 @@ target_include_directories(vsgraysim_platform PUBLIC
 )
 
 target_link_libraries(vsgraysim_platform PUBLIC
-    vsgraysim_common
-    vsgraysim_core
-    vsgraysim_ipc
-    Threads::Threads
+    vsgraysim_physics vsgraysim_project nlohmann_json::nlohmann_json Threads::Threads
+    PRIVATE spdlog::spdlog
 )

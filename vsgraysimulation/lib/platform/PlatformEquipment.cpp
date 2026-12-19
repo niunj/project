@@ -201,7 +201,7 @@ void PlatformEquipment::applyInfraredMotionEffect(EquipmentState& state,
     double degradation = 0.0;
 
     // 速度影响 (高速时气动加热)
-    double speed = vsg::length(motion.velocity);
+    double speed = glm::length(motion.velocity);
     if (speed > 100.0) {
         degradation += (speed - 100.0) / 500.0 * 0.3;
     }
@@ -244,7 +244,7 @@ void PlatformEquipment::applyWeaponMotionEffect(EquipmentState& state,
     }
 
     // 加速度影响
-    double accel = vsg::length(motion.accel);
+    double accel = glm::length(motion.accel);
     if (accel > 20.0) {
         degradation += (accel - 20.0) / 100.0 * 0.3;
     }
@@ -265,7 +265,7 @@ void PlatformEquipment::applyCommMotionEffect(EquipmentState& state,
                                                 const MotionState& motion) {
     double degradation = 0.0;
 
-    double speed = vsg::length(motion.velocity);
+    double speed = glm::length(motion.velocity);
     if (speed > 200.0) {
         degradation += (speed - 200.0) / 500.0 * 0.2;
     }
@@ -289,7 +289,7 @@ void PlatformEquipment::applySonarMotionEffect(EquipmentState& state,
                                                  const MotionState& motion) {
     double degradation = 0.0;
 
-    double speed = vsg::length(motion.velocity);
+    double speed = glm::length(motion.velocity);
     if (speed > 5.0) {
         degradation += (speed - 5.0) / 15.0 * 0.5;
     }

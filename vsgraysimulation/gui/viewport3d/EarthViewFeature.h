@@ -1,19 +1,22 @@
 #pragma once
 #include "EarthView.h"
 #include <vsgraysim/earth/PlanetWeather.h>
+#include <vsgraysim/render/LocalLightingResidency.h>
+#include <QTimer>
+#include <QMetaObject>
 #include <vsgraysim/earth/TerrainCloudShadow.h>
 #include <vsg/nodes/MatrixTransform.h>
 #include <vsg/nodes/Switch.h>
 
 namespace vsgraysim::earth { class OrbitalGlobe;class VoxelOcean; }
 namespace vsgraysim::viewport3d {
-class RockyGlobeBackend;
 class EarthViewFeature final : public EarthView {
 public:
     EarthViewFeature();
     ~EarthViewFeature() override;
     void configure(const nlohmann::json&) override;
     void onAttach(ViewportContext&) override;
+    void enableCompatibility(ViewportContext&);
     void onFrame(ViewportContext&,const FrameTick&) override;
     void onDetach(ViewportContext&) override;
     earth::PrepareSurfaceView captureViewPreparation() override;
@@ -32,18 +35,21 @@ public:
     const vsg::dmat4& weatherModel() const { return weatherModel_; }
     uint64_t weatherTerrainRevision() const { return weatherRevision_; }
     float weatherBed(double x,double z,float level) const;
-    void* rockyContext() const; // Native extension consumed only by the Rocky sky adapter.
     vsg::MatrixTransform* enuRoot() const { return enu_root_.get(); }
     /// A unified physics scene owns the local ground and its holes. Hide the
     /// preview globe rather than drawing undeformed terrain through excavations.
     void setSceneTerrainQuery(std::shared_ptr<IGeoTerrainQuery>);
     void setSceneOcean(std::shared_ptr<const earth::VoxelOcean> ocean){sceneOcean_=std::move(ocean);}
     bool usesSceneTerrain()const{return bool(scene_query_);}
-    bool showsSceneContext()const{return surface_&&params_.value("scene_context",bool(orbital_));}
+    bool showsSceneContext()const override{return surface_&&params_.value("scene_context",bool(surface_->orbital));}
     std::shared_ptr<rockyenv::CloudSceneBinding> sceneCloud(const vsg::dmat4& model)const {
         return rockyenv::createCloudSceneBinding(cloudResources_,model);
     }
     std::shared_ptr<rockyenv::CloudGpuResources> cloudResources()const{return cloudResources_;}
+    bool scheduleLocalLighting(bool needed);
+    void setLocalLightingWanted(bool);
+    uint64_t localLightingResidencyRevision() const;
+    render::LightingResultUsage localLightingResults() const;
     size_t sceneCloudColliders()const{return planet_?planet_->colliders().size():0;}
     /// Presentation only. The field, wind, colliders and sensor binding remain
     /// active; acceptance runs can skip uncaptured colour draws between probes.
@@ -54,16 +60,21 @@ private:
     vsg::ref_ptr<vsg::Switch> environmentFilter_;
     std::array<vsg::ref_ptr<vsg::Group>,5> layers_;
     std::shared_ptr<rockyenv::CloudGpuResources> cloudResources_=rockyenv::createCloudGpuResources();
+    void pollLocalLightingResidency();
+    std::unique_ptr<render::LocalLightingResidency> localLighting_;
+    QTimer lightingPoll_;
+    bool localLightingWanted_=false;
+    QMetaObject::Connection lightingActivity_;
     std::unique_ptr<earth::PlanetWeather> planet_;
     vsg::ref_ptr<vsg::Switch> gpuCloudInitialize_,gpuCloudStep_,gpuCloudTemporal_;
-    int gpuCloudInitializeFrames_=0;
+    vsg::ref_ptr<vsg::Group> localLightingCommands_;
+    uint64_t gpuCloudInitializeAfter_=0;
     std::shared_ptr<earth::TerrainCloudShadow> terrainCloudShadow_;
     earth::PlanetWeatherFrame weather_;
     earth::EarthSurfaceSnapshotPtr weatherSurface_;
     GeoAnchor weatherAnchor_;
     vsg::dmat4 weatherModel_, toTerrain_, fromTerrain_;
     uint64_t weatherRevision_=0;
-    void ensureRockyMap();
     void updateOrbitalObserver(const vsg::dvec3& focus,double distance);
     void publishObserver();
     std::unique_ptr<earth::OrbitalGlobe> orbital_;
@@ -77,7 +88,6 @@ private:
     nlohmann::json params_ = nlohmann::json::object();
     GeoAnchor anchor_;
     double view_height_ = 600.;
-    std::unique_ptr<RockyGlobeBackend> rocky_;
     vsg::ref_ptr<vsg::MatrixTransform> enu_root_;
     vsg::ref_ptr<vsg::Group> terrain_root_;
     vsg::ref_ptr<vsg::Switch> terrain_visibility_;

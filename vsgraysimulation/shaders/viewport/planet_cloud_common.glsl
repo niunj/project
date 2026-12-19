@@ -6,6 +6,7 @@
 #include "marine_fog.glsl"
 #ifdef CLOUD_TEMPORAL_RAW
 layout(location=1) out vec4 cloudMoments;
+layout(location=2) flat in vec2 rawSize;
 #endif
 layout(set=0,binding=9) uniform sampler2D airTransmission;
 vec2 shellInterval(vec4 shell,vec3 direction) {
@@ -222,9 +223,6 @@ void renderCloudObjects(vec3 ecef,vec3 ray,float angularFootprint) {
     float transmittance=1.,visibleDepth=-1.,distanceSum=0.;
     int dominantCloud=-1;float largestContribution=0.;
     vec3 lightSum=vec3(0.);
-#ifdef CLOUD_LIGHT_FIELD_RENDER
-    bool lightingResident=cloudLightingReady();
-#endif
     float width=objectBinWidth();
     // Each region has one bounded candidate list. Empty cells and holes
     // between cloud objects are skipped before evaluating density or light.
@@ -256,6 +254,13 @@ void renderCloudObjects(vec3 ecef,vec3 ray,float angularFootprint) {
         }
         for(int sampleIndex=0;sampleIndex<384&&first<last&&transmittance>.003;++sampleIndex) {
             float baseStep=mix(34.,190.,smoothstep(1800.,20000.,first));
+#ifdef CLOUD_LIGHT_FIELD_RENDER
+#ifdef CLOUD_REFLECTION
+            baseStep*=1.+1.1*cloudLightField.data[2].w;
+#else
+            baseStep*=1.+.40*cloudLightField.data[2].z*smoothstep(700.,2500.,first);
+#endif
+#endif
             float dt=min(last-first,mix(10.,baseStep,smoothstep(180.,900.,first)));
             float distance=first+.5*dt;
             vec3 p=eye+direction*distance;
@@ -280,7 +285,12 @@ void renderCloudObjects(vec3 ecef,vec3 ray,float angularFootprint) {
             float distanceToTop=max(0.,sparseCloud.objectNorthTop.w-p.y);
             float lightSpan=min(16000.,max(2000.,distanceToTop/max(.12,abs(keyDirection.y))));
 #ifdef CLOUD_LIGHT_FIELD_RENDER
-            vec3 depths=lightingResident?objectCachedLight(p,sampleCloud):vec3(
+            bool analyticPreview=cloudLightField.data[2].z>1.5;
+            vec3 depths;
+            if(analyticPreview) {
+                float localDepth=extinction*min(760.,distanceToTop);
+                depths=localDepth*vec3(.32/max(.22,keyDirection.y),.43,.55);
+            } else depths=cloudLightingReady(sampleCloud)?objectCachedLight(p,sampleCloud):vec3(
                 bulkLightDepth(p,keyDirection,lightSpan,2,w.optics.x),
                 bulkLightDepth(p,vec3(0,1,0),max(30.,distanceToTop),2,w.optics.x),
                 bulkLightDepth(p,sideSkyDirection,max(30.,distanceToTop/sideSkyDirection.y),2,w.optics.x));
@@ -288,7 +298,7 @@ void renderCloudObjects(vec3 ecef,vec3 ray,float angularFootprint) {
             // resolved near-wisp extinction with the already measured density,
             // keeping the high-frequency silhouette/opacity sampling intact.
             float nearWeight=1.-smoothstep(300.,1100.,distance);
-            if(nearWeight>0.){
+            if(nearWeight>0.&&!analyticPreview){
                 float envelope=smoothstep(0.,5000.,extent-max(abs(p.x),abs(p.z)));
                 float difference=rho-cachedObjectCondensate(p,sampleCloud)*envelope;
                 float correction=sign(difference)*cloudExtinctionPerMetre(abs(difference),w.optics.x)*nearWeight;
@@ -350,6 +360,9 @@ void main() {
 #endif
     // Evaluate derivatives before per-ray exits diverge across a pixel quad.
     float angularFootprint=length(fwidth(direction));
+#ifdef CLOUD_TEMPORAL_RAW
+    if(any(greaterThanEqual(gl_FragCoord.xy,rawSize)))discard;
+#endif
     if(w.cloud.w==0. || w.cloudBase.w==0. || w.cloud.x<=w.cloudBase.x)discard;
     if(useCloudObjects()) {
         renderCloudObjects(w.eyeCover.xyz*CLOUD_A,direction,angularFootprint);

@@ -30,14 +30,18 @@
         "object": "survey-wing",
         "kind": "uav",
         "model_id": "skywalker-x8",
-        "name": "Skywalker X8"
+        "name": "Skywalker X8",
+        "mounts": {
+          "tail_trace": { "position_m": [0, 0, 0.45] }
+        },
+        "visual": { "flight_trail": true, "trail_mount_id": "tail_trace" }
       },
       {
         "id": 854,
         "object": "survey-vessel",
-        "name": "近岸测量船",
+        "name": "CG-57 Lake Champlain",
         "kind": "ship",
-        "model_id": "surface-vessel"
+        "model_id": "cg57"
       }
     ],
     "depth_sounders": [
@@ -49,7 +53,7 @@
         "seabed_object": "assumed-bed",
         "mount_position_m": [
           0,
-          -1.3,
+          -8.1,
           0
         ],
         "period_seconds": 0.4,

@@ -1,0 +1,50 @@
+{
+  "format": "voxel-geodetic-v1",
+  "profile": "global-geodetic",
+  "cells_per_tile": 32,
+  "texels_per_tile": 128,
+  "vertical_step_m": 5,
+  "peripheral_lod_delta": 1,
+  "dem": {
+    "uri": "../../models/Terrain/Regions/kaikoura/earth/dem/{z}/{x}/{-y}.tif",
+    "max_level": 14
+  },
+  "imagery": {
+    "uri": "../../models/Terrain/Regions/kaikoura/earth/rgb/{z}/{x}/{-y}.tif",
+    "max_level": 13
+  },
+  "earth": {
+    "backend": "voxel",
+    "orbital_preview": true,
+    "strict": true,
+    "vertical_datum": "unknown",
+    "provenance_assumed": true,
+    "min_lod": 6,
+    "max_lod": 14,
+    "initial_lod": 12,
+    "native_height_bounds_m": [
+      -12000,
+      10000
+    ],
+    "native_high_detail": {
+      "fallback_max_level": 5,
+      "bounds": [
+        172.55,
+        -42.996,
+        174.3,
+        -41.501
+      ]
+    },
+    "data_provenance": {
+      "catalog": "../../models/Terrain/Regions/kaikoura/earth/provenance.json",
+      "role": "background display"
+    },
+    "native_resident_tiles": 640,
+    "native_imagery_overlay": {
+      "uri": "../../models/Terrain/Regions/kaikoura/earth/survey-context/rgb-71040f3dbe17f1cd/{z}/{x}/{-y}.tif",
+      "min_level": 10,
+      "max_level": 14,
+      "texels_per_tile": 512
+    }
+  }
+}

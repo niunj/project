@@ -1,3 +1,4 @@
+#include <simcore/NativeGeodesy.h>
 #include <QApplication>
 #include <QAction>
 #include <QInputDialog>
@@ -35,8 +36,7 @@
 #include "viewport3d/EarthViewFeature.h"
 #include "viewport3d/VsgQtWidget.h"
 #include <vsgraysim/earth/VoxelScene.h>
-#include <vsg/all.h>
-#include <simcore/Orientation.h>
+#include <vsgraysim/earth/VoxelSpatialMath.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -93,11 +93,18 @@ class Workshop final : public QMainWindow {
             cell=numeric(form,tr("体素边长（米）"),.5,.001,1000,4);
             for(int a=0;a<3;++a){dimensions[a]=new QSpinBox;dimensions[a]->setRange(1,256);dimensions[a]->setValue(8);form->addRow(tr("%1 轴格数").arg(QChar("XYZ"[a])),dimensions[a]);}
         }
-        const auto* previous=create?nullptr:&snapshot->objects.at(id);vsg::dmat4 pose;
-        if(previous)pose=previous->pose(snapshot->tick,snapshot->fixedStep);
+        const auto* previous=create?nullptr:&snapshot->objects.at(id);
+        const auto pose=previous?previous->pose(snapshot->tick,snapshot->fixedStep):glm::dmat4(1.);
         QDoubleSpinBox* position[3];QDoubleSpinBox* velocity[3];QDoubleSpinBox* angles[3];QDoubleSpinBox* angular[3];
-        vsg::dvec3 rotation;
-        if(previous){vsg::dvec3 translation,scale;vsg::dquat orientation;if(!vsg::decompose(pose,translation,orientation,scale))throw std::runtime_error("无法分解对象位姿");const auto hpr=simcore::headingAngles(orientation);rotation=vsg::dvec3(hpr.y,hpr.x,hpr.z);}
+        glm::dvec3 rotation(0.);
+        if(previous) {
+            glm::dvec3 translation,scale;
+            glm::dquat orientation;
+            if(!earth::spatial::decompose(pose,translation,orientation,scale))
+                throw std::runtime_error("无法分解对象位姿");
+            const auto hpr=simcore::bodyHeadingAngles(orientation);
+            rotation={hpr.y,hpr.x,hpr.z};
+        }
         for(int a=0;a<3;++a)position[a]=numeric(form,tr("%1 位置（米）").arg(QChar("XYZ"[a])),previous?pose[3][a]:0,-100000,100000);
         for(int a=0;a<3;++a)velocity[a]=numeric(form,tr("%1 速度（米/秒）").arg(QChar("XYZ"[a])),previous?previous->velocity[a]:0,-10000,10000);
         const QString angleNames[3]={tr("俯仰（度）"),tr("航向（度）"),tr("横滚（度）")};
@@ -163,7 +170,7 @@ class Workshop final : public QMainWindow {
         for(int a=0;a<3;++a)point[a]=numeric(form,tr("局部 %1 作用点（米）").arg(QChar("XYZ"[a])),.5*(bounds.min[a]+bounds.max[a]),-1e6,1e6);
         for(int a=0;a<3;++a)vector[a]=numeric(form,(fractureEvent?tr("%1 断裂面法向"):tr("%1 冲量（牛顿秒）")).arg(QChar("XYZ"[a])),fractureEvent?(a==1?1:0):(a==0?std::min(1e8,object.massKg()*2):0),-1e8,1e8);
         QDoubleSpinBox* radius=nullptr;QDoubleSpinBox* energy=nullptr;
-        if(fractureEvent){radius=numeric(form,tr("断裂影响半径（米）"),std::max(1.,vsg::length(bounds.max-bounds.min)),1e-6,1e6,6);energy=numeric(form,tr("可用断裂能（焦耳）"),100000,1e-6,1e18,6);}
+        if(fractureEvent){radius=numeric(form,tr("断裂影响半径（米）"),std::max(1.,glm::length(bounds.max-bounds.min)),1e-6,1e6,6);energy=numeric(form,tr("可用断裂能（焦耳）"),100000,1e-6,1e18,6);}
         auto* delay=new QSpinBox;delay->setRange(1,1000000);delay->setValue(1);form->addRow(tr("延迟步数"),delay);
         auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);form->addRow(buttons);connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
         if(dialog.exec()!=QDialog::Accepted){runtime.setPaused(wasPaused);return;}
@@ -273,7 +280,7 @@ public:
             try {
                 // A metre-scale stage needs a shorter shadow cascade than the
                 // globe viewport; otherwise individual voxels self-shadow in bands.
-                if(auto* view=view_->context().widget()->view()){view->viewDependentState->maxShadowDistance=400.;view->viewDependentState->shadowMapBias=.0005;}
+                view_->context().setShadowRange(400.,.0005);
                 saved_=state();refresh();if(!smoke_.empty())QTimer::singleShot(1000,this,[this]{
                 try{
                     const auto initial=scene().snapshot();const double target=(initial->tick+60)*initial->fixedStep;
@@ -287,12 +294,12 @@ public:
                     if(scene().checkpoint()!=reference->checkpoint())throw std::runtime_error("native checkpoint continuation diverged");
                     view_->renderFrame();
                     for(const auto& [id,object]:scene().snapshot()->objects)if(object.earth) {
-                        const auto s=scene().snapshot();const auto box=object.localBounds();const auto p=object.pose(s->tick,s->fixedStep)*((box.min+box.max)*.5);
+                        const auto s=scene().snapshot();const auto box=object.localBounds();const auto p=earth::operator*(object.pose(s->tick,s->fixedStep),(box.min+box.max)*.5);
                         const auto hit=earth::raycastVoxelScene(*s,{p.x,1e6,p.z},{0,-1,0},2e6,true);double height=0;
                         const auto* query=view_->context().geoQuery();const auto* map=view_->featureAs<viewport3d::EarthViewFeature>("rocky_map");
                         if(!query||!map||!map->usesSceneTerrain()||query->revision()!=s->contentRevision||query->heightLocal(p.x,p.z,height)!=bool(hit)||(hit&&std::abs(height-hit->position.y)>.001))throw std::runtime_error("native terrain picking or preview masking differs from unified physical scene");
                         if(hit) {
-                            const auto world=simcore::geo::localToECEF(s->anchor,hit->position);const auto llh=simcore::geo::ecefToGeodetic(world.x,world.y,world.z);
+                            const auto world=simcore::geo::nativegeo::localToECEF(s->anchor,hit->position);const auto llh=simcore::geo::nativegeo::ecefToGeodetic(world.x,world.y,world.z);
                             if(!query->groundElevation(llh.x,llh.y,height)||std::abs(height-llh.z)>.001)throw std::runtime_error("native geodetic terrain elevation differs from unified physical scene");
                         }
                     }

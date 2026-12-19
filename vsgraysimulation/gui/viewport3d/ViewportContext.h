@@ -1,10 +1,12 @@
 #pragma once
+#include <vsgraysim/render/SceneFrameExecutor.h>
 /// @file ViewportContext.h
 /// @brief 特性运行时上下文: 宿主控件 / 场景根 / 地形查询 / 特性互查。
 #ifndef VSGRAYSIM_VIEWPORT3D_VIEWPORTCONTEXT_H
 #define VSGRAYSIM_VIEWPORT3D_VIEWPORTCONTEXT_H
 
 #include "ViewportTypes.h"
+#include <rocky_env/SensorDevice.h>
 
 #include <vsg/core/ref_ptr.h>
 #include <vsg/nodes/Group.h>
@@ -19,7 +21,7 @@
 #include <cmath>
 #include <limits>
 
-namespace vsg { class Viewer; class Camera; class Node; class Window; }
+namespace vsg {  class Camera; class Node; class Window; }
 
 namespace vsgraysim { namespace gui { class VsgQtWidget; } }
 
@@ -59,10 +61,16 @@ public:
     void addToOverlay(vsg::ref_ptr<vsg::Node> node);
 
     vsg::ref_ptr<vsg::Options> options() const;
-    vsg::Viewer* viewer() const;
+    vsgraysim::render::SceneFrameExecutor* viewer() const;
     vsg::Window* window() const;
+    rockyenv::sensor::SensorDevicePtr sensorDevice() const;
     vsg::Group* preRenderRoot() const;
+    vsg::Group* environmentCompute() const;
     vsg::Camera* camera() const;
+    /// Call after viewport initialization. Distance is in scene metres.
+    void setShadowRange(double distanceMetres, double depthBias);
+    /// Incremental world draws compile for the main view and its shadow views.
+    vsgraysim::render::SceneCompiler::ContextSelectionFunction sceneCompileContexts() const;
     /// 增量编译 (新增节点后调用; 异常内部消化)。
     void requestCompile();
     /// 相机复位到默认观察位。

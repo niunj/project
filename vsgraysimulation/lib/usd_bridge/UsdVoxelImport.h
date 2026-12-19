@@ -1,9 +1,5 @@
 #pragma once
-
-#include <vsg/nodes/Node.h>
-
-#include <string>
-
+#include "../voxel_assets/AssetStream.h"
 namespace vsgraysim::earth {
-vsg::ref_ptr<vsg::Node> loadUsdVoxelMesh(const std::string& path);
+void streamUsdVoxelMesh(const std::string&,const glm::dmat4&,const assets::CornerSink&);
 }

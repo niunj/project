@@ -1,4 +1,5 @@
 #pragma once
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 #include "../src/earth/VoxelTerrain.h"
 #include <functional>
 #include <numeric>
@@ -18,14 +19,14 @@ inline void runEarthTopicPass(vsgraysim::earth::VoxelScene& scene,vsgraysim::vie
  camera({32,17,-87},{0,7,-60});capture("detail-stern-flight-deck");camera({27,25,-12},{0,20,-12});capture("detail-bridge");camera({24,41,-12},{0,34,-12});capture("detail-radar");camera({28,23,75},{0,10,52});capture("detail-bow");
  top->setFixedSize(960,540);QApplication::processEvents(QEventLoop::AllEvents,50);camera({160,58,200},{0,10,0});for(int i=0;i<3;++i)render();
  double rangeError=0;size_t ranges=0;
- for(int i=1;i<=20;++i){QElapsedTimer timer;timer.start();scene.setPaused(false);auto step=scene.advanceTo(i*.04,8);scene.setPaused(true);require(!step.pendingSteps,"joint topic dropped physics ticks");const double update=timer.nsecsElapsed()/1e6,draw=render();const auto state=scene.snapshot();for(const auto& [id,o]:state->objects)require(feature.display().placements.at(id)->matrix==o.pose(state->tick,state->fixedStep),"joint display placement differs from authoritative body pose");
+ for(int i=1;i<=20;++i){QElapsedTimer timer;timer.start();scene.setPaused(false);auto step=scene.advanceTo(i*.04,8);scene.setPaused(true);require(!step.pendingSteps,"joint topic dropped physics ticks");const double update=timer.nsecsElapsed()/1e6,draw=render();const auto state=scene.snapshot();for(const auto& [id,o]:state->objects)require(feature.display().placements.at(id)->matrix==simcore::toScene(o.pose(state->tick,state->fixedStep)),"joint display placement differs from authoritative body pose");
   for(double z:{-40.,0.,40.}){auto a=scene.raycast({0,100,z},{0,-1,0},130),b=scene.rigidRaycast({0,100,z},{0,-1,0},130);if(a&&a->object=="vessel"){require(b&&b->object=="vessel","Bullet missed source-clipped visible surface");rangeError=std::max(rangeError,std::abs(a->distance-b->distance));++ranges;}}
   report["simulation_frames"].push_back({{"simulation_interval_ms",40},{"advance_wall_ms",update},{"buoyancy_wall_ms",step.buoyancyMs},{"water_drag_wall_ms",step.waterDragMs},{"water_total_wall_ms",step.waterMs},{"render_wall_ms",draw},{"render_submit_wait_ms",native()},{"complete_wall_ms",update+draw}});
  }
  require(ranges>=20&&rangeError<.001,"joint source-surface collision/sensor range failed 1mm consistency");report["target_range_checks"]=ranges;report["maximum_target_range_error_m"]=rangeError;
  const auto before=scene.snapshot();std::string terrain;std::optional<VoxelSceneHit> point;
  std::ofstream(directory/"topic-acceptance.partial.json")<<report.dump(2)<<'\n';
- for(const auto& [id,o]:before->objects)if(o.earth){terrain=id;const auto bounds=o.localBounds();vsg::dvec3 selected{};double highest=-1e30;const double margin=std::max(400.,o.volume->resolution_m*4.);
+ for(const auto& [id,o]:before->objects)if(o.earth){terrain=id;const auto bounds=o.localBounds();glm::dvec3 selected{};double highest=-1e30;const double margin=std::max(400.,o.volume->resolution_m*4.);
   for(const auto& v:o.surface().vertices())if(v.x>bounds.min.x+margin&&v.x<bounds.max.x-margin&&v.z>bounds.min.z+margin&&v.z<bounds.max.z-margin&&v.y>highest){selected=v;highest=v.y;}
   if(highest>2){auto hit=scene.raycast({selected.x,5000,selected.z},{0,-1,0},10000);if(hit&&hit->object==id)point=hit;}break;}
  require(point.has_value(),"topic lacks a land test point");const auto targetBefore=feature.display().drawings.at("vessel").node;
@@ -35,7 +36,7 @@ inline void runEarthTopicPass(vsgraysim::earth::VoxelScene& scene,vsgraysim::vie
  require(feature.display().drawings.at("vessel").source==vessel.volume,"terrain edit changed source target geometry");
  if(!std::getenv("VSGRAYSIM_SCENE_REBUILD_ALL"))require(feature.display().drawings.at("vessel").node==targetBefore&&feature.display().reusedDrawings>=1,"terrain damage rebuilt the unchanged detailed target");
  auto a=scene.raycast({point->position.x,5000,point->position.z},{0,-1,0},10000),b=scene.rigidRaycast({point->position.x,5000,point->position.z},{0,-1,0},10000);require(bool(a)==bool(b),"damaged terrain display/Bullet hit mismatch");double terrainError=0;if(a){require(a->object==b->object,"damaged terrain hit a different collision object");terrainError=std::abs(a->distance-b->distance);require(terrainError<.03,"damaged terrain range discrepancy exceeds 3cm");require(a->position.y<point->position.y-.1,"terrain damage did not lower the visible/query surface");}
- camera(point->position+vsg::dvec3(radius*2,radius*2,radius*2),point->position);capture("joint-terrain-damaged");
+ camera(simcore::toScene(point->position)+vsg::dvec3(radius*2,radius*2,radius*2),simcore::toScene(point->position));capture("joint-terrain-damaged");
  report["damage"]={{"advance_wall_ms",damageMs},{"buoyancy_wall_ms",step.buoyancyMs},{"reused_drawings",feature.display().reusedDrawings},{"built_drawings",feature.display().builtDrawings},{"maximum_terrain_range_error_m",terrainError}};
  QElapsedTimer modeTimer;modeTimer.start();scene.edit(json::array({{{"kind","terrain_mode"},{"object",terrain},{"mode","voxel"}}}),scene.snapshot()->revision);const double modeMs=modeTimer.nsecsElapsed()/1e6;render();capture("joint-terrain-voxel");report["terrain_mode_switch_ms"]=modeMs;require(scene.snapshot()->objects.at(terrain).terrainMode=="voxel","topic failed HD/voxel mode switch");
  const auto checkpoint=directory/"topic-checkpoint.json";scene.saveCheckpoint(checkpoint.string());auto restored=VoxelScene::open(checkpoint.string());require(restored->snapshot()->objects.at("vessel").volume->vertices()==scene.snapshot()->objects.at("vessel").volume->vertices(),"topic checkpoint changed the target source surface");report["checkpoint_bytes"]=std::filesystem::file_size(checkpoint);report["checkpoint_restored"]=true;

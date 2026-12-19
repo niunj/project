@@ -1,8 +1,13 @@
 #pragma once
+#include "VoxelDisplayGlassMap.h"
 #include "VoxelSurfaceAppearance.h"
-#include <vsg/core/Array2D.h>
+#include "VoxelRenderMaterial.h"
+#include <vsgraysim/earth/EmissionPack.h>
+
 #include <algorithm>
+#include <cstdlib>
 #include <future>
+#include <map>
 #include <thread>
 #include <limits>
 #include <stdexcept>
@@ -11,11 +16,27 @@ inline uint8_t atlasOpacity(float alpha,bool blend,float cutoff) {
     if(blend)return uint8_t(std::lround(std::clamp(alpha,0.f,1.f)*255.f));
     return cutoff>=0.f&&alpha<cutoff?0:255;
 }
-struct SourcePatch {uint32_t cell;size_t triangle;std::vector<vsg::dvec3> points;};
-inline std::vector<vsg::dvec3> clipSourceTriangle(vsg::dvec3 a,vsg::dvec3 b,vsg::dvec3 c,const vsg::dvec3& low,double cell) {
-    std::vector<vsg::dvec3> polygon{a,b,c};
+inline uint8_t atlasOcclusion(float texel,float strength) {
+    return uint8_t(std::clamp(1.f-strength*(1.f-texel),0.f,1.f)*255+.5f);
+}
+inline uint8_t atlasFinish(bool blend,float transmission) {
+    return transmission>0.f?uint8_t(1+std::lround(253.f*transmission)):blend?0:255;
+}
+inline bool highEmission(const glm::vec3& color) {
+    return std::max({color.r,color.g,color.b})>1.f;
+}
+inline void bakeEmission(uint8_t* pixel,const glm::vec3& color,bool hdr) {
+    if(hdr)writeEmissionRgb(pixel,{color.r,color.g,color.b});
+    else {
+        for(int c=0;c<3;++c)pixel[c]=unormByte(color[c]);
+        pixel[3]=255;
+    }
+}
+struct SourcePatch {uint32_t cell;size_t triangle;std::vector<glm::dvec3> points;};
+inline std::vector<glm::dvec3> clipSourceTriangle(glm::dvec3 a,glm::dvec3 b,glm::dvec3 c,const glm::dvec3& low,double cell) {
+    std::vector<glm::dvec3> polygon{a,b,c};
     for(int axis=0;axis<3;++axis)for(int side=0;side<2;++side){
-        const double plane=low[axis]+side*cell;std::vector<vsg::dvec3> out;
+        const double plane=low[axis]+side*cell;std::vector<glm::dvec3> out;
         if(polygon.empty())return {};
         auto previous=polygon.back();double pd=(previous[axis]-plane)*(side?-1:1);
         for(const auto& p:polygon){double d=(p[axis]-plane)*(side?-1:1);
@@ -25,55 +46,156 @@ inline std::vector<vsg::dvec3> clipSourceTriangle(vsg::dvec3 a,vsg::dvec3 b,vsg:
         polygon=std::move(out);
     }
     // Remove clipping duplicates and zero-area fans, without snapping vertices.
-    std::vector<vsg::dvec3> clean;for(const auto& p:polygon)if(clean.empty()||vsg::length(p-clean.back())>cell*1e-11)clean.push_back(p);
-    if(clean.size()>1&&vsg::length(clean.front()-clean.back())<=cell*1e-11)clean.pop_back();
+    std::vector<glm::dvec3> clean;for(const auto& p:polygon)if(clean.empty()||glm::length(p-clean.back())>cell*1e-11)clean.push_back(p);
+    if(clean.size()>1&&glm::length(clean.front()-clean.back())<=cell*1e-11)clean.pop_back();
     if(clean.size()<3)return {};
-    vsg::dvec3 area{};for(size_t j=1;j+1<clean.size();++j)area+=vsg::cross(clean[j]-clean[0],clean[j+1]-clean[0]);
-    if(vsg::length(area)<cell*cell*1e-15)return {};
+    glm::dvec3 area{};for(size_t j=1;j+1<clean.size();++j)area+=glm::cross(clean[j]-clean[0],clean[j+1]-clean[0]);
+    if(glm::length(area)<cell*cell*1e-15)return {};
     return clean;
 }
 template<class Collector>
 std::shared_ptr<VoxelSurfaceAppearance> sourceAppearance(const Collector& source,std::vector<SourcePatch> patches,
- const vsg::dvec3& origin,double cell,std::array<int,3> dimensions,const std::vector<bool>& occupied,unsigned workers){
+ const glm::dvec3& origin,double cell,std::array<int,3> dimensions,const std::vector<bool>& occupied,unsigned workers,int maxTile,
+ const VoxelDisplayGlassMap* displayGlass){
     if(patches.empty())throw std::runtime_error("source surface has no clipped triangles");
     std::stable_sort(patches.begin(),patches.end(),[](const auto& a,const auto& b){return a.cell<b.cell;});
     size_t vertices=0;for(const auto& p:patches)vertices+=p.points.size();
     if(vertices>3'900'000)throw std::runtime_error("clipped source surface requires "+std::to_string(vertices)+" vertices; exceeds 4M detail budget");
     auto out=std::make_shared<VoxelSurfaceAppearance>();out->origin=origin;out->cellSize=cell;out->dimensions=dimensions;out->originalOccupancy=occupied;
-    int tile=10;for(;tile>=4;--tile){const size_t columns=size_t(std::ceil(std::sqrt(patches.size()+1.)));const size_t rows=(patches.size()+columns)/columns;if(columns*rows*tile*tile<=16'777'216)break;}
+    // Uniform material patches can share a texel region while each keeps its
+    // own geometry and cell owner. Textured and vertex-painted patches still
+    // receive separate regions.
+    struct AtlasSlot {unsigned index;bool write;bool uniform;};
+    std::vector<AtlasSlot> slots;
+    slots.reserve(patches.size());
+    unsigned nextSlot=1;
+    std::map<std::array<float,13>,unsigned> uniformSlots;
+    for(const auto& patch:patches){
+        const auto i=patch.triangle;
+        const auto& a=source.attributes[i];
+        const auto& b=source.attributes[i+1];
+        const auto& c=source.attributes[i+2];
+        const std::array<float,13> key{a.color.r,a.color.g,a.color.b,a.color.a,
+            a.emissive.r,a.emissive.g,a.emissive.b,a.roughness,a.metallic,a.alphaCutoff,float(a.blend),a.transmission,a.specularStrength};
+        const bool uniform=!a.image&&!a.normalImage&&!a.mrImage&&!a.occlusionImage&&!a.emissionImage&&!a.specularImage&&
+            a.color==b.color&&a.color==c.color&&a.emissive==b.emissive&&a.emissive==c.emissive&&
+            std::all_of(key.begin(),key.end(),[](float value){return std::isfinite(value);});
+        if(!uniform){slots.push_back({nextSlot++,true,false});continue;}
+        const auto [entry,added]=uniformSlots.try_emplace(key,nextSlot);
+        slots.push_back({entry->second,added,true});
+        if(added)++nextSlot;
+    }
+    const unsigned columns=unsigned(std::ceil(std::sqrt(double(nextSlot))));
+    const unsigned rows=(nextSlot+columns-1)/columns;
+    int tile=maxTile;
+    while(tile>=4&&size_t(columns)*rows*tile*tile>16'777'216)--tile;
     if(tile<4)throw std::runtime_error("source surface exceeds 64 MiB atlas budget");
-    const unsigned columns=unsigned(std::ceil(std::sqrt(patches.size()+1.)));out->width=columns*tile;out->height=unsigned((patches.size()+columns)/columns)*tile;
+    out->width=columns*tile;out->height=rows*tile;out->atlasTileTexels=tile;
     const size_t bytes=size_t(out->width)*out->height*4;out->rgba.resize(bytes);out->mr_rgba.resize(bytes);
-    const bool normal=std::any_of(source.attributes.begin(),source.attributes.end(),[](const auto& v){return bool(v.normalImage);});
-    const bool emission=std::any_of(source.attributes.begin(),source.attributes.end(),[](const auto& v){return vsg::length(v.emissive)>0;});
+    const bool normal=std::any_of(source.attributes.begin(),source.attributes.end(),[](const auto& v){
+        return v.normalImage||v.specularImage||v.specularStrength!=1.f;
+    });
+    const bool emission=std::any_of(source.attributes.begin(),source.attributes.end(),[](const auto& v){return glm::length(v.emissive)>0;});
+    out->hdrEmission=emission&&std::any_of(source.attributes.begin(),source.attributes.end(),
+        [](const auto& v){return highEmission(v.emissive);});
     if(normal)out->normal_rgba.resize(bytes);if(emission)out->emissive_rgba.resize(bytes);
     for(size_t i=0;i<bytes;i+=4){out->rgba[i]=74;out->rgba[i+1]=77;out->rgba[i+2]=80;out->rgba[i+3]=255;out->mr_rgba[i]=255;out->mr_rgba[i+1]=204;out->mr_rgba[i+2]=178;out->mr_rgba[i+3]=255;if(normal){out->normal_rgba[i]=128;out->normal_rgba[i+1]=128;out->normal_rgba[i+2]=255;out->normal_rgba[i+3]=255;}}
-    std::array<double,256> linear{};for(int i=0;i<256;++i){double c=i/255.;linear[i]=c<=.04045?c/12.92:std::pow((c+.055)/1.055,2.4);}
-    auto sample=[&](const vsg::Data* data,vsg::vec2 uv,bool srgb){const auto* image=data?data->template cast<vsg::ubvec4Array2D>():nullptr;if(!image)return vsg::vec4(1,1,1,1);
-        const double px=(uv.x-std::floor(uv.x))*image->width()-.5,py=(uv.y-std::floor(uv.y))*image->height()-.5;const int ix=int(std::floor(px)),iy=int(std::floor(py));vsg::vec4 result{};
-        for(int dy=0;dy<2;++dy)for(int dx=0;dx<2;++dx){const auto c=(*image)((ix+dx+int(image->width()))%image->width(),(iy+dy+int(image->height()))%image->height());const float w=float((dx?px-ix:1-px+ix)*(dy?py-iy:1-py+iy));for(int j=0;j<4;++j)result[j]+=float(srgb&&j<3?linear[c[j]]:c[j]/255.)*w;}return result;};
     out->patches.resize(patches.size());
-    auto bake=[&](size_t begin,size_t end){for(size_t k=begin;k<end;++k){const auto& p=patches[k];auto& destination=out->patches[k];destination.cell=p.cell;const auto i=p.triangle;const auto a=source.triangles_[i],e0=source.triangles_[i+1]-a,e1=source.triangles_[i+2]-a;const auto geometric=vsg::normalize(vsg::cross(e0,e1));
+    const bool referenceAtlas=std::getenv("VSGRAYSIM_REFERENCE_FACADE_ATLAS")!=nullptr;
+    auto bake=[&](size_t begin,size_t end){for(size_t k=begin;k<end;++k){const auto& p=patches[k];auto& destination=out->patches[k];destination.cell=p.cell;const auto i=p.triangle;const auto a=source.triangles_[i],e0=source.triangles_[i+1]-a,e1=source.triangles_[i+2]-a;const auto geometric=glm::normalize(glm::cross(e0,e1));
         int axis=0;for(int d=1;d<3;++d)if(std::abs(geometric[d])>std::abs(geometric[axis]))axis=d;const int u=(axis+1)%3,v=(axis+2)%3;
         double loU=1e30,hiU=-1e30,loV=1e30,hiV=-1e30;for(const auto& q:p.points){loU=std::min(loU,q[u]);hiU=std::max(hiU,q[u]);loV=std::min(loV,q[v]);hiV=std::max(hiV,q[v]);}
+        // On a broad plane, use one texel lattice per voxel footprint, even
+        // when the original triangle clips off most of that footprint.
+        // Adjacent charts then sample the same source UV at their shared edge.
+        const glm::dvec3 extent(std::max({0.,e0.x,e1.x})-std::min({0.,e0.x,e1.x}),
+                              std::max({0.,e0.y,e1.y})-std::min({0.,e0.y,e1.y}),
+                              std::max({0.,e0.z,e1.z})-std::min({0.,e0.z,e1.z}));
+        const auto& attr=source.attributes[i];
+        const bool aligned=!referenceAtlas&&tile>=6&&attr.image&&!attr.blend&&attr.alphaCutoff<0.f&&
+            extent[u]>=4*cell&&extent[v]>=4*cell&&
+            std::abs(e0[u]*e1[v]-e0[v]*e1[u])>=8*cell*cell;
+        if(aligned){
+            const std::array<size_t,3> grid{p.cell%size_t(dimensions[0]),
+                p.cell/size_t(dimensions[0])%size_t(dimensions[1]),
+                p.cell/(size_t(dimensions[0])*dimensions[1])};
+            loU=origin[u]+grid[u]*cell;hiU=loU+cell;
+            loV=origin[v]+grid[v]*cell;hiV=loV+cell;
+        }
         const double width=std::max(cell*1e-12,hiU-loU),height=std::max(cell*1e-12,hiV-loV);const double den=e0[u]*e1[v]-e0[v]*e1[u];
-        auto weights=[&](double pu,double pv){const double du=pu-a[u],dv=pv-a[v];const double b=(du*e1[v]-dv*e1[u])/den,c=(e0[u]*dv-e0[v]*du)/den;return vsg::dvec3(1-b-c,b,c);};
-        auto nAt=[&](const vsg::dvec3& w){auto n=vsg::dvec3(source.attributes[i].normal)*w.x+vsg::dvec3(source.attributes[i+1].normal)*w.y+vsg::dvec3(source.attributes[i+2].normal)*w.z;return vsg::length(n)>1e-9?vsg::normalize(n):geometric;};
-        const unsigned slot=unsigned(k+1);const double tileU=slot%columns*tile+1.5,tileV=slot/columns*tile+1.5,span=tile-3.;
-        for(const auto& q:p.points){const auto w=weights(q[u],q[v]);destination.vertices.push_back({q,vsg::vec3(nAt(w)),vsg::vec2(float((tileU+(q[u]-loU)/width*span)/out->width),float((tileV+(q[v]-loV)/height*span)/out->height))});}
-        for(int y=0;y<tile;++y)for(int x=0;x<tile;++x){const auto w0=weights(loU+std::clamp((x-1.)/span,0.,1.)*width,loV+std::clamp((y-1.)/span,0.,1.)*height);auto w=vsg::dvec3(std::max(0.,w0.x),std::max(0.,w0.y),std::max(0.,w0.z));w/=w.x+w.y+w.z;vsg::vec2 uv{};vsg::vec4 color{};vsg::vec3 emit{};for(int j=0;j<3;++j){uv+=source.attributes[i+j].uv*float(w[j]);color+=source.attributes[i+j].color*float(w[j]);emit+=source.attributes[i+j].emissive*float(w[j]);}
-            const auto& attr=source.attributes[i];const auto texel=sample(attr.image.get(),uv,true),mr=sample(attr.mrImage.get(),uv,false);const size_t d=4*(size_t(slot/columns*tile+y)*out->width+slot%columns*tile+x);
-            for(int c=0;c<3;++c){const double z=std::clamp(double(texel[c]*color[c]),0.,1.);out->rgba[d+c]=uint8_t(std::lround(255*(z<=.0031308?12.92*z:1.055*std::pow(z,1/2.4)-.055)));}
+        auto weights=[&](double pu,double pv){const double du=pu-a[u],dv=pv-a[v];const double b=(du*e1[v]-dv*e1[u])/den,c=(e0[u]*dv-e0[v]*du)/den;return glm::dvec3(1-b-c,b,c);};
+        auto nAt=[&](const glm::dvec3& w){auto n=glm::dvec3(source.attributes[i].normal)*w.x+glm::dvec3(source.attributes[i+1].normal)*w.y+glm::dvec3(source.attributes[i+2].normal)*w.z;return glm::length(n)>1e-9?glm::normalize(n):geometric;};
+        const auto [slot,write,uniform]=slots[k];
+        const double tileU=slot%columns*tile+1.5,tileV=slot/columns*tile+1.5,span=tile-3.;
+        for(const auto& q:p.points){
+            const auto w=weights(q[u],q[v]);
+            const glm::vec2 uv(float((tileU+(uniform?.5:(q[u]-loU)/width)*span)/out->width),
+                               float((tileV+(uniform?.5:(q[v]-loV)/height)*span)/out->height));
+            destination.vertices.push_back({q,glm::vec3(nAt(w)),uv});
+        }
+        if(!write)continue;
+        for(int y=0;y<tile;++y)for(int x=0;x<tile;++x){
+            const auto chartSample=[&](int t){
+                const double coordinate=(t-1.)/span;
+                return aligned?coordinate:std::clamp(coordinate,0.,1.);
+            };
+            const auto uvWeights=weights(loU+chartSample(x)*width,loV+chartSample(y)*height);
+            auto vertexWeights=glm::dvec3(std::max(0.,uvWeights.x),std::max(0.,uvWeights.y),std::max(0.,uvWeights.z));
+            vertexWeights/=vertexWeights.x+vertexWeights.y+vertexWeights.z;
+            glm::vec2 uv{};glm::vec4 color{};glm::vec3 emit{};
+            for(int j=0;j<3;++j){
+                // Filtering near a triangle edge also reads texels outside its
+                // footprint. Continue the source UVs into that space so the two
+                // charts of a continuous wall do not pull different edge colors.
+                uv+=source.attributes[i+j].uv*float(uvWeights[j]);
+                color+=source.attributes[i+j].color*float(vertexWeights[j]);
+                emit+=source.attributes[i+j].emissive*float(vertexWeights[j]);
+            }
+            const auto texel=sampleRenderTexture(attr.image.get(),uv,attr.baseEncoding);
+            const auto mr=sampleRenderTexture(attr.mrImage.get(),uv,TextureEncoding::Data);
+            const size_t d=4*(size_t(slot/columns*tile+y)*out->width+slot%columns*tile+x);
+            for(int c=0;c<3;++c)out->rgba[d+c]=srgbByte(texel[c]*color[c]);
             out->rgba[d+3]=atlasOpacity(texel.a*color.a,attr.blend,attr.alphaCutoff);
             // The spare MR alpha tags blend tiles without changing the volume format.
-            out->mr_rgba[d]=255;out->mr_rgba[d+1]=uint8_t(std::clamp(attr.roughness*mr.g,.04f,1.f)*255+.5f);out->mr_rgba[d+2]=uint8_t(std::clamp(attr.metallic*mr.b,0.f,1.f)*255+.5f);out->mr_rgba[d+3]=attr.blend?0:255;
-            if(emission){
-                const auto texture=sample(attr.emissionImage.get(),uv,true);
-                for(int c=0;c<3;++c)out->emissive_rgba[d+c]=uint8_t(std::clamp(emit[c]*texture[c],0.f,1.f)*255+.5f);
-                out->emissive_rgba[d+3]=255;
+            const float ao=attr.occlusionImage && attr.occlusionImage==attr.mrImage ?
+                mr.r : sampleRenderTexture(attr.occlusionImage.get(),uv,TextureEncoding::Data).r;
+            out->mr_rgba[d]=atlasOcclusion(ao,attr.occlusionStrength);
+            out->mr_rgba[d+1]=unormByte(std::max(attr.roughness*mr.g,.04f));
+            out->mr_rgba[d+2]=unormByte(attr.metallic*mr.b);
+            out->mr_rgba[d+3]=atlasFinish(attr.blend,attr.transmission);
+            if (displayGlass && displayGlass->covers(uv)) {
+                out->mr_rgba[d+1]=unormByte(displayGlass->roughness);
+                out->mr_rgba[d+2]=0;
+                out->mr_rgba[d+3]=atlasFinish(true,displayGlass->transmission);
             }
-            if(normal){vsg::dvec3 encoded(0,0,1);if(attr.normalImage){const auto tex=sample(attr.normalImage.get(),uv,false);const auto n=nAt(w);const auto du=source.attributes[i+1].uv-attr.uv,dv=source.attributes[i+2].uv-attr.uv;const double determinant=double(du.x)*dv.y-double(du.y)*dv.x;auto t=e0*double(dv.y)-e1*double(du.y);if(determinant<0)t=-t;t-=n*vsg::dot(t,n);if(vsg::length(t)<1e-10)t=e0-n*vsg::dot(e0,n);if(vsg::length(t)>1e-10){t=vsg::normalize(t);const auto b=vsg::cross(n,t)*(determinant<0?-1.:1.);const auto world=vsg::normalize(t*(tex.x*2-1.)+b*(tex.y*2-1.)+n*(tex.z*2-1.));vsg::dvec3 atlasT{};atlasT[u]=1;atlasT[axis]=-geometric[u]/geometric[axis];atlasT-=n*vsg::dot(atlasT,n);atlasT=vsg::normalize(atlasT);encoded=vsg::dvec3(vsg::dot(world,atlasT),vsg::dot(world,vsg::normalize(vsg::cross(n,atlasT))),vsg::dot(world,n));}}
-                for(int c=0;c<3;++c)out->normal_rgba[d+c]=uint8_t(std::clamp(encoded[c]*.5+.5,0.,1.)*255+.5);out->normal_rgba[d+3]=255;}
+            if(emission){
+                const auto texture=sampleRenderTexture(attr.emissionImage.get(),uv,attr.emissionEncoding);
+                bakeEmission(out->emissive_rgba.data()+d,
+                    {emit.r*texture.r,emit.g*texture.g,emit.b*texture.b},out->hdrEmission);
+            }
+            if(normal){
+                glm::dvec3 encoded(0,0,1);
+                if(attr.normalImage){
+                    const auto tex=sampleRenderTexture(attr.normalImage.get(),uv,TextureEncoding::Data);
+                    const auto n=nAt(vertexWeights);
+                    const auto du=source.attributes[i+1].uv-attr.uv,dv=source.attributes[i+2].uv-attr.uv;
+                    const auto tangent=attr.tangent*float(vertexWeights.x)+
+                        source.attributes[i+1].tangent*float(vertexWeights.y)+
+                        source.attributes[i+2].tangent*float(vertexWeights.z);
+                    const auto mapped=applySourceNormal(n,e0,e1,du,dv,tex,tangent,attr.normalScale);
+                    glm::dvec3 atlasT{};
+                    atlasT[u]=1;atlasT[axis]=-geometric[u]/geometric[axis];
+                    atlasT-=n*glm::dot(atlasT,n);
+                    if(glm::length(atlasT)>1e-10){
+                        atlasT=glm::normalize(atlasT);
+                        const auto atlasB=glm::normalize(glm::cross(n,atlasT));
+                        encoded={glm::dot(mapped,atlasT),glm::dot(mapped,atlasB),glm::dot(mapped,n)};
+                    }
+                }
+                for(int c=0;c<3;++c)out->normal_rgba[d+c]=unormByte(encoded[c]*.5+.5);
+                out->normal_rgba[d+3]=unormByte(attr.specularStrength*
+                    sampleRenderTexture(attr.specularImage.get(),uv,TextureEncoding::Data).a);
+            }
         }
     }};
     const size_t jobs=std::min<size_t>(std::max(1u,workers),std::max<size_t>(1,patches.size()/128));std::vector<std::future<void>> futures;

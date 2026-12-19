@@ -113,7 +113,7 @@
 
 ### 3.1 地形模板
 
-> 三套软件通过场景的 `earth.map` 选择地球数据包。体素包使用同一份地表快照生成显示网格、碰撞面和传感器几何。启用 Rocky 兼容后端的构建也可以打开 Rocky 地图。场景的 WGS84 `geo_anchor` 定义作业坐标原点。附加城区或地面模型可放入 `objects[]` 并标记为 `"type": "terrain"`，用于指定模型的热学和散射材质。
+> 三套软件通过场景的 `earth.map` 选择地球数据包。自有地球数据服务读取体素瓦片和已有 DEM、TMS 地图。体素包使用同一份地表快照生成显示网格、碰撞面和传感器几何。场景的 WGS84 `geo_anchor` 定义作业坐标原点。附加城区或地面模型可放入 `objects[]` 并标记为 `"type": "terrain"`，用于指定模型的热学和散射材质。
 
 #### 基础地面网格
 ```json
@@ -551,7 +551,7 @@ atmosphere->updateDynamic(layer_id, turbulence, aerosol, cloud_density);
 
 在场景设计软件的「文件 → 加载地球地形包」中选择 `config/earth/voxel-terraces.map.json`，或直接打开配套的 `config/earth/voxel-terraces.scene.json`。保存后的场景可交给仿真主控；显控工作台从主控接收地理锚点、地形包引用和版本。跨进程使用时，各进程需要能够读取同一份地形包。
 
-场景使用 `earth.map` 引用地形包，相对路径以场景文件为基准。可用 `earth.backend` 显式选择 `rocky` 或 `voxel`。省略时按数据格式识别，旧 DEM、TMS 和地形工程仍按原方式加载。显式选择与包格式冲突会导致加载失败。Rocky 保留全球影像和分级地形，体素模式显示锚点处的局部体块。
+场景使用 `earth.map` 引用地形包，相对路径以场景文件为基准。已有项目中的 `earth.backend` 接受 `rocky` 和 `voxel`，分别表示栅格地图和体素包。`rocky` 是旧文件中的格式标签。省略该字段时按数据格式识别。显式选择与包格式冲突会导致加载失败。
 
 体素包格式为 `voxel-terrain-v1`。`origin_m` 指定体素格最小角的局部米制坐标，`cell_size_m` 是立方体边长，`dimensions` 按 X、Y、Z 给出格数。`occupied` 列出实心格的零基整数坐标，未列出的格为空气。局部坐标 Y 向上，锚点航向为零时 X 向东、Z 向南。相邻实心格的内部面剔除，悬空块的底面保留。高度查询返回该列最高表面；拾取、碰撞和传感器使用外露三角面。严格模式要求每个水平列至少有一个实心格。
 
@@ -606,7 +606,7 @@ GPU 基准按最近秩计算 P95，超过 33 ms 返回失败。每步检查曝�
 从本地 DEM 和影像生成台北区域的独立工程可执行以下命令。输出目录须为新目录。最后六个参数是中心纬度、经度、最低和最高 LOD、每级瓦片半径以及填实体的底部高度米数。底部应低于区域内的最低量化地表。转换保留源数据间距与垂直基准声明。DEM 转换产生的地下实体是工程填充，地质洞穴需要单独的数据源或手工编制的多段剖面。
 
 ```bash
-./build_all.sh --build-dir build/voxel-release --test -- -DVSGRAYSIM_WITH_ROCKY=OFF
+./build_all.sh --build-dir build/voxel-release --test
 VSGRAYSIM_EARTH_DATA_ROOT=/home/mte/EarthData/World.earth.tms_repo \
   build/voxel-release/earth_voxel_bake config/earth/global-voxel.map.json \
   build/earth-packages/taipei-native 25.078 121.772 9 12 5 -12000
@@ -1029,7 +1029,7 @@ GUI 会检测本机 `/home/mte/EarthData/Taipei80km`，也可用 `VSGRAYSIM_TAIP
 `build_taipei_global_tiles.py` 保留原有全球父级瓦片的文件链接，在独立的 `global-tiles`
 目录生成 972 个区域高程瓦片和 4032 个区域影像瓦片，不改写粗数据源。
 高程采用边界共用的 257 节点格式，影像为 256 像素 RGB，沿用现有全球体素读取器。
-默认每瓦片 32 个地形柱、128 个显示纹理像素，初始 LOD 12、最高 LOD 14，
+默认每瓦片 32 个地形柱，原生 Vulkan 地球读取每边 256 像素的 RGB 显示页，初始 LOD 12、最高 LOD 14，
 全球模式沿用 5 m 高度量化。台北以外继续使用原全球数据和原基准假定。
 区域物理场景的连续 DEM 外皮与全球柱体显示的精度由各自 LOD 决定，不能把两者当作同样的几何精度。
 
@@ -1041,6 +1041,11 @@ VSGRAYSIM_EARTH_DATA_ROOT=/home/mte/EarthData/World.earth.tms_repo \
   VSGRAYSIM_TAIPEI_DATA_ROOT=/home/mte/EarthData/Taipei80km \
   build/tests/sim_earth_surface_tests --taipei-defaults
 ```
+
+已有完整 TMS 的机器可以单独执行 `python3 tools/earth/build_taipei_imagery_overviews.py /home/mte/EarthData/Taipei80km`（Pillow）。
+这个步骤将区域子瓦片按覆盖面积缩小，在缺测象限中采样原全球父图，生成独立的
+`global-tiles/native-rgb-overviews`。原生地球优先保留已有的同级实测 RGB，仅在回退到更粗父级时读取这些过渡页。
+测区边缘 16 km 内的显示 RGB 与第 3 级全球背景渐变，中心区域保留原始采样。此设置只决定外观，DEM 与占用数据仍从原目录读取。
 
 默认源验收要求常规区域地图与新栅格地图的高程、RGB 一致，全球台北 LOD 12/14
 确实读取新覆盖，并保留欧洲等区域的原全球数据。实际地表射线与区域高程在对应柱中心的
@@ -1281,7 +1286,7 @@ DISPLAY=:1 QT_QPA_PLATFORM=xcb VSGRAYSIM_SOAK_SECONDS=240 \
 
 ### 地球海岸统一场景与海洋实时性验收
 
-海洋测试的默认入口现为 `config/earth/taipei-coast-ocean.vscene.json`：20×20 km 台北东北海岸陆地工作区、32×32 km 局部海洋与真尺寸CG-57军舰。原测试船/潜航器/人工验证海底仅保留于显式reference-boat场景。按 `5` 可切到地球海岸俯视机位。普通 80×80 km 陆地场景入口保持兼容；海岸场景可像其他 `.vscene.json` 一样经 VoxelSceneFeature 加载。`VSGRAYSIM_OCEAN_ISOLATED=1` 显式选择旧独立海洋场景。
+海洋测试的默认入口为 `config/earth/taipei-coast-ocean.vscene.json`，覆盖 20×20 km 台北东北海岸和 32×32 km 局部海洋，使用原尺寸 CG-57。带人工验证海底的兼容场景也使用本地 CG-57 和 Alvin。按 `5` 可切到地球海岸俯视机位。`VSGRAYSIM_OCEAN_ISOLATED=1` 显式选择独立海洋工作区。
 
 陆地继续采用台北新 GLO-30 椭球高 DSM 和 Sentinel-2B 10 m 影像。海岸工作区使用 80 m 占用单元和 40 m HD 曲面采样，已有目标体素尺寸、Bullet 接触几何、子步和求解器未降精度。影像不代表建筑几何。海岸支持既有 HD/体素切换、占用破坏和检查点。
 
@@ -1336,7 +1341,7 @@ VSGRAYSIM_OCEAN_SCENE=config/earth/taipei-80km-ocean.vscene.json \
 
 ### 真尺寸CG-57与近景细节验收
 
-默认 `taipei-coast-ocean.vscene.json` / `taipei-ocean.vscene.json` 已替换为FlightGear公开高细节CG-57巡洋舰；源文件、原贴图、许可与固定提交保存在 `models/CG-57/`。舰体约171.9m长，保留真实米单位。旧小艇只用于显式 `*-reference-boat.vscene.json` 固定负载对照。默认巡洋舰场景没有人工方形海床；计算水域下界不能当作台北海深。
+默认 `taipei-coast-ocean.vscene.json` 和 `taipei-ocean.vscene.json` 使用 FlightGear 高细节 CG-57 巡洋舰。源文件、贴图和许可保存在 `models/CG-57/`。舰体保留原始米制尺寸，约 171.9 m 长。人工海床专用于测深验收，计算水域下界不代表台北海深。
 
 默认 `max_dimension=512`，在每模型4M体素预算内自动得到58×144×478网格、单格约0.3597343m、占用811670格。源角点重建目标使用Bullet GImpact，直接以体素系统发布的规范三角面生成接触皮肤，避免逐格凸包与显示三角面间的差异；质量、惯量和断裂仍由体素占用决定，普通体素盒目标保留原复合盒接触路径。没有提高占用预算、放宽碰撞子步或把原模型另挂为碰撞代理。
 

@@ -1,0 +1,21 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define NATIVE_ATMOSPHERE_NO_TEXTURES
+#define NATIVE_CLOUD_READ_TRANSPORT
+#define NATIVE_VOXEL_CLOUD_TRACE
+#define NATIVE_CLOUD_QUEUE_TRACE
+#include "native_voxel_cloud_surface.glsl"
+#include "native_voxel_cloud_queue.glsl"
+
+layout(local_size_x=64) in;
+void main() {
+    uint index=(gl_WorkGroupID.x*gl_NumWorkGroups.y+gl_WorkGroupID.y)*64u+gl_LocalInvocationIndex;
+    if(index>=queue.count)return;
+    uint width=uint(textureSize(opaqueDepth,0).x);
+    uint id=queue.pixels[index];
+    ivec2 pixel=ivec2(id%width,id/width);
+    vec4 color,motion;
+    integrateCloudPixel(pixel,color,motion);
+    imageStore(rawRadiance,traceAddress(pixel),color);
+    imageStore(rawMotion,traceAddress(pixel),motion);
+}

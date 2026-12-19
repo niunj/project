@@ -5,11 +5,12 @@
 #include <set>
 #include <map>
 #include <stdexcept>
+#include <unordered_map>
 namespace vsgraysim::earth {
 using json=nlohmann::json;
 namespace {
 double value(const json& j,const char* name,double fallback,double low,double high){double n=j.value(name,fallback);if(!std::isfinite(n)||n<low||n>high)throw std::invalid_argument(std::string("invalid voxel material ")+name);return n;}
-vsg::dvec3 triple(const json& j){if(!j.is_array()||j.size()!=3)throw std::invalid_argument("spectral region requires coordinate triples");vsg::dvec3 p(j[0].get<double>(),j[1].get<double>(),j[2].get<double>());if(!std::isfinite(vsg::length(p)))throw std::invalid_argument("invalid spectral region coordinate");return p;}
+glm::dvec3 triple(const json& j){if(!j.is_array()||j.size()!=3)throw std::invalid_argument("spectral region requires coordinate triples");glm::dvec3 p(j[0].get<double>(),j[1].get<double>(),j[2].get<double>());if(!std::isfinite(glm::length(p)))throw std::invalid_argument("invalid spectral region coordinate");return p;}
 }
 json normalizeVoxelMaterial(const json& source){
     if(!source.is_object())throw std::invalid_argument("voxel material must be an object");
@@ -43,80 +44,107 @@ json normalizeVoxelMaterial(const json& source){
 std::shared_ptr<const VoxelSensorMaterials> VoxelSensorMaterials::load(const json& input,const VoxelTerrain& volume,const json& base,bool checkpoint){
     if(!input.is_object())throw std::invalid_argument("sensor_materials must be an object");const std::set<std::string> fields{"palette","regions","cell_runs","origin_m","dimensions","cell_size_m"};for(const auto& e:input.items())if(!fields.count(e.key()))throw std::invalid_argument("unknown sensor material field: "+e.key());
     auto out=std::make_shared<VoxelSensorMaterials>();out->origin_=checkpoint?triple(input.at("origin_m")):volume.gridOrigin();out->dimensions_=checkpoint?input.at("dimensions").get<std::array<int,3>>():volume.dimensions();out->cell_=checkpoint?input.at("cell_size_m").get<double>():volume.resolution_m;
-    size_t count=1;for(int n:out->dimensions_){if(n<1||n>4'000'000||count>4'000'000ULL/n)throw std::invalid_argument("sensor chart exceeds 4M cells");count*=n;}if(!std::isfinite(out->cell_)||out->cell_<=0||out->cell_!=volume.resolution_m)throw std::invalid_argument("sensor chart resolution mismatch");
-    const auto& palette=input.at("palette");if(!palette.is_array()||palette.empty()||palette.size()>256)throw std::invalid_argument("sensor material palette must contain 1..256 entries");
+    size_t count=1;for(int n:out->dimensions_){if(n<1||count>voxel::maxCells/size_t(n))throw std::invalid_argument("sensor chart exceeds 4M cells");count*=n;}if(!std::isfinite(out->cell_)||out->cell_<=0||out->cell_!=volume.resolution_m)throw std::invalid_argument("sensor chart resolution mismatch");
+    const auto& palette=input.at("palette");if(!palette.is_array()||palette.empty()||palette.size()>65536)throw std::invalid_argument("sensor material palette must contain 1..65536 entries");
     for(auto material:palette){if(!material.is_object()||(material.contains("density_kg_m3")||material.contains("color_rgba")))throw std::invalid_argument("sensor palette cannot change physical density or display color");if(material.contains("name")){const auto name=material.at("name").get<std::string>();if(name.empty()||name.size()>128)throw std::invalid_argument("invalid sensor material name");material.erase("name");}auto merged=base;merged.update(material);if(base.contains("radar")&&material.contains("radar")){auto r=base.at("radar");r.update(material.at("radar"));merged["radar"]=std::move(r);}out->palette_.push_back(normalizeVoxelMaterial(merged));}
-    out->cells_.resize(count,0);auto id=[&](const json& n){if(!n.is_number_integer()||n.get<double>()<0||n.get<double>()>=palette.size())throw std::invalid_argument("sensor material index outside palette");return n.get<uint8_t>();};
-    const auto regions=input.value("regions",json::array());if(!regions.is_array()||regions.size()>256)throw std::invalid_argument("too many spectral regions");for(const auto& region:regions){for(const auto& field:region.items())if(field.key()!="min_m"&&field.key()!="max_m"&&field.key()!="material")throw std::invalid_argument("unknown spectral region field");const auto low=triple(region.at("min_m")),high=triple(region.at("max_m"));int first[3],last[3];for(int a=0;a<3;++a){if(low[a]>=high[a])throw std::invalid_argument("empty spectral region");first[a]=int(std::clamp(std::ceil((low[a]-out->origin_[a])/out->cell_-.5),0.,double(out->dimensions_[a])));last[a]=int(std::clamp(std::ceil((high[a]-out->origin_[a])/out->cell_-.5),0.,double(out->dimensions_[a])));}const auto material=id(region.at("material"));for(int z=first[2];z<last[2];++z)for(int y=first[1];y<last[1];++y)std::fill(out->cells_.begin()+(size_t(z)*out->dimensions_[1]+y)*out->dimensions_[0]+first[0],out->cells_.begin()+(size_t(z)*out->dimensions_[1]+y)*out->dimensions_[0]+last[0],material);}
-    const auto runs=input.value("cell_runs",json::array());if(!runs.is_array()||runs.size()>count)throw std::invalid_argument("invalid sensor cell runs");size_t end=0;for(const auto& run:runs){if(!run.is_array()||run.size()!=3||!run[0].is_number_integer()||!run[1].is_number_integer()||run[0].get<double>()<end||run[1].get<double>()<1||run[0].get<double>()>count||run[1].get<double>()>count)throw std::invalid_argument("invalid sensor cell run");const auto start=run[0].get<size_t>(),length=run[1].get<size_t>();if(length>count-start)throw std::invalid_argument("sensor cell run outside chart");std::fill_n(out->cells_.begin()+start,length,id(run[2]));end=start+length;}
+    out->cells_=voxel::MaterialPartition(count);auto id=[&](const json& n){if(!n.is_number_integer()||n.get<double>()<0||n.get<double>()>=palette.size())throw std::invalid_argument("sensor material index outside palette");return n.get<uint16_t>();};
+    const auto regions=input.value("regions",json::array());if(!regions.is_array()||regions.size()>256)throw std::invalid_argument("too many spectral regions");for(const auto& region:regions){for(const auto& field:region.items())if(field.key()!="min_m"&&field.key()!="max_m"&&field.key()!="material")throw std::invalid_argument("unknown spectral region field");const auto low=triple(region.at("min_m")),high=triple(region.at("max_m"));int first[3],last[3];for(int a=0;a<3;++a){if(low[a]>=high[a])throw std::invalid_argument("empty spectral region");first[a]=int(std::clamp(std::ceil((low[a]-out->origin_[a])/out->cell_-.5),0.,double(out->dimensions_[a])));last[a]=int(std::clamp(std::ceil((high[a]-out->origin_[a])/out->cell_-.5),0.,double(out->dimensions_[a])));}const auto material=id(region.at("material"));for(int z=first[2];z<last[2];++z)for(int y=first[1];y<last[1];++y)out->cells_.fill((size_t(z)*out->dimensions_[1]+y)*out->dimensions_[0]+first[0],last[0]-first[0],material);}
+    const auto runs=input.value("cell_runs",json::array());if(!runs.is_array()||runs.size()>count)throw std::invalid_argument("invalid sensor cell runs");size_t end=0;for(const auto& run:runs){if(!run.is_array()||run.size()!=3||!run[0].is_number_integer()||!run[1].is_number_integer()||run[0].get<double>()<end||run[1].get<double>()<1||run[0].get<double>()>count||run[1].get<double>()>count)throw std::invalid_argument("invalid sensor cell run");const auto start=run[0].get<size_t>(),length=run[1].get<size_t>();if(length>count-start)throw std::invalid_argument("sensor cell run outside chart");out->cells_.fill(start,length,id(run[2]));end=start+length;}
     const auto min=volume.gridOrigin();const auto dims=volume.dimensions();
     for(int a=0;a<3;++a){const double offset=(min[a]-out->origin_[a])/out->cell_;if(offset<-.000001||std::abs(offset-std::round(offset))>1e-6||offset+dims[a]>out->dimensions_[a]+1e-6)throw std::invalid_argument("sensor chart does not contain cropped grid");}
     return out;
 }
 std::shared_ptr<const VoxelSensorMaterials> VoxelSensorMaterials::settled(const VoxelTerrain& volume)const{
     auto out=std::make_shared<VoxelSensorMaterials>(*this);const auto dimensions=volume.dimensions();const auto origin=volume.gridOrigin();
-    for(int z=0;z<dimensions[2];++z)for(int x=0;x<dimensions[0];++x){int destination=0;for(int y=0;y<dimensions[1];++y)if(volume.occupancy()[(size_t(z)*dimensions[1]+y)*dimensions[0]+x]){
-        const auto source=origin+vsg::dvec3(x+.5,y+.5,z+.5)*cell_;const auto target=origin+vsg::dvec3(x+.5,destination++ + .5,z+.5)*cell_;
-        const auto chart=(target-origin_)/cell_;const auto key=(size_t(std::floor(chart.z))*dimensions_[1]+size_t(std::floor(chart.y)))*dimensions_[0]+size_t(std::floor(chart.x));out->cells_.at(key)=index(source);
+    for(int z=0;z<dimensions[2];++z)for(int x=0;x<dimensions[0];++x){int destination=0;for(int y=0;y<dimensions[1];++y)if(volume.cells()[(size_t(z)*dimensions[1]+y)*dimensions[0]+x]){
+        const auto source=origin+glm::dvec3(x+.5,y+.5,z+.5)*cell_;const auto target=origin+glm::dvec3(x+.5,destination++ + .5,z+.5)*cell_;
+        const auto chart=(target-origin_)/cell_;const auto key=(size_t(std::floor(chart.z))*dimensions_[1]+size_t(std::floor(chart.y)))*dimensions_[0]+size_t(std::floor(chart.x));out->cells_.set(key,index(source));
     }}return out;
 }
 std::shared_ptr<const VoxelSensorMaterials> VoxelSensorMaterials::remapped(const VoxelTerrain& source,
     const VoxelTerrain& target,const std::vector<uint32_t>& destinations)const {
     auto out=std::make_shared<VoxelSensorMaterials>();
     out->origin_=target.gridOrigin();out->dimensions_=target.dimensions();out->cell_=cell_;
-    out->palette_=palette_;out->cells_.resize(target.cellCount());
-    const auto n=source.dimensions();
-    for(size_t i=0;i<source.cellCount();++i)if(source.occupancy()[i]){
-        const auto centre=source.gridOrigin()+vsg::dvec3(i%n[0]+.5,i/n[0]%n[1]+.5,i/(size_t(n[0])*n[1])+.5)*cell_;
-        out->cells_.at(destinations.at(i))=index(centre);
-    }
+    out->palette_=palette_;out->cells_=voxel::MaterialPartition(target.cellCount());
+    const auto grid=source.grid();
+    source.cells().visitOccupied([&](size_t i){
+        out->cells_.set(destinations.at(i),index(grid.centre(i)));
+    });
     return out;
 }
 std::shared_ptr<const VoxelSensorMaterials> VoxelSensorMaterials::paint(
-    const json& region,const json& material,const json& radarFallback)const {
-    const auto low=triple(region.at("min_m")),high=triple(region.at("max_m"));
-    if(!material.is_object()||material.empty()||material.contains("density_kg_m3")||material.contains("color_rgba"))
-        throw std::invalid_argument("spectral paint requires optical/thermal/radar properties only");
-
-    std::array<int,3> first,last;
-    for(size_t axis=0;axis<3;++axis) {
-        if(low[axis]>=high[axis])throw std::invalid_argument("empty spectral paint region");
-        first[axis]=int(std::clamp(std::ceil((low[axis]-origin_[axis])/cell_-.5),0.,double(dimensions_[axis])));
-        last[axis]=int(std::clamp(std::ceil((high[axis]-origin_[axis])/cell_-.5),0.,double(dimensions_[axis])));
-        if(first[axis]>=last[axis])throw std::invalid_argument("spectral paint misses voxel centres");
-    }
-
+    const VoxelTerrain& volume,const json& patches,const json& radarFallback) const {
     auto out=std::make_shared<VoxelSensorMaterials>(*this);
-    std::array<int,256> replacement;
-    replacement.fill(-1);
-    const auto remap=[&](uint8_t index){
-        auto merged=palette_.at(index);
-        merged.update(material);
-        if(material.contains("radar")) {
-            auto radar=palette_[index].value("radar",radarFallback);
-            if(!radar.is_null()) {
-                radar.update(material["radar"]);
-                merged["radar"]=std::move(radar);
+    std::unordered_map<std::string,uint16_t> normalized;
+    for (size_t i=0;i<palette_.size();++i)
+        normalized.try_emplace(palette_[i].dump(),uint16_t(i));
+
+    const auto origin=volume.gridOrigin();
+    const auto dimensions=volume.dimensions();
+    const auto offset=(origin-origin_)/cell_;
+    for (const auto& patch : patches) {
+        const auto& material=patch.at("material");
+        const auto& region=patch.at("region");
+        std::array<int,3> first{},last=dimensions_;
+        if (region.is_object() && region.contains("cell")) {
+            const auto& cell=region.at("cell");
+            if (!cell.is_array() || cell.size()!=3) throw std::invalid_argument("cell index requires three integers");
+            std::array<int,3> grid;
+            for (size_t axis=0;axis<3;++axis) {
+                if (!cell[axis].is_number_integer() || cell[axis].get<double>()<0 ||
+                    cell[axis].get<double>()>=dimensions[axis])
+                    throw std::invalid_argument("voxel material cell outside current grid");
+                grid[axis]=cell[axis].get<int>();
+                first[axis]=grid[axis]+int(std::lround(offset[axis]));
+                last[axis]=first[axis]+1;
+            }
+            const auto index=(size_t(grid[2])*dimensions[1]+grid[1])*dimensions[0]+grid[0];
+            if (!volume.cells()[index]) throw std::invalid_argument("voxel material cell is empty");
+        } else if (!region.is_null()) {
+            const auto low=triple(region.at("min_m")),high=triple(region.at("max_m"));
+            for(size_t axis=0;axis<3;++axis) {
+                if(low[axis]>=high[axis])throw std::invalid_argument("empty spectral paint region");
+                first[axis]=int(std::clamp(std::ceil((low[axis]-origin_[axis])/cell_-.5),0.,double(dimensions_[axis])));
+                last[axis]=int(std::clamp(std::ceil((high[axis]-origin_[axis])/cell_-.5),0.,double(dimensions_[axis])));
+                if(first[axis]>=last[axis])throw std::invalid_argument("spectral paint misses voxel centres");
             }
         }
-        merged=normalizeVoxelMaterial(merged);
-        auto match=std::find(out->palette_.begin(),out->palette_.end(),merged);
-        if(match!=out->palette_.end())return int(match-out->palette_.begin());
-        if(out->palette_.size()==replacement.size())throw std::invalid_argument("spectral palette exhausted (256 entries)");
-        out->palette_.push_back(std::move(merged));
-        return int(out->palette_.size()-1);
-    };
-    for(int z=first[2];z<last[2];++z)for(int y=first[1];y<last[1];++y) {
-        const auto row=(size_t(z)*dimensions_[1]+y)*dimensions_[0];
-        for(int x=first[0];x<last[0];++x) {
-            const auto old=cells_[row+x];
-            if(replacement[old]<0)replacement[old]=remap(old);
-            out->cells_[row+x]=uint8_t(replacement[old]);
+
+        std::unordered_map<uint16_t,uint16_t> replacement;
+        const auto remap=[&](uint16_t index) {
+            auto merged=out->palette_.at(index);
+            if (material.contains("radar")) {
+                auto radar=merged.value("radar",radarFallback);
+                if (radar.is_null()) radar=json::object();
+                radar.update(material.at("radar"));
+                merged.update(material);
+                merged["radar"]=std::move(radar);
+            } else merged.update(material);
+            merged=normalizeVoxelMaterial(merged);
+            const auto key=merged.dump();
+            if (const auto match=normalized.find(key);match!=normalized.end()) return match->second;
+            if (out->palette_.size()>=65536) throw std::invalid_argument("spectral palette exhausted (65536 entries)");
+            const auto id=uint16_t(out->palette_.size());
+            out->palette_.push_back(std::move(merged));
+            normalized.emplace(key,id);
+            return id;
+        };
+        // Fast path for a detailed single-cell edit; regions cache each prior material once.
+        for(int z=first[2];z<last[2];++z)for(int y=first[1];y<last[1];++y) {
+            const auto row=(size_t(z)*dimensions_[1]+y)*dimensions_[0];
+            for(int x=first[0];x<last[0];++x) {
+                const auto cell=out->cells_[row+x];
+                auto [where,inserted]=replacement.try_emplace(cell);
+                if (inserted) where->second=remap(cell);
+                out->cells_.set(row+x,where->second);
+            }
         }
     }
     return out;
 }
-uint8_t VoxelSensorMaterials::index(const vsg::dvec3& p)const{int at[3];for(int a=0;a<3;++a){const double n=std::floor((p[a]-origin_[a])/cell_);if(!std::isfinite(n)||n<0||n>=dimensions_[a])throw std::out_of_range("voxel material lookup outside original chart");at[a]=int(n);if(at[a]<0||at[a]>=dimensions_[a])throw std::out_of_range("voxel material lookup outside original chart");}return cells_[(size_t(at[2])*dimensions_[1]+at[1])*dimensions_[0]+at[0]];}
-const json& VoxelSensorMaterials::at(const vsg::dvec3& local)const{return palette_.at(index(local));}
-json VoxelSensorMaterials::encode()const{auto palette=json::array();for(auto p:palette_){p.erase("density_kg_m3");p.erase("color_rgba");palette.push_back(std::move(p));}auto runs=json::array();for(size_t i=0;i<cells_.size();){size_t end=i+1;while(end<cells_.size()&&cells_[end]==cells_[i])++end;if(cells_[i])runs.push_back({i,end-i,cells_[i]});i=end;}return {{"origin_m",{origin_.x,origin_.y,origin_.z}},{"dimensions",dimensions_},{"cell_size_m",cell_},{"palette",palette},{"cell_runs",runs}};}
+uint16_t VoxelSensorMaterials::index(const glm::dvec3& p)const{int at[3];for(int a=0;a<3;++a){const double n=std::floor((p[a]-origin_[a])/cell_);if(!std::isfinite(n)||n<0||n>=dimensions_[a])throw std::out_of_range("voxel material lookup outside original chart");at[a]=int(n);if(at[a]<0||at[a]>=dimensions_[a])throw std::out_of_range("voxel material lookup outside original chart");}return cells_[(size_t(at[2])*dimensions_[1]+at[1])*dimensions_[0]+at[0]];}
+const json& VoxelSensorMaterials::at(const glm::dvec3& local)const{return palette_.at(index(local));}
+json VoxelSensorMaterials::encode()const{auto palette=json::array();for(auto p:palette_){p.erase("density_kg_m3");p.erase("color_rgba");palette.push_back(std::move(p));}auto runs=json::array();
+    cells_.visitRuns([&](size_t start,size_t length,uint16_t id){runs.push_back({start,length,id});});
+    return {{"origin_m",{origin_.x,origin_.y,origin_.z}},{"dimensions",dimensions_},{"cell_size_m",cell_},{"palette",palette},{"cell_runs",runs}};}
 }

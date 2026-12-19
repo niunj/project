@@ -4,6 +4,7 @@
 #include <vsgraysim/earth/ScenePresentation.h>
 #include <vsgraysim/earth/SceneAcoustics.h>
 #include <vsgraysim/earth/VoxelOcean.h>
+#include <vsgraysim/weather/StormLightning.h>
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QThread>
@@ -19,6 +20,7 @@ using namespace vsgraysim;
 using json=nlohmann::json;
 using audio::SceneAudioMixer;
 
+using vsgraysim::earth::operator*;
 namespace {
 void check(bool condition,const char* message) {
     if(!condition)throw std::runtime_error(message);
@@ -41,7 +43,7 @@ void wave(const std::filesystem::path& path,const std::vector<int16_t>& pcm){
     check(bool(out),"could not write stereo WAV");
 }
 model_sdk::Vec3 localPosition(const earth::VoxelSceneSnapshot& state,const char* id){
-    const auto p=state.objects.at(id).pose(state.tick,state.fixedStep)*vsg::dvec3{};
+    const auto p=state.objects.at(id).pose(state.tick,state.fixedStep)*glm::dvec3{};
     return {p.x,p.y,p.z};
 }
 json build(const earth::VoxelEquipmentConfig& config,const earth::VoxelSceneSnapshot& snapshot,
@@ -58,7 +60,7 @@ void verifyAcoustics(){
                 {"cell_size_m",1},{"dimensions",{1,8,8}}}}}
         })}});
     auto state=*world->snapshot();
-    auto makeSource=[](const char* id,vsg::dvec3 p){return json{{"key",id},{"cue","propeller"},
+    auto makeSource=[](const char* id,glm::dvec3 p){return json{{"key",id},{"cue","propeller"},
         {"acoustic_reference_m",10.},{"position_m",{p.x,p.y,p.z}},
         {"spl_bands_db",{90.,-30.,-30.,-30.,-30.,-30.,-30.,-30.}}};};
     auto snapshot=[&](double time){state.tick=uint64_t(std::llround(time/state.fixedStep));};
@@ -102,6 +104,40 @@ void verifyAcoustics(){
     }
     snapshot(0.);flyover.ingest(state,{{"loops",json::array()}},"restarted");
     check(flyover.listen(state,{0,2,0}).paths.empty(),"previous scene acoustic history leaked across replay");
+}
+
+void verifyThunderSound(const char* output) {
+    earth::VoxelSceneSnapshot scene;
+    scene.anchor.lat_deg=25.078;
+    scene.anchor.lon_deg=121.772;
+    scene.weather=earth::SceneWeather::load({{"initial",{{"lightning_activity",1.},
+        {"cloud_base_m",780},{"cloud_top_m",4400}}}});
+    const auto flash=weather::stormLightning(0,scene.anchor.lat_deg,scene.anchor.lon_deg,1.,780.);
+    check(bool(flash),"thunder witness has no lightning");
+    const glm::dvec3 source{flash->eastM,780.+.20*(4400.-780.),-flash->northM};
+    const glm::dvec3 near=source+glm::dvec3(270,0,0),far=source+glm::dvec3(810,0,0);
+    const double speed=331.3*std::sqrt(scene.weather.initial.temperature/273.15);
+    const auto tick=[&](double seconds){scene.tick=uint64_t(std::llround(seconds/scene.fixedStep));};
+    earth::SceneAcoustics solver;
+    tick(flash->seconds+.35);
+    check(solver.listen(scene,near).paths.empty(),"thunder arrived with the light");
+    tick(flash->seconds+1.0);
+    const auto nearby=solver.listen(scene,near);
+    check(nearby.paths.size()==1&&nearby.paths.front().cue=="weather_thunder"&&
+        solver.listen(scene,far).paths.empty(),"thunder did not propagate by distance");
+    const auto& path=nearby.paths.front();
+    check(std::abs(path.delay-270./speed)<1.e-6&&path.emissionTime==flash->seconds&&path.estimated,
+        "thunder lost the lightning event or physical travel time");
+    tick(flash->seconds+2.8);
+    const auto distant=solver.listen(scene,far);
+    check(distant.paths.size()==1&&distant.dbSpl()+7.<nearby.dbSpl(),"distant thunder was not attenuated");
+    SceneAudioMixer mixer;
+    auto frame=audio::acousticFrame(nearby,{"thunder",scene.tick,true,{}},{1,0,0});
+    mixer.apply(frame);
+    std::vector<int16_t> pcm((output?4:1)*2*SceneAudioMixer::sampleRate);
+    mixer.render(pcm);
+    check(channelEnergy(pcm,0)>0.&&channelEnergy(pcm,1)<channelEnergy(pcm,0)*.01,"thunder PCM lost direction or was silent");
+    if(output)wave(output,pcm);
 }
 
 void verifyOceanSound() {
@@ -182,7 +218,7 @@ void recordOceanSound(const char* topic,const std::filesystem::path& output) {
         const auto state=scene->snapshot();
         auto quiet=*state;quiet.ocean=calmWater;quiet.weather.enabled=false;
         const double z=2.-3.4*seconds-8.;
-        const vsg::dvec3 airEar{9.,1.5,z};
+        const glm::dvec3 airEar{9.,1.5,z};
         const auto sea=state->ocean->surface(airEar.x,airEar.z,seconds).height;
         std::array readings{solver.listen(quiet,airEar),solver.listen(*state,airEar),solver.listen(*state,{9.,sea-4.5,z})};
         if(std::any_of(readings[1].paths.begin(),readings[1].paths.end(),[](const auto& p){return p.cue=="sea_slap";}))++audibleSplashes;
@@ -210,6 +246,9 @@ int main(int argc,char** argv)try {
     QCoreApplication app(argc,argv);
     verifyAcoustics();
     verifyOceanSound();
+    const bool thunderCapture=argc==3&&std::string_view(argv[1])=="--thunder-wav";
+    verifyThunderSound(thunderCapture?argv[2]:nullptr);
+    if(thunderCapture)return 0;
     if(argc==4&&std::string_view(argv[1])=="--ocean-audio"){
         recordOceanSound(argv[2],argv[3]);
         std::cout<<"PASS: sea state, water pressure datum, splash positions and stereo ocean WAV\n";
@@ -224,7 +263,7 @@ int main(int argc,char** argv)try {
         drones.at("platforms").at(1).at("state")=="hovering","fixed wing and rotorcraft model states differ");
     check(drones.at("equipment").at(0).at("state")=="working","navigation device is not marked working");
     const auto& engine=drones.at("loops").at(0);
-    const auto expectedEngine=initial->objects.at("survey-wing").pose(initial->tick,initial->fixedStep)*vsg::dvec3{0.,0.,.6};
+    const auto expectedEngine=initial->objects.at("survey-wing").pose(initial->tick,initial->fixedStep)*glm::dvec3{0.,0.,.6};
     check(engine.at("key")=="platform:801/engine"&&engine.at("mount_name")=="engine"&&
         engine.at("position_m")==json::array({expectedEngine.x,expectedEngine.y,expectedEngine.z}),
         "fixed-wing emitter was not attached to its model mount");

@@ -53,9 +53,27 @@ vec2 oceanOpticalSurface(vec2 xz){float h=oceanMean(xz).x,curvature=0.;for(int i
 // CPU measurement rays retain their exact bracketed intersection path.
 float oceanInterfaceParameter(vec3 eye,vec3 point,float eyeHeight,float pointHeight,bool wetEye){float lo=0.,hi=1.,u=clamp((eye.y-eyeHeight)/((eye.y-eyeHeight)-(point.y-pointHeight)),0.,1.);vec3 delta=point-eye;for(int i=0;i<4;++i){vec3 q=mix(eye,point,u);vec4 field=oceanField(q.xz);float f=q.y-field.x;if(abs(f)<.0001)return u;if((f<0.)==wetEye)lo=u;else hi=u;float derivative=delta.y-dot(field.yz,delta.xz);float next=u-f/(abs(derivative)>.00001?derivative:-.00001);u=next>lo&&next<hi?next:(lo+hi)*.5;}return u;}
 vec3 waterTransmission(float length){return exp(-(ocean.p[6].rgb+ocean.p[7].rgb)*max(0.,length));}
-vec3 waterAmbient(){vec3 c=ocean.p[6].rgb+ocean.p[7].rgb;return ocean.p[7].rgb/max(c,vec3(1e-5))*(ocean.p[53].rgb*1.8+ocean.p[52].rgb*.16)+ocean.p[54].rgb*.08;}
+#ifdef SHARED_MARINE_SKY
+vec3 marineSkyIrradiance(vec3 normal);
+float marineSkyBeam(vec3 direction);
+#endif
+vec3 waterAmbient(vec3 sky,vec3 sun,vec3 moon){
+    vec3 extinction=ocean.p[6].rgb+ocean.p[7].rgb;
+    return ocean.p[7].rgb/max(extinction,vec3(1e-5))*(sky*1.8+sun*.16)+moon*.08;
+}
+vec3 waterAmbient(){
+    vec3 ambient=ocean.p[53].rgb;
+    vec3 sun=ocean.p[52].rgb,moon=ocean.p[54].rgb;
+#ifdef SHARED_MARINE_SKY
+    ambient=marineSkyIrradiance(vec3(0,1,0));
+    sun*=marineSkyBeam(ocean.p[2].xyz);
+    moon*=marineSkyBeam(ocean.p[3].xyz);
+#endif
+    return waterAmbient(ambient,sun,moon);
+}
 float waterCaustic(vec3 point){float depth=max(0.,oceanHeight(point.xz)-point.y);float curvature=0.;for(int i=0;i<int(ocean.p[0].w);++i){vec4 w=ocean.p[18+i];vec2 t=ocean.p[34+i].xy;curvature+=w.x*w.y*w.y*cos(w.y*dot(w.zw,point.xz)-t.x*ocean.p[0].x+t.y);}return clamp(1.+curvature*min(depth,8.)*.7,.45,2.3);}
 vec3 waterInscatter(vec3 eye,vec3 direction){float depth=max(0.,ocean.p[51].y-eye.y);vec3 source=waterAmbient()*exp(-(ocean.p[6].rgb+ocean.p[7].rgb)*depth*.35);float forward=pow(max(0.,dot(direction,normalize(ocean.p[2].xyz))),8.);return source*(1.+.18*forward);}
 vec3 waterTransport(vec3 radiance,vec3 point,float pointHeight){vec3 eye=ocean.p[1].xyz;bool wetEye=eye.y<ocean.p[51].y;if(ocean.p[128].y<.5&&!wetEye&&point.y>ocean.p[0].y+ocean.p[128].w+ocean.p[50].w)return radiance;float range=length(point-eye);bool wetPoint=point.y<(ocean.p[128].y>.5?oceanHeight(point.xz):pointHeight);float length=wetEye?range:0.;if(wetEye!=wetPoint){float crossing;if(ocean.p[128].y>.5){float a=0,b=1;for(int i=0;i<8;++i){float m=(a+b)*.5;vec3 q=mix(eye,point,m);bool wet=q.y<oceanHeight(q.xz);if(wet==wetEye)a=m;else b=m;}crossing=(a+b)*.5;}else crossing=oceanInterfaceParameter(eye,point,ocean.p[51].y,pointHeight,wetEye);length=range*(wetEye?crossing:1.-crossing);}if(!wetEye&&!wetPoint)return radiance;vec3 transmission=waterTransmission(length);vec3 source=waterInscatter(eye,normalize(point-eye));return radiance*transmission+source*(1.-transmission);}
 
-vec3 displayWater(vec3 radiance){return 1.-exp(-max(radiance,vec3(0))*max(.01,ocean.p[1].w));}
+#include "scene_color.glsl"
+vec3 displayWater(vec3 radiance){return linearSceneColor!=0u?max(radiance,vec3(0.)):1.-exp(-max(radiance,vec3(0))*max(.01,ocean.p[1].w));}

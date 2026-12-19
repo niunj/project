@@ -20,6 +20,42 @@ float earthMiePhase(float nu,float g) {
     return 3.*(1.-g2)*(1.+nu*nu)/(25.13274123*(2.+g2)*pow(max(1.e-6,1.+g2-2.*g*nu),1.5));
 }
 
+float earthGalacticHash(vec3 point) {
+    point=fract(point*.1031);
+    point+=dot(point,point.yzx+31.32);
+    return fract((point.x+point.y)*point.z);
+}
+
+float earthGalacticNoise(vec3 point) {
+    vec3 cell=floor(point),t=smoothstep(vec3(0),vec3(1),fract(point));
+    vec4 lower=vec4(earthGalacticHash(cell),earthGalacticHash(cell+vec3(1,0,0)),
+                    earthGalacticHash(cell+vec3(0,1,0)),earthGalacticHash(cell+vec3(1,1,0)));
+    cell.z+=1.;
+    vec4 upper=vec4(earthGalacticHash(cell),earthGalacticHash(cell+vec3(1,0,0)),
+                    earthGalacticHash(cell+vec3(0,1,0)),earthGalacticHash(cell+vec3(1,1,0)));
+    vec4 values=mix(lower,upper,t.z);
+    return mix(mix(values.x,values.y,t.x),mix(values.z,values.w,t.x),t.y);
+}
+
+// The unresolved Milky Way in J2000 coordinates. Catalogued stars are
+// sampled independently. The bulge and dust clouds are visual estimates.
+vec3 earthGalacticRadiance(vec3 direction) {
+    const vec3 pole=vec3(-.8677,-.1981,.4560);
+    const vec3 centre=vec3(-.0549,-.8734,-.4838);
+    float latitude=dot(direction,pole);
+    float bulge=pow(max(dot(direction,centre),0.),8.);
+    float latitudeScale=latitude/(.064+.075*bulge);
+    if(abs(latitudeScale)>3.0)return vec3(0);
+    float clouds=earthGalacticNoise(direction*17.+4.);
+    float patches=earthGalacticNoise(direction*53.+vec3(8.3,2.9,11.4));
+    float lane=(latitude+.064*(clouds-.5)+.019*(patches-.5))/
+        mix(.013,.031,clouds);
+    float dust=exp(-lane*lane)*smoothstep(.25,.73,.66*clouds+.34*patches);
+    float band=max(0.0,exp(-latitudeScale*latitudeScale)-exp(-9.0));
+    float starlight=(.012+.044*bulge)*(.36+.49*clouds+.15*patches);
+    return vec3(.77,.80,.86)*band*starlight*(1.-.67*dust);
+}
+
 // Appearance exposure for a moonlit scene. The sensor irradiance ratio is
 // maintained in the physical lighting service; this gain is display only.
 float earthDisplayMoon(float phase,float solarMu) {

@@ -3,6 +3,15 @@
   "cmakeMinimumRequired": {"major": 3, "minor": 22, "patch": 0},
   "configurePresets": [
     {
+      "name": "native-release", "displayName": "Native voxel Vulkan / Release",
+      "generator": "Unix Makefiles", "binaryDir": "${sourceDir}/build/native-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release", "BUILD_TESTING": "ON",
+        "VSGRAYSIM_RENDER_ONLY": "ON", "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_FIND_USE_PACKAGE_REGISTRY": "OFF", "CMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY": "OFF"
+      }
+    },
+    {
       "name": "source-base", "hidden": true, "generator": "Unix Makefiles",
       "cacheVariables": {
         "BUILD_SHARED_LIBS": "ON", "BUILD_TESTING": "ON",
@@ -18,6 +27,12 @@
       }
     },
     {
+      "name": "no-vsg-product", "displayName": "Full product / VSG migration check",
+      "inherits": "source-base", "generator": "Ninja", "binaryDir": "${sourceDir}/build/no-vsg-product",
+      "cacheVariables": {"CMAKE_BUILD_TYPE": "Release", "VSGRAYSIM_ENABLE_VSG": "OFF",
+        "VSGRAYSIM_ENABLE_USD": "OFF", "VSGRAYSIM_BUILD_SERVICE": "ON"}
+    },
+    {
       "name": "source-release", "displayName": "Local engine sources / Release",
       "inherits": "source-base", "binaryDir": "${sourceDir}/build/source-release",
       "cacheVariables": {"CMAKE_BUILD_TYPE": "Release"}
@@ -29,10 +44,29 @@
     }
   ],
   "buildPresets": [
+    {"name": "no-vsg-contracts", "configurePreset": "no-vsg-product", "jobs": 5,
+     "targets": ["check_product_native_boundary","sim_core_contracts","sim_spatial_contracts","sim_task_runtime_contracts","sim_process_contracts","sim_scheduler_contracts","sim_orbital_geometry_tests","sim_native_voxel_query_tests","sim_foundation_tests","sim_native_kernel_tests","sim_voxel_runtime_tests","sim_vulkan_pipeline_cache_tests","sim_render_graph_contracts","sim_render_graph_gpu","sim_frame_graph_tests","sim_gpu_backend_contracts","sim_engine_sdk_tests","sim_native_asset_pages_tests","sim_native_product_viewport_tests","sim_material_mips_tests",
+                 "sim_platform_animation_tests","sim_scene_audio_tests","sim_workspace_tests","sim_flight_ui_tests",
+                 "sim_flight_scene_tests","sim_earth_display_tests","vsgraysim_core","sim_native_project_tests", "sim_native_physics_tests", "sim_numeric_tests",
+                 "sim_kernel_tests", "sim_flight_execution_tests", "sim_flight_link_tests",
+                 "vsgraysim_qt_voxel_output", "vsgraysim_sim_service", "sim_native_spectral_output_tests", "sim_voxel_earth_sensor_tests",
+                 "sim_subscription_lease_tests", "sim_native_sensor_vulkan", "sim_native_qt_earth_tests",
+                 "voxel_scene", "voxel_target_sim", "vsgraysim_native_export", "vsgraysim_native_model_studio", "vsgraysim_earth",
+                 "vsgraysim_acoustics", "sim_native_model_studio_tests", "sim_native_voxel_domain_tests", "sim_voxel_core_contracts", "sim_asset_runtime_contracts", "sim_native_asset_runtime_tests", "sim_native_sensor_scene_tests", "sim_native_editable_terrain_tests", "sim_native_scene_builder_tests",
+                 "sim_earth_voxel_physics_tests", "sim_earth_voxel_debris_tests",
+                 "sim_voxel_ocean_tests", "sim_native_solid_publication_tests"]},
+    {"name": "no-vsg-product", "configurePreset": "no-vsg-product", "jobs": 5,
+     "targets": ["vsgraysim_scene_designer", "vsgraysim_sim_control", "vsgraysim_control", "vsgraysim_sim_service"],
+     "nativeToolOptions": ["-k", "0"]},
+    {"name": "native-release", "configurePreset": "native-release", "jobs": 4},
     {"name": "source-release", "configurePreset": "source-release", "jobs": 4},
     {"name": "source-debug", "configurePreset": "source-debug", "jobs": 4}
   ],
   "testPresets": [
+    {"name": "no-vsg-contracts", "configurePreset": "no-vsg-product",
+     "filter": {"include": {"name": "^(engine_sdk_contracts|native_boundary_vsgraysim_engine_sdk|native_boundary_vsgraysim_engine_view|native_boundary_vsgraysim_engine_video|native_boundary_vsgraysim_voxel|native_boundary_vsgraysim_asset_runtime|p2_asset_runtime|native_asset_runtime|p1_voxel_core|p0_core|p0_spatial|p0_task_runtime|p0_process_runtime|p0_resource_scheduler|native_orbital_geometry|render_native_voxel_query|foundation_contracts|native_simcore_contracts|voxel_runtime_jobs|vulkan_pipeline_cache|p4_render_graph|p4_render_graph_vulkan|render_frame_graph|p3_gpu_backend|p3_gpu_external_pages|native_asset_stream_roundtrip|retired_adapters_vsgraysim_.*|native_product_viewport|render_material_mips|platform_animation_models|scene_audio_contracts|display_workspace_profiles|display_flight_controls|designer_flight_configuration|display_earth_context|native_boundary_vsgraysim_core|native_boundary_vsgraysim_rendering|earth_voxel_(physics|debris)|voxel_earth_sensor_consistency|voxel_ocean_consistency|render_native_solid_publication|native_(qt_earth|voxel_domain|sensor_scene|scene_builder|editable_terrain|model_studio|physics_contracts|project_roundtrip|sensor_vulkan)|simulation_(numeric_contracts|kernel_lifecycle|flight_execution|flight_process_link)|subscription_client_leases|native_boundary_(vsgraysim_qt_voxel_output|vsgraysim_qt_imgui|sim_voxel_earth_sensor_tests|sim_native_spectral_output_tests|vsgraysim_native_receiver|vsgraysim_receiver_kernels|vsgraysim_web_view|vsgraysim_sim_service|vsgraysim_qt_spectral|vsgraysim_view_environment|vsgraysim_spectral_sky|vsgraysim_qt_earth_execution|sim_native_qt_earth_tests|vsgraysim_simulation_scene|sim_native_scene_builder_tests|vsgraysim_sensor_model|vsgraysim_sensor_scene|vsgraysim_editable_terrain|sim_native_editable_terrain_tests|sim_native_sensor_scene_tests|sim_native_voxel_domain_tests|sim_native_model_studio_tests|voxel_scene|voxel_target_sim|vsgraysim_(acoustics|earth|native_model_studio|voxel_domain|terrain_debris|native_publication|native_export|radio_scene|physics|platform|project|clock|broker|vulkan_backend|sensor_vulkan|ray_dispatch)|sim_(earth_voxel_(physics|debris)_tests|voxel_ocean_tests|native_solid_publication_tests|native_(physics_tests|project_tests|sensor_vulkan)|kernel_tests|numeric_tests|flight_execution_tests|flight_link_tests|subscription_lease_tests)))$"}},
+     "output": {"outputOnFailure": true}, "execution": {"noTestsAction": "error"}},
+    {"name": "native-release", "configurePreset": "native-release", "output": {"outputOnFailure": true}, "execution": {"noTestsAction": "error"}},
     {"name": "source-release", "configurePreset": "source-release", "output": {"outputOnFailure": true}, "execution": {"noTestsAction": "error"}},
     {"name": "source-debug", "configurePreset": "source-debug", "output": {"outputOnFailure": true}, "execution": {"noTestsAction": "error"}}
   ]

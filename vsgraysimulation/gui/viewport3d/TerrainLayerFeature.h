@@ -64,6 +64,9 @@ private:
     /// 按当前参数重建高度场 (含水面), 并更新居中变换。
     void applyParams();
 
+    struct Presentation;
+    std::shared_ptr<Presentation> presentation_;
+    void publishTerrain();
     std::unique_ptr<TerrainSystem>         terrain_;
     std::shared_ptr<Query>                 query_;
     vsg::ref_ptr<vsg::MatrixTransform>     terrain_mt_;

@@ -1,6 +1,7 @@
 #include "PanelProcessing.h"
 #include "TrackManager.h"
 #include <vsgraysim/broker/SimDataBroker.h>
+#include <vsgraysim/broker/VisiblePreview.h>
 #include <rocky_env/SensorApi.h>
 #include <vsgraysim/layer3b_signal/SensorSignalProcessor.h>
 #include <algorithm>
@@ -136,16 +137,30 @@ void PanelProcessor::run(){
                 else throw std::runtime_error("image payload unavailable");
                 if(!out.width||!out.height||uint64_t(out.width)*out.height>(1u<<24)||out.values.size()!=size_t(out.width)*out.height)throw std::runtime_error("invalid image payload");
                 out.minimum=std::numeric_limits<float>::infinity();out.maximum=-out.minimum;for(float value:out.values)if(std::isfinite(value)){out.minimum=std::min(out.minimum,value);out.maximum=std::max(out.maximum,value);}
-                auto display=out.values;
-                if(out.isarAxes&&input.logarithmic){
+                const auto* vis=input.vis.get();
+                if(vis && vis->camera && !vis->camera->srgb.empty()){
+                    const QImage image(vis->camera->srgb.data(),int(out.width),int(out.height),
+                                       qsizetype(out.width)*3,QImage::Format_RGB888);
+                    out.image=image.copy();
+                }else if(vis && vis->hasLinearRgb()){
+                    const auto pixels=visibleRgbPreview(vis->linear_rgb,out.width,out.height);
+                    const QImage image(pixels.data(),int(out.width),int(out.height),
+                                       qsizetype(out.width)*3,QImage::Format_RGB888);
+                    out.image=image.copy();
+                }else if(vis && vis->camera && out.stage == 3 && !input.stretch){
+                    const float maxDn=float((1u<<vis->camera->adc_bits)-1u);
+                    out.image=grayscale(out.values,out.width,out.height,false,input.thermal,0,maxDn);
+                }else if(out.isarAxes&&input.logarithmic){
+                    auto display=out.values;
                     const auto peakDb=amplitudeDb(out.maximum);
                     const auto span=float(input.isarDynamicRangeDb);
                     for(auto& value:display)value=out.maximum>0.f?std::clamp(1.f+(amplitudeDb(value)-peakDb)/span,0.f,1.f):0.f;
                     out.image=grayscale(display,out.width,out.height,false,input.thermal);
                 }else if(input.type==SensorType::IR&&out.stage==0){
-                    out.image=infraredRadianceImage(display,out.width,out.height,out.bandMinMicrons,out.bandMaxMicrons,
+                    out.image=infraredRadianceImage(out.values,out.width,out.height,out.bandMinMicrons,out.bandMaxMicrons,
                                                     input.stretch,input.thermal);
                 }else{
+                    auto display=out.values;
                     if(input.type==SensorType::SAR&&input.logarithmic)for(auto& value:display)value=amplitudeDb(value);
                     out.image=grayscale(display,out.width,out.height,input.stretch,input.thermal);
                 }

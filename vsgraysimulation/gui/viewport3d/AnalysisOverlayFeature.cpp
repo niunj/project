@@ -1,3 +1,5 @@
+#include <vsg/nodes/StateGroup.h>
+#include <vsgraysim/scene_adapter/SceneMathBridge.h>
 /// @file AnalysisOverlayFeature.cpp
 /// @brief 地形分析特性实现 (见 AnalysisOverlayFeature.h)。
 #include "AnalysisOverlayFeature.h"
@@ -296,7 +298,7 @@ void AnalysisOverlayFeature::onPickRay(const vsg::dvec3& origin,
     const double off = layer->offset();
     const vsg::dvec3 local_origin(origin.x + off, origin.y, origin.z + off);
     double wx = 0.0, wz = 0.0;
-    if (!terrain->pick(local_origin, dir, wx, wz)) {
+    if (!terrain->pick(simcore::toBody(local_origin), simcore::toBody(dir), wx, wz)) {
         if (result_cb_) result_cb_({{"kind", "pick_miss"}});
         return;
     }

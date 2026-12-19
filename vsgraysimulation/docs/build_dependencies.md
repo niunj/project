@@ -5,7 +5,7 @@
 
 | 用途 | 仓库位置 | 构建产物 |
 |---|---|---|
-| VSG、vsgXchange、Rocky、vsgBullet、vsgImGui | `third_party/<组件>` | `build/<配置>/third_party/<组件>/` |
+| Dear ImGui、ImPlot | `third_party/support/{imgui,implot}` | `vsgraysim_imgui` 静态库 |
 | Bullet 3.25、Assimp 5.4.3 | `third_party/bullet`、`third_party/assimp` | `build/<配置>/third_party/<组件>/` |
 | OpenUSD 26.08 C++ 核心 | `third_party/openusd` | `build/<配置>/third_party/openusd/` 和 `third_party/install/openusd/` |
 | GLM、JSON、spdlog、EnTT、meshoptimizer | `third_party/support/` | 头文件或产品内置静态库 |
@@ -14,6 +14,12 @@
 OpenUSD 构建包含场景组合、几何、材质、灯光和物理 schema。C++ 导出入口保存实体
 层级、变换和素材路径。原生体素包继续负责占用、表面和物理快照。
 
+VSG、Rocky、vsgBullet、vsgImGui、vsgXchange 的源码、头文件、库及兼容链接已移出仓库。
+归档位置和移除清单见 [移除记录](migration/retired-graphics-location.json)。
+根工程与独立地球工程强制关闭 VSG，并禁止 CMake 查找这五套旧 SDK。
+完整 Qt 产品仍须修复残留调用和迁移编译错误；不能用配置成功代替完整构建通过。
+下文涉及 VSG 构建、旧读取器及兼容视口的内容为历史实现说明，当前不再提供旧 SDK 构建入口。
+
 构建读取已锁定的仓库文件。版本、源码校验、编译命令和实际链接位置记录在
 `dependency-report.json` 和 `dependency-audit.json` 中。
 
@@ -21,7 +27,7 @@ OpenUSD 构建包含场景组合、几何、材质、灯光和物理 schema。C+
 
 下列构建命令在仓库的 `vsgraysimulation/` 目录中运行。
 
-要求 CMake ≥3.26、Ninja、C++17 编译器、Python ≥3.10 和下述平台 SDK。
+完整产品要求 CMake ≥3.26、Ninja、支持 C++20 的编译器、Python ≥3.10 和下述平台 SDK。
 主工程使用 Unix Makefiles，OpenUSD 使用 Ninja，默认最多并行 2 个 OpenUSD 编译任务。
 通过 `VSGRAYSIM_CMAKE=/path/to/cmake` 选择新版 CMake。轻量构建可设置
 `-DVSGRAYSIM_ENABLE_USD=OFF`。
@@ -29,10 +35,20 @@ OpenUSD 构建包含场景组合、几何、材质、灯光和物理 schema。C+
 ```bash
 ./build_all.sh --jobs 4
 ./build_all.sh --test --jobs 4
-./build_all.sh env_viewer --jobs 4
 ```
 
 `./run_gui.sh` 从发布构建目录启动产品启动器。`BUILD_DIR` 可以为启动器、调试脚本和回归脚本选择同一个构建目录。
+
+Qt 和 B/S 产品通过 GDAL 和 PROJ 读取现有地形资料。上游 Rocky 源码、独立
+`env_viewer` 和相关构建选项已移除。自有环境模块保留 `rocky_env` API 名称。
+`run_regress.sh` 通过地球测试程序采集原生 Vulkan 画面。
+
+`rocky_map/sky/cloud/ocean` 是旧场景的兼容标识，不应直接删除；
+`env_modules` 与 `libvsgraysim_rocky_env.a` 仍承载自研环境和传感器接口。
+`LICENSES/rocky-mit.txt` 用于保留日月轨道改编算法的来源及许可，仍随包安装。
+历史构建目录可能残留 Rocky 缓存项、库或资源；只有当前构建图、源代码和
+运行程序均不再引用的旧产物才可清理，不能按文件名包含 `rocky` 批量删除。
+下文涉及“开启/关闭 Rocky”的测试属于迁移期记录，不代表当前仍提供该开关。
 
 默认目录为 `build/source-release`。Debug 使用
 `./build_all.sh --preset source-debug`。`--build-dir /绝对路径` 可以覆盖目录。
@@ -51,7 +67,80 @@ env -u LD_LIBRARY_PATH ctest --preset source-release
 ```
 
 `build_all.sh` 清理 `LD_LIBRARY_PATH`，隔离 IDE/agent 注入的旧 libstdc++；实际引擎库
-依靠生成的本地 RPATH 解析，不再要求手工添加预装 VSG/Rocky 目录。
+依靠生成的本地 RPATH 解析。
+
+## 自研 Vulkan 渲染内核
+
+`native-release` 独立构建原生渲染器、体素查询、离屏采集程序和相应测试。只需
+CMake ≥3.22、C++20 编译器、Vulkan SDK 和 `glslangValidator`。配置在进入
+产品依赖之前分流，源码包不需要 `third_party`、Qt、CUDA、GDAL、PROJ 或
+Rocky。该入口可读取已发布的 `.vxdraw` 渲染快照，正式项目与模型导入继续由产品
+适配层负责。
+
+```bash
+cmake --preset native-release -DVULKAN_SDK=/path/to/vulkan-sdk
+cmake --build --preset native-release
+ctest --preset native-release
+cmake --install build/native-release --prefix "$PWD/build/native-sdk"
+```
+
+宿主 CMake 工程通过 `find_package(VsgrayVoxel CONFIG REQUIRED)` 找到
+`VsgrayVoxel::renderer` 和 `VsgrayVoxel::query`。将 `build/native-sdk`
+放入 `CMAKE_PREFIX_PATH` 即可编译，无需将完整产品接入宿主工程。应用可提供
+已有的 Vulkan 窗口表面，也可以直接使用离屏输出。
+
+| 边界 | 当前构建职责 |
+|---|---|
+| 自研内核 | `lib/voxel_vulkan` 与 `vsgraysim_voxel_vulkan` 管理 Vulkan、体素主绘制、环境通道和输出。适配器提交原生场景数据。 |
+| 正式服务 | `vsgraysim_sim_service`、仿真工作进程、离屏视图和传感器运行时可以关闭 VSG 构建。 |
+| Qt 视口 | 自研窗口执行、光谱、ImGui、环境配置可以关闭 VSG 构建。三个 Qt 整机仍链接特性注册、旧场景节点、模型预览与兼容绘制。 |
+| 非渲染目标 | CUDA 信号处理只依赖 CUDA 运行时。IPC、遥测和算法目标使用各自的线程与 JSON 依赖。 |
+
+### 物理、地球与宿主窗口的依赖验收
+
+- `vsgraysim_physics` 只接收双精度位姿和碰撞顶点。OBJ 的材质分组和顶点由 `vsgraysim_obj_mesh` 解析，旧视口按需转成绘制节点。Bullet、凸包选择及三角碰撞设置沿用原配置。
+- `vsgraysim_orbital_geometry` 从全球栅格生成拾取索引，使用 WGS84 地心坐标与局部地形窗口掩码。原生视口不会为了拾取而创建旧地球绘制节点。区域地形仍以原占用及查询数据为准。
+- Qt 主控和服务链接 `vsgraysim_runtime`，分别通过 `Simulation::initHeadless` 或 `initFromScenario` 初始化。旧独立窗口程序链接 `vsgraysim_core`，保留 `Simulation::init`。Qt 常规视口把相机与场景交给原生 Vulkan 输出，ImGui 在该窗口的渲染通道内绘制。旧相机适配和专用兼容视图仍需 VSG。
+- `headless_boundary_*` 检查后台是否重新引入 Viewer 和 ImGui。它不保证模型解码、场景层和设备接口已移除 VSG。必须单独运行四个产品的 `check_product_native_boundary`，通过后才具备移除旧源码的条件。
+
+```bash
+cmake -S . -B build/physics-isolated -DVSGRAYSIM_PHYSICS_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/physics-isolated -j4
+ctest --test-dir build/physics-isolated --output-on-failure
+ctest --test-dir build -R '^(native_boundary_|headless_boundary_|native_orbital_geometry|native_physics_contracts)' --output-on-failure
+cmake --build build --target check_product_native_boundary
+```
+
+凯库拉正式窗口联调使用 `tests/native_product_views.py build/app config/earth/kaikoura-detail.topic.json build/kaikoura-views`，由 Python 3 执行。测量时保持显示器点亮，关闭其他 GPU 压测。窗口呈现间隔包含宿主调度和叠层，GPU 时间只统计主渲染器。两者均不代表读回或完整仿真周期。
+
+### 无 VSG 的凯库拉验收
+
+`vsgraysim_native_receiver` 使用引擎 Vulkan 设备、提交、求交和读回接口。
+`vsgraysim_sensor_reference` 单独保留旧传感器实现，供差分测试和旧工具使用。
+`vsgraysim_qt_voxel_output` 接收不可变快照、相机和交互回调，支持暂停复用和剖切。
+`QtNativeVoxelOutput.cpp` 中的特性适配仍属于 Qt 宿主层，包含旧设备和动画的切换判断。
+`vsgraysim_qt_spectral` 与服务共用原生测量管线。
+
+从项目根目录运行以下命令。实景步骤需要桌面窗口、Vulkan 和本机的凯库拉精细测绘数据。
+`no-vsg-product` 预设也关闭了 OpenUSD，以下结果只覆盖该配置。
+
+```bash
+cmake --preset no-vsg-product
+cmake --build --preset no-vsg-contracts
+ctest --preset no-vsg-contracts
+bin=build/no-vsg-product
+out=build/kaikoura-native
+topic=config/earth/kaikoura-detail.topic.json
+python3 tests/native_kaikoura_service.py "$bin/service/vsgraysim_sim_service" "$out/server"
+"$bin/gui/sim_native_spectral_output_tests" "$topic" "$out/window" --viewport
+"$bin/gui/sim_native_spectral_output_tests" "$topic" "$out/spectral"
+```
+
+窗口测试切换网格、核对场景版本和原生呈现。光谱测试在暂停状态每个波段读三次，检查 P0 字节和仿真时刻。
+服务测试在隔离的临时项目中核对初始帧、单步命令、运行帧响应和后端标识。
+正式交付还要执行 `cmake --build --preset no-vsg-product` 和
+`cmake --build build/no-vsg-product --target check_product_native_boundary`，并验证三个完整 Qt 程序。
+仅有组件测试成功或窗口未创建兼容 Viewer 仍不能证明可执行文件没有 VSG 依赖。
 
 ## 外部 SDK 与机器配置
 
@@ -63,8 +152,7 @@ env -u LD_LIBRARY_PATH ctest --preset source-release
 | CUDA | `CMAKE_CUDA_COMPILER`、`CUDAToolkit_ROOT` |
 | Qt6 | `Qt6_DIR` 或 `QT6_PREFIX`，当前使用 Qt 6.12 |
 
-`THIRD_PARTY_ROOT` 保留对现有开发机 SDK 目录的兼容默认值；它不再决定 VSG/Rocky
-引擎源码位置。新机器可复制 `CMakeUserPresets.json.example` 为
+`THIRD_PARTY_ROOT` 保留对现有开发机 SDK 目录的兼容默认值。VSG 源码由仓库锁定。新机器可复制 `CMakeUserPresets.json.example` 为
 `CMakeUserPresets.json`，调整 SDK 路径，然后运行：
 
 ```bash
@@ -119,7 +207,7 @@ ImGui 示例的部分工程文件，而这些文件也在锁定清单内。干�
 1. 当前源树仍与锁及配置时快照一致。
 2. `compile_commands.json` 确实编译仓库内的引擎源码。
 3. 实际链接命令中的引擎库指向当前构建目录。
-4. Linux ELF 的运行时解析没有混入机器预装的同名 VSG/Rocky/桥接库。
+4. Linux ELF 的运行时解析没有混入机器预装的同名 VSG/桥接库，也没有重新引入已退出构建的 Rocky 库。
 
 标准入口将结果保存为 `BUILD_DIR/dependency-audit.json`。审计支持当前的 Linux/
 Unix Makefiles 配置；其他生成器或平台需要扩充对应产物审计，不能用仅配置通过
@@ -172,9 +260,9 @@ build/earth-only/voxel_earth_smoke config/earth/native-volume.scene.json --gpu
 
 环境栈的 `worldRoot()` 挂到 ECEF 世界根，`contentRoot()` 和局部地表挂到同一锚点变换下。宿主在更新线程发布地表时将快照绑定到 `EnvironmentTerrain`，通过 `OceanParams::terrain` 提供海床和版本号。每帧将仿真 UTC、锚点和相机传给环境模块。使用 FFT 海面时，在编译前调用 `setDevice` 或 `setWindow`，将 `fftCommands()` 挂到绘制 pass 之前。独立地球的 GLSL 在构建阶段转为内嵌 SPIR-V；修改后重新构建即可生效。
 
-完整产品保留 GDAL/PROJ 数据导入和原有工程格式，Rocky 兼容后端由 `VSGRAYSIM_WITH_ROCKY` 控制。地形分块保存体素占据区间；云体积密度、大气散射和海浪谱属于环境模型，当前云和海面的高细节绘制范围为局部工作区。
+完整产品通过 GDAL/PROJ 读取原有工程格式与地形数据。地形分块保存体素占据区间；云体积密度、大气散射和海浪谱属于环境模型，当前云和海面的高细节绘制范围为局部工作区。
 
-本次 Linux 验证使用 RTX 4060 Laptop GPU、驱动 580.178.04。独立测试程序移至仓库外后，在无窗口环境下加载真实烘焙包，建立带纹理的地表、整球、天空、云及 512×512 FFT 海面管线。独立构建与产品构建生成的 18 个自有地球和环境着色器逐字节相同。开启与关闭 Rocky 的完整产品构建分别通过 20 项 CTest。
+迁移期 Linux 验证使用 RTX 4060 Laptop GPU、驱动 580.178.04。独立测试程序移至仓库外后，在无窗口环境下加载真实烘焙包，建立带纹理的地表、整球、天空、云及 512×512 FFT 海面管线。独立构建与产品构建生成的 18 个自有地球和环境着色器逐字节相同。当时开启与关闭 Rocky 的完整产品构建分别通过 20 项 CTest；当前已移除该构建开关。
 
 三种产品视口在原生包上读到同一地表版本 `12141316101950113715`。同一台机器的一次轨道和跨洲路线测试中，100 次活动地形切换的端到端 P95 为 22.61 ms，其中 54 次 LOD 切换的 P95 为 23.78 ms。36 次观察区切换的 P95 为 17.54 ms。该次运行的最大碰撞高度误差为 3.12 mm。该结果对应测试所用分辨率、数据包和仿真负载。
 
@@ -228,10 +316,10 @@ VSGRAYSIM_BENCH_EARTH_SCENE 指定。
 平流、微物理、涡量约束、压力投影以及最多 8 个移动球形外物的排开/尾流注入迁移到
 Vulkan compute；它使用固定输出槽并提供液态水和速度三维纹理。无窗口 RTX 回读测试
 得到液态水积分 9.01548、飞机通过后的液态水场差 3.03034 和 78.34 m/s 峰值速度扰动。
-该实验场还未绑定到产品默认 ray-march、传感器逐射线或真实机体 SDF，不能把它等同于
-全球多云 GPU 调度已经完成。
-因此本阶段是高分辨率稀疏体素主链，不应描述为已经达到 SilverLining 的最终
-云型库、时间重投影和多次散射质量。全球海岸掩膜受源数据比例尺约束。
+在启用局部云的正式仿真会话中，后台 `LocalCloudField` 按仿真时钟推进单云 GPU 场，
+发布含代际、field tick、revision、SHA-256 和累计风位移的快照。Qt 和浏览器
+离屏视口通过同一原生 Vulkan 渲染器读取局部液态水。全球多云团仍使用区域场的调度链路。
+全球海岸掩膜受源数据比例尺约束。
 云层照明采用近似散射，真实观测气象、完整多次散射和海气耦合仍有后续工作。
 RTX 连续 16000 km 至 120 m 的 97 帧验收中，后台按云对象并行准备、帧边界
 整体提交，最近一次含 104 步近场积分和 16 步光线遮蔽的渲染 fence P95 为
@@ -245,7 +333,7 @@ P95 为 31.86 ms，54 次 LOD 切换为 31.76 ms，36 次观察区切换为 18.3
 云海过渡中 2 帧超过 33 ms。此结果满足本次 P95 门限，仍存在长尾帧。
 固定仿真时间下，三种产品视口的轨道、过渡、地表截图在中央
 700×460 区域逐像素相同。截图前缀为 physical-weather-。
-独立源码构建和无窗口 GPU 编译通过，Rocky 开关两种配置各通过 20 项 CTest。
+当时独立源码构建和无窗口 GPU 编译通过，迁移期 Rocky 开关两种配置各通过 20 项 CTest；该记录不是当前构建选项说明。
 
 ## 太阳与月亮照明
 
@@ -268,7 +356,7 @@ P95 为 31.86 ms，54 次 LOD 切换为 31.76 ms，36 次观察区切换为 18.3
 月球天平动、高精度月面地形阴影与完整多次散射仍待完善。
 
 本轮日月照明验收使用 RTX 4060 Laptop。六种视角在三种产品视口中央
-700×460 区域逐像素一致。体素产品与 Rocky 兼容构建各通过 20 项 CTest，
+700×460 区域逐像素一致。当时体素产品与迁移期 Rocky 兼容构建各通过 20 项 CTest，
 独立源码构建通过无窗口 GPU 编译。截图前缀为 build/voxel-release/celestial。
 最新切换基准记录为 build/voxel-release/celestial-rtx.log。
 100 次活动地形切换 P95 为 21.18 ms，54 次 LOD 切换为 19.78 ms，
@@ -369,18 +457,11 @@ Y/Z 向上轴、封闭内部填充、动态/静态/预设运动、角速度、�
 
 ### 模型读取
 
-OSG 解码是宿主自己的 CPU 导入桥，不修改锁定的 vsgXchange 源码配置。
-历史 OSG 导入构建曾使用 osg、osgDB、OpenThreads 及 osg/ive 插件，
-把选定插件目录加入 Registry，避免 SDK 内置旧安装前缀导致“有库却读不了文件”。
-旧场景保留同名 VSGB 资产时可沿用旧引用。
-本机本轮使用 `/home/mte/Code/osg_365_glx`，可以在配置时指定其他兼容 SDK。
+OBJ 由项目解析，GLB、glTF、FBX、DAE、PLY、STL 和 3DS 由 Assimp 解析。两条路径直接将 CPU 三角形和材质通道交给体素化工序。`.vsg`、`.vsgt` 和 `.vsgb` 仍可通过兼容读取器载入，读取选定 LOD，解析外部 PagedLOD，并按输入拓扑和索引偏移恢复三角形。
 
-读取会累积节点变换、选择最细 LOD/PagedLOD、解析外部精细级资产，并将
-Geometry/DrawIndexed 的绘制范围和顶点偏移转换为三角形。VSG 的 triangle list/strip/fan
-按输入装配拓扑展开。`.vsg` 是带 `#vsga` 或 `#vsgb` 头的原生内容别名。
-源坐标明确指定 `source.units_to_metres` 与 `source.up_axis`，Z-up 转为 `(x,z,-y)`。
-导入的是静态几何姿态；动画蒙皮、本构和原模型逐面贴图不随体素保留。
-每个体素对象使用场景定义的均匀材质，碎块继承相同温度、发射率和可见光颜色。
+旧 `.osg`、`.osgt`、`.osgb`、`.ive` 可配套经过确认的替代资产，例如 `building.ive.native.glb`、`building.ive.native.gltf` 或 `building.ive.native.obj`。明确配套的文件优先用于导入，原有同名 VSGB 仍可作兼容输入。VSG 文件也可采用该约定，例如 `building.vsgb.native.glb`。体素材源记录原始路径和实际读取路径。源单位和向上轴由 `source.units_to_metres` 与 `source.up_axis` 指定，使用替代资产时以其实际坐标为准。
+
+导入采用静态几何姿态。源面裁切保留细薄表面以及读取到的贴图和 PBR 通道。碰撞和破坏继续使用同一占用网格、体素尺寸和检查点格式。
 
 ### 结构与碰撞模型
 

@@ -126,6 +126,29 @@ std::vector<float> synthesizeShaft() {
     }
     return clip;
 }
+
+std::vector<float> synthesizeThunder() {
+    std::vector<float> clip(size_t(5.2*SceneAudioMixer::sampleRate));
+    uint32_t seed=0x7b84e5c9u;
+    float crack=0.f,body=0.f,roll=0.f;
+    for(size_t i=0;i<clip.size();++i) {
+        const float time=float(i)/SceneAudioMixer::sampleRate;
+        seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;
+        const float white=float(seed>>8)*(2.f/16777215.f)-1.f;
+        crack+=.19f*(white-crack);
+        body+=.038f*(white-body);
+        roll+=.0063f*(body-roll);
+        const auto pulse=[time](float start,float attack,float decay) {
+            const float t=std::max(0.f,time-start);
+            return (1.f-std::exp(-attack*t))*std::exp(-decay*t);
+        };
+        const float transient=pulse(0.f,150.f,10.f)+.45f*pulse(.19f,110.f,9.f);
+        const float rolling=pulse(.02f,9.f,1.05f)+.55f*pulse(.72f,9.f,.88f)+.23f*pulse(1.6f,5.f,.78f);
+        const float fade=std::min(1.f,std::max(0.f,(5.2f-time)*2.f));
+        clip[i]=fade*std::tanh(1.72f*crack*transient+(body*.79f+roll*4.7f)*rolling);
+    }
+    return clip;
+}
 }
 
 MixFrame spatialFrame(const nlohmann::json& data, std::string epoch,bool playing,
@@ -172,6 +195,7 @@ SceneAudioMixer::SceneAudioMixer() {
     sounds_.emplace("sea_underwater",synthesizeWater(true,false));
     sounds_.emplace("sea_slap",synthesizeWater(false,true));
     sounds_.emplace("sea_propeller",synthesizeShaft());
+    sounds_.emplace("weather_thunder",synthesizeThunder());
 }
 MixFrame acousticFrame(const earth::AcousticReading& reading,MixFrame frame,const model_sdk::Vec3& right) {
     if(!frame.playing)return frame;

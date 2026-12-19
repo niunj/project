@@ -47,7 +47,8 @@
 #include "vsgraysim/Simulation.h"
 #include "vsgraysim/kernel/TimingBus.h"
 #include "vsgraysim/broker/EquipmentDataSource.h"
-#include <vsgraysim/broker/VoxelEquipmentSource.h>
+#include <vsgraysim/engine/Runtime.h>
+#include <vsgraysim/engine/SceneReadView.h>
 #include "vsgraysim/broker/FrameRecorder.h"
 
 #include "platform/PlatformManager.h"
@@ -165,7 +166,7 @@ private:
 
     // ---- backend ----
     Simulation sim_;
-    std::shared_ptr<VoxelEquipmentSource> voxel_source_;
+    std::unique_ptr<engine::IRunService> voxel_source_;
     std::unique_ptr<SimulationWorkerClient> engine_worker_;
     QDockWidget* service_dock_=nullptr;
     QTableWidget* task_pool_table_=nullptr;

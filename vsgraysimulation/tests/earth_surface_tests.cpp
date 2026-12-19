@@ -1,6 +1,10 @@
+#include <vsgraysim/scene_adapter/GeoFrame.h>
+#include <vsgraysim/scene_adapter/SceneMathBridge.h>
+#include <set>
 #include "terrain_stream_benchmark.h"
 #include "../src/earth/TiledVoxelTerrainPhysics.h"
 #include <vsgraysim/earth/EarthDataService.h>
+#include <vsgraysim/earth/NativeEarthTileSource.h>
 #include <vsgraysim/earth/SurfaceQuality.h>
 #include <vsgraysim/Simulation.h>
 #include <vsgraysim/broker/EquipmentDataSource.h>
@@ -84,17 +88,17 @@ void geometryAndConsumers(const fs::path& root){
     require(quality.revision==surface->revision&&quality.demSpacingMetres>0,"quality lost loaded source identity or native resolution");
     const auto center=surface->sampleLocal(0,0);require(center.status==SurfaceStatus::Ready&&std::abs(center.height-100)<1e-4,"ellipsoidal raster did not reach local height");
     require(surface->sampleLocal(101,0).status==SurfaceStatus::NoData,"outside coverage became false ground");
-    const auto sample=surface->sampleLocal(23,-18);vsg::dvec3 hit,normal;
+    const auto sample=surface->sampleLocal(23,-18);glm::dvec3 hit,normal;
     require(surface->intersectLocal({23,500,-18},{0,-1,0},1000,hit,normal)&&std::abs(hit.y-sample.height)<1e-7,"query interpolation disagrees with canonical triangles");
-    require(vsg::length(normal-sample.normal)<1e-8&&normal.y>.9,"canonical terrain normal mismatch");
+    require(glm::length(normal-sample.normal)<1e-8&&normal.y>.9,"canonical terrain normal mismatch");
     Simulation simulation;require(simulation.initFromScenario(path.string()),"production Simulation did not load Earth dataset");
     require(simulation.earthSurface()->revision==surface->revision,"display/query and simulation pinned different surface revisions");
     auto physics=simulation.physics();require(physics->groundPlanes().empty()&&physics->bodyExists("__earth_surface"),"Earth scene retained infinite default plane");
     require(physics->bodyLocalTriangles(0).size()==surface->indices().size(),"physics did not receive canonical Earth triangles");
-    double height=0;vsg::dvec3 physicalNormal;
+    double height=0;glm::dvec3 physicalNormal,physicalHit;
     require(physics->groundAt(23,-18,height,physicalNormal)&&std::abs(height-sample.height)<.005,"Bullet collision ground disagrees with Earth query");
-    require(vsg::length(physicalNormal-sample.normal)<.001,"Bullet terrain normal disagrees with query");
-    require(!physics->raycast({1000,500,0},{1000,-100,0},hit),"outside ROI hit a fabricated ground plane");
+    require(glm::length(physicalNormal-sample.normal)<.001,"Bullet terrain normal disagrees with query");
+    require(!physics->raycast({1000,500,0},{1000,-100,0},physicalHit),"outside ROI hit a fabricated ground plane");
     RayTracer tracer(std::make_shared<AtmosphereModel>(),{},std::make_shared<CrossInductionRules>());tracer.setPhysicsEngine(physics.get());tracer.setAtmosphereEnabled(false);
     RayTraceConfig request;request.sensor_id=44;request.sensor_type=SensorType::VIS;request.origin={23,500,-18};request.direction={0,-1,0};request.beam_width=0;request.tx_power=1;request.wavelength=550e-9f;request.band_mask=BAND_VIS;request.num_rays=1;request.max_distance=1000;request.measurement_time=0.;
     const auto measured=tracer.traceSensor(request);require(measured.size()==1&&std::abs(measured[0].position.y-sample.height)<.005,"CPU measurement BVH did not use Earth collision triangles");
@@ -131,7 +135,7 @@ void tmsAndProvenance(const fs::path& root){
     for(int x:{1,2})for(int y=0;y<2;++y)tmsGrid(root/("tiles/1/"+std::to_string(x)+"/"+std::to_string(y)+".tif"),-180+x*90,-90+(y+1)*90,90);
     for(const auto& origin:std::vector<std::pair<double,double>>{{0,0},{12,15}}){
         anchor.lat_deg=origin.first;anchor.lon_deg=origin.second;auto grid=EarthDataService::loadMap(path.string(),anchor);
-        for(const auto& vertex:grid->vertices()){const auto ecef=simcore::geo::localToECEF(anchor,vertex);const auto llh=simcore::geo::ecefToGeodetic(ecef.x,ecef.y,ecef.z);require(std::abs(llh.z-tmsHeight(llh.y,llh.x))<1e-5,"TMS sampling differs from Rocky grid endpoints, north row orientation or shared seam");}
+        for(const auto& vertex:grid->vertices()){const auto ecef=simcore::geo::localToECEF(anchor,simcore::toScene(vertex));const auto llh=simcore::geo::ecefToGeodetic(ecef.x,ecef.y,ecef.z);require(std::abs(llh.z-tmsHeight(llh.y,llh.x))<1e-5,"TMS sampling differs from Rocky grid endpoints, north row orientation or shared seam");}
     }
     anchor.lat_deg=anchor.lon_deg=0;
     auto undeclared=map;undeclared["layers"][0].erase("profile");writeJson(path,undeclared);rejects([&]{EarthDataService::loadMap(path.string(),anchor);},"raw TMS silently guessed an undeclared tile profile");
@@ -183,7 +187,7 @@ void voxelGeometry(const fs::path& root) {
             "voxel adjacency or backend dispatch failed");
     require(surface->sampleLocal(3,5).height==10 && surface->sampleLocal(17,5).height==30,
             "voxel height query lost a floating cell");
-    vsg::dvec3 point,normal;
+    glm::dvec3 point,normal;
     require(surface->waterBedLocal(17,5,15).height==10 && surface->waterBedLocal(17,5,25).height==30,
             "local voxel ocean queried the roof instead of the bed");
     require(surface->intersectLocal({17,15,5},{0,1,0},30,point,normal) && point.y==20 && normal.y==-1,
@@ -196,7 +200,8 @@ void voxelGeometry(const fs::path& root) {
     require(physical->groundPlanes().empty() && physical->bodyLocalTriangles(0).size()==surface->indices().size(),
             "Bullet did not receive the exposed voxel triangles");
     double height=0;
-    require(physical->groundAt(17,5,height,normal) && std::abs(height-30)<.001,"voxel collision height mismatch");
+    glm::dvec3 groundNormal;
+    require(physical->groundAt(17,5,height,groundNormal) && std::abs(height-30)<.001,"voxel collision height mismatch");
     sim.stop();
     std::reverse(package["occupied"].begin(), package["occupied"].end());
     writeJson(map,package);
@@ -225,13 +230,13 @@ void rayIndexRegression() {
         }
         void lift(){for(auto& p:vertices_)p.y+=.125;invalidateRayIndex();}
     } mesh;
-    auto brute=[](const EarthSurfaceSnapshot& s,const vsg::dvec3& o,vsg::dvec3 ray,vsg::dvec3& hit,vsg::dvec3& normal){
-        ray=vsg::normalize(ray);double nearest=100;bool found=false;
+    auto brute=[](const EarthSurfaceSnapshot& s,const glm::dvec3& o,glm::dvec3 ray,glm::dvec3& hit,glm::dvec3& normal){
+        ray=glm::normalize(ray);double nearest=100;bool found=false;
         const auto& v=s.vertices();const auto& ix=s.indices();
-        for(size_t i=0;i<ix.size();i+=3){const auto a=v[ix[i]],e=v[ix[i+1]]-a,f=v[ix[i+2]]-a,p=vsg::cross(ray,f);const double d=vsg::dot(e,p);if(std::abs(d)<1e-12)continue;const double inverse=1/d;const auto t=o-a;const double u=vsg::dot(t,p)*inverse;if(u<0||u>1)continue;const auto q=vsg::cross(t,e);const double w=vsg::dot(ray,q)*inverse;if(w<0||u+w>1)continue;const double distance=vsg::dot(f,q)*inverse;if(distance<0||distance>nearest)continue;nearest=distance;hit=o+ray*distance;normal=vsg::normalize(vsg::cross(e,f));found=true;}
+        for(size_t i=0;i<ix.size();i+=3){const auto a=v[ix[i]],e=v[ix[i+1]]-a,f=v[ix[i+2]]-a,p=glm::cross(ray,f);const double d=glm::dot(e,p);if(std::abs(d)<1e-12)continue;const double inverse=1/d;const auto t=o-a;const double u=glm::dot(t,p)*inverse;if(u<0||u>1)continue;const auto q=glm::cross(t,e);const double w=glm::dot(ray,q)*inverse;if(w<0||u+w>1)continue;const double distance=glm::dot(f,q)*inverse;if(distance<0||distance>nearest)continue;nearest=distance;hit=o+ray*distance;normal=glm::normalize(glm::cross(e,f));found=true;}
         return found;
     };
-    auto compare=[&](const Mesh& s,const vsg::dvec3& o,const vsg::dvec3& ray){vsg::dvec3 a,b,an,bn;const bool x=s.intersectLocal(o,ray,100,a,an),y=brute(s,o,ray,b,bn);require(x==y,"ray index changed hit mask");if(x&&(vsg::length(a-b)>=1e-8||vsg::length(an-bn)>=1e-8)){std::cerr<<"ray-index diagnostic origin="<<o<<" ray="<<ray<<" indexed="<<a<<" normal="<<an<<" brute="<<b<<" normal="<<bn<<'\n';throw std::runtime_error("ray index changed the closest triangle, edge tie or normal");}};
+    auto compare=[&](const Mesh& s,const glm::dvec3& o,const glm::dvec3& ray){glm::dvec3 a,b,an,bn;const bool x=s.intersectLocal(o,ray,100,a,an),y=brute(s,o,ray,b,bn);require(x==y,"ray index changed hit mask");if(x&&(glm::length(a-b)>=1e-8||glm::length(an-bn)>=1e-8)){std::cerr<<"ray-index diagnostic origin="<<simcore::toScene(o)<<" ray="<<simcore::toScene(ray)<<" indexed="<<simcore::toScene(a)<<" normal="<<simcore::toScene(an)<<" brute="<<simcore::toScene(b)<<" normal="<<simcore::toScene(bn)<<'\n';throw std::runtime_error("ray index changed the closest triangle, edge tie or normal");}};
     std::mt19937_64 random(17082026);std::uniform_real_distribution<double> location(-20,20),direction(-1,1);
     for(int phase=0;phase<2;++phase){for(int i=0;i<1500;++i)compare(mesh,{location(random),location(random),location(random)},{direction(random),direction(random),direction(random)});
         for(int z=1;z<32;z+=5)for(int x=1;x<32;x+=5){compare(mesh,{-10+x*.7,10,-10+z*.7},{0,-1,0});compare(mesh,{-10+x*.7,-10,-10+z*.7},{0,1,0});}mesh.lift();}
@@ -310,6 +315,60 @@ json tiledFixture(const fs::path& root) {
     document["geo_anchor"]={{"lat",.12},{"lon",179.96},{"alt",0},{"heading_deg",17}};
     return document;
 }
+void nativeStreamingRegression(const fs::path& root) {
+    tiledFixture(root);
+    const auto file=root/"global"/"terrain.map.json";
+    json map;
+    std::ifstream(file)>>map;
+    map["dem"]["max_level"]=4;
+    map["imagery"]["max_level"]=4;
+    map["earth"]["native_resident_tiles"]=64;
+    const auto path=root/"global"/"async.map.json";
+    writeJson(path,map);
+    auto source=openNativeEarthTileSource(path);
+    const auto batch=[&](uint32_t y) {
+        source->beginSelection();
+        for(uint32_t x=0;x<32;++x) {
+            source->prefetchPage({4,x,y},1.);
+            source->request({4,x,y},2.);
+        }
+        source->endSelection();
+    };
+    batch(0);
+    // More tiles than workers must finish without a pump or another
+    // selection dispatch. beginSelection only publishes completed results.
+    const auto limit=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while(std::chrono::steady_clock::now()<limit) {
+        source->beginSelection();
+        bool ready=true;
+        for(uint32_t x=0;x<32;++x)ready&=bool(source->resident({4,x,0}));
+        if(ready)break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    for(uint32_t x=0;x<32;++x)require(bool(source->resident({4,x,0})),"background queue stopped after first batch");
+    source->retainWorkingSet({{4,0,0}});
+    for(uint32_t y=1;y<=2;++y) {
+        batch(y);
+        source->pumpRequests(std::chrono::steady_clock::now()+std::chrono::seconds(10));
+        require(bool(source->resident({4,31,y})),"locked capture did not drain the queue");
+    }
+    require(source->resident({4,0,0})&&source->resident({0,0,0})&&source->resident({0,1,0})&&
+        source->streamingWindow().unavailable.size()==64,"terrain residency exceeded budget or evicted protected pages");
+    // A cut can promote queued pages while other decodes complete.
+    // Each address must be published at most once and exceptions from
+    // the previous selection must not leak into the next cover.
+    batch(3);
+    batch(3);
+    batch(4);
+    const auto window=source->streamingWindow();
+    require(std::set(window.unavailable.begin(),window.unavailable.end()).size()==window.unavailable.size(),
+        "terrain queue listed duplicate addresses after re-prioritization");
+    require(source->pumpRequests(std::chrono::steady_clock::now()+std::chrono::seconds(10)),
+        "terrain queue failed to drain after camera cut");
+    require(source->streamingWindow().unavailable.size()==64,"terrain cut exceeded cache budget");
+    batch(5); // Close with workers in flight.
+    source.reset();
+}
 void nativeVolumeRegression(const fs::path& root) {
     const auto map=fs::absolute("config/earth/native-volume.map.json");
     const double span=180./512;
@@ -353,7 +412,7 @@ void nativeVolumeRegression(const fs::path& root) {
     TiledVoxelTerrainPhysics mutableTerrain(tiled);
     require(mutableTerrain.focus(anchor.lat_deg,anchor.lon_deg,500,-200)&&mutableTerrain.commit()==0,
             "no-op damage focus/commit changed original geology");
-    vsg::dvec3 hit,normal,physicsHit;
+    glm::dvec3 hit,normal;glm::dvec3 physicsHit;
     require(surface->intersectLocal({0,120,0},{0,1,0},30,hit,normal) && normal.y<-.99 && std::abs(hit.y-140)<3,
             "missing native cavity roof or wrong winding");
     require(std::abs(surface->waterBedLocal(0,0,120).height-100)<3 &&
@@ -442,7 +501,7 @@ void tiledRegression(const fs::path& root) {
     sim.selectEarthRegion(.12,-179.94,10);
     const auto surface=sim.earthSurface();
     auto sample=surface->sampleLocal(20,30);
-    double h;vsg::dvec3 n;
+    double h;glm::dvec3 n;
     require(sample.status!=SurfaceStatus::NoData && sim.physics()->groundAt(20,30,h,n) &&
         std::abs(h-sample.height)<.02 && sim.physics()->snapshot()->surface_revision==surface->revision && sim.physics()->bodyCount()==1 && commits==1,"switched collision differs from view geometry");
     require(sim.earthValidFrom()==.01 && sim.step(.01),"terrain transition lost physics time");
@@ -545,8 +604,8 @@ void taipeiDefaultSources() {
         const double expected=reference->sampleLocal(0,0).height;
         const auto top=simcore::geo::ecefToLocal(anchor,simcore::geo::geodeticToECEF(focus.lat_deg,focus.lon_deg,10000));
         const auto bottom=simcore::geo::ecefToLocal(anchor,simcore::geo::geodeticToECEF(focus.lat_deg,focus.lon_deg,-1000));
-        vsg::dvec3 hit,normal;require(globe->intersectLocal(top,vsg::normalize(bottom-top),20000,hit,normal),"global Taipei surface missing");
-        const auto ecef=simcore::geo::localToECEF(anchor,hit);const auto actual=simcore::geo::ecefToGeodetic(ecef.x,ecef.y,ecef.z).z;
+        glm::dvec3 hit,normal;require(globe->intersectLocal(simcore::toBody(top),simcore::toBody(vsg::normalize(bottom-top)),20000,hit,normal),"global Taipei surface missing");
+        const auto ecef=simcore::geo::localToECEF(anchor,simcore::toScene(hit));const auto actual=simcore::geo::ecefToGeodetic(ecef.x,ecef.y,ecef.z).z;
         maxError=std::max(maxError,std::abs(actual-expected));
         require(std::abs(actual-expected)<5,"global and regional Taipei heights differ by more than the existing 5 m quantum");
     }
@@ -607,7 +666,7 @@ void gpuConsumer(const fs::path& root){
     rockyenv::sensor::GpuContext owner;owner.initialize();
     auto radiance=[&](double temperature,bool inherit=false){
         if(inherit)document["earth"].erase("lwir_params");else document["earth"]["lwir_params"]={{"emissivity",1},{"base_temp",temperature}};writeJson(path,document);
-        Simulation simulation;simulation.setSensorDevice(owner.device());require(simulation.initFromScenario(path.string())&&simulation.gpuSensorBackendActive(),"strict GPU Earth initialization did not use the production measurement backend");
+        Simulation simulation;simulation.setSensorDevice(owner.session());require(simulation.initFromScenario(path.string())&&simulation.gpuSensorBackendActive(),"strict GPU Earth initialization did not use the production measurement backend");
         require(simulation.physics()->groundPlanes().empty()&&simulation.physics()->bodyLocalTriangles(0).size()==simulation.earthSurface()->indices().size(),"GPU Earth scene substituted a plane");
         require(simulation.step(.02),"production GPU Earth measurement failed");require(simulation.completedFrames().size()==1,"GPU Earth measurement cadence");
         const auto& frame=simulation.completedFrames().front();require(frame.product_stage==0&&frame.width==9&&frame.height==7,"Earth GPU radiance product contract");
@@ -645,6 +704,7 @@ int main(int argc,char** argv) {
             canonicalIdentity(scratch.root);
             voxelGeometry(scratch.root);
             tiledRegression(scratch.root);
+            nativeStreamingRegression(scratch.root/"async");
             nativeVolumeRegression(scratch.root);
         } else throw std::invalid_argument("unknown earth test mode");
         return 0;

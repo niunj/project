@@ -23,7 +23,12 @@
         "range_min_m": 0,
         "range_max_m": 1500,
         "n_fast": 256,
-        "beam_width_rad": 0.43
+        "beam_width_rad": 0.43,
+        "propagation": {
+          "model": "coherent_surface",
+          "one_way_loss_db_per_km": 0,
+          "receiver_voltage_gain": 40000
+        }
       }
     }
   ]

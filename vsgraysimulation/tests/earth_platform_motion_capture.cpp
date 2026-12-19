@@ -1,3 +1,4 @@
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 #include "earth_aviation_capture.h"
 #include "viewport3d/EarthViewFeature.h"
 #include "viewport3d/EngagementVisualFeature.h"
@@ -353,7 +354,7 @@ void runEarthFormalPlatformCapture(const QString& worker,const QString& topic,co
     if(brokerOnly&&workerStatus.at("source").value("visual_only",false)){
         const auto initial=workerStatus.at("tick").get<uint64_t>();
         const auto initialPacket=workerStatus.at("earth").at("voxel_scene").at("equipment_visuals");
-        require(initialPacket.at("items").size()==4&&workerStatus.at("equipment").empty()&&
+        require(initialPacket.at("items").size()==3&&workerStatus.at("equipment").empty()&&
             workerStatus.at("process_pool").at("gpu_capacity")==0,"visual topic unexpectedly started measurements");
         process.write(QByteArray::fromStdString(json{{"generation",generation},{"seq",1},{"command","step"}}.dump()+"\n"));
         wait([&]{return workerStatus.value("ack",0u)==1;},"visual world step not acknowledged");
@@ -365,11 +366,11 @@ void runEarthFormalPlatformCapture(const QString& worker,const QString& topic,co
         const auto& devices=current.at("equipment_states");
         require(visuals.at("tick")==initial+1&&devices.at("tick")==initial+1&&
             visuals.at("state_revision")==current.at("revision")&&
-            visuals.at("items").at(0).at("mount_id")=="mast_upper",
-            "broker did not pair the ship beam and named mount with the committed scene");
-        const auto angleBefore=initialPacket.at("items").at(0).at("preview_angle_deg").get<double>();
-        const auto angleAfter=visuals.at("items").at(0).at("preview_angle_deg").get<double>();
-        require(std::abs(angleAfter-angleBefore-1.8)<1e-8,"visual radar phase did not follow the formal scene step");
+            visuals.at("items").at(0).at("mount")=="sps49-antenna",
+            "broker did not pair the ship beam with the committed voxel antenna");
+        const auto angleBefore=initialPacket.at("items").at(0).at("scan_angle_deg").get<double>();
+        const auto angleAfter=visuals.at("items").at(0).at("scan_angle_deg").get<double>();
+        require(std::abs(angleAfter-angleBefore-1.0)<1e-8,"SPS-49 angle did not follow the formal scene step");
         pump(250);refreshWorker();
         require(workerStatus.at("tick")==initial+1,"paused formal ship world kept advancing");
         std::ofstream((out+"/ship-model-timeline.json").toStdString())<<json{{"initial_tick",initial},{"tick",initial+1},
@@ -550,7 +551,7 @@ void runEarthPublishedMotionCapture(const QString& input,const QString& output) 
             std::abs(frame->barrelElevation-vsg::radians(data.at("pitch_deg").get<double>()))<1e-9,
             "native pose does not match the published model state");
         require(voxels->display().placements.at("m1a2")->matrix==
-            snapshots[i]->objects.at("m1a2").pose(snapshots[i]->tick,snapshots[i]->fixedStep),
+            simcore::toScene(snapshots[i]->objects.at("m1a2").pose(snapshots[i]->tick,snapshots[i]->fixedStep)),
             "display changed the recorded voxel body pose");
         const auto image=view.grabFrame();
         require(!image.isNull()&&image.save(QDir(output).filePath(keys[i])+".png"),"cannot save actual native frame");

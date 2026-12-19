@@ -45,7 +45,7 @@ MotionState& NavalVesselMotion::update(double dt,
     double target_speed = cmd.auto_control ? params_.cruise_speed : cmd.desired_speed;
     target_speed = clamp(target_speed, 0.0, params_.max_speed);
 
-    double current_speed = vsg::length(state.velocity);
+    double current_speed = glm::length(state.velocity);
     double speed_diff = target_speed - current_speed;
     double max_change = (speed_diff >= 0 ? params_.max_accel : params_.max_decel) * dt;
     double new_speed = current_speed + clamp(speed_diff, -max_change, max_change);
@@ -63,7 +63,7 @@ MotionState& NavalVesselMotion::update(double dt,
 
     // 4. 计算速度向量 (水平面)
     double yaw_rad = deg2rad(state.yaw);
-    vsg::dvec3 forward = {std::sin(yaw_rad), 0, -std::cos(yaw_rad)};
+    glm::dvec3 forward = {std::sin(yaw_rad), 0, -std::cos(yaw_rad)};
     state.velocity = forward * new_speed;
 
     // 5. 更新位置 (水平面)
@@ -79,7 +79,7 @@ MotionState& NavalVesselMotion::update(double dt,
     }
 
     // 更新四元数
-    state.rotation = simcore::headingRotation(state.yaw,state.pitch,state.roll);
+    state.rotation = simcore::bodyHeading(state.yaw,state.pitch,state.roll);
 
     state.accel = (state.velocity - initial_state_.velocity) / std::max(dt, 1e-6);
     initial_state_.velocity = state.velocity;

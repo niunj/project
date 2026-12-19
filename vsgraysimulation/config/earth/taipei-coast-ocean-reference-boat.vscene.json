@@ -25,7 +25,8 @@
     "provenance": {
       "sea_level": "local mean sea surface anchored to the new Taipei DSM sample; no measured tide",
       "bed": "synthetic validation bed; NOT measured Taipei bathymetry",
-      "body_density": "assumed bulk density including enclosed volume; no flooding compartments"
+      "body_density": "Assumed material density plus 35% point ballast at keel height -4m, horizontal position balanced against geometric nominal-waterline buoyancy centre; same nominal total mass. Not measured CG/GM or certified displacement.",
+      "vessel": "Local FlightGear CG-57 and local Alvin at source scale."
     },
     "reference_surface": {
       "map": "taipei-sea-level.map.json",
@@ -71,18 +72,19 @@
       "role": "target",
       "position_m": [
         0,
-        1,
+        0,
         0
       ],
       "rotation_deg": [
-        2,
+        0,
         12,
-        3
+        0
       ],
       "source": {
         "type": "mesh",
-        "path": "../../models/OceanDemo/test-vessel.vsgb",
-        "max_dimension": 128,
+        "path": "../../models/CG-57/cg57.vsgb",
+        "max_dimension": 384,
+        "units_to_metres": 1,
         "up_axis": "y",
         "fill_interior": true
       },
@@ -90,10 +92,18 @@
         "motion": "dynamic",
         "fracture": true,
         "support": "none",
-        "friction": 0.65
+        "friction": 0.65,
+        "ballast": {
+          "mass_kg": 2212568.766790286,
+          "position_m": [
+            -0.1953931881402392,
+            -4.0,
+            -1.6447167109181533
+          ]
+        }
       },
       "material": {
-        "density_kg_m3": 400,
+        "density_kg_m3": 108.74694272395267,
         "temperature_k": 294,
         "color_rgba": [
           1,
@@ -112,9 +122,9 @@
       "id": "submersible",
       "role": "target",
       "position_m": [
+        28,
         -5,
-        -5,
-        -3
+        -14
       ],
       "rotation_deg": [
         0,
@@ -123,15 +133,14 @@
       ],
       "source": {
         "type": "mesh",
-        "path": "../../models/OceanDemo/test-submersible.vsgb",
-        "max_dimension": 96,
+        "path": "../../models/RealPlatforms/Alvin/alvin.obj",
+        "voxel_size_m": 0.09,
+        "surface_detail": "source_clipped",
         "up_axis": "y",
         "fill_interior": true
       },
       "physics": {
-        "motion": "dynamic",
-        "fracture": true,
-        "support": "none"
+        "motion": "prescribed"
       },
       "material": {
         "density_kg_m3": 1025,

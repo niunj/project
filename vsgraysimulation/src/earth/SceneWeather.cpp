@@ -29,7 +29,8 @@ constexpr Field fields[]={
     {"cloud_base_m",&SceneWeatherState::cloudBase,50,18000},{"cloud_top_m",&SceneWeatherState::cloudTop,51,20000},
     {"optical_depth",&SceneWeatherState::opticalDepth,1,100},{"overcast",&SceneWeatherState::overcast,0,1},
     {"surface_wetness",&SceneWeatherState::wetness,0,1},{"snow_cover",&SceneWeatherState::snowCover,0,1},
-    {"fog_height_m",&SceneWeatherState::fogHeight,10,5000}};
+    {"fog_height_m",&SceneWeatherState::fogHeight,10,5000},
+    {"lightning_activity",&SceneWeatherState::lightningActivity,0,1}};
 double number(const json& j,double lo,double hi,const char* name) {
     if(!j.is_number())throw std::invalid_argument(std::string("weather requires number: ")+name);
     const double x=j.get<double>();
@@ -72,6 +73,10 @@ SceneWeatherState SceneWeather::preset(const std::string& name) {
     if(name=="storm_clouds"){
         s.cover=.94;s.overcast=.94;s.cloudBase=680;s.cloudTop=5400;s.opticalDepth=40;s.windSpeed=8;s.visibility=13000;return s;
     }
+    if(name=="thunderstorm"){
+        s.cover=.96;s.overcast=.94;s.cloudBase=640;s.cloudTop=8100;s.opticalDepth=52;
+        s.windSpeed=14;s.visibility=4500;s.rain=32;s.wetness=1;s.lightningActivity=1;return s;
+    }
     if(name=="light_rain"){
         s.cover=.86;s.overcast=.80;s.rain=1.4;s.wetness=.46;s.windSpeed=4.5;s.visibility=13000;s.cloudBase=900;s.opticalDepth=18;return s;
     }
@@ -110,8 +115,10 @@ void applySeaWindPreset(json& ocean,int force,double azimuth) {
 SceneWeather SceneWeather::load(const json& j) {
     SceneWeather w;if(j.is_null())return w;
     if(!j.is_object())throw std::invalid_argument("weather must be an object");
-    for(const auto& e:j.items())if(e.key()!="enabled"&&e.key()!="initial"&&e.key()!="transitions")throw std::invalid_argument("unknown weather field: "+e.key());
+    for(const auto& e:j.items())if(e.key()!="enabled"&&e.key()!="surface_accumulation"&&e.key()!="initial"&&e.key()!="transitions")
+        throw std::invalid_argument("unknown weather field: "+e.key());
     w.enabled=j.value("enabled",true);w.initial=state(j.value("initial",json::object()));
+    w.surfaceAccumulation=j.value("surface_accumulation",false);
     const auto values=j.value("transitions",json::array());
     if(!values.is_array()||values.size()>256)throw std::invalid_argument("weather supports at most 256 transitions");
     double end=-1;
@@ -130,7 +137,94 @@ SceneWeatherState SceneWeather::sample(double seconds) const {
     for(const auto& k:keys){if(seconds<k.seconds)break;if(k.duration>0&&seconds<k.seconds+k.duration)return interpolate(s,k.state,(seconds-k.seconds)/k.duration);s=k.state;}
     return s;
 }
-json SceneWeather::encodeState(const SceneWeatherState& s) {json j=json::object();for(const auto& f:fields)j[f.name]=s.*(f.member);return j;}
+SceneSurfaceWeather SceneWeather::surface(double seconds) const {
+    if(!enabled||!surfaceAccumulation) {
+        const auto weather=sample(seconds);
+        return {weather.wetness,weather.snowCover};
+    }
+    if(!std::isfinite(seconds))throw std::invalid_argument("non-finite surface weather time");
+    constexpr double wetScaleMm=.62,snowScaleMm=3.25;
+    const auto depth=[](double fraction,double scale) {
+        return -std::log1p(-std::clamp(fraction,0.,.9999))*scale;
+    };
+    double water=depth(initial.wetness,wetScaleMm);
+    double snow=depth(initial.snowCover,snowScaleMm);
+    if(seconds<=0.)return {initial.wetness,initial.snowCover,water,snow};
+    const auto step=[&](const SceneWeatherState& weather,double duration) {
+        if(duration<=0.)return;
+        const double celsius=weather.temperature-273.15;
+        const double aboveFreezing=std::max(0.,celsius);
+        const double rainRate=weather.rain/3600.;
+        const double snowRate=weather.snow/3600.;
+        // Heat in above-freezing rain can thaw additional snow. The heat
+        // capacity to fusion enthalpy ratio gives melt water per mm rain/K.
+        constexpr double rainMeltPerDegree=4.18/334.;
+        const double degreeMelt=.24*aboveFreezing*(1.-.28*weather.overcast)/3600.;
+        const double meltRate=degreeMelt+rainRate*aboveFreezing*rainMeltPerDegree;
+        // Scalar storage for the material renderer. The excess above the
+        // retained film runs off faster; the film evaporates slowly in
+        // saturated air and more readily when it is warm, dry and windy.
+        constexpr double filmLimitMm=1.25, runoffRate=1./180.;
+        const double vapourDeficit=(1.-weather.humidity)*std::exp(.042*std::clamp(celsius,-30.,40.));
+        const double filmLoss=(1.+2.5*vapourDeficit*(1.+.15*weather.windSpeed))/2400.;
+        const auto retain=[&](double elapsed,double melt) {
+            if(elapsed<=0.)return;
+            const double incoming=rainRate+melt;
+            const auto rate=[&](bool spills){return filmLoss+(spills?runoffRate:0.);};
+            const auto steady=[&](bool spills){return (incoming+(spills?filmLimitMm*runoffRate:0.))/rate(spills);};
+            const auto storage=[&](double start,double travel,bool spills) {
+                return start+(steady(spills)-start)*-std::expm1(-rate(spills)*travel);
+            };
+            const bool spills=water>filmLimitMm||(water==filmLimitMm&&incoming>filmLoss*filmLimitMm);
+            const double end=storage(water,elapsed,spills);
+            if(spills?end>=filmLimitMm:end<=filmLimitMm) {
+                water=end;
+                return;
+            }
+            // Split at the exact crossing so a constant storm or drying
+            // interval gives the same result after timeline partitioning.
+            const double fraction=std::clamp((filmLimitMm-water)/(steady(spills)-water),0.,1.);
+            const double crossing=-std::log1p(-fraction)/rate(spills);
+            water=storage(filmLimitMm,std::max(0.,elapsed-crossing),!spills);
+        };
+        const double thaw=meltRate>snowRate?std::min(duration,snow/(meltRate-snowRate)):duration;
+        retain(thaw,meltRate);
+        retain(duration-thaw,std::min(meltRate,snowRate));
+        snow=std::min(2500.,std::max(0.,snow+(snowRate-meltRate)*thaw));
+    };
+    double cursor=0.;
+    auto current=initial;
+    for(const auto& key:keys) {
+        step(current,std::min(seconds,key.seconds)-cursor);
+        if(seconds<=key.seconds){cursor=seconds;break;}
+        const double end=key.seconds+key.duration;
+        if(key.duration>0.) {
+            // Integrate at fixed authored subdivisions, independent of frame cadence.
+            for(int slice=0;slice<24;++slice) {
+                const double start=key.seconds+key.duration*slice/24.;
+                if(start>=seconds)break;
+                const double stop=std::min(seconds,key.seconds+key.duration*(slice+1)/24.);
+                const double phase=(start-key.seconds+.5*(stop-start))/key.duration;
+                step(interpolate(current,key.state,phase),stop-start);
+            }
+        }
+        cursor=std::min(end,seconds);
+        if(seconds<=end)break;
+        current=key.state;
+    }
+    step(current,seconds-cursor);
+    const auto cover=[](double mass,double scale){return -std::expm1(-mass/scale);};
+    return {cover(water,wetScaleMm),cover(snow,snowScaleMm),water,snow};
+}
+json SceneWeather::encodeState(const SceneWeatherState& s) {
+    json encoded=json::object();
+    for(const auto& field:fields) {
+        const double value=s.*(field.member);
+        if(field.member==&SceneWeatherState::lightningActivity&&value==0.)continue;
+        encoded[field.name]=value;
+    }
+    return encoded;
+}
 std::array<double,2> SceneWeather::windTravel(double seconds) const {
     if(!std::isfinite(seconds))throw std::invalid_argument("non-finite wind time");
     std::array<double,2> distance{};
@@ -152,6 +246,7 @@ std::array<double,2> SceneWeather::windTravel(double seconds) const {
 }
 json SceneWeather::encode() const {
     json j={{"enabled",enabled},{"initial",encodeState(initial)},{"transitions",json::array()}};
+    if(surfaceAccumulation)j["surface_accumulation"]=true;
     for(const auto& k:keys)j["transitions"].push_back({{"at_seconds",k.seconds},{"duration_seconds",k.duration},{"state",encodeState(k.state)}});
     return j;
 }

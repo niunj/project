@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 import rasterio
+from build_taipei_imagery_overviews import build_overviews
 from rasterio.enums import Resampling
 from rasterio.transform import from_origin
 from rasterio.vrt import WarpedVRT
@@ -89,6 +90,7 @@ def build(root, coarse):
                             temporary.replace(path);count+=1
                 print(kind,"level",level,"tiles",(x1-x0+1)*(y1-y0+1),"total",count,flush=True)
             manifest["tiles"][kind]={"regional_count":count,"max_level":max_level,"size":257 if nodes else 256}
+    manifest["native_imagery_overview_tiles"]=build_overviews(root)
     (target/"provenance.json").write_text(json.dumps(manifest,indent=2)+"\n")
     print("Prepared regional overrides with unchanged global fallback:",target,flush=True)
 

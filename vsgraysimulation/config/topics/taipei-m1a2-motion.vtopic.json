@@ -10,7 +10,7 @@
   "equipment": {
     "format": "voxel-equipment-v1",
     "platforms": [
-      {"id": 101, "object": "m1a2", "name": "M1A2", "kind": "tank", "model_id": "m1a2", "m1a2_display_rig": "../../build/platform-motion-assets/m1a2"}
+      {"id": 101, "object": "m1a2", "name": "M1A2", "kind": "tank", "model_id": "m1a2", "m1a2_display_rig": "../../models/M1A2/Rig"}
     ],
     "equipment": [
       {

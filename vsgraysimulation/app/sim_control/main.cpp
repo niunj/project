@@ -81,7 +81,7 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     app.setApplicationName("vsgraysim_sim_control");
     app.setOrganizationName("vsgraysim");
-    app.setApplicationDisplayName("VSG Simulation Control");
+    app.setApplicationDisplayName(QObject::tr("VSG Qt 仿真主控"));
 
     {
         // 异步日志: 热路径 (每帧 info) 不再阻塞仿真线程, 后台线程落盘。
@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "--service-run") {
         if (argc < 3) return 64;
         service_run = QString::fromUtf8(argv[2]);
-        service_url = QUrl(argc > 3 ? QString::fromUtf8(argv[3]) : QStringLiteral("http://127.0.0.1:8765"));
+        service_url = QUrl(argc > 3 ? QString::fromUtf8(argv[3]) : qEnvironmentVariable("VSGRAYSIM_SERVICE_URL", "http://127.0.0.1:8765"));
         if (!QRegularExpression("^r[1-9][0-9]*$").match(service_run).hasMatch() ||
             service_url.scheme() != "http" ||
             (service_url.host() != "127.0.0.1" && service_url.host() != "localhost") ||
@@ -146,6 +146,10 @@ int main(int argc, char** argv) {
     {
         vsgraysim::gui::SimulationControlWindow window;
         window.setTelemetryManager(telemetry.get());
+#ifdef VSGRAYSIM_FORMAL_VALIDATION
+        if(qEnvironmentVariableIsSet("VSGRAYSIM_NATIVE_PRODUCT_PROBE"))
+            window.setAttribute(Qt::WA_ShowWithoutActivating);
+#endif
         window.show();
 
         if (!service_run.isEmpty())

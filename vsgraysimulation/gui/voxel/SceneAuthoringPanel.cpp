@@ -1,6 +1,9 @@
 #include "SceneAuthoringPanel.h"
 #include <vsgraysim/earth/VoxelOcean.h>
+#include <vsgraysim/environment/VoxelEnvironmentHost.h>
+#include <QUuid>
 #include <QComboBox>
+#include <QColorDialog>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
@@ -40,7 +43,7 @@ bool accept(QDialog &d, QFormLayout *f) {
     return d.exec() == QDialog::Accepted;
 }
 } // namespace
-SceneAuthoringPanel::SceneAuthoringPanel(std::function<earth::VoxelScene *()> world,
+SceneAuthoringPanel::SceneAuthoringPanel(std::function<engine::IWorldEditor *()> world,
                                          std::function<void()> changed, QWidget *parent)
     : QWidget(parent), world_(std::move(world)), changed_(std::move(changed)) {
     auto *layout = new QVBoxLayout(this);
@@ -62,6 +65,9 @@ SceneAuthoringPanel::SceneAuthoringPanel(std::function<earth::VoxelScene *()> wo
     button(tr("导入目标模型…"), [this] { import(false); });
     button(tr("导入影像 / 高程工作区…"), [this] { import(true); });
     button(tr("地形抬升 / 降低 / 平整 / 平滑…"), [this] { sculpt(); });
+    button(tr("体素占用布尔…"), [this] { editVolume(false); });
+    button(tr("局部显示材质…"), [this] { editVolume(true); });
+    button(tr("撤销上次体素编辑"), [this] { undoVolume(); });
     button(tr("光学 / 红外 / 雷达属性…"), [this] { material(); });
     button(tr("目标撞击压扁…"), [this] { impactCrush(); });
     button(tr("时间 / 天气 / 雨雪…"), [this] { environment(); });
@@ -74,7 +80,7 @@ SceneAuthoringPanel::SceneAuthoringPanel(std::function<earth::VoxelScene *()> wo
     connect(timer, &QTimer::timeout, this, [this] { refresh(); });
     timer->start();
 }
-earth::VoxelScene &SceneAuthoringPanel::world() {
+engine::IWorldEditor &SceneAuthoringPanel::world() {
     auto *w = world_();
     if (!w)
         throw std::runtime_error("请先打开并等待体素专题加载完成");
@@ -110,10 +116,13 @@ void SceneAuthoringPanel::environment() {
     connect(rate,qOverload<double>(&QDoubleSpinBox::valueChanged),&dialog,refreshClock);
     refreshClock();
     auto* enabled=new QCheckBox(tr("启用场景统一天气"));enabled->setChecked(snapshot->weather.enabled);form->addRow(enabled);
+    auto* accumulation=new QCheckBox(tr("随仿真时间积水、积雪和融化"));
+    accumulation->setChecked(snapshot->weather.surfaceAccumulation);
+    form->addRow(accumulation);
     auto* presets=new QComboBox;
     presets->addItem(tr("选择天气预设"));
     for(const auto& p:std::vector<std::pair<const char*,const char*>>{{"晴朗","clear"},{"晴天积云","fair_clouds"},
-        {"多云","cloudy"},{"阴天","overcast"},{"厚乌云","storm_clouds"},{"晨昏云","twilight_clouds"},
+        {"多云","cloudy"},{"阴天","overcast"},{"厚乌云","storm_clouds"},{"雷暴","thunderstorm"},{"晨昏云","twilight_clouds"},
         {"小雨","light_rain"},{"中雨","moderate_rain"},{"大雨","heavy_rain"},
         {"小雪","light_snow"},{"中雪","moderate_snow"},{"大雪","heavy_snow"},{"雾","fog"}})
         presets->addItem(QString::fromUtf8(p.first),p.second);
@@ -142,18 +151,23 @@ void SceneAuthoringPanel::environment() {
         enabled->setChecked(true);
     });
     if(!accept(dialog,form))return;
-    json weather={{"enabled",enabled->isChecked()},{"initial",json::parse(initial->toPlainText().toStdString())},{"transitions",json::parse(transitions->toPlainText().toStdString())}};
-    auto commands=json::array();
+    json weather={{"enabled",enabled->isChecked()},{"surface_accumulation",accumulation->isChecked()},
+        {"initial",json::parse(initial->toPlainText().toStdString())},
+        {"transitions",json::parse(transitions->toPlainText().toStdString())}};
+    json patch={{"utc_origin",origin()},{"weather",weather}};
     if(snapshot->ocean&&sea->currentData().toInt()>=0){
         const int force=sea->currentData().toInt();
         const auto settings=earth::SceneWeather::load(weather).initial;
-        auto ocean=snapshot->ocean->encode();
-        earth::applySeaWindPreset(ocean,force,enabled->isChecked()?settings.windAzimuth:snapshot->ocean->windAzimuth);
-        weather["initial"]["wind_speed_mps"]=earth::seaWindPreset(force).windSpeed;
-        commands.push_back({{"kind","ocean"},{"ocean",std::move(ocean)}});
+        const double direction=enabled->isChecked()?settings.windAzimuth:snapshot->ocean->windAzimuth;
+        patch["sea_state"]={{"beaufort_force",force},{"wind_azimuth_deg",std::fmod(direction+360.,360.)}};
     }
-    commands.push_back({{"kind","environment"},{"utc_origin",origin()},{"weather",std::move(weather)}});
-    w.edit(commands,snapshot->revision);
+    if(w.snapshot()!=snapshot)throw std::runtime_error("Scene changed while editing the environment; reopen the dialog");
+    environment::Controller control(environment::voxelEnvironmentHost(w,"local-scene","qt-local-owner"));
+    const auto reply=control.handle({{"schema","vsgraysim.environment.command"},{"version",1},
+        {"operation","apply"},{"scene_id","local-scene"},{"instance_id","qt-local-owner"},
+        {"request_id",QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString()},
+        {"expected_revision",std::to_string(snapshot->revision)},{"patch",std::move(patch)}});
+    if(reply.at("status")!="applied")throw std::runtime_error(reply.at("error").at("message").get<std::string>());
     changed_();status_->setText(tr("时间与天气已写入场景；保存专题或检查点后可重开。"));
 }
 void SceneAuthoringPanel::run(std::function<void()> action) {
@@ -225,7 +239,7 @@ void SceneAuthoringPanel::sculpt() {
     f->addRow(note);
     if (!accept(d, f))
         return;
-    w.edit(json::array({{{"kind", "terrain_brush"},
+    engine::commitLandscape(w,{engine::LandscapeLayer::Terrain,snapshot,json::array({{{"kind", "terrain_brush"},
                          {"object", id},
                          {"brush",
                           {{"operation", mode->currentData().toString().toStdString()},
@@ -234,10 +248,82 @@ void SceneAuthoringPanel::sculpt() {
                            {"amount_m", amount->value()},
                            {"height_m", height->value()},
                            {"strength", strength->value()}}}}}),
-           snapshot->revision);
+           {}});
     status_->setText(tr("地形编辑已统一提交；请保存场景包"));
     changed_();
 }
+void SceneAuthoringPanel::editVolume(bool paint) {
+    auto& w=world();
+    const auto snapshot=w.snapshot();
+    const auto id=selected();
+    const auto& object=snapshot->objects.at(id);
+    if(!paint&&object.earth)throw std::invalid_argument("地理地形请使用高程笔刷");
+    const auto bounds=object.localBounds();
+    QDialog dialog(this);
+    dialog.setWindowTitle(paint?tr("局部显示材质"):tr("体素占用布尔"));
+    auto* form=new QFormLayout(&dialog);
+    auto* operation=new QComboBox(&dialog);
+    operation->addItem(tr("减去"),"subtract");
+    operation->addItem(tr("并入"),"union");
+    operation->addItem(tr("取交集"),"intersect");
+    if(!paint)form->addRow(tr("操作"),operation);
+    else operation->hide();
+    std::array<QDoubleSpinBox*,3> centre{},half{};
+    for(int axis=0;axis<3;++axis) {
+        const auto name=QString(QChar(char('X'+axis)));
+        centre[axis]=number(form,tr("%1 中心（m）").arg(name),.5*(bounds.min[axis]+bounds.max[axis]),-1.e7,1.e7,6);
+        half[axis]=number(form,tr("%1 半宽（m）").arg(name),
+            std::max(.001,.18*(bounds.max[axis]-bounds.min[axis])),.000001,1.e7,6);
+    }
+    QColor color(Qt::darkCyan);
+    auto* choose=new QPushButton(&dialog);
+    choose->setText(color.name());
+    QDoubleSpinBox *roughness=nullptr,*metalness=nullptr;
+    if(paint) {
+        form->addRow(tr("基础色"),choose);
+        connect(choose,&QPushButton::clicked,&dialog,[&] {
+            const auto selectedColor=QColorDialog::getColor(color,&dialog,tr("基础色（sRGB）"));
+            if(selectedColor.isValid()) {
+                color=selectedColor;
+                choose->setText(color.name());
+            }
+        });
+        roughness=number(form,tr("粗糙度"),.65,0,1);
+        metalness=number(form,tr("金属度"),0,0,1);
+    } else choose->hide();
+    if(!accept(dialog,form))return;
+    std::array<double,3> location{},extent{},low{},high{};
+    for(size_t axis=0;axis<3;++axis) {
+        location[axis]=centre[axis]->value();
+        extent[axis]=half[axis]->value();
+        low[axis]=location[axis]-extent[axis];
+        high[axis]=location[axis]+extent[axis];
+    }
+    json command;
+    if(paint)command={{"kind","visual_paint"},{"object",id},{"min_m",low},{"max_m",high},
+        {"color_srgb",{color.redF(),color.greenF(),color.blueF()}},
+        {"roughness",roughness->value()},{"metalness",metalness->value()}};
+    else command={{"kind","voxel_boolean"},{"object",id},{"operation",operation->currentData().toString().toStdString()},
+        {"shape",{{"type","box"},{"center_m",location},{"half_extent_m",extent}}}};
+    w.edit(json::array({command}),snapshot->revision);
+    voxelUndoBase_=snapshot;
+    voxelUndoResult_=w.snapshot();
+    changed_();
+    status_->setText(tr("体素编辑已提交，可保存场景包"));
+}
+
+void SceneAuthoringPanel::undoVolume() {
+    auto& w=world();
+    const auto state=w.snapshot();
+    if(!voxelUndoBase_||state!=voxelUndoResult_)
+        throw std::runtime_error("当前场景已变更，无法撤销这次体素编辑");
+    w.restoreAuthored(voxelUndoBase_,state->revision);
+    voxelUndoBase_.reset();
+    voxelUndoResult_.reset();
+    changed_();
+    status_->setText(tr("已撤销上次体素编辑"));
+}
+
 void SceneAuthoringPanel::material() {
     auto &w = world();
     const auto snapshot = w.snapshot();
@@ -256,6 +342,7 @@ void SceneAuthoringPanel::material() {
     auto *scope = new QComboBox;
     scope->addItem(tr("全部体素（清除旧分区覆盖）"), "whole");
     scope->addItem(tr("局部体素中心范围 AABB"), "region");
+    scope->addItem(tr("单体素 XYZ 索引"), "cell");
     f->addRow(tr("赋值范围"), scope);
     const auto &m = o.material;
     auto *temp = number(f, tr("温度（K）"), m.at("temperature_k"), 1, 5000);
@@ -293,10 +380,23 @@ void SceneAuthoringPanel::material() {
     const auto b = o.localBounds();
     QDoubleSpinBox *low[3];
     QDoubleSpinBox *high[3];
+    std::array<QSpinBox*,3> cell{};
     for (int a = 0; a < 3; ++a) {
         low[a] = number(f, tr("局部 %1 最小（m）").arg(QChar("XYZ"[a])), b.min[a]);
         high[a] = number(f, tr("局部 %1 最大（m）").arg(QChar("XYZ"[a])), b.max[a]);
+        cell[a]=new QSpinBox;
+        cell[a]->setRange(0,3999999);
+        f->addRow(tr("体素 %1 索引").arg(QChar("XYZ"[a])),cell[a]);
     }
+    const auto updateScope=[&]{
+        for (size_t a=0;a<3;++a) {
+            f->setRowVisible(low[a],scope->currentData()=="region");
+            f->setRowVisible(high[a],scope->currentData()=="region");
+            f->setRowVisible(cell[a],scope->currentData()=="cell");
+        }
+    };
+    connect(scope,&QComboBox::currentIndexChanged,&d,updateScope);
+    updateScope();
     auto *note = new QLabel(tr("参数为人工设定，不是实测标定。RCS "
                                "仍由形状、视角、频率与散射模型计算。多波段属性不等于 RGB 贴图颜色。"));
     note->setWordWrap(true);
@@ -332,8 +432,10 @@ void SceneAuthoringPanel::material() {
                             {{"kind", "sensor_materials"}, {"object", id}, {"sensor_materials", nullptr}}}),
                snapshot->revision);
     } else {
-        json region = {{"min_m", {low[0]->value(), low[1]->value(), low[2]->value()}},
-                       {"max_m", {high[0]->value(), high[1]->value(), high[2]->value()}}};
+        const json region=scope->currentData()=="cell"
+            ? json{{"cell",{cell[0]->value(),cell[1]->value(),cell[2]->value()}}}
+            : json{{"min_m",{low[0]->value(),low[1]->value(),low[2]->value()}},
+                   {"max_m",{high[0]->value(),high[1]->value(),high[2]->value()}}};
         w.edit(
             json::array(
                 {{{"kind", "sensor_paint"}, {"object", id}, {"material", properties}, {"region", region}}}),
@@ -357,7 +459,7 @@ void SceneAuthoringPanel::impactCrush() {
     form->addRow(enabled);
     const auto size=target.localBounds().max-target.localBounds().min;
     auto* radius=number(form,tr("接触影响半径（m）"),
-        target.body.crushRadius>0.?target.body.crushRadius:std::clamp(vsg::length(size)*.28,.05,50.),.05,50.,2);
+        target.body.crushRadius>0.?target.body.crushRadius:std::clamp(glm::length(size)*.28,.05,50.),.05,50.,2);
     auto* speed=number(form,tr("起始压扁速度（m/s）"),target.body.crushYieldSpeed,.1,100.,2);
     auto* strain=number(form,tr("变形强度上限"),target.body.crushMaxStrain,.05,.85,2);
     auto* explanation=new QLabel(tr("目标进入动态刚体阶段后生效。首次超过阈值的有效碰撞重建受压体素。"));
@@ -378,10 +480,11 @@ void SceneAuthoringPanel::import(bool terrain) {
     const auto file = QFileDialog::getOpenFileName(
         this, terrain ? tr("导入地形影像高程源") : tr("导入目标模型"), terrain ? "config/earth" : "",
         terrain ? tr("地图工程 (*.json *.ter *.vsgterrain)")
-                : tr("目标模型 (*.vsg *.vsgt *.vsgb *.obj *.glb *.gltf *.fbx *.dae *.ply *.stl *.3ds *.usd *.usda *.usdc)"));
+                : tr("目标模型 (*.vsg *.vsgt *.vsgb *.osg *.osgt *.osgb *.ive *.obj *.glb *.gltf *.fbx *.dae *.ply *.stl *.3ds *.usd *.usda *.usdc)"));
     if (file.isEmpty())
         return;
     const auto suffix = QFileInfo(file).suffix().toLower();
+    const bool osg = suffix == "ive" || suffix == "osg" || suffix == "osgt" || suffix == "osgb";
     const bool usd = suffix == "usd" || suffix == "usda" || suffix == "usdc";
     QDialog d(this);
     d.setWindowTitle(terrain ? tr("地形物理工作区") : tr("目标体素化"));
@@ -412,8 +515,13 @@ void SceneAuthoringPanel::import(bool terrain) {
         units = number(f, tr("源单位到米"), 1, 1e-9, 1e6, 9);
         up = new QComboBox;
         up->addItems({"y", "z"});
-        if (file.endsWith(".ive") || file.endsWith(".osg") || file.endsWith(".osgb"))
+        if (osg) {
             up->setCurrentText("z");
+            auto* converted=new QLabel(tr("旧格式读取同路径的 .native.glb、.native.gltf 或 .native.obj，"
+                                          "也可沿用同名 VSGB。单位和向上轴以已转换文件为准。"),&d);
+            converted->setWordWrap(true);
+            f->addRow(converted);
+        }
         f->addRow(tr("向上轴"), up);
         if (usd) {
             units->setEnabled(false);
@@ -480,6 +588,6 @@ void SceneAuthoringPanel::import(bool terrain) {
         {"objects", json::array({object})}};
     importBase_ = snapshot;
     status_->setText(tr("后台准备中…编辑器可继续查看，场景变化后将拒绝过期导入"));
-    import_.emplace(earth::VoxelScene::prepareImportAsync(document));
+    import_.emplace(engine::assets().prepare(document));
 }
 } // namespace vsgraysim::ui

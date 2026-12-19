@@ -1,8 +1,10 @@
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 #include <vsgraysim/earth/VoxelSensorSession.h>
 #include <vsgraysim/earth/VoxelSceneSensors.h>
 #include <vsgraysim/earth/VoxelOcean.h>
 #include <vsgraysim/earth/VoxelEarthPatch.h>
 #include <vsgraysim/earth/VoxelScenePackage.h>
+#include <vsgraysim/earth/EmissionEncoding.h>
 #include <vsgraysim/earth/ScenePresentation.h>
 #include <vsgraysim/earth/SceneAcoustics.h>
 #include "audio/SceneAudioMixer.h"
@@ -19,14 +21,21 @@
 #include "display/SonarDisplayPanel.h"
 #include "../src/earth/VoxelSensorMaterials.h"
 #include "earth_unified_capture.h"
+#include <vsgraysim/render/DevicePageBudget.h>
+#include <vsgraysim/render/SceneGpuPages.h>
+#include <vsgraysim/render/VoxelSceneResources.h>
+#include <vsgraysim/render/VulkanGeometryPagePool.h>
+#include <vsgraysim/render/VulkanTexturePagePool.h>
+#include <vsgraysim/render/LocalLightingAttachments.h>
 #include "viewport3d/Viewport3DView.h"
 #include "viewport3d/ViewportConfig.h"
 #include "viewport3d/EarthViewFeature.h"
 #include "viewport3d/VoxelSceneFeature.h"
 #include "viewport3d/EnvFeatures.h"
 #include "viewport3d/VsgQtWidget.h"
-#include <simcore/GeoNavigation.h>
+#include <vsgraysim/scene_adapter/GeoNavigation.h>
 #include "../src/earth/VoxelTerrain.h"
+#include "../src/earth/VoxelSurfaceAppearance.h"
 #include "../src/earth/VoxelDynamics.h"
 #include <QApplication>
 #include <QElapsedTimer>
@@ -35,30 +44,31 @@
 #include <QDockWidget>
 #include <QLabel>
 #include <QPainter>
+#include <QResizeEvent>
 #include <QToolBar>
 #include <QTimer>
 #include <QThread>
 #include <vsg/all.h>
 
-#include <vsgXchange/all.h>
-#include <vsgXchange/assimp.h>
+#include <vsgraysim/core/DisplayAsset.h>
 #include <fstream>
 #include <iostream>
 #include <filesystem>
 #include <limits>
 #include <algorithm>
 
+using vsgraysim::earth::operator*;
 namespace {
 using namespace vsgraysim;using namespace vsgraysim::earth;using namespace vsgraysim::viewport3d;
 using namespace rockyenv::sensor;using json=nlohmann::json;
 void require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
 void pump(int ms){QElapsedTimer timer;timer.start();do{QApplication::processEvents(QEventLoop::AllEvents,10);QThread::msleep(1);}while(timer.elapsed()<ms);}
-vsg::dvec3 occupiedCentre(const VoxelSceneObject& o) {
+glm::dvec3 occupiedCentre(const VoxelSceneObject& o) {
     const auto n=o.volume->dimensions();const auto origin=o.volume->gridOrigin();const auto target=o.localCentreOfMass();
-    vsg::dvec3 result=target;double best=std::numeric_limits<double>::infinity();
+    glm::dvec3 result=target;double best=std::numeric_limits<double>::infinity();
     for(size_t i=0;i<o.volume->cellCount();++i)if(o.volume->occupancy()[i]) {
-        const auto p=origin+vsg::dvec3(i%n[0]+.5,i/n[0]%n[1]+.5,i/(n[0]*n[1])+.5)*o.volume->resolution_m;
-        const double d=vsg::length(p-target);if(d<best){best=d;result=p;}
+        const auto p=origin+glm::dvec3(i%n[0]+.5,i/n[0]%n[1]+.5,i/(n[0]*n[1])+.5)*o.volume->resolution_m;
+        const double d=glm::length(p-target);if(d<best){best=d;result=p;}
     }
     return result;
 }
@@ -79,7 +89,7 @@ void runTerrainCollision(VoxelSceneFeature& feature,Viewport3DView& view,const Q
     const auto& terrainId=terrain->first;
     const auto& bounds=terrain->second.surface();
     const double seamX=(bounds.min_x+bounds.max_x)*.5, seamZ=(bounds.min_z+bounds.max_z)*.5;
-    const vsg::dvec3 down{0,-1,0};
+    const glm::dvec3 down{0,-1,0};
     const auto height=[&](double x,double z) {
         const auto hit=raycastVoxelScene(*scene.snapshot(),{x,bounds.max_height+100,z},down,5000,true);
         require(bool(hit),"missing terrain collision fixture ground");
@@ -222,7 +232,7 @@ void runTerrainCollision(VoxelSceneFeature& feature,Viewport3DView& view,const Q
         left+=contactLeft;right+=contactRight;across+=contactLeft&&contactRight;
         if(tick==20||tick==40||tick==75)for(double x:{seamX-3.,seamX-.02,seamX+.02,seamX+3.,seamX+125.}) {
             const vsg::dvec3 origin{x,craterY+160,seamZ+9.25};
-            const auto visual=scene.raycast(origin,down,750),rigid=scene.rigidRaycast(origin,down,750);
+            const auto visual=scene.raycast(simcore::toBody(origin),down,750),rigid=scene.rigidRaycast(simcore::toBody(origin),down,750);
             require(visual&&rigid&&visual->object==rigid->object,"cut/seam collision hit disagrees with the visible triangles");
             maxRangeDelta=std::max(maxRangeDelta,std::abs(visual->distance-rigid->distance));
         }
@@ -233,7 +243,7 @@ void runTerrainCollision(VoxelSceneFeature& feature,Viewport3DView& view,const Q
                 const auto box=body.localBounds();
                 double distance=std::numeric_limits<double>::infinity();
                 for(double x:{box.min.x,box.max.x})for(double y:{box.min.y,box.max.y})for(double z:{box.min.z,box.max.z}) {
-                    const auto p=pose*vsg::dvec3(x,y,z);
+                    const auto p=pose*glm::dvec3(x,y,z);
                     distance=std::min(distance,std::abs(p.y-height(p.x,p.z)));
                 }
                 // A contact can occur inside the fixed step and be released
@@ -248,14 +258,14 @@ void runTerrainCollision(VoxelSceneFeature& feature,Viewport3DView& view,const Q
         if(tick==10||tick==50||tick==90) {
             const auto& animated=state->objects.at("hinged-part");
             const auto pose=animated.pose(tick,dt);
-            const auto tip=pose*vsg::dvec3(5.8,.4,0);
+            const auto tip=pose*glm::dvec3(5.8,.4,0);
             require(tick==50||(tick==10?tip.x>seamX:tip.x<seamX),"hinged part did not cross the terrain block seam");
-            const auto testRay=pose*vsg::dvec3(4,3,0);
+            const auto testRay=pose*glm::dvec3(4,3,0);
             const auto visible=scene.raycast(testRay,down,5),rigid=scene.rigidRaycast(testRay,down,5);
             require(animated.volume==hingeVolume&&visible&&rigid&&visible->object=="hinged-part"&&rigid->object==visible->object&&
                     std::abs(visible->distance-rigid->distance)<.001,"animated voxel part lost its occupied geometry or collision pose");
             capture(tick==10?"hinge-start.png":tick==50?"hinge-mid.png":"hinge-end.png",hinge+vsg::dvec3(2,0,-2),{-8,10,13});
-            require(feature.display().placements.at("hinged-part")->matrix==pose,"animated voxel display pose differs from its collision pose");
+            require(feature.display().placements.at("hinged-part")->matrix==simcore::toScene(pose),"animated voxel display pose differs from its collision pose");
             ++animationChecks;
         }
     }
@@ -268,7 +278,7 @@ void runTerrainCollision(VoxelSceneFeature& feature,Viewport3DView& view,const Q
     optical.profile.width=9;optical.profile.height=7;optical.profile.fov_deg=1.;
     optical.profile.detector.integration_ms=1.;optical.profile.band=BandSpec::make(BandType::TV);
     auto infrared=optical;infrared.id=902;infrared.profile.band=BandSpec::make(BandType::MWIR);
-    VoxelSensorSession sensors(scene,{optical,infrared},view.context().window()->getOrCreateDevice(),"terrain-collision-capture");
+    VoxelSensorSession sensors(scene,{optical,infrared},view.context().sensorDevice(),"terrain-collision-capture");
     const auto rayOrigin=[&](uint32_t id){return vsg::dvec3(seamX+(id==optical.id?-.02:.02),craterY+160,seamZ+9.25);};
     scheduleDamage(103,seamX,seamZ+9.25,58.);
     size_t products=0;
@@ -278,11 +288,11 @@ void runTerrainCollision(VoxelSceneFeature& feature,Viewport3DView& view,const Q
         const auto elapsed=step(tick);
         if(tick==103)events.push_back(elapsed);
         sensors.advanceTo(tick*dt,[&](uint32_t id,double){
-            GpuAperture aperture;aperture.position=rayOrigin(id);aperture.forward=down;aperture.up={0,0,-1};return aperture;
+            GpuAperture aperture;aperture.position=simcore::toBody(rayOrigin(id));aperture.forward=down;aperture.up={0,0,-1};return aperture;
         },{},[&](GpuMeasurementProduct&& product) {
             constexpr size_t pixel=(3*9+4)*4+3;
             const auto truth=scene.sample((product.start_time+product.end_time)*.5);
-            const auto hit=raycastVoxelScene(*truth,rayOrigin(product.sensor_id),down,750);
+            const auto hit=raycastVoxelScene(*truth,simcore::toBody(rayOrigin(product.sensor_id)),down,750);
             require(hit&&hit->object==terrainId&&product.rgba.size()>pixel,"GPU sensor missed the canonical crater floor");
             gpuRangeError=std::max(gpuRangeError,std::abs(product.rgba[pixel]*1000.-hit->distance));
             measuredRevisions.insert(truth->contentRevision);
@@ -322,7 +332,7 @@ void runPageTraversal(VoxelSceneFeature& feature, Viewport3DView& view, const QS
     auto* camera = view.context().camera()->viewMatrix.cast<vsg::LookAt>().get();
     const auto out = std::filesystem::absolute(output.toStdString());
     std::filesystem::create_directories(out);
-    const vsg::dvec3 downward{0,-1,0};
+    const glm::dvec3 downward{0,-1,0};
     const auto ground = [&](double atX, double atZ) {
         const auto hit = raycastVoxelScene(*scene.snapshot(), {atX, box.max.y + 20, atZ},
                                           downward, box.max.y - box.min.y + 21, true);
@@ -364,6 +374,7 @@ void runPageTraversal(VoxelSceneFeature& feature, Viewport3DView& view, const QS
     view.setAutoFrame(false);
     view.setIdleSuspend(false);
     json residency = json::array();
+    json retainedPages;
     const auto expectPages = VoxelScenePackage::inspect(topic.toStdString()).contains("terrain_pages");
     if (expectPages) {
         for (double location : {-4.5, 4.5, -4.5}) {
@@ -385,6 +396,16 @@ void runPageTraversal(VoxelSceneFeature& feature, Viewport3DView& view, const QS
             residency[1].at("evictions") <= residency[0].at("evictions") ||
             residency[2].at("loads") <= residency[1].at("loads"))
             throw std::runtime_error("moving the camera did not unload and reload terrain geometry: " + residency.dump());
+        const double otherX=x+double(n[0]/4)*cell;
+        const double otherZ=z+double(n[2]/4)*cell;
+        scene.edit(json::array({{{"kind","terrain_brush"},{"object",terrain->first},
+            {"brush",{{"operation","lower"},{"center_m",{otherX,ground(otherX,otherZ),otherZ}},
+                {"radius_m",cell*1.5},{"amount_m",cell*.25}}}}}),scene.snapshot()->revision);
+        pacedRender();
+        retainedPages=feature.terrainDisplayPageStats().at(terrain->first);
+        if (!std::getenv("VSGRAYSIM_SCENE_REBUILD_ALL"))
+            require(retainedPages.at("reused_resident_pages").get<size_t>()>0,
+                    "editing the opposite terrain quadrant reuploaded the resident page");
     }
     setCamera(-1);
     for (int i = 0; i < 5; ++i) pacedRender();
@@ -423,12 +444,12 @@ void runPageTraversal(VoxelSceneFeature& feature, Viewport3DView& view, const QS
     vis.profile.band = BandSpec::make(BandType::TV);
     QElapsedTimer gpuSetup;
     gpuSetup.start();
-    VoxelSensorSession sensors(scene, {ir, vis}, view.context().window()->getOrCreateDevice(), "terrain-page-acceptance");
+    VoxelSensorSession sensors(scene, {ir, vis}, view.context().sensorDevice(), "terrain-page-acceptance");
     const double sensorReadyMs = gpuSetup.nsecsElapsed() / 1e6;
     vsg::dvec3 sensing;
     const auto aperture = [&](uint32_t, double) {
         GpuAperture a;
-        a.position = sensing;
+        a.position = simcore::toBody(sensing);
         a.forward = downward;
         a.up = {0,0,-1};
         return a;
@@ -456,7 +477,7 @@ void runPageTraversal(VoxelSceneFeature& feature, Viewport3DView& view, const QS
         require(tick.steps == 1 && !tick.pendingSteps, "terrain traversal missed a simulation step");
         sensors.advanceTo(next, aperture, environment, [&](GpuMeasurementProduct&& product) {
             const auto truth = scene.sample((product.start_time + product.end_time) * .5);
-            const auto hit = raycastVoxelScene(*truth, sensing, downward, 2000);
+            const auto hit = raycastVoxelScene(*truth, simcore::toBody(sensing), downward, 2000);
             constexpr size_t pixel = (3 * 9 + 4) * 4 + 3;
             require(hit && product.rgba.size() > pixel, "terrain traversal has no sensor range");
             maxSensorError = std::max(maxSensorError, std::abs(product.rgba[pixel] * 1000. - hit->distance));
@@ -503,6 +524,7 @@ void runPageTraversal(VoxelSceneFeature& feature, Viewport3DView& view, const QS
         {"gpu_measurements", measurements}, {"gpu_range_max_error_m", maxSensorError},
         {"stable_utc", stableUtc}, {"seam_xz_m", {x, z}}, {"cell_size_m", cell},
         {"damaged_checkpoint_roundtrip", true}, {"runtime_geometry_residency", residency},
+        {"resident_pages_after_remote_edit",retainedPages},
         {"peak_render_sample_ms", *std::max_element(frameMs.begin(), frameMs.end())}};
     std::ofstream(out / "traverse.json") << report.dump(2) << '\n';
 }
@@ -531,12 +553,12 @@ void runThermalCapture(VoxelScene& scene, Viewport3DView& view, const QString& o
         sensor.profile.band = BandSpec::make(i%2 ? BandType::LWIR : BandType::MWIR);
         specifications.push_back(sensor);
     }
-    VoxelSensorSession sensors(scene,specifications,view.context().window()->getOrCreateDevice(),"thermal-field-acceptance");
+    VoxelSensorSession sensors(scene,specifications,view.context().sensorDevice(),"thermal-field-acceptance");
     auto aperture = [](uint32_t id,double) {
         GpuAperture a;
-        a.position = id<=2 ? vsg::dvec3(-200,1350,810) : vsg::dvec3(-7,489,-7);
-        const auto point = id<=2 ? vsg::dvec3(-200,400,200) : vsg::dvec3(-16,477.7,-16);
-        a.forward = vsg::normalize(point-a.position);
+        a.position = id<=2 ? glm::dvec3(-200,1350,810) : glm::dvec3(-7,489,-7);
+        const auto point = id<=2 ? glm::dvec3(-200,400,200) : glm::dvec3(-16,477.7,-16);
+        a.forward = glm::normalize(point-a.position);
         return a;
     };
     const auto model = simcore::geo::makeEnuToWorldMatrix(initial->anchor);
@@ -545,7 +567,7 @@ void runThermalCapture(VoxelScene& scene, Viewport3DView& view, const QString& o
         const auto utc = sceneUtc(state->utcOrigin,t);
         rockyenv::EnvFrame frame;
         frame.model = model;
-        frame.cam_pos_enu = aperture(id,t).position;
+        frame.cam_pos_enu = simcore::toScene(aperture(id,t).position);
         frame.cam_pos_world = model*frame.cam_pos_enu;
         frame.time_sec = t;
         frame.year=utc.year;frame.month=utc.month;frame.day=utc.day;frame.hours_utc=utc.hours;
@@ -753,7 +775,7 @@ void runG63Motion(VoxelSceneFeature& feature,Viewport3DView& view,const QString&
         const auto s=scene.snapshot();
         require(!advanced.pendingSteps&&std::abs(s->timeSeconds()-seconds)<1e-9,"G 63 time source fell behind");
         view.context().setSimulationTime(s->timeSeconds());
-        const auto pose=[&](const auto& id){return s->objects.at(id).pose(s->tick,s->fixedStep);};
+        const auto pose=[&](const auto& id){return simcore::toScene(s->objects.at(id).pose(s->tick,s->fixedStep));};
         const auto body=pose("g63-body");
         const auto& angles=frame.at("parts");
         for(const auto* id:wheelIDs){
@@ -780,8 +802,8 @@ void runG63Motion(VoxelSceneFeature& feature,Viewport3DView& view,const QString&
                 for(const auto& coords:points){
                     const auto candidate=door*coordinate(coords);
                     const auto start=candidate+outward*.08;
-                    const auto hit=raycastVoxelScene(*s,start,-outward,.14,false,id);
-                    const auto bullet=scene.rigidRaycast(start,-outward,.14);
+                    const auto hit=raycastVoxelScene(*s,simcore::toBody(start),simcore::toBody(-outward),.14,false,id);
+                    const auto bullet=scene.rigidRaycast(simcore::toBody(start),simcore::toBody(-outward),.14);
                     if(hit&&bullet&&bullet->object==id&&std::abs(hit->distance-.08)<.003&&
                        std::abs(hit->distance-bullet->distance)<.003){
                         report["material_ray_hits"].push_back({{"door",id},{"component",material},
@@ -852,7 +874,7 @@ void runDeckTakeoff(VoxelSceneFeature& feature,Viewport3DView& view,const QStrin
         {"source_imagery_m",initial->objects.at("taipei-coast").surface().imagery_spacing_m},
         {"fps",fps},{"shots",json::array()}};
     const auto poseOf=[](const VoxelSceneSnapshot& state,const char* id){
-        return state.objects.at(id).pose(state.tick,state.fixedStep);
+        return simcore::toScene(state.objects.at(id).pose(state.tick,state.fixedStep));
     };
     const auto checkMatrix=[](const vsg::dmat4& actual,const vsg::dmat4& expected,const char* message){
         for(unsigned c=0;c<4;++c)for(unsigned r=0;r<4;++r)
@@ -892,10 +914,10 @@ void runDeckTakeoff(VoxelSceneFeature& feature,Viewport3DView& view,const QStrin
                 const auto& item=state->objects.at(id);
                 const auto& data=rotors.at(id);
                 const auto speed=data.at("rpm").get<double>();
-                require(data.at("tick")==state->tick&&std::abs(vsg::length(item.angularVelocity)-std::abs(speed)*vsg::PI/30.)<1e-8,
+                require(data.at("tick")==state->tick&&std::abs(glm::length(item.angularVelocity)-std::abs(speed)*vsg::PI/30.)<1e-8,
                     "rotor speed and angular velocity disagree");
-                checkMatrix(poseOf(*state,id),body*vsg::translate(item.rotor->pivot)*
-                    vsg::rotate(vsg::radians(data.at("angle_deg").get<double>()),item.rotor->axis),
+                checkMatrix(poseOf(*state,id),body*vsg::translate(simcore::toScene(item.rotor->pivot))*
+                    vsg::rotate(vsg::radians(data.at("angle_deg").get<double>()),simcore::toScene(item.rotor->axis)),
                     "rotor hub or phase does not match published state");
             }
             const double expectedMain=stillIndex==0?0.:stillIndex==90?143.:286.;
@@ -921,12 +943,12 @@ void runDeckTakeoff(VoxelSceneFeature& feature,Viewport3DView& view,const QStrin
             if(seconds<liftoff)for(const auto& gear:reference.at("gear_contacts_local_m")){
                 const auto sole=body*D(gear.at(0),gear.at(1),gear.at(2));
                 const auto start=sole+D(0,.4,0);
-                const auto deck=raycastVoxelScene(*state,start,{0,-1,0},1.,false,"vessel");
+                const auto deck=raycastVoxelScene(*state,simcore::toBody(start),{0,-1,0},1.,false,"vessel");
                 require(bool(deck),"no occupied flight deck under landing gear");
                 const double gap=sole.y-deck->position.y;
                 require(gap>0.&&gap<.035,"parked landing gear does not align with the flight deck");
                 const auto belowWheel=sole-D(0,gap*.5,0);
-                const auto bullet=scene.rigidRaycast(belowWheel,{0,-1,0},1.);
+                const auto bullet=scene.rigidRaycast(simcore::toBody(belowWheel),{0,-1,0},1.);
                 require(bullet&&bullet->object=="vessel"&&std::abs(bullet->position.y-deck->position.y)<.004,
                     "flight deck collision and scene ray are inconsistent");
                 sample["gear_ray_gaps_m"].push_back(gap);
@@ -995,15 +1017,15 @@ void runSonarCrossing(VoxelEquipmentSource& source,VoxelSceneFeature& feature,Vi
     const auto& submersible=initial->objects.at(subId);
     const auto propeller=initial->objects.find("diesel-propeller");
     const auto bounds=submersible.localBounds();
-    const auto centre=diesel?(bounds.min+bounds.max)/2.:D{};
+    const auto centre=diesel?simcore::toScene((bounds.min+bounds.max)/2.):D{};
     const auto dimensions=bounds.max-bounds.min;
     vsg::dbox visible;
-    for(const auto& point:submersible.surface().vertices())visible.add(point);
+    for(const auto& point:submersible.surface().vertices())visible.add(simcore::toScene(point));
     if(propeller!=initial->objects.end()){
         const auto& part=propeller->second;
-        const auto relative=vsg::inverse(submersible.pose(initial->tick,initial->fixedStep))*
+        const auto relative=glm::inverse(submersible.pose(initial->tick,initial->fixedStep))*
             part.pose(initial->tick,initial->fixedStep);
-        for(const auto& point:part.surface().vertices())visible.add(relative*point);
+        for(const auto& point:part.surface().vertices())visible.add(simcore::toScene(relative*point));
     }
     const auto visibleExtent=visible.max-visible.min;
     if(diesel)require(vsg::length(visibleExtent-D{65.265280,12.9,10.3})<.04,
@@ -1029,7 +1051,7 @@ void runSonarCrossing(VoxelEquipmentSource& source,VoxelSceneFeature& feature,Vi
     view.setAutoFrame(false);
     view.setIdleSuspend(false);
     const auto pose=[](const VoxelSceneSnapshot& snap,const std::string& id){
-        return snap.objects.at(id).pose(snap.tick,snap.fixedStep);
+        return simcore::toScene(snap.objects.at(id).pose(snap.tick,snap.fixedStep));
     };
     for(int i=0;i<=lastFrame;++i){
         const auto now=uint64_t(i*2);
@@ -1137,7 +1159,7 @@ void runDieselPropeller(VoxelEquipmentSource& source,VoxelSceneFeature& feature,
     const auto& initialPart=initial->objects.at(id);
     require(initialPart.rotor&&initial->tick==0&&initial->fixedStep==.02,"propeller capture needs a fresh 50 Hz scene");
     const auto& drive=*initialPart.rotor;
-    require(drive.carrier=="diesel-submarine"&&drive.axis==D(1,0,0),"propeller shaft does not follow the reviewed asset");
+    require(drive.carrier=="diesel-submarine"&&drive.axis==glm::dvec3(1,0,0),"propeller shaft does not follow the reviewed asset");
     const auto directory=std::filesystem::absolute(output.toStdString());
     std::filesystem::create_directories(directory/"frames");
     const auto chart=simcore::geo::makeEnuToWorldMatrix(initial->anchor);
@@ -1166,7 +1188,7 @@ void runDieselPropeller(VoxelEquipmentSource& source,VoxelSceneFeature& feature,
         const auto& telemetry=platform.at("rotors").at(id);
         const double rpm=telemetry.at("rpm");
         const auto angle=vsg::radians(telemetry.at("angle_deg").get<double>());
-        const auto expected=carrier*vsg::translate(drive.pivot)*vsg::rotate(angle,drive.axis);
+        const auto expected=carrier*spatial::translation(drive.pivot)*spatial::rotation(angle,drive.axis);
         for(unsigned col=0;col<4;++col)for(unsigned row=0;row<4;++row)
             require(std::abs(rotorPose[col][row]-expected[col][row])<1e-8,"shaft pose differs from published phase");
         require(telemetry.at("tick")==tick&&std::abs(part.angularVelocity.x-rpm*vsg::PI/30.)<1e-8,
@@ -1175,14 +1197,14 @@ void runDieselPropeller(VoxelEquipmentSource& source,VoxelSceneFeature& feature,
             std::array<bool,32> mask{};
             for(size_t i=0;i<mask.size();++i){
                 const double phase=2.*vsg::PI*i/mask.size();
-                const auto origin=shaft+D{-2.,1.43*std::cos(phase),1.43*std::sin(phase)};
+                const auto origin=shaft+glm::dvec3{-2.,1.43*std::cos(phase),1.43*std::sin(phase)};
                 mask[i]=bool(raycastVoxelScene(*snapshot,origin,{1,0,0},3.,false,id));
             }
             if(tick==190)firstMask=mask;
             else rotatingSurface=firstMask!=mask;
         }
-        camera->eye=chart*(shaft+D{-4.8,1.4,2.9});
-        camera->center=chart*shaft;
+        camera->eye=chart*simcore::toScene(shaft+glm::dvec3{-4.8,1.4,2.9});
+        camera->center=chart*simcore::toScene(shaft);
         feature.bindSnapshot(snapshot,source.presentationState(*snapshot));
         view.context().setSimulationTime(snapshot->timeSeconds());
         view.markActivity();
@@ -1190,7 +1212,7 @@ void runDieselPropeller(VoxelEquipmentSource& source,VoxelSceneFeature& feature,
         view.renderFrame();
         const auto image=view.grabFrame();
         renders.push_back(measured.nsecsElapsed()/1e6);
-        require(feature.display().placements.at(id)->matrix==rotorPose,"rendered propeller missed its simulation pose");
+        require(feature.display().placements.at(id)->matrix==simcore::toScene(rotorPose),"rendered propeller missed its simulation pose");
         const auto save=[&](const auto& path){
             require(!image.isNull()&&image.save(QString::fromStdString(path.string())),"Vulkan propeller frame was not saved");
         };
@@ -1202,21 +1224,21 @@ void runDieselPropeller(VoxelEquipmentSource& source,VoxelSceneFeature& feature,
             double flowSpeed=0.;
             double plumeLength=0.,stationaryLength=0.;
             if(drive.waterJet&&rpm>0.){
-                require(jets.size()==1&&vsg::length(jets.front().hub-shaft)<1e-8&&
+                require(jets.size()==1&&glm::length(jets.front().hub-shaft)<1e-8&&
                     std::abs(jets.front().spin-rpm*vsg::PI/30.)<1e-8&&jets.front().axis.x<-.99,
                     "propeller jet disagrees with the submerged shaft");
                 flowSpeed=jets.front().speed;
                 require(flowSpeed>0.,"rotating propeller did not drive any water movement");
-                plumeLength=vsg::length(jets.front().plume);
+                plumeLength=glm::length(jets.front().plume);
                 auto stationary=*snapshot;
                 stationary.objects.at(id).velocity=snapshot->ocean->current;
                 const auto stationaryJets=oceanPropellerJets(stationary);
                 require(stationaryJets.size()==1,"stationary shaft did not stir the water");
-                stationaryLength=vsg::length(stationaryJets.front().plume);
+                stationaryLength=glm::length(stationaryJets.front().plume);
                 require(plumeLength>stationaryLength,"plume did not elongate with the platform's advance");
                 if(tick==190){
-                    camera->eye=chart*(shaft+D{-7.2,3.2,14.});
-                    camera->center=chart*(shaft+D{-4.2,0.,0.});
+                    camera->eye=chart*simcore::toScene(shaft+glm::dvec3{-7.2,3.2,14.});
+                    camera->center=chart*simcore::toScene(shaft+glm::dvec3{-4.2,0.,0.});
                     const auto sideShot=[&](VoxelSceneSnapshotPtr shot,const char* filename){
                         feature.bindSnapshot(std::move(shot));
                         view.markActivity();
@@ -1227,8 +1249,8 @@ void runDieselPropeller(VoxelEquipmentSource& source,VoxelSceneFeature& feature,
                     };
                     sideShot(std::make_shared<VoxelSceneSnapshot>(std::move(stationary)),"04-side-zero-through-water-speed.png");
                     sideShot(snapshot,"05-side-underway.png");
-                    camera->eye=chart*(shaft+D{-4.8,1.4,2.9});
-                    camera->center=chart*shaft;
+                    camera->eye=chart*simcore::toScene(shaft+glm::dvec3{-4.8,1.4,2.9});
+                    camera->center=chart*simcore::toScene(shaft);
                 }
             }else require(jets.empty(),"stationary or disabled propeller emitted a jet");
             save(directory/named->second);
@@ -1254,7 +1276,7 @@ void runEnvironmentMotion(VoxelEquipmentSource& source,VoxelSceneFeature& featur
     require(subject.poseTrack&&subject.poseTrack->size()==2,"wave/gust capture requires a two-key route");
     const auto& from=subject.poseTrack->front();
     const auto& to=subject.poseTrack->back();
-    const D velocity=(to.position-from.position)/(to.seconds-from.seconds);
+    const auto velocity=(to.position-from.position)/(to.seconds-from.seconds);
     const auto chart=simcore::geo::makeEnuToWorldMatrix(initial->anchor);
     const auto up=chart*vsg::dvec4(0,1,0,0);
     const auto camera=view.context().camera()->viewMatrix.cast<vsg::LookAt>();
@@ -1267,7 +1289,7 @@ void runEnvironmentMotion(VoxelEquipmentSource& source,VoxelSceneFeature& featur
     const bool hideHullSpray=ship&&std::getenv("VSGRAYSIM_CAPTURE_WITHOUT_HULL_SPRAY");
     std::filesystem::create_directories(directory/"frames");
     json report={{"object",id},{"response_enabled",enabled},{"fps",25},{"utc_origin",initial->utcOrigin},
-        {"nominal_speed_mps",vsg::length(velocity)},{"hull_spray_visible",!hideHullSpray},{"samples",json::array()}};
+        {"nominal_speed_mps",glm::length(velocity)},{"hull_spray_visible",!hideHullSpray},{"samples",json::array()}};
     double maxHeave=0.,maxRoll=0.,maxPitch=0.;
     size_t minimumFoam=0;
     unsigned splashCount=0;
@@ -1286,7 +1308,7 @@ void runEnvironmentMotion(VoxelEquipmentSource& source,VoxelSceneFeature& featur
         const auto& object=snapshot->objects.at(id);
         const auto pose=object.pose(tick,snapshot->fixedStep);
         const auto nominal=from.position+velocity*snapshot->timeSeconds();
-        const auto relative=vsg::inverse(vsg::rotate(from.rotation))*pose;
+        const auto relative=glm::inverse(spatial::rotation(from.rotation))*pose;
         const double heave=pose[3][1]-nominal.y;
         const double roll=vsg::degrees(std::atan2(relative[0][1],relative[0][0]));
         const double pitch=vsg::degrees(std::atan2(-relative[2][1],relative[1][1]));
@@ -1296,28 +1318,28 @@ void runEnvironmentMotion(VoxelEquipmentSource& source,VoxelSceneFeature& featur
         if(ship&&tick==200)minimumFoam=snapshot->ocean->foam.size();
         unsigned newSplashCount=0;
         if(ship)for(const auto& splash:snapshot->ocean->splashes){
-            if(std::abs(splash.birth-snapshot->timeSeconds())>1e-8||vsg::length(splash.drift)<.01)continue;
+            if(std::abs(splash.birth-snapshot->timeSeconds())>1e-8||glm::length(splash.drift)<.01)continue;
             const auto wave=snapshot->ocean->surface(splash.x,splash.z,splash.birth);
             maxSplashOriginError=std::max(maxSplashOriginError,std::abs(splash.height-wave.height));
-            const D point{splash.x,splash.height,splash.z};
-            const auto local=vsg::inverse(pose)*point;
+            const glm::dvec3 point{splash.x,splash.height,splash.z};
+            const auto local=glm::inverse(pose)*point;
             const auto bounds=object.localBounds();
             const double side=local.x-(bounds.min.x+bounds.max.x)*.5;
-            const auto outward=vsg::normalize(D{pose[0][0],0.,pose[0][2]})*std::copysign(1.,side);
+            const auto outward=glm::normalize(glm::dvec3{pose[0][0],0.,pose[0][2]})*std::copysign(1.,side);
             const auto hit=raycastVoxelScene(*snapshot,point+outward*.6,-outward,1.2,false,id);
-            require(hit&&vsg::length(hit->position-point)<.35,"wave spray did not originate at the displaced hull");
+            require(hit&&glm::length(hit->position-point)<.35,"wave spray did not originate at the displaced hull");
             ++newSplashCount;
         }
         splashCount+=newSplashCount;
         // Match the comparison camera on the nominal trajectory, independent of platform movement.
-        camera->eye=chart*(nominal+(ship?D{26.,11.,-36.}:D{16.,5.,-23.}));
-        camera->center=chart*(nominal+(ship?D{0.,2.,0.}:D{0.,0.,1.}));
+        camera->eye=chart*(simcore::toScene(nominal)+(ship?D{26.,11.,-36.}:D{16.,5.,-23.}));
+        camera->center=chart*(simcore::toScene(nominal)+(ship?D{0.,2.,0.}:D{0.,0.,1.}));
         if(hideHullSpray){
             auto before=std::make_shared<VoxelSceneSnapshot>(*snapshot);
             auto water=std::make_shared<VoxelOcean>(*snapshot->ocean);
             auto& splashes=water->splashes;
             splashes.erase(std::remove_if(splashes.begin(),splashes.end(),
-                [](const auto& splash){return vsg::length(splash.drift)>.01;}),splashes.end());
+                [](const auto& splash){return glm::length(splash.drift)>.01;}),splashes.end());
             before->ocean=std::move(water);
             feature.bindSnapshot(std::move(before));
         }else feature.bindSnapshot(snapshot);
@@ -1327,7 +1349,7 @@ void runEnvironmentMotion(VoxelEquipmentSource& source,VoxelSceneFeature& featur
         view.renderFrame();
         const auto image=view.grabFrame();
         rendered.push_back(clock.nsecsElapsed()/1e6);
-        require(feature.display().placements.at(id)->matrix==pose,"rendered pose disagreed with the canonical platform motion");
+        require(feature.display().placements.at(id)->matrix==simcore::toScene(pose),"rendered pose disagreed with the canonical platform motion");
         require(!image.isNull()&&image.save(QString::fromStdString(
             (directory/"frames"/QString("%1.png").arg(frame,4,10,QChar('0')).toStdString()).string())),
             "native wave/gust capture failed");
@@ -1417,7 +1439,7 @@ void runMarineAudio(VoxelEquipmentSource& source,VoxelSceneFeature& feature,View
         const auto right=vsg::normalize(vsg::cross(shot.target-shot.eye,D{0,1,0}));
         clock.restart();
         solver.ingest(*snapshot,presentation,"marine-dive");
-        const auto reading=solver.listen(*snapshot,shot.eye,(shot.eye-last.eye)/initial->fixedStep,false);
+        const auto reading=solver.listen(*snapshot,simcore::toBody(shot.eye),simcore::toBody((shot.eye-last.eye)/initial->fixedStep),false);
         mixer.apply(audio::acousticFrame(reading,{"marine-dive",tick,true,{}},{right.x,right.y,right.z}));
         mixer.render(block.data(),block.size());
         soundTimes.push_back(clock.nsecsElapsed()/1e6);
@@ -1429,13 +1451,13 @@ void runMarineAudio(VoxelEquipmentSource& source,VoxelSceneFeature& feature,View
         if(firstWet<0.&&reading.underwater)firstWet=time;
         json motors=json::array();
         const auto& shaft=snapshot->objects.at(shaftId);
-        const auto shaftPosition=shaft.pose(tick,initial->fixedStep)*D{};
+        const auto shaftPosition=simcore::toScene(shaft.pose(tick,initial->fixedStep))*D{};
         for(const auto& emitter:reading.paths){
             if(emitter.cue=="ship_engine")++engineAir;
             else if(emitter.cue=="sea_ship_water")++engineWater;
             else if(emitter.cue=="sea_propeller"){
                 ++shaftWater;
-                require(emitter.underwater&&vsg::length(emitter.sourcePosition-shaftPosition)<.30,
+                require(emitter.underwater&&glm::length(emitter.sourcePosition-simcore::toBody(shaftPosition))<.30,
                     "shaft audio did not originate from the moving propeller axial hub");
             }else continue;
             if(tick%25==0)motors.push_back({{"cue",emitter.cue},{"distance_m",emitter.distance},
@@ -1457,7 +1479,7 @@ void runMarineAudio(VoxelEquipmentSource& source,VoxelSceneFeature& feature,View
         view.renderFrame();
         const auto image=view.grabFrame();
         renders.push_back(clock.nsecsElapsed()/1e6);
-        require(feature.display().placements.at(shaftId)->matrix==shaft.pose(tick,initial->fixedStep),
+        require(feature.display().placements.at(shaftId)->matrix==simcore::toScene(shaft.pose(tick,initial->fixedStep)),
             "marine audio and native frame used different shaft states");
         require(!image.isNull()&&image.save(QString::fromStdString(
             (path/"frames"/QString("%1.png").arg(frameCount++,4,10,QChar('0')).toStdString()).string())),
@@ -1488,10 +1510,2222 @@ void runMarineAudio(VoxelEquipmentSource& source,VoxelSceneFeature& feature,View
     std::cout<<"PASS: Vulkan marine dive and stereo PCM share the simulation clock\n";
 }
 }
-void runEarthTopicStillCapture(const QString& topic, const QString& output, EarthTopicCapture mode) {
-    require(QApplication::platformName()=="xcb", "topic capture needs a native X11 surface");
+static void runLocalLightingCapture(VoxelSceneFeature& feature,Viewport3DView& viewport,const QString& output,bool offscreen) {
+    const auto directory=std::filesystem::absolute(output.toStdString());
+    std::filesystem::create_directories(directory);
+    viewport.setAutoFrame(false);
+    viewport.setIdleSuspend(false);
+    viewport.widget()->requestSceneHdr(true);
+    auto& runtime=*feature.runtime();
+    auto* camera=viewport.context().camera();
+    auto look=camera->viewMatrix.cast<vsg::LookAt>();
+    require(bool(look),"local lighting validation requires a perspective Earth camera");
+    const auto eye=look->eye,target=look->center;
+    const auto chart=simcore::geo::makeEnuToWorldMatrix(runtime.snapshot()->anchor);
+    const bool referenceDirect=qEnvironmentVariableIsSet("VSGRAYSIM_REFERENCE_DIRECT_SHADOWS");
+    const bool referenceIndirect=qEnvironmentVariableIsSet("VSGRAYSIM_REFERENCE_INDIRECT_LIGHTING");
+    auto timedFrame=[&] {
+        const auto previous=viewport.widget()->property("renderFrameSerial").toULongLong();
+        QElapsedTimer wait;wait.start();
+        while(wait.elapsed()<3500) {
+            viewport.markActivity();
+            QThread::msleep(18);
+            viewport.renderFrame();
+            if(viewport.widget()->property("renderFrameSerial").toULongLong()>previous)
+                return viewport.widget()->property("renderFrameMs").toDouble();
+            pump(10);
+        }
+        throw std::runtime_error("native local lighting frame was not submitted");
+    };
+    auto shot=[&](const std::string& name) {
+        QElapsedTimer wait;wait.start();
+        while(wait.elapsed()<3500) {
+            viewport.markActivity();
+            const auto image=viewport.renderAndGrabFrame();
+            if(!image.isNull()&&image.save(QString::fromStdString((directory/(name+".png")).string())))return;
+            pump(10);
+        }
+        throw std::runtime_error("local lighting framebuffer capture failed");
+    };
+    auto timeOfDay=[&](double utcHour) {
+        auto utc=runtime.snapshot()->utcOrigin;
+        utc["hours_utc"]=utcHour;
+        runtime.edit(json::array({{{"kind","environment"},{"utc_origin",utc},{"weather",{
+            {"enabled",true},{"initial",{{"preset","clear"}}}}}}}),runtime.snapshot()->revision);
+    };
+    const auto ready=[&]{
+        if(referenceIndirect){for(int i=0;i<10;++i)timedFrame();return feature.localIrradianceStats();}
+        QElapsedTimer wait;wait.start();
+        while(wait.elapsed()<12000) {
+            timedFrame();
+            const auto stats=feature.localIrradianceStats();
+            require(!stats.value("failed",false),"local probe background job failed");
+            if(stats.value("active",false)&&stats.value("resident",0)>0&&
+               stats.value("resident",0)==stats.value("capacity",1)&&!stats.value("pending",true))return stats;
+        }
+        throw std::runtime_error("local probe field did not settle: "+feature.localIrradianceStats().dump());
+    };
+    auto shadowTexel=[&] {
+        const auto& state=*viewport.widget()->view()->viewDependentState;
+        const auto& data=*state.lightData;
+        size_t offset=1+size_t(data[0].x);
+        const auto count=int(data[offset+2].x);
+        require(count>=1,"native directional view has no shadow cascade");
+        const auto width=state.shadowDepthImage->extent.width;
+        return json{{"cascades",count},{"texture_width",width},
+            {"texel_m",vsg::length(vsg::vec3(data[offset+7].xyz))/width}};
+    };
+    timeOfDay(4.);
+    const auto initial=ready();
+    for(int i=0;i<5;++i)timedFrame();
+    std::vector<double> dayCadence;
+    for(int i=0;i<24;++i)dayCadence.push_back(timedFrame());
+    shot("day");
+    json report={{"output",offscreen?"offscreen":"window"},{"reference_direct",referenceDirect},
+        {"reference_indirect",referenceIndirect},{"initial_probe",initial},{"day_shadow",shadowTexel()},
+        {"day_render_p95_ms",percentile95(dayCadence)}};
+    if(!referenceDirect)require(report["day_shadow"].at("texel_m").get<double>()<.22,
+        "near cascade does not provide street-scale shadow texels");
+    if(!referenceIndirect) {
+        auto* map=viewport.featureAs<EarthViewFeature>(EarthViewFeature::kId);
+        const auto irradiance=map->cloudResources()->localIrradiance;
+        const auto extent=irradiance->imageView->image->extent;
+        std::vector<uint16_t> pixels(size_t(extent.width)*extent.height*4);
+        GpuContext gpu;gpu.initialize(false,viewport.context().sensorDevice());
+        gpu.readbackBatch({{irradiance->imageView.get(),nullptr,irradiance->imageLayout,
+            pixels.size()*sizeof(uint16_t),pixels.data()}});
+        int positive=0,valid=0;
+        for(size_t i=0;i<pixels.size();i+=4) {
+            for(size_t c=0;c<4;++c)require((pixels[i+c]&0x7c00)!=0x7c00,"invalid GPU probe radiance");
+            valid+=pixels[i+3]==0x3c00;
+            positive+=pixels[i+3]==0x3c00&&(pixels[i]||pixels[i+1]||pixels[i+2]);
+        }
+        require(positive>0&&valid>0,"GPU probes did not generate reflected light on valid samples");
+        report["gpu_probe_layer"]={{"nonzero_bounce_texels",positive},{"valid_bounce_texels",valid}};
+    }
+    timeOfDay(9.35);
+    ready();
+    const auto utc=runtime.snapshot()->utcOrigin;
+    std::vector<double> cadence;
+    std::optional<vsg::dvec2> previousShadowPixel;
+    double maxSubtexelDrift=0.;
+    for(int i=0;i<32;++i) {
+        const auto delta=chart*vsg::dvec4(.045*i,0.,.007*i,0.);
+        const vsg::dvec3 offset(delta.x,delta.y,delta.z);
+        look->eye=eye+offset;
+        look->center=target+offset;
+        cadence.push_back(timedFrame());
+        const auto& shadows=*viewport.widget()->view()->viewDependentState;
+        const auto& nearCamera=*shadows.shadowMaps.front().view->camera;
+        const auto clip=nearCamera.projectionMatrix->transform()*nearCamera.viewMatrix->transform()*target;
+        const auto size=shadows.shadowDepthImage->extent;
+        const vsg::dvec2 shadowPixel((clip.x+1.)*.5*size.width,(clip.y+1.)*.5*size.height);
+        if(previousShadowPixel) {
+            const auto delta=shadowPixel-*previousShadowPixel;
+            maxSubtexelDrift=std::max({maxSubtexelDrift,std::abs(delta.x-std::round(delta.x)),
+                std::abs(delta.y-std::round(delta.y))});
+        }
+        previousShadowPixel=shadowPixel;
+        if(i==0)shot("low-sun-start");
+        if(i==31)shot("low-sun-end");
+    }
+    report["low_sun"]={{"utc",utc},{"frames",cadence.size()},{"render_p95_ms",percentile95(cadence)},
+                       {"shadow",shadowTexel()},{"max_subtexel_drift",maxSubtexelDrift}};
+    if(!referenceDirect)require(maxSubtexelDrift<.02,"near shadow projection moved by a fraction of a texel");
+    if(!referenceIndirect&&runtime.snapshot()->objects.contains("district-ground")) {
+        const auto readyState=ready();
+        const auto local=vsg::inverse(chart)*look->center;
+        const auto impact=raycastVoxelScene(*runtime.snapshot(),
+            {local.x+21.,local.y+90.,local.z+19.},{0,-1,0},180.,true);
+        require(bool(impact),"local lighting terrain damage point has no canonical surface");
+        const auto tick=runtime.snapshot()->tick+1;
+        runtime.schedule({{"kind","damage"},{"object",impact->object},{"tick",tick},{"space","scene"},
+            {"point_m",{impact->position.x,impact->position.y,impact->position.z}},{"radius_m",2.8}});
+        QElapsedTimer damage;damage.start();
+        runtime.setPaused(false);
+        runtime.advanceTo(tick*runtime.snapshot()->fixedStep,1);
+        runtime.setPaused(true);
+        const double publicationMs=damage.nsecsElapsed()/1.e6;
+        const auto removed=runtime.snapshot()->journal.back().at("removed_voxels").get<size_t>();
+        require(removed>0,"local lighting terrain damage removed no voxel");
+        viewport.context().setSimulationTime(runtime.snapshot()->timeSeconds());
+        const double firstRenderMs=timedFrame();
+        const auto damagedState=ready();
+        const auto dirty=damagedState.at("invalidated").get<uint64_t>()-readyState.at("invalidated").get<uint64_t>();
+        if(dirty==0||dirty>=damagedState.at("capacity").get<uint64_t>())
+            throw std::runtime_error("local terrain damage invalidated "+std::to_string(dirty)+
+                " probes, before "+readyState.dump()+", after "+damagedState.dump());
+        report["damage"]={{"invalidated",dirty},{"removed_voxels",removed},{"publication_ms",publicationMs},
+            {"first_render_ms",firstRenderMs},{"after",damagedState}};
+        shot("after-damage");
+    }
+    std::ofstream(directory/"lighting.json")<<report.dump(2)<<'\n';
+    std::cout<<report.dump()<<'\n';
+}
+static void runLocalReflectionCapture(VoxelSceneFeature& feature,Viewport3DView& view,const QString& output,bool offscreen) {
+    const auto directory=std::filesystem::absolute(output.toStdString());
+    std::filesystem::create_directories(directory);
+    view.setAutoFrame(false);
+    view.setIdleSuspend(false);
+    view.widget()->requestSceneHdr(true);
+    auto profiler=vsg::ref_ptr<vsg::Profiler>{};
+    if(std::getenv("VSGRAYSIM_WEATHER_PROFILE")) {
+        auto settings=vsg::Profiler::Settings::create();
+        settings->log_size=200000;
+        profiler=vsg::Profiler::create(settings);
+        view.context().viewer()->assignInstrumentation(profiler);
+    }
+    auto& scene=*feature.runtime();
+    const auto chart=simcore::geo::makeEnuToWorldMatrix(scene.snapshot()->anchor);
+    const auto look=view.context().camera()->viewMatrix.cast<vsg::LookAt>();
+    require(bool(look),"local reflection needs a perspective camera");
+    const auto eye=vsg::inverse(chart)*look->eye, focus=vsg::inverse(chart)*look->center;
+    const bool reference=std::getenv("VSGRAYSIM_REFERENCE_LOCAL_REFLECTION")!=nullptr;
+    std::vector<double> stationary,cadence;
+    json refresh=json::array();
+    std::map<std::string,double> phasePeak;
+    json timings=json::array();
+    std::vector<double> overcastFrames;
+    const char* phase="clear_settle";
+    auto frame=[&](std::vector<double>* steady=nullptr) {
+        auto* widget=view.widget();
+        const auto serial=widget->property("renderFrameSerial").toULongLong();
+        const auto updates=feature.localReflectionStats().value("dispatches",uint64_t{});
+        QElapsedTimer timer;
+        timer.start();
+        while(timer.elapsed()<3500) {
+            view.markActivity();
+            QThread::msleep(18);
+            QElapsedTimer submission;
+            submission.start();
+            const auto compileBefore=widget->property("graphCompilationCount").toULongLong();
+            view.renderFrame();
+            if(widget->property("renderFrameSerial").toULongLong()>serial) {
+                const double ms=widget->property("renderFrameMs").toDouble();
+                if(std::string_view(phase)=="overcast")overcastFrames.push_back(ms);
+                if(profiler) {
+                    const auto compileAfter=widget->property("graphCompilationCount").toULongLong();
+                    timings.push_back({{"phase",phase},{"frame",view.context().viewer()->getFrameStamp()->frameCount},
+                        {"render_ms",ms},{"wall_ms",submission.nsecsElapsed()/1.e6},
+                        {"compile_ms",compileAfter>compileBefore?widget->property("graphPreparationMs").toDouble():0.}});
+                }
+                auto& peak=phasePeak[phase];
+                peak=std::max(peak,ms);
+                if(feature.localReflectionStats().value("dispatches",uint64_t{})>updates)
+                    refresh.push_back({{"phase",phase},{"ms",ms}});
+                else if(steady)steady->push_back(ms);
+                return;
+            }
+            pump(10);
+        }
+        throw std::runtime_error("reflection frame was not submitted");
+    };
+    auto ready=[&](uint64_t minimum=0) {
+        QElapsedTimer timer;
+        timer.start();
+        do {
+            frame();
+            const auto stats=feature.localReflectionStats();
+            require(!stats.value("failed",true),"reflection worker failed");
+            if(reference||(!stats.value("pending",true)&&stats.value("active",false)&&
+                         stats.value("publications",uint64_t{})>=minimum))return stats;
+        } while(timer.elapsed()<12000);
+        throw std::runtime_error("reflection probe did not publish: "+feature.localReflectionStats().dump());
+    };
+    auto shot=[&](std::string_view name) {
+        QElapsedTimer timer;
+        timer.start();
+        while(timer.elapsed()<3500) {
+            view.markActivity();
+            const auto image=view.renderAndGrabFrame();
+            if(!image.isNull()&&image.save(QString::fromStdString((directory/(std::string(name)+".png")).string())))return;
+            pump(20);
+        }
+        throw std::runtime_error("reflection Vulkan capture failed");
+    };
+    const bool captureStability=std::getenv("VSGRAYSIM_WEATHER_STABILITY_FRAMES")!=nullptr;
+    const auto stability=[&](const std::string& name) {
+        if(!captureStability)return;
+        for(int i=0;i<28;++i)frame();
+        for(int i=0;i<16;++i)shot(name+"-sequence-"+std::to_string(i));
+    };
+    const auto utc=scene.snapshot()->utcOrigin;
+    auto weather=[&](const char* preset,double wetness) {
+        scene.edit(json::array({{{"kind","environment"},{"utc_origin",utc},{"weather",
+            {{"enabled",true},{"initial",{{"preset",preset},{"surface_wetness",wetness}}}}}}}),scene.snapshot()->revision);
+        QElapsedTimer settling;
+        settling.start();
+        while(settling.elapsed()<550)frame();
+        return ready();
+    };
+    const auto first=weather("clear",0.);
+    for(int i=0;i<24;++i)frame(&stationary);
+    shot("clear");
+    stability("clear");
+    auto* earthView=view.featureAs<EarthViewFeature>(EarthViewFeature::kId);
+    const auto probe=earthView->cloudResources()->localReflectionCapture;
+    const auto readback=[&] {
+        const auto size=probe->imageView->image->extent;
+        std::vector<uint16_t> data(size_t(size.width)*size.height*4);
+        GpuContext gpu;
+        gpu.initialize(false,view.context().sensorDevice());
+        gpu.readbackBatch({{probe->imageView.get(),nullptr,probe->imageLayout,data.size()*sizeof(uint16_t),data.data()}});
+        return data;
+    };
+    json report={{"utc",utc},{"offscreen",offscreen},{"reference",reference},{"clear",first}};
+    std::vector<uint16_t> clear;
+    if(!reference) {
+        clear=readback();
+        size_t hits=0,lit=0;
+        for(size_t i=0;i<clear.size();i+=4) {
+            for(size_t channel=0;channel<4;++channel)
+                require((clear[i+channel]&0x7c00)!=0x7c00,"non-finite GPU reflection");
+            hits+=clear[i+3]!=0;
+            lit+=clear[i+3]!=0&&(clear[i]||clear[i+1]||clear[i+2]);
+        }
+        require(hits==first.at("hits").get<size_t>()&&lit>hits/4&&hits<clear.size()/4,
+            "reflection depth and opaque hit masks do not match the scene query");
+        report["gpu_clear"]={{"hits",hits},{"radiant_hits",lit},{"sky_misses",clear.size()/4-hits}};
+    }
+    phase="overcast";
+    const auto cloudy=weather("overcast",0.);
+    stability("overcast");
+    shot("overcast");
+    if(!reference) {
+        require(readback()!=clear,"overcast did not relight the existing probe");
+        require(cloudy.at("publications")==first.at("publications"),"weather rebuilt unchanged geometry");
+    }
+    phase="wet";
+    weather("overcast",1.);
+    shot("wet-ground");
+    phase="clear_restore";
+    weather("clear",0.);
+    const auto delta=eye-focus;
+    const auto start=feature.localReflectionStats();
+    phase="orbit";
+    for(int i=0;i<64;++i) {
+        look->eye=chart*(focus+vsg::rotate(2.*vsg::PI*i/64.,vsg::dvec3(0,1,0))*delta);
+        frame(&cadence);
+        if(i%16==0)shot("orbit-"+std::to_string(i/16));
+    }
+    look->eye=chart*eye;
+    if(!reference)require(feature.localReflectionStats().at("publications")==start.at("publications"),
+        "orbiting a fixed focus rebuilt the world-space reflection");
+    if(!reference&&scene.snapshot()->objects.count("reflection-wall")) {
+        phase="wall_moved";
+        const auto before=readback();
+        const auto old=feature.localReflectionStats().at("publications").get<uint64_t>();
+        const auto position=scene.snapshot()->objects.at("reflection-wall").pose(scene.snapshot()->tick,
+            scene.snapshot()->fixedStep)[3];
+        scene.edit(json::array({{{"kind","place"},{"object","reflection-wall"},
+            {"position_m",{position.x,position.y,position.z-6.}}}}),scene.snapshot()->revision);
+        report["after_move"]=ready(old+1);
+        require(readback()!=before,"moved wall did not update the reflection image");
+        shot("wall-moved");
+    }
+    report["stationary_frames"]=stationary.size();
+    report["stationary_p95_ms"]=percentile95(stationary);
+    report["orbit_frames"]=cadence.size();
+    report["orbit_p95_ms"]=percentile95(cadence);
+    report["refresh_frames"]=refresh;
+    report["phase_peak_ms"]=phasePeak;
+    if(!overcastFrames.empty()) {
+        const auto transitionCount=std::min(size_t(32),overcastFrames.size());
+        const auto stableCount=std::min(size_t(12),overcastFrames.size());
+        report["overcast"]={{"first_ms",overcastFrames.front()},{"transition_frames",transitionCount},
+            {"transition_p95_ms",percentile95(std::vector<double>(overcastFrames.begin(),overcastFrames.begin()+transitionCount))},
+            {"tail_p95_ms",percentile95(std::vector<double>(overcastFrames.end()-stableCount,overcastFrames.end()))}};
+    }
+    if(!reference) {
+        require(!refresh.empty(),"reflection acceptance did not observe a GPU refresh");
+        std::vector<double> measured;
+        for(const auto& value:refresh)measured.push_back(value.at("ms").get<double>());
+        report["refresh_render_p95_ms"]=percentile95(measured);
+    }
+    std::ofstream(directory/"reflection.json")<<report.dump(2)<<'\n';
+    if(profiler) {
+        auto* viewer=view.context().viewer();
+        viewer->deviceWaitIdle();
+        profiler->finish();
+        std::ofstream stream(directory/"weather-profile.txt");
+        profiler->log->report(stream);
+        std::ofstream(directory/"weather-timings.json")<<timings.dump(2)<<'\n';
+        viewer->assignInstrumentation({});
+    }
+    std::cout<<report.dump()<<'\n';
+}
+
+static std::vector<float> readRadiance(GpuContext& gpu,vsg::ImageView& image,VkImageLayout layout) {
+    const auto size=image.image->extent;
+    require(image.image->format==VK_FORMAT_R16G16B16A16_SFLOAT,"lighting capture needs an RGBA16F image");
+    std::vector<uint16_t> half(size_t(size.width)*size.height*4);
+    gpu.readbackBatch({{&image,nullptr,layout,half.size()*sizeof(uint16_t),half.data()}});
+    std::vector<float> values(half.size());
+    for(size_t i=0;i<half.size();++i){
+        const auto value=half[i];
+        const int exponent=(value>>10)&31;
+        require(exponent!=31,"nonfinite GPU lighting sample");
+        const float magnitude=std::ldexp(float((value&1023)+(exponent?1024:0)),exponent?exponent-25:-24);
+        values[i]=(value&0x8000)?-magnitude:magnitude;
+    }
+    return values;
+}
+
+static void writeRadiance(const std::filesystem::path& path,VkExtent3D size,
+                          const std::vector<float>& values,int first=0,int channels=3,int stride=4) {
+    std::ofstream stream(path,std::ios::binary);
+    const uint16_t order=1;
+    stream<<(channels==3?"PF":"Pf")<<'\n'<<size.width<<' '<<size.height<<'\n'
+          <<(*reinterpret_cast<const uint8_t*>(&order)==1?-1:1)<<'\n';
+    std::vector<float> row(size_t(size.width)*channels);
+    for(uint32_t y=size.height;y>0;--y){
+        for(uint32_t x=0;x<size.width;++x)
+            for(int c=0;c<channels;++c)
+                row[size_t(x)*channels+c]=values[stride*(size_t(y-1)*size.width+x)+first+c];
+        stream.write(reinterpret_cast<const char*>(row.data()),row.size()*sizeof(float));
+    }
+    require(bool(stream),"could not write linear lighting layer");
+}
+
+static json exportLightingGeometry(const std::filesystem::path& directory,const VoxelSceneSnapshot& snapshot) {
+    json geometry=json::array();
+    for(const auto& [id,object]:snapshot.objects) {
+        const auto& surface=object.surface();
+        if(surface.indices().empty())continue;
+        const auto name="mesh-"+std::to_string(geometry.size());
+        const auto pose=object.pose(snapshot.tick,snapshot.fixedStep);
+        const bool hasNormals=surface.surface_normals.size()==surface.vertices().size();
+        const bool hasUV=surface.imagery_uv.size()==surface.vertices().size();
+        std::ofstream mesh(directory/(name+".bin"),std::ios::binary);
+        for(size_t i=0;i<surface.vertices().size();++i){
+            const auto point=pose*surface.vertices()[i];
+            const auto normal=hasNormals?pose*glm::dvec4(surface.surface_normals[i],0.):glm::dvec4{};
+            const auto uv=hasUV?surface.imagery_uv[i]:glm::vec2{};
+            const float vertex[]{float(point.x),float(point.y),float(point.z),float(normal.x),float(normal.y),
+                                 float(normal.z),uv.x,uv.y};
+            mesh.write(reinterpret_cast<const char*>(vertex),sizeof(vertex));
+        }
+        mesh.write(reinterpret_cast<const char*>(surface.indices().data()),surface.indices().size()*sizeof(uint32_t));
+        require(bool(mesh),"could not export the committed lighting geometry");
+        const auto saveAtlas=[&](const std::string& suffix,const std::vector<uint8_t>& bytes){
+            if(bytes.empty())return;
+            const QImage atlas(bytes.data(),surface.imagery_width,surface.imagery_height,QImage::Format_RGBA8888);
+            require(atlas.save(QString::fromStdString((directory/(name+suffix+".png")).string())),"could not export context material");
+        };
+        saveAtlas("-base",surface.imagery_rgba);
+        saveAtlas("-mr",surface.mr_rgba);
+        geometry.push_back({{"object",id},{"mesh",name},{"vertices",surface.vertices().size()},
+            {"indices",surface.indices().size()},{"normals",hasNormals},{"terrain",bool(object.earth)},
+            {"tint",object.material.at("color_rgba")}});
+    }
+    return geometry;
+}
+
+static void runMaterialCapture(VoxelSceneFeature& feature,Viewport3DView& view,
+                               const QString& output,const QString& object,bool lightingParity) {
+    using render::MaterialView;
+    const auto directory=std::filesystem::absolute(output.toStdString());
+    std::filesystem::create_directories(directory);
+    const auto snapshot=feature.runtime()->snapshot();
+    const auto& target=snapshot->objects.at(object.toStdString());
+    const auto& surface=target.surface();
+    require(!surface.imagery_rgba.empty()&&surface.imagery_uv.size()==surface.vertices().size()&&
+        surface.surface_normals.size()==surface.vertices().size(),"comparison target needs a textured surface");
+    view.setAutoFrame(false);
+    view.setIdleSuspend(false);
+    require(view.widget()->property("sceneHdr").toBool(),"material comparison requires the HDR presentation graph");
+    std::vector<std::pair<MaterialView,const char*>> channels{
+        std::pair{MaterialView::Shaded,"shaded"},std::pair{MaterialView::BaseColor,"base"},
+        std::pair{MaterialView::Normal,"normal"},std::pair{MaterialView::Tangent,"tangent"},
+        std::pair{MaterialView::Roughness,"roughness"},std::pair{MaterialView::Metalness,"metalness"},
+        std::pair{MaterialView::Emission,"emission"},std::pair{MaterialView::GeometricNormal,"geometry-normal"},
+        std::pair{MaterialView::Occlusion,"occlusion"},std::pair{MaterialView::SunDiffuse,"sun-diffuse"}
+    };
+    auto* sky=view.featureAs<SkyFeature>(SkyFeature::kId);
+    auto* earth=view.featureAs<EarthViewFeature>(EarthViewFeature::kId);
+    require(sky&&earth,"comparison requires the Earth sky");
+    const auto resources=earth->cloudResources();
+    GpuContext gpu;
+    if(lightingParity) {
+        require(sky->skyControl(),"lighting comparison needs sky controls");
+        sky->skyControl()->setShowMoon(false);
+        gpu.initialize(false,view.context().sensorDevice());
+        QElapsedTimer settle;
+        settle.start();
+        do {
+            require(!view.renderAndGrabFrame().isNull(),"could not settle the lighting field");
+            const auto probes=feature.localIrradianceStats();
+            if(probes.value("active",false)&&probes.value("resident",0)==probes.value("capacity",-1)&&
+               feature.localReflectionStats().value("active",false)&&(*resources->reflectionState)[0].w>0.f)break;
+            pump(15);
+        }while(settle.elapsed()<8000);
+        channels.insert(channels.end(), {
+            {MaterialView::SunDirect,"sun-direct"},{MaterialView::SunVisibility,"sun-visibility"},
+            {MaterialView::SkyDiffuse,"sky-diffuse"},{MaterialView::LocalDiffuse,"local-diffuse"},
+            {MaterialView::EnvironmentSpecular,"environment-specular"},{MaterialView::OtherLights,"other-lights"},
+            {MaterialView::LightingTotal,"lighting-total"},{MaterialView::OpenSkyDiffuse,"open-sky-diffuse"}
+        });
+        if(surface.hasMaterialBlend)
+            channels.insert(channels.end(),{
+                {MaterialView::GlassReflection,"glass-reflection"},
+                {MaterialView::GlassTransmission,"glass-transmission"},
+                {MaterialView::GlassAbsorption,"glass-absorption"},
+                {MaterialView::GlassBackground,"glass-background"}
+            });
+    }
+    std::vector<double> renderTimes;
+    QSize size;
+    for (const auto& [mode,name]:channels) {
+        require(view.setMaterialView(mode),"missing Earth material view state");
+        QImage image;
+        for (int frame=0;frame<(mode==MaterialView::Shaded?20:4);++frame) {
+            image=view.renderAndGrabFrame();
+            require(!image.isNull(),"material comparison Vulkan frame is empty");
+            if(mode==MaterialView::Shaded&&frame>=5)
+                renderTimes.push_back(view.widget()->property("renderFrameMs").toDouble());
+        }
+        require(image.save(QString::fromStdString((directory/(std::string(name)+".png")).string())),
+                "could not save native material view");
+        size=image.size();
+        if(lightingParity) {
+            const auto attachment=view.widget()->sceneRadiance();
+            require(bool(attachment),"missing completed HDR attachment");
+            writeRadiance(directory/(std::string(name)+".pfm"),attachment->image->extent,
+                          readRadiance(gpu,*attachment,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+            if(mode==MaterialView::LightingTotal&&surface.hasMaterialBlend) {
+                const auto inputs=view.widget()->sceneFrameImages();
+                require(bool(inputs.opaqueColor),"glass capture requires the opaque HDR export");
+                writeRadiance(directory/"opaque-background.pfm",inputs.opaqueColor->image->extent,
+                              readRadiance(gpu,*inputs.opaqueColor,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+                const auto extent=inputs.opaqueDepth->image->extent;
+                std::vector<float> depth(size_t(extent.width)*extent.height);
+                gpu.readbackBatch({{inputs.opaqueDepth,nullptr,VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                                    depth.size()*sizeof(float),depth.data()}});
+                writeRadiance(directory/"opaque-depth.pfm",extent,depth,0,1,1);
+            }
+        }
+    }
+    require(feature.runtime()->snapshot()==snapshot,"material views modified the paused scene");
+    view.setMaterialView(MaterialView::Shaded);
+    for (const auto& [name,bytes]:std::array{
+        std::pair{"base-atlas",&surface.imagery_rgba},std::pair{"mr-atlas",&surface.mr_rgba},
+        std::pair{"normal-atlas",&surface.normal_rgba},std::pair{"emission-atlas",&surface.emissive_rgba}}) {
+        if(bytes->empty())continue;
+        if(bytes==&surface.emissive_rgba&&surface.hdrEmission){
+            std::vector<float> linear(bytes->size());
+            for(size_t i=0;i<bytes->size();i+=4){
+                const auto light=readEmission(bytes->data()+i,true);
+                for(int c=0;c<3;++c)linear[i+c]=light[c];
+            }
+            writeRadiance(directory/"emission-atlas.pfm",{surface.imagery_width,surface.imagery_height,1},linear);
+            continue;
+        }
+        const QImage atlas(bytes->data(),surface.imagery_width,surface.imagery_height,QImage::Format_RGBA8888);
+        require(atlas.save(QString::fromStdString((directory/(std::string(name)+".png")).string())),
+                "could not export material atlas");
+    }
+    const auto chart=simcore::geo::makeEnuToWorldMatrix(snapshot->anchor);
+    const auto inverse=vsg::inverse(chart);
+    const auto camera=view.context().camera();
+    const auto look=camera->viewMatrix.cast<vsg::LookAt>();
+    require(bool(look),"material comparison needs a LookAt camera");
+    const auto xyz=[](const auto& v){return json::array({v.x,v.y,v.z});};
+    const auto projection=camera->projectionMatrix->transform();
+    const auto pose=target.pose(snapshot->tick,snapshot->fixedStep);
+    rockyenv::AtmosphereState atmosphere;
+    require(sky&&sky->lightingProvider()&&sky->lightingProvider()->getAtmosphereState(atmosphere),
+            "material comparison needs Earth sunlight");
+    const auto skyState=earth->cloudResources()->reflectionState;
+    const auto localSun=inverse*vsg::dvec4((*skyState)[2].x,(*skyState)[2].y,(*skyState)[2].z,0.);
+    const auto sun=vsg::normalize(vsg::dvec3(localSun.x,localSun.y,localSun.z));
+    int year,month,day;
+    double hoursUtc;
+    sky->currentDateTime(FrameTick{0.,snapshot->timeSeconds(),0,true},year,month,day,hoursUtc);
+    const auto asset=target.volume?target.volume->appearance():nullptr;
+    json records={{"object",target.id},{"utc",{year,month,day,hoursUtc}},
+        {"terrain_source",surface.source},{"provenance",target.provenance},
+        {"physical_material",target.material},
+        {"width",size.width()},{"height",size.height()},{"eye",xyz(inverse*look->eye)},
+        {"center",xyz(inverse*look->center)},{"up",xyz(inverse*vsg::dvec4(look->up,0.))},
+        {"fovy_radians",2*std::atan(1/std::abs(projection[1][1]))},
+        {"sun_direction",xyz(sun)},{"sun_light",xyz(atmosphere.sun_light)},
+        {"ambient_light",xyz(atmosphere.ambient_light)},
+        {"tangent_bitangent_sign",asset&&asset->detailed()?1:-1},
+        {"material_blend",surface.hasMaterialBlend},
+        {"atlas_tile_texels",surface.material_atlas_tile_texels},{"indices",surface.indices()},
+        {"geometry_occupied",target.volume?target.volume->occupiedCount():0},
+        {"native_render_ms",renderTimes},{"texture_pool",feature.texturePoolStats()}};
+    if(surface.hasMaterialBlend) {
+        auto& columns=records["projection_columns"]=json::array();
+        for(int i=0;i<4;++i)columns.push_back({projection[i].x,projection[i].y,projection[i].z,projection[i].w});
+        const auto& slab=target.glassSlab;
+        records["glass_slab"]={{"thickness_m",slab.thicknessM},{"attenuation_distance_m",slab.attenuationDistanceM},
+            {"attenuation_color",xyz(slab.attenuationColor)}};
+    }
+    auto vertices=json::array();
+    for(size_t i=0;i<surface.vertices().size();++i)
+        vertices.push_back({xyz(pose*surface.vertices()[i]),xyz(pose*glm::dvec4(surface.surface_normals[i],0.)),
+                            {surface.imagery_uv[i].x,surface.imagery_uv[i].y}});
+    records["vertices"]=std::move(vertices);
+    if(lightingParity) {
+        const auto image=resources->reflection->imageView;
+        const auto extent=image->image->extent;
+        const auto radiance=readRadiance(gpu,*image,resources->reflection->imageLayout);
+        writeRadiance(directory/"sky-radiance.pfm",extent,radiance);
+        writeRadiance(directory/"sky-opacity.pfm",extent,radiance,3,1);
+        const auto probe=(*skyState)[1];
+        const auto up=vsg::normalize(vsg::vec3(probe.x,probe.y,probe.z*1.0067394967f));
+        const auto east=vsg::normalize(vsg::vec3(-probe.y,probe.x,0.f));
+        const auto axis=[&](vsg::vec3 p){return xyz(inverse*vsg::dvec4(p.x,p.y,p.z,0.));};
+        const float exposure=sky->skyParams().exposure;
+        records["lighting"]={
+            {"exposure",std::isfinite(exposure)?std::clamp(exposure,.02f,32.f):1.f},
+            {"sky_axes",{axis(east),axis(vsg::cross(up,east)),axis(up)}},
+            {"sun_angular_diameter",.0093},
+            {"irradiance_probes",feature.localIrradianceStats()},
+            {"reflection_probe",feature.localReflectionStats()},
+            {"geometry",exportLightingGeometry(directory,*snapshot)}
+        };
+    }
+    std::ofstream stream(directory/"reference.json");
+    stream<<records.dump()<<'\n';
+    require(bool(stream),"could not write Cycles reference geometry");
+}
+
+static void runCityOrbit(VoxelSceneFeature& feature,Viewport3DView& view,const QString& output) {
+    const auto directory=std::filesystem::absolute(output.toStdString());
+    std::filesystem::create_directories(directory);
+    view.setAutoFrame(false);
+    view.setIdleSuspend(false);
+    const auto snapshot=feature.runtime()->snapshot();
+    const auto chart=simcore::geo::makeEnuToWorldMatrix(snapshot->anchor);
+    const auto camera=view.context().camera()->viewMatrix.cast<vsg::LookAt>();
+    require(bool(camera),"city/orbit capture requires a perspective camera");
+    const auto cityEye=vsg::inverse(chart)*camera->eye;
+    const auto focus=vsg::inverse(chart)*camera->center;
+    const vsg::dvec3 orbitEye(0,13'000'000,7'000'000);
+    const auto lodStats=[&] {
+        const auto& clusters=feature.display().clusters;
+        const auto stats=clusters?clusters->terrainBatchStats():SurfaceClusterDisplay::TerrainBatchStats{};
+        return json{{"candidates",stats.lodCandidates},{"coarse_pages",stats.coarsePages},
+            {"source_triangles",stats.lodSourceTriangles},{"selected_triangles",stats.lodSelectedTriangles},
+            {"estimated_max_error_px",stats.maxLodErrorPixels},{"batch_bytes",stats.activeBytes}};
+    };
+    const auto shot=[&](const std::string& name,vsg::dvec3 eye,unsigned warmup,unsigned samples) {
+        camera->eye=chart*eye;
+        camera->center=chart*focus;
+        for(unsigned i=0;i<warmup;++i){view.markActivity();view.renderFrame();pump(4);}
+        std::vector<double> render,wall;
+        QImage finalImage;
+        for(unsigned i=0;i<samples;++i){
+            QElapsedTimer timer;timer.start();
+            finalImage=view.renderAndGrabFrame();
+            require(!finalImage.isNull(),"city/orbit capture did not read a Vulkan frame");
+            wall.push_back(timer.nsecsElapsed()/1.e6);
+            render.push_back(view.widget()->property("renderFrameMs").toDouble());
+        }
+        require(finalImage.save(QString::fromStdString((directory/(name+".png")).string())),"could not save city/orbit frame");
+        return json{{"render_readback_p95_ms",percentile95(render)},{"wall_p95_ms",percentile95(wall)},
+            {"texture_pages",feature.terrainDisplayPageStats()},{"instances",feature.staticInstanceStats()},{"terrain_lod",lodStats()}};
+    };
+    const auto transit=[&](bool ascending) {
+        std::vector<double> timings;
+        json lod=json::array();
+        for(int step=1;step<=18;++step){
+            const double t=(ascending?step:18-step)/18.;
+            const double blend=(std::pow(10.,6*t)-1.)/(1.e6-1.);
+            camera->eye=chart*(cityEye+(orbitEye-cityEye)*blend);
+            camera->center=chart*focus;
+            QElapsedTimer timer;timer.start();
+            require(!view.renderAndGrabFrame().isNull(),"city/orbit transit did not render");
+            timings.push_back(timer.nsecsElapsed()/1.e6);
+            lod.push_back(lodStats().at("coarse_pages"));
+        }
+        return json{{"wall_p95_ms",percentile95(timings)},
+            {"wall_max_ms",*std::max_element(timings.begin(),timings.end())},{"coarse_pages",lod}};
+    };
+    json report;
+    report["utc"]=snapshot->utcOrigin;
+    report["city"]=shot("city",cityEye,24,24);
+    report["ascend"]=transit(true);
+    report["orbit"]=shot("orbit",orbitEye,24,24);
+    report["descend"]=transit(false);
+    report["return"]=shot("return",cityEye,24,24);
+    if(lodStats().at("candidates").get<size_t>()>0) {
+        const auto district=focus+vsg::dvec3(180.,420.,720.);
+        const auto setError=[&](double pixels){view.configureFeature(VoxelSceneFeature::kId,{{"terrain_lod_error_pixels",pixels}});};
+        GpuContext gpu;
+        gpu.initialize(false,view.context().sensorDevice());
+        const auto submittedTriangles=[&] {
+            uint64_t triangles=0;
+            for(const auto& draw:feature.display().clusters->indirectDraws()) {
+                if(!draw.terrainPage)continue;
+                VkDrawIndexedIndirectCommand command{};
+                gpu.readbackBatch({{nullptr,draw.buffer.get(),VK_IMAGE_LAYOUT_UNDEFINED,sizeof(command),&command}});
+                triangles+=command.indexCount/3;
+            }
+            return triangles;
+        };
+        const auto history=[&] {
+            const auto images=view.widget()->sceneFrameImages();
+            std::vector<uint8_t> weights(size_t(images.extent.width)*images.extent.height);
+            gpu.readbackBatch({{images.historyWeight,nullptr,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,weights.size(),weights.data()}});
+            return weights;
+        };
+        setError(0.);
+        report["district_exact"]=shot("district-exact",district,12,16);
+        const auto exact=submittedTriangles();
+        const auto before=history();
+        const auto exactMotion=view.widget()->voxelSceneResources()->motionInstances(feature.presentedSnapshot());
+        setError(1.);
+        const auto switched=view.renderAndGrabFrame();
+        require(!switched.isNull(),"terrain LOD transition did not render");
+        const auto selected=lodStats();
+        const auto after=history();
+        size_t rejected=0,retained=0;
+        for(size_t i=0;i<after.size();++i) {
+            if(before[i]&&after[i])++retained;
+            if(before[i]&&!after[i])++rejected;
+        }
+        const auto coarse=submittedTriangles();
+        require(selected.at("coarse_pages").get<size_t>()>0&&selected.at("estimated_max_error_px")<=1.&&
+            coarse>0&&coarse<exact&&retained>100&&rejected>100,
+            ("terrain LOD did not reduce GPU triangles or locally reject old reprojection: "+
+            selected.dump()+" "+std::to_string(exact)+" "+std::to_string(coarse)+" "+
+            std::to_string(retained)+" "+std::to_string(rejected)).c_str());
+        const auto outline=[](const vsg::VertexIndexDraw& draw) {
+            const auto indices=draw.indices->data.cast<vsg::uintArray>();
+            require(bool(indices),"terrain LOD boundary check needs uint32 indices");
+            std::map<std::pair<uint32_t,uint32_t>,unsigned> edges;
+            for(size_t i=0;i<indices->size();i+=3)
+                for(size_t j=0;j<3;++j) {
+                    const auto a=(*indices)[i+j],b=(*indices)[i+(j+1)%3];
+                    ++edges[{std::min(a,b),std::max(a,b)}];
+                }
+            std::set<std::pair<uint32_t,uint32_t>> boundary;
+            for(const auto& [edge,count]:edges)
+                if(count==1)boundary.insert(edge);
+            return boundary;
+        };
+        const auto coarseMotion=view.widget()->voxelSceneResources()->motionInstances(feature.presentedSnapshot());
+        require(coarseMotion.size()==exactMotion.size(),"terrain LOD dropped motion instances");
+        size_t changedPages=0,boundaryEdges=0;
+        for(size_t i=0;i<coarseMotion.size();++i) {
+            const auto& fine=exactMotion[i];
+            const auto& low=coarseMotion[i];
+            require(fine.objectId==low.objectId,"terrain LOD changed motion instance identity");
+            if(fine.geometry==low.geometry)continue;
+            const auto edges=outline(*fine.geometry);
+            require(edges==outline(*low.geometry),"terrain LOD changed the page boundary");
+            boundaryEdges+=edges.size();
+            ++changedPages;
+        }
+        require(changedPages==selected.at("coarse_pages"),"motion did not consume the selected terrain variants");
+        require(switched.save(QString::fromStdString((directory/"district-switch.png").string())),"terrain LOD frame write failed");
+        report["district_lod"]=shot("district-lod",district,12,16);
+        report["district_transition"]={{"exact_gpu_triangles",exact},{"lod_gpu_triangles",coarse},
+            {"history_rejected_pixels",rejected},{"history_retained_pixels",retained},
+            {"shared_boundary_edges",boundaryEdges},{"coarse_motion_pages",changedPages},{"terrain_lod",selected}};
+        setError(0.);
+        report["district_return"]=shot("district-return",district,12,16);
+        require(submittedTriangles()==exact&&lodStats().at("coarse_pages")==0,
+            "returning to exact terrain did not restore the GPU selection");
+    }
+    require(feature.runtime()->snapshot()==snapshot,"observer movement changed the paused physical scene");
+    std::ofstream(directory/"city-orbit.json")<<report.dump(2)<<'\n';
+    std::cout<<report.dump()<<'\n';
+}
+
+static void runFrameResources(VoxelSceneFeature& feature,Viewport3DView& view,const QString& output,const QString& subject) {
+    const auto directory=std::filesystem::absolute(output.toStdString());
+    std::filesystem::create_directories(directory);
+    view.setAutoFrame(false);view.setIdleSuspend(false);
+    auto& scene=*feature.runtime();
+    const auto chart=simcore::geo::makeEnuToWorldMatrix(scene.snapshot()->anchor);
+    auto look=view.context().camera()->viewMatrix.cast<vsg::LookAt>();
+    auto* widget=view.widget();
+    const std::string id=subject.toStdString();
+    const bool graphTrace=qEnvironmentVariableIntValue("VSGRAYSIM_SCENE_GRAPH_CAPTURE")==1;
+    const bool indexed=!feature.sceneGraphStats().is_null();
+    const bool gpuPages=render::useSceneGpuPages();
+    require(look&&(id=="-"||scene.snapshot()->objects.contains(id))&&widget->property("sceneHdr").toBool(),
+        "frame resources require HDR and a valid subject");
+    GpuContext gpu;gpu.initialize(false,view.context().sensorDevice());
+    const bool windowOutput=widget->property("renderOutput").toString()==QStringLiteral("window");
+    const auto attachmentStats=[&] {
+        json result=json::object();
+        const auto values=widget->property("outputAttachments").toMap();
+        for(auto it=values.cbegin();it!=values.cend();++it)result[it.key().toStdString()]=it.value().toULongLong();
+        return result;
+    };
+    const auto windowAttachments=[&] {
+        std::vector<vsg::observer_ptr<vsg::ImageView>> result;
+        if(!windowOutput)return result;
+        auto* surface=view.context().window();
+        require(!surface->getSwapchain()&&!surface->getDepthImage()&&surface->numFrames()>0,
+            "native presentation delegated swapchain or depth allocation");
+        const auto first=surface->framebuffer(0);
+        require(bool(first),"core did not attach swapchain framebuffer");
+        const auto& prototype=first->getAttachments();
+        const auto color=surface->imageView(0);
+        const auto found=std::find(prototype.begin(),prototype.end(),color);
+        require(found!=prototype.end(),"framebuffer omitted the swapchain color image");
+        const auto colorIndex=size_t(found-prototype.begin());
+        for(size_t slot=0;slot<surface->numFrames();++slot) {
+            const auto target=surface->framebuffer(slot);
+            require(target&&target->getAttachments().size()==prototype.size(),"swapchain framebuffer is incomplete");
+            for(size_t i=0;i<prototype.size();++i)
+                require(target->getAttachments()[i]==(i==colorIndex?surface->imageView(slot):prototype[i]),
+                    "swapchain images did not share the same depth and MSAA views");
+        }
+        for(const auto& attachment:prototype)
+            if(attachment!=color)result.emplace_back(attachment);
+        return result;
+    };
+    const auto allReleased=[](const auto& views) {
+        return std::none_of(views.begin(),views.end(),[](const auto& view){return view.valid();});
+    };
+    auto frame=[&] {
+        const auto image=view.renderAndGrabFrame();
+        require(!image.isNull(),"frame resource capture failed");
+        const auto plan=widget->sceneFramePlan();
+        const auto snapshot=feature.presentedSnapshot();
+        using Pass=render::FramePassId;
+        require(snapshot&&plan.scene.snapshotRevision==snapshot->revision&&plan.scene.contentRevision==snapshot->contentRevision&&
+            plan.scene.simulationTick==snapshot->tick&&plan.serial==widget->property("renderFrameSerial").toULongLong()&&
+            plan.contains(Pass::EnvironmentCompute)&&plan.contains(Pass::ExportOpaque)&&
+            plan.contains(Pass::DepthPyramid)&&plan.contains(Pass::Motion)&&
+            plan.contains(Pass::TemporalResolve)&&plan.contains(Pass::PrepareOutput)&&plan.contains(Pass::Readback)&&
+            plan.contains(Pass::Present)==windowOutput&&
+            plan.passes.back().pass.id==(windowOutput?Pass::Present:Pass::Readback),
+            "captured frame did not use the presented snapshot and HDR readback plan");
+        return image;
+    };
+    const auto resizeFrame=[&](QSize size) {
+        view.window()->setFixedSize(size);
+        QElapsedTimer deadline;
+        deadline.start();
+        do {
+            pump(30);
+            auto image=frame();
+            if(image.size()==size)return image;
+        } while(deadline.elapsed()<2500);
+        throw std::runtime_error("the native swapchain did not reach the requested size");
+    };
+    const bool checkPageClusters=gpuPages&&qEnvironmentVariableIntValue("VSGRAYSIM_CLUSTERED_RENDERING")==1;
+    const auto readPageClusters=[&] {
+        const auto& clusters=feature.display().clusters;
+        require(bool(clusters),"GPU page test did not activate clustered terrain rendering");
+        size_t pages=0,draws=0,available=0,visible=0;
+        uint64_t sourceTriangles=0,selectedTriangles=0;
+        for(const auto& draw:clusters->indirectDraws()) {
+            if(!draw.terrainPage)continue;
+            pages+=draw.terrainPages;
+            ++draws;
+            available+=draw.count;
+            sourceTriangles+=draw.sourceTriangles;
+            std::vector<VkDrawIndexedIndirectCommand> commands(draw.count+1);
+            gpu.readbackBatch({{nullptr,draw.buffer.get(),VK_IMAGE_LAYOUT_UNDEFINED,
+                commands.size()*sizeof(commands.front()),commands.data()}});
+            uint64_t selectedIndices=0;
+            for(size_t i=1;i<commands.size();++i) {
+                const auto& command=commands[i];
+                require(command.indexCount%3==0&&uint64_t(command.firstIndex)+command.indexCount<=3*draw.packedTriangles,
+                    "terrain page culling emitted an out-of-range index span");
+                visible+=command.indexCount>0;
+                selectedIndices+=command.indexCount;
+            }
+            require(commands.front().indexCount==selectedIndices&&commands.front().firstIndex==0&&
+                commands.front().instanceCount==1,"terrain page culling used an invalid indirect draw");
+            selectedTriangles+=selectedIndices/3;
+        }
+        const auto stats=clusters->terrainBatchStats();
+        if(pages)require(visible>0&&visible<available&&selectedTriangles<sourceTriangles,
+                         "GPU terrain pages did not select a proper subset of clusters");
+        if(stats.pages)require(pages+stats.fallbackPages==stats.pages&&draws==stats.mergedDraws&&
+            stats.activeBytes<=stats.budgetBytes&&stats.liveBytes<=stats.budgetBytes&&stats.peakBytes<=stats.budgetBytes,
+            "terrain batch admission exceeded its GPU budget or dropped pages");
+        else require(pages>0,"no terrain render path was exercised");
+        return json{{"pages",pages},{"reused_pages",clusters->reusedTerrainPages()},{"draws",draws+stats.fallbackPages},
+            {"dispatches",draws},{"budget_bytes",stats.budgetBytes},{"batch_active_bytes",stats.activeBytes},
+            {"batch_live_bytes",stats.liveBytes},{"batch_peak_bytes",stats.peakBytes},{"batch_upload_bytes",stats.uploadBytes},
+            {"merged_draws",stats.mergedDraws},{"direct_pages",stats.fallbackPages},
+            {"rebuilt_groups",stats.rebuiltGroups},{"reused_groups",stats.reusedGroups},
+            {"uploaded_pages",stats.uploadedPages},{"patched_groups",stats.patchedGroups},{"allocated_groups",stats.allocatedGroups},
+            {"available_clusters",available},{"visible_clusters",visible},
+            {"source_triangles",sourceTriangles},{"selected_triangles",selectedTriangles}};
+    };
+    struct Sample {
+        render::SceneFrameImages images;
+        std::vector<float> depth,motion;
+        std::vector<uint8_t> weight;
+        size_t valid=0,accepted=0,moving=0,transparent=0;
+    };
+    json verifiedDepthMips=json::object();
+    json opaqueSubmissions=json::object();
+    const auto read=[&](const std::string& name,QImage screenshot) {
+        Sample result;
+        result.images=widget->sceneFrameImages();
+        const auto& images=result.images;
+        const auto [width,height]=images.extent;
+        const size_t count=size_t(width)*height;
+        require(images.opaqueColor&&images.opaqueDepth&&images.depthPyramid&&images.sceneColor&&images.sceneDepth&&images.motion&&images.historyWeight,
+                "missing shared frame image");
+        result.depth.resize(count);result.weight.resize(count);
+        std::vector<float> composedDepth(count);
+        gpu.readbackBatch({{images.opaqueDepth,nullptr,VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,count*sizeof(float),result.depth.data()},
+            {images.sceneDepth,nullptr,VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,count*sizeof(float),composedDepth.data()},
+            {images.historyWeight,nullptr,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,count,result.weight.data()}});
+        result.motion=readRadiance(gpu,*images.motion,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if(graphTrace) {
+            std::ofstream exact(directory/(name+"-motion.f32"),std::ios::binary);
+            exact.write(reinterpret_cast<const char*>(result.motion.data()),result.motion.size()*sizeof(float));
+            require(bool(exact),"could not write the motion attachment");
+        }
+        const auto opaque=readRadiance(gpu,*images.opaqueColor,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        const auto composed=readRadiance(gpu,*images.sceneColor,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        QImage motionImage(width,height,QImage::Format_RGB32),weightImage(width,height,QImage::Format_Grayscale8);
+        for(uint32_t y=0;y<height;++y)for(uint32_t x=0;x<width;++x) {
+            const auto i=size_t(y)*width+x;
+            const float dx=result.motion[4*i]*width,dy=result.motion[4*i+1]*height;
+            const bool valid=result.motion[4*i+3]>.5f;
+            result.valid+=valid;result.moving+=valid&&std::hypot(dx,dy)>1.5f;result.accepted+=result.weight[i]>0;
+            const size_t channel=4*i;
+            bool colorChanged=false;
+            for(size_t component=channel;component<channel+3;++component)
+                colorChanged|=std::abs(opaque[component]-composed[component])>.001f+.002f*std::abs(opaque[component]);
+            if(colorChanged||std::abs(result.depth[i]-composedDepth[i])>1.e-7f) {
+                ++result.transparent;
+                require(!valid,"transparent surface reused opaque motion");
+            }
+            motionImage.setPixel(x,y,valid?qRgb(std::clamp(int(128+dx*12),0,255),std::clamp(int(128+dy*12),0,255),64):qRgb(12,15,20));
+            weightImage.scanLine(y)[x]=result.weight[i];
+        }
+        const auto mip=images.depthPyramid->image->mipLevels-1;
+        auto last=vsg::ImageView::create(images.depthPyramid->image,VK_IMAGE_ASPECT_COLOR_BIT);
+        last->subresourceRange.baseMipLevel=mip;last->subresourceRange.levelCount=1;
+        float closest=0.;
+        gpu.readbackBatch({{last,nullptr,VK_IMAGE_LAYOUT_GENERAL,sizeof(closest),&closest}});
+        require(closest>0&&closest==*std::max_element(result.depth.begin(),result.depth.end()),"reverse-Z pyramid dropped visible depth");
+        if(graphTrace) {
+            std::vector<vsg::ref_ptr<vsg::ImageView>> views;
+            std::vector<std::vector<float>> levels;
+            std::vector<GpuContext::Readback> requests;
+            for(uint32_t level=0;level<=mip;++level) {
+                auto view=vsg::ImageView::create(images.depthPyramid->image,VK_IMAGE_ASPECT_COLOR_BIT);
+                view->subresourceRange.baseMipLevel=level;
+                view->subresourceRange.levelCount=1;
+                views.push_back(view);
+                auto& pixels=levels.emplace_back(size_t(std::max(1u,width>>level))*std::max(1u,height>>level));
+                requests.push_back({view.get(),nullptr,VK_IMAGE_LAYOUT_GENERAL,pixels.size()*sizeof(float),pixels.data()});
+            }
+            gpu.readbackBatch(requests);
+            require(levels.front()==result.depth,"depth pyramid base and opaque depth differ");
+            for(uint32_t level=1;level<=mip;++level) {
+                const auto inputWidth=std::max(1u,width>>(level-1)),inputHeight=std::max(1u,height>>(level-1));
+                const auto outputWidth=std::max(1u,width>>level),outputHeight=std::max(1u,height>>level);
+                for(uint32_t y=0;y<outputHeight;++y)for(uint32_t x=0;x<outputWidth;++x) {
+                    float expected=0.f;
+                    for(uint32_t row=y*inputHeight/outputHeight;row<(y+1)*inputHeight/outputHeight;++row)
+                        for(uint32_t col=x*inputWidth/outputWidth;col<(x+1)*inputWidth/outputWidth;++col)
+                            expected=std::max(expected,levels[level-1][size_t(row)*inputWidth+col]);
+                    require(levels[level][size_t(y)*outputWidth+x]==expected,"depth pyramid mip differs from reverse-Z maximum");
+                }
+            }
+            verifiedDepthMips[name]=mip+1;
+        }
+        writeRadiance(directory/(name+"-opaque.pfm"),{width,height,1},opaque);
+        require(screenshot.save(QString::fromStdString((directory/(name+".png")).string()))&&
+            motionImage.save(QString::fromStdString((directory/(name+"-motion.png")).string()))&&
+            weightImage.save(QString::fromStdString((directory/(name+"-history.png")).string())),"frame diagnostics could not be saved");
+        if(render::voxelOpaqueDrawsEnabled()) {
+            const auto values=widget->property("voxelOpaque").toMap();
+            auto& recorded=opaqueSubmissions[name];
+            for(auto it=values.cbegin();it!=values.cend();++it)recorded[it.key().toStdString()]=it.value().toULongLong();
+            const auto framePlan=widget->sceneFramePlan();
+            require(recorded.at("state_revision")==framePlan.scene.snapshotRevision&&
+                recorded.at("content_revision")==framePlan.scene.contentRevision&&recorded.at("tick")==framePlan.scene.simulationTick,
+                "explicit opaque draws used another snapshot");
+            require(recorded.at("draws")==recorded.at("recorded_draws"),"explicit opaque pass did not record its draw plan");
+            if(name=="fixed") {
+                const bool submitted=recorded.at("terrain_objects").get<uint64_t>()>0&&
+                    recorded.at("target_objects").get<uint64_t>()>0&&
+                    (!checkPageClusters||recorded.at("indirect_draws").get<uint64_t>()>0);
+                if(!submitted)throw std::runtime_error("explicit opaque fixture submission: "+recorded.dump());
+            }
+        }
+        std::vector<float> depthRgba(count*4);
+        for(size_t i=0;i<count;++i)depthRgba[4*i]=result.depth[i];
+        writeRadiance(directory/(name+"-depth.pfm"),{width,height,1},depthRgba,0,1);
+        std::cout<<name<<" opaque reverse-Z depth "<<closest<<", changed transparent pixels "<<result.transparent<<std::endl;
+        return result;
+    };
+    auto advance=[&](unsigned steps) {
+        const auto before=scene.snapshot();
+        scene.setPaused(false);
+        const auto result=scene.advanceTo((before->tick+steps)*before->fixedStep,steps);
+        scene.setPaused(true);
+        require(result.steps==steps,"frame resource trace missed its simulation ticks");
+        view.context().setSimulationTime(scene.snapshot()->timeSeconds());
+    };
+    json report={{"utc",scene.snapshot()->utcOrigin},{"subject",id},{"output",widget->property("renderOutput").toString().toStdString()},
+        {"scene_graph",indexed},{"gpu_pages",gpuPages}};
+    if(graphTrace) {
+        widget->setMaterialDiagnostic(true);
+        widget->setMaterialDiagnostic(false);
+    }
+    std::vector<double> wall,render,readback,opaque,motionGpu,history,reflectionGpu,transparentGpu;
+    for(int i=0;i<24;++i) {
+        QElapsedTimer frameTimer;frameTimer.start();
+        frame();
+        if(i<4)continue;
+        wall.push_back(frameTimer.nsecsElapsed()/1.e6);
+        render.push_back(widget->property("renderFrameMs").toDouble());
+        readback.push_back(widget->property("readbackCpuMs").toDouble());
+        opaque.push_back(widget->property("opaqueExportGpuMs").toDouble());
+        motionGpu.push_back(widget->property("objectMotionGpuMs").toDouble());
+        history.push_back(widget->property("temporalResolveGpuMs").toDouble());
+        reflectionGpu.push_back(widget->property("screenReflectionGpuMs").toDouble());
+        transparentGpu.push_back(widget->property("transparentGpuMs").toDouble());
+    }
+    report["stable_p95_ms"]={{"render_and_readback",percentile95(wall)},{"opaque_export_gpu",percentile95(opaque)},
+        {"fenced_render",percentile95(render)},{"host_readback",percentile95(readback)},
+        {"motion_gpu",percentile95(motionGpu)},{"temporal_gpu",percentile95(history)},
+        {"screen_reflection_gpu",percentile95(reflectionGpu)},{"transparent_gpu",percentile95(transparentGpu)}};
+    const auto fixed=read("fixed",frame());
+    const bool nativePages=!feature.geometryPoolStats().empty();
+    if(nativePages)report["initial_geometry_pool"]=feature.geometryPoolStats();
+    const auto initialDrawResources=feature.sceneGraphStats().is_object()
+        ?feature.sceneGraphStats().value("draw_resources",json::object()):json::object();
+    if(!initialDrawResources.empty())report["initial_draw_resources"]=initialDrawResources;
+    const auto initialAttachments=attachmentStats();
+    const auto originalWindowViews=windowAttachments();
+    require(initialAttachments.at("allocated_sets")==1&&initialAttachments.at("reused_frames").get<uint64_t>()>=24&&
+        initialAttachments.at("active_images").get<uint32_t>()>=1&&initialAttachments.at("active_bytes").get<uint64_t>()>0,
+        "steady output did not reuse its transient attachments");
+    report["output_attachments_initial"]=initialAttachments;
+    const auto plan=widget->sceneFramePlan();
+    json passes=json::array();
+    for(const auto& entry:plan.passes) {
+        json dependencies=json::array();
+        for(const auto& preceding:plan.passes)
+            if(entry.predecessors&render::passBit(preceding.pass.id))dependencies.push_back(render::framePassName(preceding.pass.id));
+        passes.push_back({{"name",render::framePassName(entry.pass.id)},{"reads",entry.pass.reads},
+            {"writes",entry.pass.writes},{"depends_on",dependencies}});
+    }
+    report["frame_plan"]={{"snapshot_revision",plan.scene.snapshotRevision},{"content_revision",plan.scene.contentRevision},
+        {"tick",plan.scene.simulationTick},{"serial",plan.serial},{"history_write_slot",plan.historyWriteSlot},{"passes",passes}};
+    if(graphTrace) {
+        auto resident=vsg::Group::create();
+        resident->addChild(feature.display().node);
+        if(feature.display().clusters)resident->addChild(feature.display().clusters->commands());
+        const auto usage=render::sceneGpuUsage(*resident,*view.context().window()->getOrCreateDevice());
+        report["initial_residency"]={{"geometry_bytes",usage.residentGeometry},{"texture_bytes",usage.residentTextures},
+            {"cluster_buffer_bytes",usage.residentClusterBuffers},
+            {"referenced_vsg_allocation_bytes",usage.allocatorBytes}};
+        report["initial_terrain_pages"]=feature.terrainDisplayPageStats();
+    }
+    if(checkPageClusters)report["initial_clusters"]=readPageClusters();
+    if(checkPageClusters&&graphTrace&&report["initial_clusters"].at("pages").get<size_t>()>0)
+        require(report["initial_residency"].at("cluster_buffer_bytes").get<uint64_t>()>0,
+                "GPU page accounting omitted resident cluster buffers");
+    require(fixed.valid>100&&fixed.accepted>100,"fixed camera never resolved valid history");
+    const auto metres=chart*vsg::dvec4(.45,0,0,0);
+    const vsg::dvec3 offset(metres.x,metres.y,metres.z);
+    look->eye+=offset;look->center+=offset;
+    const auto camera=read("camera-slide",frame());
+    require(camera.moving>100,"camera slide did not produce expected screen motion");
+    const auto [width,height]=camera.images.extent;
+    size_t revealed=0;
+    for(uint32_t y=0;y<height;++y)for(uint32_t x=0;x<width;++x) {
+        const auto i=size_t(y)*width+x;
+        const auto* motion=camera.motion.data()+4*i;
+        if(motion[3]<.5f)continue;
+        const auto px=int(std::floor(x+.5+motion[0]*width)),py=int(std::floor(y+.5+motion[1]*height));
+        if(px<2||py<2||px>=int(width)-2||py>=int(height)-2)continue;
+        // The motion buffer is on the jittered raster grid. Check the full
+        // previous footprint so a half-pixel offset at an edge cannot make
+        // the CPU test classify a different surface from the resolve.
+        float previousDepth=1.;
+        for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx)
+            previousDepth=std::min(previousDepth,fixed.depth[size_t(py+dy)*width+px+dx]);
+        if(previousDepth<=motion[2]+std::max(6.e-6f,.05f*motion[2]))continue;
+        ++revealed;
+        require(camera.weight[i]==0,"disoccluded surface accepted old foreground history");
+    }
+    report["camera_slide"]={{"moving_pixels",camera.moving},{"accepted_history",camera.accepted},
+        {"transparent_pixels",camera.transparent},{"disoccluded_pixels",revealed}};
+    if(qEnvironmentVariableIntValue("VSGRAYSIM_REFLECTION_CAPTURE")==1) {
+        const auto eye=look->eye,center=look->center;
+        const auto step=chart*vsg::dvec4(.018,0,0,0);
+        std::vector<float> priorRadiance,priorGeometry;
+        vsg::dmat4 priorClip;
+        size_t receiverCount=0,historyCount=0,matches=0;
+        double delta=0.;
+        const auto luma=[](const float* rgb){return .2126*rgb[0]+.7152*rgb[1]+.0722*rgb[2];};
+        for(unsigned i=0;i<12;++i) {
+            const vsg::dvec3 shift(step.x*i,step.y*i,step.z*i);
+            look->eye=eye+shift;look->center=center+shift;
+            const auto screenshot=frame();
+            const auto images=widget->sceneFrameImages();
+            require(images.reflectionRadiance&&images.reflectionGeometry,"reflection pass did not publish history attachments");
+            const auto radiance=readRadiance(gpu,*images.reflectionRadiance,VK_IMAGE_LAYOUT_GENERAL);
+            const auto geometry=readRadiance(gpu,*images.reflectionGeometry,VK_IMAGE_LAYOUT_GENERAL);
+            const auto toPrior=priorClip*vsg::inverse(images.worldToRasterClip);
+            for(uint32_t y=0;y<height;++y)for(uint32_t x=0;x<width;++x) {
+                const auto sample=4*(size_t(y)*width+x);
+                const float depth=std::abs(geometry[sample+3]);
+                if(depth==0.)continue;
+                ++receiverCount;
+                historyCount+=geometry[sample+3]<0.f;
+                if(priorGeometry.empty())continue;
+                const auto p=toPrior*vsg::dvec4((x+.5)*2./width-1.,(y+.5)*2./height-1.,depth,1.);
+                if(p.w<=0.)continue;
+                const auto px=int(std::floor((p.x/p.w*.5+.5)*width));
+                const auto py=int(std::floor((p.y/p.w*.5+.5)*height));
+                if(px<0||py<0||px>=int(width)||py>=int(height))continue;
+                const auto previous=4*(size_t(py)*width+px);
+                if(std::abs(priorGeometry[previous+3])<=0.||
+                   std::abs(std::abs(priorGeometry[previous+3])-p.z/p.w)>.025*depth)continue;
+                ++matches;
+                delta+=std::abs(luma(radiance.data()+sample)-luma(priorRadiance.data()+previous));
+            }
+            if(i==0||i==11)require(screenshot.save(QString::fromStdString(
+                (directory/("wet-slide-"+std::to_string(i)+".png")).string())),"could not save the wet motion capture");
+            priorRadiance=radiance;priorGeometry=geometry;priorClip=images.worldToRasterClip;
+        }
+        const bool reference=qEnvironmentVariableIsSet("VSGRAYSIM_REFERENCE_REFLECTION_HISTORY");
+        require(receiverCount>100&&matches>100&&(reference?historyCount==0:historyCount>100),
+            "wet camera traverse did not exercise the expected reflection history");
+        widget->setMaterialDiagnostic(true);frame();
+        require(!widget->sceneFrameImages().reflectionGeometry,"material diagnostic reused wet history");
+        widget->setMaterialDiagnostic(false);frame();
+        require(!widget->property("sceneReflectionHistory").toBool(),"first wet frame reused history after the diagnostic");
+        look->eye=eye;look->center=center;
+        frame();
+        report["wet_motion"]={{"reflected_samples",receiverCount},{"accepted_history",historyCount},
+            {"matched_samples",matches},{"incident_luma_mean_frame_delta",delta/matches}};
+    }
+    const auto initial=scene.snapshot();
+    if(id=="-") {
+        require(fixed.transparent>100,"frame resource test did not capture transparent coverage");
+    } else if(const auto& object=initial->objects.at(id);object.rotor) {
+        advance(2);
+        const auto moving=read("rotor",frame());
+        const auto current=scene.snapshot();
+        const auto currentToPrior=chart*simcore::toScene(object.pose(initial->tick,initial->fixedStep))*vsg::inverse(chart*simcore::toScene(current->objects.at(id).pose(current->tick,current->fixedStep)));
+        const auto rasterToWorld=vsg::inverse(moving.images.worldToRasterClip);
+        const auto [width,height]=moving.images.extent;
+        size_t matched=0;double worst=0.;
+        for(uint32_t y=0;y<height;++y)for(uint32_t x=0;x<width;++x) {
+            const size_t i=size_t(y)*width+x;
+            const double u=(x+.5)/width,v=(y+.5)/height;
+            const auto* motion=moving.motion.data()+4*i;
+            if(motion[3]<.5||std::hypot(motion[0]*width,motion[1]*height)<2.)continue;
+            const auto world=rasterToWorld*vsg::dvec4(2.*u-1.,2.*v-1.,moving.depth[i],1.);
+            const auto previous=moving.images.previousWorldToHistoryClip*currentToPrior*world;
+            if(previous.w<=0.)continue;
+            const double error=std::hypot((.5+.5*previous.x/previous.w-u-motion[0])*width,
+                                          (.5+.5*previous.y/previous.w-v-motion[1])*height);
+            if(error<.30){++matched;worst=std::max(worst,error);}
+        }
+        require(matched>10&&moving.accepted>100,"rotor pose failed CPU/GPU reprojection or disabled global history");
+        report["rotor"]={{"checked_pixels",matched},{"max_error_pixels",worst},{"accepted_history",moving.accepted}};
+    } else {
+        require(revealed>10,"camera slide did not reveal foreground-occluded pixels");
+        if(graphTrace) {
+            const auto published=indexed?feature.sceneGraphStats().at("display_publications").get<uint64_t>():0u;
+            // Reject a prepared topology edit after the viewport callback has
+            // built its candidate. The accepted scene and display must stay paired.
+            const auto oldDisplay=feature.display().node;
+            scene.addPublicationParticipant("test-reject",[](VoxelSceneSnapshotPtr) { throw std::runtime_error("test rejection"); });
+            bool rejected=false;
+            try {
+                scene.edit(json::array({{{"kind","material"},{"object",id},{"merge",true},
+                    {"material",{{"color_rgba",{1.,0.,1.,1.}}}}}}),initial->revision);
+            } catch(const std::runtime_error& error) {
+                rejected=std::string_view(error.what())=="test rejection";
+            }
+            scene.removePublicationParticipant("test-reject");
+            require(rejected&&scene.snapshot()==initial,"failed participant published its candidate");
+            frame();
+            require(feature.display().node==oldDisplay,"viewport mounted an unpublished candidate");
+            if(!initialDrawResources.empty())
+                require(feature.sceneGraphStats().at("draw_resources")==initialDrawResources,
+                        "rejected candidate changed the published resource versions");
+            const auto beforePose=feature.geometryPoolStats();
+            auto pose=initial->objects.at(id).pose(initial->tick,initial->fixedStep);
+            pose[3].x+=.30;
+            scene.edit(json::array({{{"kind","place"},{"object",id},
+                {"position_m",{pose[3].x,pose[3].y,pose[3].z}}}}),initial->revision);
+            const auto moved=read("target-pose",frame());
+            require(moved.moving>100&&feature.display().node==oldDisplay,"pose-only update rebuilt the scene or lost motion");
+            if(nativePages) {
+                const auto afterPose=feature.geometryPoolStats();
+                require(afterPose.at("uploaded_bytes")==beforePose.at("uploaded_bytes")&&
+                    afterPose.at("submissions")==beforePose.at("submissions"),"pose-only update uploaded native geometry");
+                report["pose_native_upload_bytes"]=0;
+            }
+            if(indexed) {
+                const auto& stats=feature.sceneGraphStats();
+                require(stats.at("revision")==scene.snapshot()->revision&&stats.at("display_publications")==published&&
+                    stats.at("compiled_objects").empty()&&stats.at("staged_texture_bytes")==0&&stats.at("changes").size()==1&&
+                    stats.at("changes").front().at("id")==id&&stats.at("changes").front().at("pose")==true&&
+                    stats.at("changes").front().at("geometry")==false,"indexed pose update staged geometry or lost its identity");
+                if(!initialDrawResources.empty())
+                    require(stats.at("draw_resources")==initialDrawResources,"pose-only update changed a draw resource version");
+                report["pose_delta"]=stats;
+            }
+        }
+        scene.schedule({{"kind","damage"},{"object",id},{"tick",scene.snapshot()->tick+1},{"space","object"},
+            {"point_m",{1.,2.5,1.}},{"radius_m",1.34}});
+        QElapsedTimer publication;publication.start();advance(1);
+        const auto publishMs=publication.nsecsElapsed()/1.e6;
+        const auto broken=scene.snapshot();
+        const auto fragments=broken->journal.back().at("fragments");
+        require(!fragments.empty(),"frame resource test produced no detached rigid fragment");
+        QElapsedTimer first;first.start();const auto screenshot=frame();
+        const auto firstMs=first.nsecsElapsed()/1.e6;
+        const double firstCompletionWait=widget->property("frameCompletionWaitMs").toDouble();
+        const double firstSlotWait=widget->property("frameSlotWaitMs").toDouble();
+        const auto firstIrradiance=graphTrace?feature.localIrradianceStats():json();
+        const auto firstReflection=graphTrace?feature.localReflectionStats():json();
+        const auto changed=read("first-change",screenshot);
+        if(initialDrawResources.contains(id)) {
+            const auto& current=feature.sceneGraphStats().at("draw_resources");
+            require(current.contains(id)&&current.at(id).at("resource_id")==initialDrawResources.at(id).at("resource_id")&&
+                current.at(id).at("version").get<uint64_t>()>initialDrawResources.at(id).at("version").get<uint64_t>(),
+                "fracture did not keep the surviving object's resource identity and publish a new version");
+            for(const auto& fragment:fragments) {
+                const auto key=fragment.get<std::string>();
+                require(current.contains(key)&&!initialDrawResources.contains(key)&&
+                    current.at(key).at("resource_id")!=current.at(id).at("resource_id"),
+                    "fracture did not publish an independent fragment resource");
+            }
+            for(const auto& [key,resource]:initialDrawResources.items())
+                if(key!=id)require(current.at(key)==resource,"fracture replaced an unrelated draw resource");
+            report["fracture_draw_resources"]=current;
+        }
+        require(changed.accepted>100&&changed.valid<camera.valid,"topology change did not locally reject history");
+        if(graphTrace&&indexed) {
+            const auto& stats=feature.sceneGraphStats();
+            require(stats.at("revision")==broken->revision&&stats.at("changes").size()==fragments.size()+1,
+                    "damage index failed to publish an exact local delta");
+            for(const auto& change:stats.at("changes")) {
+                const auto& object=change.at("id");
+                require(object==id?change.at("geometry")==true:
+                       change.at("added")==true&&std::find(fragments.begin(),fragments.end(),object)!=fragments.end(),
+                       "damage published an unrelated object or lost fragment identity");
+            }
+            report["damage_delta"]=stats;
+        }
+        advance(6);
+        const auto fragmentsMoving=read("fragments",frame());
+        require(fragmentsMoving.moving>20,"moving fragments fell back to camera-only motion");
+        report["damage"]={{"fragments",fragments},{"publish_ms",publishMs},{"first_render_readback_ms",firstMs},
+            {"invalid_visible_pixels",std::count_if(changed.depth.begin(),changed.depth.end(),[](float d){return d>0.;})-changed.valid},
+            {"accepted_unaffected_pixels",changed.accepted},{"moving_fragment_pixels",fragmentsMoving.moving}};
+        if(graphTrace) {
+            report["damage_gpu"]=feature.gpuPageStats();
+            report["damage_gpu"]["frame_completion_wait_ms"]=firstCompletionWait;
+            report["damage_gpu"]["frame_slot_wait_ms"]=firstSlotWait;
+            report["damage_gpu"]["irradiance"]=firstIrradiance;
+            report["damage_gpu"]["reflection"]=firstReflection;
+            if(gpuPages) {
+                const auto& stats=report["damage_gpu"];
+                require(stats.at("content_revision")==broken->contentRevision&&
+                    stats.at("geometry_upload_bytes").get<uint64_t>()>0&&stats.at("scene_draw_wait_ms")==0,
+                    "fragment publication missed its local GPU update or drained the scene");
+                if(nativePages) {
+                    const auto& upload=stats.at("native_geometry_upload");
+                    require(upload.at("terrain_pages")==0&&upload.at("target_pages").get<uint64_t>()>=fragments.size()+1,
+                        "destroyed target or its fragments missed the native geometry pool");
+                }
+                const auto& reflection=stats.at("reflection");
+                require(!reflection.value("active",false)||reflection.at("published_content_revision")==broken->contentRevision,
+                        "stale local reflection was sampled after damage");
+                const auto& irradiance=stats.at("irradiance");
+                require(!irradiance.value("active",false)||irradiance.at("scene_content_revision")==broken->contentRevision,
+                        "stale local irradiance was sampled after damage");
+            }
+        }
+        if(graphTrace) {
+            const auto before=scene.snapshot();
+            const auto terrain=std::find_if(before->objects.begin(),before->objects.end(),[](const auto& item) {
+                return bool(item.second.earth)&&item.second.parentId.empty();
+            });
+            require(terrain!=before->objects.end(),"scene graph trace requires an Earth patch");
+            const auto bounds=terrain->second.localBounds();
+            const auto x=.75*bounds.min.x+.25*bounds.max.x,z=.625*bounds.min.z+.375*bounds.max.z;
+            const auto ray=[&](const VoxelSceneSnapshot& state) {
+                return raycastVoxelScene(state,{x,100000,z},{0,-1,0},200000,true);
+            };
+            const auto old=ray(*before);
+            if(gpuPages&&!qEnvironmentVariableIsSet("VSGRAYSIM_BENCHMARK_FENCES")) {
+                const auto serial=widget->property("renderFrameSerial").toULongLong();
+                view.markActivity();
+                view.renderFrame();
+                const auto submitted=widget->property("renderFrameSerial").toULongLong();
+                require(submitted>serial&&!widget->property("renderFrameFenced").toBool(),
+                    "geometry page replacement did not follow an unfenced submission");
+                report["unfenced_frame_before_terrain_edit"]=submitted;
+            }
+            QElapsedTimer terrainPublication;terrainPublication.start();
+            scene.edit(json::array({{{"kind","terrain_brush"},{"object",terrain->first},{"brush",
+                {{"operation","raise"},{"center_m",{x,0,z}},{"radius_m",5.},{"amount_m",.5}}}}}),before->revision);
+            report["terrain_publish_ms"]=terrainPublication.nsecsElapsed()/1e6;
+            const auto edited=scene.snapshot();
+            const auto hit=ray(*edited);
+            require(old&&hit&&hit->position.y>old->position.y+.1,"published terrain brush did not change authoritative height");
+            QElapsedTimer terrainFrame;terrainFrame.start();
+            const auto terrainScreenshot=frame();
+            report["terrain_first_render_readback_ms"]=terrainFrame.nsecsElapsed()/1e6;
+            report["terrain_frame_completion_wait_ms"]=widget->property("frameCompletionWaitMs").toDouble();
+            read("terrain-edit",terrainScreenshot);
+            report["terrain_height_change_m"]=hit->position.y-old->position.y;
+            report["terrain_gpu"]=feature.gpuPageStats();
+            report["terrain_pages"]=feature.terrainDisplayPageStats();
+            if(gpuPages) {
+                const auto& pages=report["terrain_pages"].at(terrain->first);
+                require(pages.at("geometry_reused_pages").get<size_t>()>=60&&
+                    pages.at("geometry_rebuilt_pages").get<size_t>()>0&&pages.at("exact_imagery_atlas_reused")==true&&
+                    report["terrain_gpu"].at("texture_upload_bytes")==0&&report["terrain_gpu"].at("scene_draw_wait_ms")==0,
+                    "terrain edit replaced unchanged GPU pages or imagery");
+                if(nativePages) {
+                    const auto& upload=report["terrain_gpu"].at("native_geometry_upload");
+                    require(upload.at("terrain_pages")==pages.at("geometry_rebuilt_pages")&&
+                        upload.at("target_pages")==0&&upload.at("bytes").get<uint64_t>()>0,
+                        "native terrain copy did not match the dirty canonical pages");
+                }
+                const auto oldVersions=report["initial_terrain_pages"].at(terrain->first).at("geometry_page_versions")
+                    .get<std::vector<uint64_t>>();
+                const auto versions=pages.at("geometry_page_versions").get<std::vector<uint64_t>>();
+                require(versions.size()==oldVersions.size(),"terrain edit changed canonical page addresses");
+                size_t changedPageVersions=0;
+                for(size_t i=0;i<versions.size();++i) {
+                    require(versions[i]==oldVersions[i]||versions[i]==oldVersions[i]+1,
+                            "terrain page version did not increase monotonically");
+                    changedPageVersions+=versions[i]!=oldVersions[i];
+                }
+                require(changedPageVersions==pages.at("geometry_rebuilt_pages").get<size_t>(),
+                        "terrain update changed versions of untouched pages");
+            }
+            if(checkPageClusters) {
+                report["terrain_clusters"]=readPageClusters();
+                const auto& stats=report["terrain_clusters"];
+                if(stats.at("merged_draws").get<size_t>()>0&&stats.at("direct_pages")==0)
+                    require(stats.at("reused_groups").get<size_t>()>0&&stats.at("rebuilt_groups").get<size_t>()>0&&
+                        stats.at("allocated_groups")==0&&stats.at("patched_groups")==stats.at("rebuilt_groups")&&
+                        stats.at("uploaded_pages")==report["terrain_pages"].at(terrain->first).at("geometry_rebuilt_pages")&&
+                        stats.at("batch_peak_bytes")==report["initial_clusters"].at("batch_peak_bytes"),
+                        "terrain edit replaced the batch allocation or uploaded untouched pages");
+                if(stats.at("merged_draws")==0&&stats.at("direct_pages")==0)
+                    require(stats.at("reused_pages").get<size_t>()+4>=stats.at("pages").get<size_t>()&&
+                        report["terrain_gpu"].at("cluster_upload_bytes").get<uint64_t>()>0&&
+                        report["terrain_gpu"].at("cluster_upload_bytes").get<uint64_t>()<
+                            3*stats.at("source_triangles").get<uint64_t>()*sizeof(uint32_t),
+                        "terrain edit uploaded the full cluster graph");
+            }
+            if(indexed) {
+                const auto& stats=feature.sceneGraphStats();
+                require(stats.at("revision")==edited->revision&&stats.at("changes").size()==1,"terrain publication version mismatch");
+                const auto& change=stats.at("changes").front();
+                const auto size=change.at("terrain_chunks").size();
+                require(change.at("id")==terrain->first&&change.at("whole_terrain")==false&&size>=4&&size<64,
+                        "terrain change missed the seam neighbors or marked the entire patch");
+                report["terrain_delta"]=stats;
+            }
+            if(gpuPages) {
+                const auto retired=widget->property("retiredSceneResources").toULongLong();
+                const auto released=widget->property("releasedSceneResources").toULongLong();
+                require(retired>=2&&retired==released,"obsolete scene pages were not retired after their final submission");
+                report["retirement"]={{"retired_batches",retired},{"released_batches",released}};
+            }
+            if(checkPageClusters && report["terrain_clusters"].at("merged_draws").get<size_t>()>0 &&
+               report["terrain_clusters"].at("direct_pages")==0) {
+                const auto before=feature.display().clusters->terrainBatchStats();
+                view.configureFeature(VoxelSceneFeature::kId,{{"terrain_batch_budget_mib",0}});
+                frame();
+                const auto reduced=feature.display().clusters->terrainBatchStats();
+                require(reduced.activeBytes==0&&reduced.liveBytes==0&&reduced.fallbackPages==before.pages&&scene.snapshot()==edited,
+                    "reducing the batch budget failed to retire buffers or changed the simulation snapshot");
+                view.configureFeature(VoxelSceneFeature::kId,{{"terrain_batch_budget_mib",before.budgetBytes/(1024*1024)}});
+                frame();
+                const auto restored=feature.display().clusters->terrainBatchStats();
+                require(restored.activeBytes>0&&restored.activeBytes<=restored.budgetBytes&&
+                    restored.mergedDraws==before.mergedDraws&&restored.fallbackPages==0&&scene.snapshot()==edited,
+                    "restoring the terrain batch budget failed to restore batching");
+                report["live_budget_change"]={{"retired_gpu_bytes",before.activeBytes},
+                    {"zero_budget_live_bytes",reduced.liveBytes},{"restored_gpu_bytes",restored.activeBytes}};
+
+                const auto brush=[&](double atX,double amount) {
+                    scene.edit(json::array({{{"kind","terrain_brush"},{"object",terrain->first},{"brush",
+                        {{"operation","raise"},{"center_m",{atX,0,z}},{"radius_m",5.},{"amount_m",amount}}}}}),
+                        scene.snapshot()->revision);
+                };
+                const auto accepted=feature.display().node;
+                scene.addPublicationParticipant("test-reject-terrain",[](VoxelSceneSnapshotPtr) {
+                    throw std::runtime_error("reject terrain candidate");
+                });
+                bool rejected=false;
+                try{brush(x,.1);}
+                catch(const std::runtime_error& error){rejected=std::string_view(error.what())=="reject terrain candidate";}
+                scene.removePublicationParticipant("test-reject-terrain");
+                frame();
+                require(rejected&&scene.snapshot()==edited&&feature.display().node==accepted,
+                        "rejected terrain patch became visible");
+
+                if(!qEnvironmentVariableIsSet("VSGRAYSIM_BENCHMARK_FENCES")) {
+                    const auto serial=widget->property("renderFrameSerial").toULongLong();
+                    QThread::msleep(20);
+                    view.renderFrame();
+                    require(widget->property("renderFrameSerial").toULongLong()>serial&&
+                        !widget->property("renderFrameFenced").toBool(),"terrain update test did not queue an unfenced frame");
+                    report["retirement"]["unfenced_frame_before_terrain_writes"]=
+                        widget->property("renderFrameSerial").toULongLong();
+                }
+                brush(x,.15);
+                brush(x+(bounds.max.x-bounds.min.x)*.5,.15);
+                frame();
+                const auto queued=readPageClusters();
+                const auto changed=feature.terrainDisplayPageStats().at(terrain->first).at("geometry_rebuilt_pages").get<size_t>();
+                require(queued.at("allocated_groups")==0&&queued.at("uploaded_pages").get<size_t>()>changed,
+                        "successive terrain edits lost pending page writes");
+                report["successive_edits_gpu"]=queued;
+            }
+        }
+    }
+    if(windowOutput) {
+        const auto resized=resizeFrame({1008,560});
+        const auto resizedImages=widget->sceneFrameImages();
+        require(resizedImages.extent.width==1008&&resizedImages.extent.height==560&&
+            resizedImages.opaqueDepth!=fixed.images.opaqueDepth&&resizedImages.history[0]!=fixed.images.history[0]&&
+            resizedImages.history[1]!=fixed.images.history[1]&&widget->sceneFramePlan().historyWriteSlot==0&&
+            !widget->property("sceneTaaHistory").toBool(),
+            "swapchain resize did not rebuild scene resources and reset history");
+        const auto resizeCapture=read("resize",resized);
+        require(resizeCapture.accepted==0,"resized extent accepted old history");
+        const auto larger=attachmentStats();
+        require(larger.at("allocated_sets")==2&&larger.at("retired_sets")==1&&larger.at("released_sets")==1&&
+            larger.at("active_images")==initialAttachments.at("active_images")&&
+            larger.at("active_bytes").get<uint64_t>()>initialAttachments.at("active_bytes").get<uint64_t>()&&
+            larger.at("last_retired_serial").get<uint64_t>()<=larger.at("completed_serial").get<uint64_t>()&&
+            allReleased(originalWindowViews),
+            "swapchain resize did not replace and release one completed attachment set");
+        report["resize"]={{"width",resizedImages.extent.width},{"height",resizedImages.extent.height}};
+        report["resize"]["output_attachments"]=larger;
+    }
+    frame();
+    const auto firstHistory=widget->sceneFrameImages().history;
+    const auto firstPlan=widget->sceneFramePlan();
+    require(firstHistory[0]&&firstHistory[1]&&firstHistory[0]!=firstHistory[1],"missing distinct history slots");
+    const auto historySample=[&](const auto& image) {
+        return readRadiance(gpu,*image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    };
+    const auto sample=historySample(firstHistory[firstPlan.historyWriteSlot]);
+    frame();
+    const auto secondPlan=widget->sceneFramePlan();
+    const auto secondHistory=widget->sceneFrameImages().history;
+    require(secondPlan.serial==firstPlan.serial+1&&secondPlan.historyReadSlot()==firstPlan.historyWriteSlot&&
+        secondHistory==firstHistory&&historySample(secondHistory[secondPlan.historyReadSlot()])==sample,
+        "history slot rotation changed the previous frame image");
+    const auto resolved=historySample(secondHistory[secondPlan.historyWriteSlot]);
+    bool hasRadiance=false;
+    for(size_t pixel=0;pixel<resolved.size();pixel+=4)
+        hasRadiance|=resolved[pixel]>0.f||resolved[pixel+1]>0.f||resolved[pixel+2]>0.f;
+    require(hasRadiance,"resolve published an empty history image");
+    report["history_slots"]={{"first_write",firstPlan.historyWriteSlot},{"second_write",secondPlan.historyWriteSlot},
+        {"preserved_previous",true}};
+    const auto allocation=widget->property("readbackAllocationCount").toULongLong();
+    const auto beforeDisplayOnly=attachmentStats();
+    using Pass=render::FramePassId;
+    for(unsigned i=0;i<2;++i) {
+        QThread::msleep(20);
+        view.renderFrame();
+        const auto shown=widget->sceneFramePlan();
+        require(shown.serial==secondPlan.serial+i+1&&!shown.contains(Pass::Readback)&&
+            shown.passes.back().pass.id==(windowOutput?Pass::Present:Pass::OutputOverlay)&&
+            widget->property("readbackAllocationCount").toULongLong()==allocation,
+            "display-only frame unexpectedly copied the output or missed presentation");
+    }
+    const auto recaptured=frame();
+    require(widget->sceneFramePlan().serial==secondPlan.serial+3&&
+        recaptured.width()==int(widget->sceneFrameImages().extent.width)&&
+        recaptured.height()==int(widget->sceneFrameImages().extent.height)&&
+        widget->property("readbackAllocationCount").toULongLong()==allocation,
+        "readback after display-only frames failed or replaced its staging buffer");
+    report["output_sequence"]={{"readback_serial",secondPlan.serial},
+        {"display_only_serials",{secondPlan.serial+1,secondPlan.serial+2}},
+        {"recapture_serial",secondPlan.serial+3},{"present",windowOutput},{"staging_reused",true}};
+    const auto repeated=attachmentStats();
+    require(repeated.at("allocated_sets")==beforeDisplayOnly.at("allocated_sets")&&
+        repeated.at("reused_frames").get<uint64_t>()==beforeDisplayOnly.at("reused_frames").get<uint64_t>()+3,
+        "display and readback did not reuse the same transient attachment set");
+    report["output_attachments_after_sequence"]=repeated;
+    if(windowOutput) {
+        const auto beforeRebind=windowAttachments();
+        const auto swapchainResizes=widget->property("swapchainResizeCount").toULongLong();
+        QResizeEvent recreate(widget->size(),widget->size());
+        QApplication::sendEvent(widget,&recreate);
+        const auto rebound=frame();
+        const auto sameSize=attachmentStats();
+        require(rebound.size()==recaptured.size()&&
+            widget->property("swapchainResizeCount").toULongLong()==swapchainResizes+1&&
+            sameSize.at("allocated_sets")==repeated.at("allocated_sets")&&
+            sameSize.at("retired_sets")==repeated.at("retired_sets")&&
+            sameSize.at("reused_frames").get<uint64_t>()==repeated.at("reused_frames").get<uint64_t>()+1&&
+            windowAttachments()==beforeRebind,
+            "rebuilding a same-size swapchain did not keep the output attachment set");
+        report["same_size_rebind"]=sameSize;
+        const auto smaller=resizeFrame({896,504});
+        const auto prior=widget->sceneFramePlan().serial-1;
+        const auto attachments=attachmentStats();
+        const bool oldViewsReleased=allReleased(beforeRebind);
+        const auto allocationAfterShrink=widget->property("readbackAllocationCount").toULongLong();
+        const auto diagnostic=json{{"expected_retired_serial",prior},{"attachment_stats",attachments},
+            {"previous_views_destroyed",oldViewsReleased},{"width",smaller.width()},{"height",smaller.height()},
+            {"staging_allocations",allocationAfterShrink},{"expected_staging_allocations",allocation}}.dump();
+        require(smaller.size()==QSize(896,504)&&attachments.at("allocated_sets")==3&&
+            attachments.at("retired_sets")==2&&attachments.at("released_sets")==2&&
+            attachments.at("last_retired_serial")==prior&&
+            attachments.at("completed_serial").get<uint64_t>()>=prior&&
+            attachments.at("active_bytes").get<uint64_t>()<initialAttachments.at("active_bytes").get<uint64_t>()&&
+            oldViewsReleased&&allocationAfterShrink==allocation,
+            ("shrinking the window did not release or reuse the expected resources: "+diagnostic).c_str());
+        report["shrink"]={{"width",smaller.width()},{"height",smaller.height()},{"output_attachments",attachments}};
+    }
+    if(graphTrace)report["verified_depth_mips"]=verifiedDepthMips;
+    if(!opaqueSubmissions.empty())report["voxel_opaque_submissions"]=opaqueSubmissions;
+    std::ofstream(directory/"frame-resources.json")<<report.dump(2)<<'\n';
+    std::cout<<report.dump()<<'\n';
+}
+
+static std::unique_ptr<QMainWindow> openSharedEarthViewport(const ViewportConfig& config,int x,VoxelSceneSnapshotPtr external={}) {
+    auto window=std::make_unique<QMainWindow>();
+    window->setFixedSize(640,360);
+    window->move(x,80);
+    auto* view=new Viewport3DView(window.get());
+    window->setCentralWidget(view);
+    view->widget()->setImGuiEnabled(false);
+    view->applyConfig(config);
+    view->setAutoFrame(false);
+    view->setIdleSuspend(false);
+    window->show();
+    QElapsedTimer deadline;
+    deadline.start();
+    while(deadline.elapsed()<90000) {
+        pump(10);
+        view->renderFrame();
+        auto* feature=view->featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+        if(feature&&external&&view->isReady()){
+            feature->bindSnapshot(std::move(external));
+            break;
+        }
+        if(feature&&feature->runtime())break;
+        if(feature&&!feature->lastError().empty())throw std::runtime_error(feature->lastError());
+    }
+    auto* feature=view->featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+    require(feature&&feature->snapshot(),"shared viewport did not load the Taipei topic");
+    if(feature->runtime())feature->runtime()->setPaused(true);
+    view->context().setSimulationTime(feature->snapshot()->timeSeconds());
+    return window;
+}
+
+static Viewport3DView& earthCaptureViewport(const std::unique_ptr<QMainWindow>& window) {
+    return *qobject_cast<Viewport3DView*>(window->centralWidget());
+}
+
+void runEarthTexturePages(const QString& topic,const QString& output) {
+    require(QApplication::platformName()=="xcb","texture sharing needs native Qt windows");
+    const auto directory=std::filesystem::absolute(output.toStdString());
+    std::filesystem::create_directories(directory);
+    const auto path=std::filesystem::absolute(topic.toStdString()).string();
+    const auto snapshot=VoxelSceneProject::open(path).createScene()->snapshot();
+    const bool streamed=qEnvironmentVariableIsSet("VSGRAYSIM_TEST_STREAMED_TEXTURE_EDIT");
+    auto config=ViewportConfig::fromTopicFile(path);
+    config.add(VoxelSceneFeature::kId,{{"external_only",true},{"terrain_display_paging",false},
+        {"device_page_streaming",streamed},{"clustered_rendering",false}});
+    const auto target=std::find_if(snapshot->objects.begin(),snapshot->objects.end(),[](const auto& item){
+        return item.second.role=="target"&&!item.second.surface().imagery_rgba.empty();
+    });
+    require(target!=snapshot->objects.end(),"texture page test requires a textured target");
+    const auto& id=target->first;
+    const auto capture=[&](Viewport3DView& view,const char* name) {
+        QImage image;
+        for(int i=0;i<4;++i)image=view.renderAndGrabFrame();
+        require(!image.isNull()&&image.save(QString::fromStdString((directory/name).string())),
+            "Vulkan texture page capture failed");
+    };
+    auto first=openSharedEarthViewport(config,20,snapshot);
+    auto& primary=earthCaptureViewport(first);
+    auto* feature=primary.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+    QElapsedTimer waitForTerrain;
+    waitForTerrain.start();
+    while(feature->devicePageStats().value("terrain_bytes",uint64_t{})==0&&waitForTerrain.elapsed()<30000) {
+        pump(10);
+        primary.renderFrame();
+    }
+    capture(primary,"original.png");
+    const auto device=primary.context().window()->getDevice();
+    auto pool=render::VulkanTexturePagePool::get(*device);
+    const auto initial=feature->texturePoolStats();
+    require(initial.at("allocations").get<uint64_t>()>=2,"initial terrain or target texture missed the pool");
+    auto second=openSharedEarthViewport(config,680,snapshot);
+    auto& secondary=earthCaptureViewport(second);
+    capture(secondary,"second.png");
+    const auto shared=feature->texturePoolStats();
+    require(secondary.context().window()->getDevice()==device&&
+        (streamed||(shared.at("allocations")==initial.at("allocations")&&
+        shared.at("uploaded_bytes")==initial.at("uploaded_bytes")))&&
+        shared.at("shared_pages").get<uint64_t>()>initial.at("shared_pages").get<uint64_t>(),
+        "second viewport uploaded duplicate content");
+
+    auto edited=std::make_shared<earth::VoxelSceneSnapshot>(*snapshot);
+    auto surface=std::make_shared<earth::EarthSurfaceSnapshot>(target->second.surface());
+    for(size_t i=0;i<surface->imagery_rgba.size();i+=4)surface->imagery_rgba[i]/=2;
+    const bool allChannels=qEnvironmentVariableIsSet("VSGRAYSIM_TEST_MATERIAL_PAGES");
+    if(allChannels) {
+        require(!surface->normal_rgba.empty()&&!surface->mr_rgba.empty()&&
+            !surface->emissive_rgba.empty()&&surface->hdrEmission,"material page fixture requires normal, MR and HDR maps");
+        for(size_t i=0;i<surface->normal_rgba.size();i+=4)surface->normal_rgba[i]=255-surface->normal_rgba[i];
+        for(size_t i=1;i<surface->mr_rgba.size();i+=4)surface->mr_rgba[i]/=2;
+        for(size_t i=0;i<surface->emissive_rgba.size();i+=4) {
+            auto* pixel=surface->emissive_rgba.data()+i;
+            writeEmission(pixel,.5f*readEmission(pixel,true));
+        }
+    }
+    edited->objects.at(id).geometry=surface;
+    ++edited->revision;
+    ++edited->contentRevision;
+    const auto serial=primary.widget()->sceneFramePlan().serial;
+    primary.markActivity();
+    primary.renderFrame();
+    require(primary.widget()->sceneFramePlan().serial>serial&&!primary.widget()->property("renderFrameFenced").toBool(),
+        "texture swap test did not queue an asynchronous frame");
+    feature->bindSnapshot(edited);
+    capture(primary,"texture-edit.png");
+    const auto textureEdit=feature->gpuPageStats();
+    require(textureEdit.at("texture_page_upload_bytes").get<uint64_t>()>0&&textureEdit.at("geometry_upload_bytes")==0,
+        "texture edit restaged geometry or missed the shared texture pool");
+    require(edited->objects.at(id).collision==target->second.collision,"display texture edit changed collision ownership");
+    if(allChannels)for(const auto& [channel,uploaded]:textureEdit.at("texture_page_channels").items())
+        require(uploaded.get<uint64_t>()>0,("material publication missed "+channel).c_str());
+    capture(secondary,"old-version.png");
+    auto tinted=std::make_shared<earth::VoxelSceneSnapshot>(*edited);
+    tinted->objects.at(id).material["color_rgba"]={1.,.5,1.,1.};
+    ++tinted->revision;
+    ++tinted->contentRevision;
+    feature->bindSnapshot(tinted);
+    capture(primary,"material-edit.png");
+    const auto materialEdit=feature->gpuPageStats();
+    require(materialEdit.at("geometry_upload_bytes")==0&&materialEdit.at("texture_page_upload_bytes")==0&&
+        (streamed||materialEdit.at("native_geometry_upload").at("material_bytes").get<uint64_t>()>0),
+        "colour-only material edit invalidated texture or geometry pages");
+    require(QImage(QString::fromStdString((directory/"texture-edit.png").string()))!=
+        QImage(QString::fromStdString((directory/"material-edit.png").string())),"edited material did not reach the display");
+    json distance;
+    if(allChannels&&streamed) {
+        const auto look=primary.context().camera()->viewMatrix.cast<vsg::LookAt>();
+        require(bool(look),"material distance test requires a look-at camera");
+        const auto eye=look->eye;
+        const auto observe=[&](size_t expected,const char* shot) {
+            QElapsedTimer wait;
+            wait.start();
+            do {
+                primary.markActivity();
+                require(!primary.renderAndGrabFrame().isNull(),"material distance capture failed");
+                const auto stats=feature->texturePoolStats();
+                const auto active=stats.at("target_detail_pages").get<size_t>();
+                require(active==0||active==4,"a partial material bundle reached the frame");
+                if(active==expected) {
+                    capture(primary,shot);
+                    return stats;
+                }
+                pump(12);
+            }while(wait.elapsed()<12000);
+            throw std::runtime_error("material bundle did not switch at the expected coverage");
+        };
+        distance["near"]=observe(4,"detail-near.png");
+        look->eye=look->center+40.*(eye-look->center);
+        distance["far"]=observe(0,"detail-far.png");
+        look->eye=eye;
+        distance["restored"]=observe(4,"detail-restored.png");
+    }
+    first.reset();
+    capture(secondary,"survivor.png");
+    const auto surviving=pool->usage();
+    require(streamed||surviving.liveBytes==initial.at("live_bytes"),"closing the edit view retained its texture revision");
+    second.reset();
+    const auto closed=pool->usage();
+    require(closed.liveBytes==0&&closed.allocations==closed.releases,"texture pool retained retired device allocations");
+    json report={{"target",id},{"streamed",streamed},{"initial",initial},{"same_device_shared",shared},{"texture_edit",textureEdit},
+        {"material_edit",materialEdit},{"closed",{{"live_bytes",closed.liveBytes},{"allocations",closed.allocations},
+            {"releases",closed.releases}}}};
+    if(!distance.is_null())report["distance"]=std::move(distance);
+    std::ofstream(directory/"texture-pages.json")<<report.dump(2)<<'\n';
+    std::cout<<report.dump()<<'\n';
+}
+
+void runEarthGeometryPages(const QString& topic,const QString& output) {
+    require(QApplication::platformName()=="xcb","geometry sharing needs two native Qt windows");
+    const auto directory=std::filesystem::absolute(output.toStdString());
+    std::filesystem::create_directories(directory);
+    auto config=ViewportConfig::fromTopicFile(std::filesystem::absolute(topic.toStdString()).string());
+    config.add(VoxelSceneFeature::kId,{{"terrain_display_paging",false},{"device_page_streaming",false}});
+    auto first=openSharedEarthViewport(config,20);
+    auto& primary=earthCaptureViewport(first);
+    auto* feature=primary.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+    const auto snapshot=feature->snapshot();
+    const auto& graphics=*primary.context().viewer()->recordAndSubmitTasks.front();
+    auto pool=render::VulkanGeometryPagePool::get(*graphics.device,*graphics.queue);
+    const auto capture=[&](Viewport3DView& view,const char* name) {
+        auto image=view.renderAndGrabFrame();
+        require(!image.isNull()&&image.save(QString::fromStdString((directory/name).string())),
+            "Vulkan shared geometry capture failed");
+    };
+    capture(primary,"qt-primary.png");
+    const auto initial=feature->geometryPoolStats();
+    require(initial.at("live_pages").get<uint64_t>()>=65,"native viewport missed its terrain or target pages");
+    auto second=openSharedEarthViewport(config,680);
+    auto& secondary=earthCaptureViewport(second);
+    const auto* secondFeature=secondary.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+    capture(secondary,"qt-secondary.png");
+    const auto shared=secondFeature->geometryPoolStats();
+    require(primary.context().window()->getDevice()==secondary.context().window()->getDevice()&&
+        shared.at("allocated_pages")==initial.at("allocated_pages")&&
+        shared.at("uploaded_bytes")==initial.at("uploaded_bytes")&&shared.at("shared_pages")==initial.at("live_pages"),
+        "second Vulkan viewport allocated or uploaded duplicate pages");
+
+    const auto terrain=std::find_if(snapshot->objects.begin(),snapshot->objects.end(),
+        [](const auto& entry){return bool(entry.second.earth);});
+    require(terrain!=snapshot->objects.end(),"shared geometry test needs a terrain patch");
+    const auto bounds=terrain->second.localBounds();
+    const auto x=.75*bounds.min.x+.25*bounds.max.x,z=.625*bounds.min.z+.375*bounds.max.z;
+    feature->runtime()->edit(json::array({{{"kind","terrain_brush"},{"object",terrain->first},{"brush",
+        {{"operation","raise"},{"center_m",{x,0,z}},{"radius_m",5.},{"amount_m",.5}}}}}),snapshot->revision);
+    capture(primary,"qt-primary-edit.png");
+    auto updated=feature->geometryPoolStats();
+    const auto delta=feature->gpuPageStats().at("native_geometry_upload");
+    require(delta.at("terrain_pages")==4&&secondFeature->snapshot()->contentRevision==snapshot->contentRevision&&
+        updated.at("live_pages").get<uint64_t>()==initial.at("live_pages").get<uint64_t>()+4,
+        "a viewport edit overwrote live shared pages of another viewport");
+
+    primary.renderFrame();
+    first.reset();
+    capture(secondary,"qt-survivor.png");
+    const auto remaining=secondFeature->geometryPoolStats();
+    require(remaining.at("live_pages")==initial.at("live_pages"),"closing the editor retained its private revisions");
+    second.reset();
+    pool->collect();
+    const auto closed=pool->usage();
+    require(closed.livePages==0&&closed.liveBytes==0&&closed.reservedBytes==0&&closed.stagingBytes==0&&
+        closed.allocatedPages==closed.releasedPages&&closed.uploadsInFlight==0,"Vulkan page pool did not drain");
+    const json report={{"initial",initial},{"same_device_shared",shared},{"edit",delta},{"both_revisions",updated},
+        {"surviving_viewport",remaining},{"closed",{{"allocated_pages",closed.allocatedPages},
+            {"released_pages",closed.releasedPages},{"live_pages",closed.livePages},{"reserved_bytes",closed.reservedBytes},
+            {"staging_bytes",closed.stagingBytes}}}};
+    std::ofstream(directory/"geometry-pages.json")<<report.dump(2)<<'\n';
+    std::cout<<report.dump()<<'\n';
+}
+
+void runEarthShadowAttachments(const QString& topic,const QString& output) {
+    require(QApplication::platformName()=="xcb","shared-device test requires native Qt windows");
+    const auto directory=std::filesystem::absolute(output.toStdString());
+    std::filesystem::create_directories(directory);
+    const auto config=ViewportConfig::fromTopicFile(std::filesystem::absolute(topic.toStdString()).string());
+    const auto capture=[&](Viewport3DView& view,const char* name) {
+        QImage image;
+        for(int i=0;i<4;++i)image=view.renderAndGrabFrame();
+        auto* widget=view.widget();
+        require(!image.isNull()&&widget->sceneFramePlan().contains(render::FramePassId::ShadowDepth),
+            "Vulkan frame did not use the shadow plan");
+        const auto& lighting=*widget->view()->viewDependentState;
+        const auto& layers=lighting.preRenderSwitch->children;
+        require(std::any_of(layers.begin(),layers.end(),[](const auto& layer){return layer.mask!=0;}),
+            "Taipei frame did not draw any shadow cascade");
+        require(image.save(QString::fromStdString((directory/name).string())),"cannot save multi-viewport capture");
+    };
+    const auto observe=[&](Viewport3DView& view) {
+        return vsg::observer_ptr<vsg::Image>(view.widget()->view()->viewDependentState->shadowDepthImage);
+    };
+    auto first=openSharedEarthViewport(config,20);
+    auto& primary=earthCaptureViewport(first);
+    capture(primary,"first.png");
+    auto device=primary.context().window()->getDevice();
+    const auto usage=[&](uint64_t expected) {
+        const auto shadow=render::shadowAttachmentUsage(*device);
+        if(shadow.liveAtlases!=expected)
+            throw std::runtime_error("resident shadow atlases "+std::to_string(shadow.liveAtlases)+
+                " expected "+std::to_string(expected)+" allocated "+std::to_string(shadow.allocatedAtlases)+
+                " released "+std::to_string(shadow.releasedAtlases));
+        return json{{"live_bytes",shadow.liveBytes},{"peak_bytes",shadow.peakBytes},{"live_atlases",shadow.liveAtlases},
+            {"allocated_atlases",shadow.allocatedAtlases},{"released_atlases",shadow.releasedAtlases}};
+    };
+    const auto settings=observe(primary);
+    json report;
+    report["first"]=usage(1);
+    {
+        const auto& atlas=*primary.widget()->view()->viewDependentState->shadowDepthImage;
+        report["atlas"]={{"width",atlas.extent.width},{"height",atlas.extent.height},{"layers",atlas.arrayLayers}};
+        report["utc"]=primary.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId)->runtime()->snapshot()->utcOrigin;
+    }
+    auto second=openSharedEarthViewport(config,680);
+    auto& secondary=earthCaptureViewport(second);
+    require(secondary.context().window()->getDevice()==device,"Qt viewports did not share a logical device");
+    capture(secondary,"second.png");
+    const auto secondAtlas=observe(secondary);
+    require(secondAtlas!=settings,"viewports unexpectedly shared the same sampled depth array");
+    const auto before=secondary.widget()->sceneFramePlan().serial;
+    for(int frame=0;frame<8;++frame) {
+        QThread::msleep(18);
+        primary.renderFrame();
+        secondary.renderFrame();
+    }
+    report["both"]=usage(2);
+    require(report["both"]["live_bytes"].get<uint64_t>()==2*report["first"]["live_bytes"].get<uint64_t>()&&
+        report["both"]["allocated_atlases"]==2,"extra shadow atlas allocated during continuous display");
+    require(secondary.widget()->sceneFramePlan().serial>before&&
+        (qEnvironmentVariableIsSet("VSGRAYSIM_BENCHMARK_FENCES")||!secondary.widget()->property("renderFrameFenced").toBool()),
+        "closing test did not submit a display-only shadow frame");
+    second.reset();
+    report["closed_second"]=usage(1);
+    require(!secondAtlas.valid()&&settings.valid()&&report["closed_second"]["released_atlases"]==1,
+        "closing a viewport did not reclaim its shadow atlas after submission");
+    capture(primary,"first-after-close.png");
+    first->setFixedSize(672,378);
+    pump(40);
+    capture(primary,"first-resized.png");
+    require(observe(primary)==settings&&usage(1)["allocated_atlases"]==2,"window resize replaced the shadow atlas");
+    second=openSharedEarthViewport(config,680);
+    capture(earthCaptureViewport(second),"second-reopened.png");
+    report["reopened"]=usage(2);
+    require(report["reopened"]["peak_bytes"]==report["both"]["peak_bytes"]&&
+        report["reopened"]["allocated_atlases"]==3,"reopening a viewport increased the high-water mark");
+    second.reset();
+    first.reset();
+    report["closed_all"]=usage(0);
+    require(!settings.valid()&&report["closed_all"]["live_bytes"]==0&&
+        report["closed_all"]["released_atlases"]==3,"shadow allocations remained on the shared device");
+    std::ofstream(directory/"shadow-attachments.json")<<report.dump(2)<<'\n';
+    std::cout<<report.dump()<<'\n';
+}
+
+void runEarthLocalLightingAttachments(const QString& topic,const QString& output) {
+    require(QApplication::platformName()=="xcb","lighting attachment test needs native Qt windows");
+    const auto directory=std::filesystem::absolute(output.toStdString());
+    std::filesystem::create_directories(directory);
+    const auto config=ViewportConfig::fromTopicFile(std::filesystem::absolute(topic.toStdString()).string());
+    auto first=openSharedEarthViewport(config,20);
+    auto second=openSharedEarthViewport(config,680);
+    auto& primary=earthCaptureViewport(first);
+    auto& secondary=earthCaptureViewport(second);
+    auto device=primary.context().window()->getDevice();
+    require(device==secondary.context().window()->getDevice(),"lighting viewport devices are different");
+    render::LocalLightingBudget monitor(*device);
+    const auto resultUsage=[](const render::LightingResultUsage& data) {
+        return json{{"budget_bytes",data.budgetBytes},{"live_bytes",data.liveBytes},{"peak_bytes",data.peakBytes},
+            {"view_bytes",data.viewBytes},{"shared_device",data.deviceShared},{"admitted_bundles",data.admittedBundles},
+            {"denied_bundles",data.deniedBundles},{"released_bundles",data.releasedBundles},
+            {"visible",data.visible},{"priority",data.priority},{"granted_refreshes",data.grantedRefreshes},
+            {"deferred_refreshes",data.deferredRefreshes}};
+    };
+    const auto result=[&](Viewport3DView& view) {
+        return resultUsage(view.featureAs<EarthViewFeature>(EarthView::kId)->localLightingResults());
+    };
+    const bool parallel=qEnvironmentVariableIsSet("VSGRAYSIM_TEST_PARALLEL_LIGHTING_VIEWS");
+    const auto checkpoint=[&](const char* name,const json& sample,const char* until) {
+        if(!parallel)return;
+        auto tmp=directory/(std::string(name)+".tmp");
+        std::ofstream(tmp)<<sample.dump(2)<<'\n';
+        std::filesystem::rename(tmp,directory/(std::string(name)+".json"));
+        QElapsedTimer timer;timer.start();
+        while(!std::filesystem::exists(directory/until)&&timer.elapsed()<210000)pump(20);
+        require(std::filesystem::exists(directory/until),"parallel lighting test timed out");
+    };
+    const auto feature=[](Viewport3DView& view)->VoxelSceneFeature& {
+        return *view.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+    };
+    const auto ready=[&](Viewport3DView& view) {
+        const auto& scene=feature(view);
+        const auto revision=scene.runtime()->snapshot()->contentRevision;
+        const auto reflection=scene.localReflectionStats();
+        const auto irradiance=scene.localIrradianceStats();
+        require(!reflection.value("failed",false)&&!irradiance.value("failed",false),"lighting cache failed");
+        return view.widget()->sceneFramePlan().scene.contentRevision==revision&&
+            reflection.value("active",false)&&!reflection.value("pending",true)&&
+            irradiance.value("active",false)&&!irradiance.value("pending",true)&&
+            irradiance.value("resident",0)==irradiance.value("capacity",1)&&
+            reflection.value("gpu_work_revision",uint64_t{})==revision&&
+            irradiance.value("gpu_work_revision",uint64_t{})==revision;
+    };
+    const auto settle=[&] {
+        QElapsedTimer deadline;
+        deadline.start();
+        do {
+            QThread::msleep(18);
+            pump(2);
+            primary.renderFrame();
+            secondary.renderFrame();
+            if(ready(primary)&&ready(secondary))return;
+        } while(deadline.elapsed()<90000);
+        throw std::runtime_error("local lighting did not settle: "+feature(primary).localReflectionStats().dump()+
+            " "+feature(primary).localIrradianceStats().dump()+" secondary "+
+            feature(secondary).localReflectionStats().dump()+" "+feature(secondary).localIrradianceStats().dump());
+    };
+    const auto capture=[&](Viewport3DView& view,const char* name) {
+        const auto image=view.renderAndGrabFrame();
+        require(!image.isNull()&&view.widget()->sceneFramePlan().contains(render::FramePassId::LocalLighting)&&
+            image.save(QString::fromStdString((directory/name).string())),"could not capture local lighting");
+    };
+    const auto usage=[&] {
+        const auto data=render::localLightingAttachmentUsage(*device);
+        return json{{"live_bytes",data.liveBytes},{"peak_bytes",data.peakBytes},
+            {"allocated_images",data.allocatedImages},{"released_images",data.releasedImages}};
+    };
+    const auto retirement=[](Viewport3DView& view) {
+        const auto stats=view.widget()->property("lightingAttachmentRetirement").toMap();
+        json result=json::object();
+        for(auto it=stats.cbegin();it!=stats.cend();++it)result[it.key().toStdString()]=it.value().toULongLong();
+        return result;
+    };
+    settle();
+    capture(primary,"primary-before.png");
+    capture(secondary,"secondary-before.png");
+    const auto primaryInitial=result(primary),secondaryInitial=result(secondary);
+    const auto bundleBytes=primaryInitial.at("view_bytes").get<uint64_t>();
+    require(bundleBytes>0&&secondaryInitial.at("view_bytes")==bundleBytes,
+        "Vulkan lighting result images were not admitted per viewport");
+    checkpoint("qt-ready",{{"primary",primaryInitial},{"secondary",secondaryInitial}},"workers-ready");
+    const auto initial=usage();
+    const auto old=feature(primary).runtime()->snapshot();
+    const auto oldRevision=old->contentRevision;
+    require(initial.at("allocated_images")==6&&initial.at("released_images")==0,"expected three scratch images per view");
+    const auto edit=[&](Viewport3DView& view) {
+        auto* scene=feature(view).runtime();
+        const auto snapshot=scene->snapshot();
+        const char* object=snapshot->objects.contains("reflection-wall")?"reflection-wall":"test-column";
+        scene->edit(json::array({{{"kind","material"},{"object",object},{"merge",true},
+            {"material",{{"color_rgba",{.65,.14,.04,1.}}}}}}),snapshot->revision);
+        return scene->snapshot()->contentRevision;
+    };
+    second->hide();
+    pump(50);
+    const auto hidden=result(secondary);
+    require(!hidden.at("visible").get<bool>()&&hidden.at("view_bytes")==bundleBytes,
+        "hidden viewport remained schedulable or lost its resident result");
+    QElapsedTimer publish;publish.start();
+    const auto revised=edit(primary);
+    require(revised>oldRevision&&edit(secondary)==revised,"test edit did not publish the same content revision");
+    const double editMs=publish.nsecsElapsed()/1.e6;
+    for(int frame=0;frame<8;++frame) {
+        QThread::msleep(18);
+        primary.renderFrame();
+    }
+    const auto hiddenAfter=result(secondary);
+    require(hiddenAfter.at("granted_refreshes")==hidden.at("granted_refreshes"),
+        "hidden viewport received refresh grants");
+    second->show();
+    pump(35);
+    settle();
+    capture(primary,"primary-after.png");
+    capture(secondary,"secondary-after.png");
+    const auto checkRetirement=[&](const json& release) {
+        require(release.at("retired")==2&&release.at("released")==2&&release.at("released_revision")==oldRevision&&
+            release.at("released_serial").get<uint64_t>()>0&&
+            release.at("released_serial").get<uint64_t>()<=release.at("completed_serial").get<uint64_t>(),
+            "replaced lighting scratch was not reclaimed on its old version fence");
+    };
+    const auto primaryRetired=retirement(primary),secondaryRetired=retirement(secondary);
+    checkRetirement(primaryRetired);
+    checkRetirement(secondaryRetired);
+    const auto refreshed=usage();
+    require(refreshed.at("live_bytes")==initial.at("live_bytes")&&refreshed.at("allocated_images")==12&&
+        refreshed.at("released_images")==6&&refreshed.at("peak_bytes").get<uint64_t>()>initial.at("live_bytes").get<uint64_t>(),
+        "overlapping lighting changes retained obsolete images or did not allocate new scratch");
+    const auto primaryRefreshed=result(primary),secondaryRefreshed=result(secondary);
+    require(secondaryRefreshed.at("visible").get<bool>()&&
+        secondaryRefreshed.at("granted_refreshes").get<uint64_t>()>hidden.at("granted_refreshes").get<uint64_t>()&&
+        secondaryRefreshed.at("view_bytes")==bundleBytes,
+        "reactivating a viewport did not resume refresh in its existing image bundle");
+    const auto beforeClose=resultUsage(monitor.usage());
+    second.reset();
+    const auto closedSecond=usage();
+    require(closedSecond.at("live_bytes").get<uint64_t>()*2==initial.at("live_bytes").get<uint64_t>(),
+        "closing one viewport did not release its lighting scratch");
+    const auto resultClosedSecond=resultUsage(monitor.usage());
+    require(resultClosedSecond.at("live_bytes").get<uint64_t>()+bundleBytes==
+        beforeClose.at("live_bytes").get<uint64_t>(), "closing Qt did not release the result bundle after its last GPU user");
+    checkpoint("qt-one-closed",resultClosedSecond,"workers-closed");
+    capture(primary,"primary-after-close.png");
+    first.reset();
+    const auto closedAll=usage();
+    require(closedAll.at("live_bytes")==0&&closedAll.at("allocated_images")==closedAll.at("released_images"),
+        "lighting scratch remained after closing both viewports");
+    const auto resultClosedAll=resultUsage(monitor.usage());
+    require(resultClosedAll.at("live_bytes")==0&&resultClosedAll.at("released_bundles")==resultClosedAll.at("admitted_bundles"),
+        "local lighting result bundles remained after closing the tested viewports");
+    const json report={{"utc",old->utcOrigin},{"old_revision",oldRevision},{"new_revision",revised},
+        {"both_initial",initial},{"both_refreshed",refreshed},{"primary_retirement",primaryRetired},
+        {"secondary_retirement",secondaryRetired},{"secondary_closed",closedSecond},{"all_closed",closedAll},
+        {"result_budget",{{"primary_initial",primaryInitial},{"secondary_initial",secondaryInitial},
+            {"secondary_hidden",hiddenAfter},{"primary_refreshed",primaryRefreshed},{"secondary_refreshed",secondaryRefreshed},
+            {"closed_second",resultClosedSecond},{"closed_all",resultClosedAll}}},
+        {"two_material_publications_ms",editMs}};
+    std::ofstream(directory/"lighting-attachments.json")<<report.dump(2)<<'\n';
+    std::cout<<report.dump()<<'\n';
+}
+
+void runEarthLocalLightingResidency(const QString& topic,const QString& output) {
+    require(QApplication::platformName()=="xcb","local lighting residency needs native Qt windows");
+    const auto directory=std::filesystem::absolute(output.toStdString());
+    std::filesystem::create_directories(directory);
+    const auto config=ViewportConfig::fromTopicFile(std::filesystem::absolute(topic.toStdString()).string());
+    auto first=openSharedEarthViewport(config,20);
+    auto second=openSharedEarthViewport(config,680);
+    auto& primary=earthCaptureViewport(first);
+    auto& secondary=earthCaptureViewport(second);
+    const auto monitorDevice=primary.context().window()->getDevice();
+    render::LocalLightingBudget monitor(*monitorDevice);
+    const auto earthView=[](Viewport3DView& view) {return view.featureAs<EarthViewFeature>(EarthView::kId);};
+    const auto sceneView=[](Viewport3DView& view) {return view.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);};
+    const auto snapshot=sceneView(primary)->snapshot();
+    const auto state=[&](Viewport3DView& view) {
+        const auto* earth=earthView(view);
+        const auto result=earth->localLightingResults();
+        const auto scene=sceneView(view)->presentedSnapshot();
+        return json{{"evictions",result.evictions},{"acquisitions",result.acquisitions},
+            {"resident_bytes",result.viewBytes},{"live_bytes",result.liveBytes},{"peak_bytes",result.peakBytes},
+            {"visible",result.visible},{"priority",result.priority},
+            {"residency_revision",earth->localLightingResidencyRevision()},
+            {"content_revision",scene?scene->contentRevision:0},{"frame_serial",view.widget()->sceneFramePlan().serial},
+            {"reflection",sceneView(view)->localReflectionStats()},{"irradiance",sceneView(view)->localIrradianceStats()}};
+    };
+    const auto wait=[&](const auto& condition,const char* message,int ms=135000) {
+        QElapsedTimer deadline;deadline.start();
+        do {
+            if(condition())return;
+            pump(8);
+            QThread::msleep(12);
+        } while(deadline.elapsed()<ms);
+        throw std::runtime_error(std::string(message)+" "+state(primary).dump()+" "+state(secondary).dump());
+    };
+    const auto waitForMessage=[&](const char* name) {
+        wait([&]{return std::filesystem::exists(directory/name);},name,190000);
+    };
+    const auto write=[&](const char* name,const json& body) {
+        auto temporary=directory/(std::string(name)+".tmp");
+        std::ofstream(temporary)<<body.dump(2)<<'\n';
+        std::filesystem::rename(temporary,directory/name);
+    };
+    const auto ready=[&](Viewport3DView& view) {
+        const auto data=state(view);
+        return data["reflection"].value("active",false)&&!data["reflection"].value("pending",true)&&
+            data["irradiance"].value("active",false)&&!data["irradiance"].value("pending",true)&&
+            data["irradiance"].value("resident",0)==data["irradiance"].value("capacity",1);
+    };
+    const auto capture=[&](Viewport3DView& view,const char* file) {
+        auto image=view.renderAndGrabFrame();
+        require(!image.isNull()&&image.save(QString::fromStdString((directory/file).string())),"Vulkan capture failed");
+    };
+    wait([&]{primary.renderFrame();secondary.renderFrame();return ready(primary)&&ready(secondary);},
+        "two Qt views did not publish local lighting");
+    capture(secondary,"qt-before.png");
+    const auto before=state(secondary);
+    const vsg::observer_ptr<vsg::Node> displayBefore(sceneView(secondary)->display().node);
+    write("qt-ready.json",{{"primary",state(primary)},{"secondary",before},{"utc",snapshot->utcOrigin}});
+    waitForMessage("hide-qt");
+    second->hide();
+    const auto hiddenAt=secondary.widget()->sceneFramePlan().serial;
+    wait([&]{
+        const auto status=state(secondary);
+        return status["evictions"]==1&&status["resident_bytes"]==0;
+    },"hidden Qt did not yield its result textures");
+    const auto hidden=state(secondary);
+    require(hidden["frame_serial"]==hiddenAt&&!hidden["visible"].get<bool>(),"hidden viewport submitted a frame during reclamation");
+    write("qt-evicted.json",hidden);
+    waitForMessage("show-qt");
+    second->show();
+    second->raise();
+    second->activateWindow();
+    wait([&]{
+        primary.renderFrame();secondary.renderFrame();
+        return ready(secondary)&&state(secondary)["acquisitions"]==2;
+    },"Qt result textures were not restored in place");
+    capture(secondary,"qt-restored.png");
+    const auto restored=state(secondary);
+    require(restored["content_revision"]==before["content_revision"]&&restored["residency_revision"]==3&&
+        displayBefore.valid()&&displayBefore.ref_ptr()==sceneView(secondary)->display().node,
+        "restoring local lighting changed the scene or skipped a residency generation");
+    write("qt-restored.json",restored);
+    waitForMessage("workers-closed");
+    second.reset();
+    capture(primary,"qt-survivor.png");
+    first.reset();
+    const auto totals=monitor.usage();
+    require(!totals.liveBytes&&totals.admittedBundles==totals.releasedBundles&&totals.peakBytes<=totals.budgetBytes,
+        "device local lighting budget did not return to zero");
+    write("qt-closed.json",{{"admitted_bundles",totals.admittedBundles},{"released_bundles",totals.releasedBundles},
+        {"denied_bundles",totals.deniedBundles},{"live_bytes",totals.liveBytes},{"peak_bytes",totals.peakBytes},
+        {"budget_bytes",totals.budgetBytes}});
+}
+
+void runEarthDevicePages(const QString& topic,const QString& output) {
+    require(QApplication::platformName()=="xcb","device page test needs native Qt windows");
+    const auto directory=std::filesystem::absolute(output.toStdString());
+    std::filesystem::create_directories(directory);
+    const auto config=ViewportConfig::fromTopicFile(std::filesystem::absolute(topic.toStdString()).string());
+    const bool idleTextureTest=qEnvironmentVariableIsSet("VSGRAYSIM_TEST_IDLE_TEXTURE_RETIREMENT");
+    auto first=openSharedEarthViewport(config,20);
+    if(idleTextureTest)first->hide();
+    auto second=openSharedEarthViewport(config,680);
+    auto& primary=earthCaptureViewport(first);
+    auto& secondary=earthCaptureViewport(second);
+    const auto device=primary.context().window()->getDevice();
+    render::DevicePageBudget monitor(*device);
+    const auto sceneView=[](Viewport3DView& view){return view.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);};
+    const auto status=[&](Viewport3DView& view){return sceneView(view)->devicePageStats();};
+    const auto write=[&](const char* name,const json& body) {
+        auto file=directory/(std::string(name)+".tmp");
+        std::ofstream(file)<<body.dump(2)<<'\n';
+        std::filesystem::rename(file,directory/name);
+    };
+    const auto wait=[&](const auto& condition,const char* reason,int timeout=150000) {
+        QElapsedTimer elapsed;elapsed.start();
+        do {
+            if(condition())return;
+            pump(9);
+            QThread::msleep(14);
+        } while(elapsed.elapsed()<timeout);
+        throw std::runtime_error(std::string(reason)+" "+status(primary).dump()+" "+status(secondary).dump());
+    };
+    const auto message=[&](const char* name) {wait([&]{return std::filesystem::exists(directory/name);},name);};
+    const auto full=[&](Viewport3DView& view) {
+        const auto pages=status(view);
+        return pages.value("view_terrain_bytes",uint64_t{})>0&&pages.value("view_geometry_bytes",uint64_t{})>0;
+    };
+    const auto capture=[&](Viewport3DView& view,const char* file) {
+        auto image=view.renderAndGrabFrame();
+        require(!image.isNull()&&image.save(QString::fromStdString((directory/file).string())),"device page capture failed");
+    };
+    const auto measure=[&](Viewport3DView& view) {
+        json data=json::array();
+        for(int frame=0;frame<16;++frame) {
+            QElapsedTimer wall;wall.start();
+            auto image=view.renderAndGrabFrame();
+            require(!image.isNull(),"stable page frame did not render");
+            data.push_back({{"total_ms",wall.nsecsElapsed()/1.e6},{"render_ms",view.widget()->property("renderFrameMs").toDouble()},
+                {"readback_ms",view.widget()->property("readbackCpuMs").toDouble()}});
+        }
+        return data;
+    };
+    second->raise();second->activateWindow();
+    wait([&]{primary.renderFrame();secondary.renderFrame();return full(secondary);},"foreground Qt had no detailed pages");
+    for(int i=0;i<16;++i){pump(20);secondary.renderFrame();}
+    capture(secondary,"qt-foreground.png");
+    const auto before=status(secondary);
+    const auto& targetPages=before.at("target_geometry");
+    require(targetPages.at("resident").get<uint64_t>()>0&&
+        targetPages.at("resident").get<uint64_t>()<=targetPages.at("visible_streamable").get<uint64_t>()&&
+        targetPages.at("largest_page_bytes").get<uint64_t>()<=2*1024*1024&&
+        targetPages.at("largest_batch_bytes").get<uint64_t>()<=2*1024*1024,
+        "foreground target exceeded its visible page or upload allowance");
+    if(qEnvironmentVariableIsSet("VSGRAYSIM_TEST_SPATIAL_TARGET_PAGES"))
+        require(targetPages.at("pages").get<uint64_t>()>1&&targetPages.at("streamable").get<uint64_t>()>1,
+            "spatial target test needs several independently streamable pages");
+    const auto snapshot=sceneView(secondary)->presentedSnapshot();
+    const auto* surfaceObject=&snapshot->objects.at("terrain").surface();
+    write("qt-ready.json",{{"foreground",before},{"background",status(primary)},{"utc",snapshot->utcOrigin},
+        {"frames",measure(secondary)},{"content_revision",snapshot->contentRevision}});
+    message("hide-qt");
+    const auto last=secondary.widget()->sceneFramePlan().serial;
+    second->hide();
+    wait([&]{
+        const auto s=status(secondary);
+        return s.value("view_terrain_bytes",uint64_t{})==0&&s.value("view_geometry_bytes",uint64_t{})==0;
+    },"hidden Qt still holds detailed pages");
+    require(last==secondary.widget()->sceneFramePlan().serial,"hidden Qt needed a draw to release its pages");
+    require(status(secondary).at("target_geometry").at("resident")==0,"hidden Qt retained active mesh pages");
+    write("qt-hidden.json",status(secondary));
+    message("hide-primary");
+    if(idleTextureTest) {
+        // Queue high-resolution terrain textures while the viewport is idle.
+        // No frame may run before the hide tries to return those allocations.
+        const auto serial=primary.widget()->sceneFramePlan().serial;
+        first->show();first->raise();first->activateWindow();
+        wait([&]{return status(primary).value("view_terrain_bytes",uint64_t{})>0;},
+            "idle Qt did not acquire a detailed terrain texture");
+        require(primary.widget()->sceneFramePlan().serial==serial,"idle texture setup unexpectedly presented a frame");
+        write("primary-idle-loaded.json",{{"pages",status(primary)},{"frame_serial",serial}});
+    }
+    const auto primaryBeforeHide=primary.widget()->sceneFramePlan().serial;
+    first->hide();
+    wait([&]{
+        const auto s=status(primary);
+        return s.value("view_terrain_bytes",uint64_t{})==0&&s.value("view_geometry_bytes",uint64_t{})==0;
+    },"the second hidden Qt viewport still has detailed pages");
+    require(primary.widget()->sceneFramePlan().serial==primaryBeforeHide,"hiding idle Qt submitted a frame");
+    write("primary-hidden.json",status(primary));
+    message("show-qt");
+    second->show();second->raise();second->activateWindow();
+    wait([&]{primary.renderFrame();secondary.renderFrame();return full(secondary);},"Qt did not restore both kinds of page");
+    for(int i=0;i<16;++i){pump(20);secondary.renderFrame();}
+    capture(secondary,"qt-restored.png");
+    require(sceneView(secondary)->presentedSnapshot()==snapshot&&
+        &sceneView(secondary)->presentedSnapshot()->objects.at("terrain").surface()==surfaceObject,
+        "a visual residency change replaced the simulation snapshot");
+    write("qt-restored.json",{{"pages",status(secondary)},{"frames",measure(secondary)}});
+    message("workers-closed");
+    second.reset();
+    first->show();
+    pump(30);
+    auto* run=sceneView(primary)->runtime();
+    const auto initial=run->snapshot();
+    const auto ground=earth::raycastVoxelScene(*initial,{33.,1000.,-52.},{0.,-1.,0.},2000.,true);
+    require(bool(ground),"terrain update probe did not see the Taipei test terrain");
+    run->schedule({{"kind","damage"},{"object",ground->object},{"tick",initial->tick+1},
+        {"space","scene"},{"point_m",{ground->position.x,ground->position.y,ground->position.z}},{"radius_m",4.5}});
+    QElapsedTimer update;update.start();
+    run->setPaused(false);
+    run->advanceTo(initial->timeSeconds()+initial->fixedStep,1);
+    run->setPaused(true);
+    const double publishMs=update.nsecsElapsed()/1.e6;
+    update.restart();
+    const auto damageImage=primary.renderAndGrabFrame();
+    const double firstFrameMs=update.nsecsElapsed()/1.e6;
+    require(!damageImage.isNull()&&damageImage.save(QString::fromStdString((directory/"qt-damage.png").string())),
+        "terrain update capture failed");
+    const auto changed=run->snapshot();
+    const auto excavated=earth::raycastVoxelScene(*changed,{33.,1000.,-52.},{0.,-1.,0.},2000.,true);
+    require(changed->contentRevision>initial->contentRevision&&(!excavated||excavated->position.y<ground->position.y-.2),
+        "terrain edit was not published by the original collision geometry");
+    write("damage.json",{{"advance_and_publish_ms",publishMs},{"render_and_readback_ms",firstFrameMs},
+        {"old_content_revision",initial->contentRevision},{"content_revision",changed->contentRevision}});
+    first.reset();
+    const auto totals=monitor.usage();
+    require(totals.liveBytes==0&&totals.allocations==totals.releases&&totals.peakBytes<=totals.budgetBytes,
+        "device streaming has unreclaimed allocations");
+    write("closed.json",{{"live_bytes",totals.liveBytes},{"peak_bytes",totals.peakBytes},{"budget_bytes",totals.budgetBytes},
+        {"allocations",totals.allocations},{"releases",totals.releases}});
+}
+
+void runEarthTopicStillCapture(const QString& topic, const QString& output, EarthTopicCapture mode,
+                               const QString& object) {
+    const bool lightingParity=mode==EarthTopicCapture::LightingParity;
+    const bool frameResources=mode==EarthTopicCapture::FrameResources;
+    const bool environmentResources=mode==EarthTopicCapture::EnvironmentResources;
+    const bool offscreen = (mode == EarthTopicCapture::RenderFlight || mode == EarthTopicCapture::SkyLighting ||
+        mode == EarthTopicCapture::LocalLighting || mode == EarthTopicCapture::LocalReflection ||
+        mode == EarthTopicCapture::Material || lightingParity || frameResources || mode==EarthTopicCapture::CityOrbit) &&
+        qEnvironmentVariableIntValue("VSGRAYSIM_OFFSCREEN_FLIGHT") == 1;
+    require(offscreen || QApplication::platformName()=="xcb", "topic capture needs a native X11 surface");
     auto config = ViewportConfig::fromTopicFile(std::filesystem::absolute(topic.toStdString()).string());
     config.add(VoxelSceneFeature::kId, {{"paused", true}, {"advance_from_frames", false}});
+    if(lightingParity)config.add(VoxelSceneFeature::kId,{{"reference_local_geometry",true}});
+    if(frameResources&&qEnvironmentVariableIntValue("VSGRAYSIM_CLUSTERED_RENDERING")==1)
+        config.add(VoxelSceneFeature::kId,{{"clustered_rendering",true},{"cluster_error_pixels",0.},{"terrain_lod_error_pixels",0.}});
+    if(mode==EarthTopicCapture::CityOrbit)
+        config.add(VoxelSceneFeature::kId,{{"terrain_display_paging",!std::getenv("VSGRAYSIM_REFERENCE_TERRAIN_STREAMING")},
+            {"clustered_rendering",true}});
     const bool external=mode==EarthTopicCapture::SonarCrossing||mode==EarthTopicCapture::DieselPropeller||
         mode==EarthTopicCapture::EnvironmentMotion||mode==EarthTopicCapture::MarineAudio;
     if(external)config.add(VoxelSceneFeature::kId,{{"external_only",true}});
@@ -1500,19 +3734,24 @@ void runEarthTopicStillCapture(const QString& topic, const QString& output, Eart
     startup.start();
     double firstFrameMs = -1;
     QMainWindow window;
-    window.setFixedSize(960, 540);
+    window.setFixedSize(environmentResources?QSize(640,360):QSize(960,540));
     auto* view = new Viewport3DView(&window);
     window.setCentralWidget(view);
+    if(mode==EarthTopicCapture::RenderFlight||mode==EarthTopicCapture::SkyLighting||
+       mode==EarthTopicCapture::LocalLighting||mode==EarthTopicCapture::LocalReflection||
+       mode==EarthTopicCapture::Material||lightingParity||frameResources||environmentResources||
+       mode==EarthTopicCapture::CityOrbit)view->widget()->setImGuiEnabled(false);
     QString failure;
     QObject::connect(view->widget(), &gui::VsgQtWidget::initializationFailed, &window,
                      [&](const QString& error) { failure = error; });
     view->applyConfig(config);
     view->setAutoFrame(true, 30);
-    window.show();
+    if (offscreen) require(view->widget()->startOffscreen({960, 540}), "offscreen Vulkan viewport failed");
+    else window.show();
     QElapsedTimer timer;
     timer.start();
     VoxelSceneFeature* feature = nullptr;
-    while (timer.elapsed() < 90000 && failure.isEmpty()) {
+    while (timer.elapsed() < (frameResources ? 160000 : 90000) && failure.isEmpty()) {
         view->markActivity();
         pump(10);
         if (!view->isReady()) continue;
@@ -1550,7 +3789,319 @@ void runEarthTopicStillCapture(const QString& topic, const QString& output, Eart
         pump(10);
     }
     require(feature->runtime()->snapshot() == snapshot, "paused topic changed physical state");
-    if (mode == EarthTopicCapture::TerrainTraverse) {
+    if(environmentResources) {
+        const auto directory=std::filesystem::absolute(output.toStdString());
+        std::filesystem::create_directories(directory);
+        view->setAutoFrame(false);
+        view->setIdleSuspend(false);
+        const auto property=[widget=view->widget()](const char* name){return widget->property(name).toULongLong();};
+        json surfaceCloudShadow;
+        const bool readCloudShadow=qEnvironmentVariableIsSet("VSGRAYSIM_CAPTURE_SURFACE_CLOUD_SHADOW");
+        std::vector<float> initialAtlas;
+        const auto readAtlas=[&] {
+            auto* earth=view->featureAs<EarthViewFeature>(EarthViewFeature::kId);
+            require(earth&&earth->cloudResources(),"cloud shadow capture needs an Earth environment");
+            const auto resources=earth->cloudResources();
+            const auto& atlas=*resources->surfaceCloudShadow;
+            require(atlas.imageLayout==VK_IMAGE_LAYOUT_GENERAL&&(*resources->surfaceCloudShadowState)[4].w>0.f,
+                    "cloud shadow atlas was not published with sunlight enabled");
+            GpuContext gpu;
+            gpu.initialize(false,view->context().sensorDevice());
+            return readRadiance(gpu,*atlas.imageView,VK_IMAGE_LAYOUT_GENERAL);
+        };
+        json frames=json::array();
+        const auto capture=[&](QSize size,const char* label,bool resize) {
+            const auto oldRetired=property("retiredSceneResources");
+            const auto oldReleased=property("releasedSceneResources");
+            window.setFixedSize(size);
+            QElapsedTimer limit;
+            limit.start();
+            while(limit.elapsed()<35000) {
+                pump(20);
+                view->markActivity();
+                const auto image=view->renderAndGrabFrame();
+                if(image.size()!=size||property("cloudTemporalOutputWidth")!=uint64_t(size.width()))continue;
+                const auto retired=property("retiredSceneResources")-oldRetired;
+                const auto released=property("releasedSceneResources")-oldReleased;
+                if(resize&&(!retired||!released))continue;
+                require(view->widget()->sceneFramePlan().scene.contentRevision==snapshot->contentRevision&&
+                    view->widget()->sceneFramePlan().scene.simulationTick==snapshot->tick,
+                    "cloud attachment replacement changed the simulation snapshot");
+                require(image.save(QString::fromStdString((directory/(std::string(label)+".png")).string())),
+                    "environment Vulkan readback failed");
+                frames.push_back({{"name",label},{"size",{size.width(),size.height()}},
+                    {"cloud_raw_width",property("cloudTemporalRawWidth")},
+                    {"retired_resources",retired},{"released_resources",released}});
+                return;
+            }
+            throw std::runtime_error(std::string("environment attachments did not publish or retire at ")+label);
+        };
+        capture({640,360},"fixed",false);
+        if(readCloudShadow) {
+            initialAtlas=readAtlas();
+            const auto resources=view->featureAs<EarthViewFeature>(EarthViewFeature::kId)->cloudResources();
+            const auto extent=resources->surfaceCloudShadow->imageView->image->extent;
+            QImage transmittance(int(extent.width),int(extent.height),QImage::Format_Grayscale8);
+            float lo=1.f,hi=0.f;
+            double sum=0.;
+            size_t shadowed=0;
+            for(uint32_t y=0;y<extent.height;++y)for(uint32_t x=0;x<extent.width;++x) {
+                const auto value=initialAtlas[4*(size_t(y)*extent.width+x)];
+                require(std::isfinite(value)&&value>=0.f&&value<=1.f,"invalid cloud transmittance");
+                lo=std::min(lo,value);
+                hi=std::max(hi,value);
+                sum+=value;
+                shadowed+=value<.5f;
+                transmittance.scanLine(int(y))[x]=uchar(std::lround(value*255.f));
+            }
+            require(lo<.5f&&hi>.8f,"Taipei fixture did not produce both cloud shadows and exposed areas");
+            require(transmittance.save(QString::fromStdString((directory/"sun-transmittance.png").string())),
+                    "cloud shadow atlas capture could not be saved");
+            surfaceCloudShadow={{"size",{extent.width,extent.height}},{"minimum",lo},{"maximum",hi},
+                {"mean",sum/(size_t(extent.width)*extent.height)},{"below_half_transmission",shadowed}};
+        }
+        capture({799,449},"grow-odd",true);
+        capture({640,360},"restore",true);
+        if(readCloudShadow) {
+            require(initialAtlas==readAtlas(),"a viewport resize changed the world-space shadow atlas");
+            surfaceCloudShadow["unchanged_after_resize"]=true;
+        }
+        std::ofstream(directory/"environment-resources.json")<<json{{"frames",frames},{"utc",snapshot->utcOrigin},
+            {"surface_cloud_shadow",surfaceCloudShadow},{"content_revision",snapshot->contentRevision},{"tick",snapshot->tick}}.dump(2)<<'\n';
+    } else if(frameResources) {
+        runFrameResources(*feature,*view,output,object);
+    } else if(mode==EarthTopicCapture::Material||lightingParity) {
+        runMaterialCapture(*feature,*view,output,object,lightingParity);
+    } else if(mode==EarthTopicCapture::CityOrbit) {
+        runCityOrbit(*feature,*view,output);
+    } else if(mode==EarthTopicCapture::LocalReflection) {
+        runLocalReflectionCapture(*feature,*view,output,offscreen);
+    } else if(mode==EarthTopicCapture::LocalLighting) {
+        runLocalLightingCapture(*feature,*view,output,offscreen);
+    } else if(mode==EarthTopicCapture::SkyLighting) {
+        const auto directory=std::filesystem::absolute(output.toStdString());
+        std::filesystem::create_directories(directory);
+        view->setAutoFrame(false);
+        view->setIdleSuspend(false);
+        view->widget()->requestSceneHdr(true);
+        auto* map=view->featureAs<EarthViewFeature>(EarthViewFeature::kId);
+        require(map&&map->cloudResources(),"sky-lighting capture requires an Earth environment");
+        const auto sky=map->cloudResources();
+        const bool reference=qEnvironmentVariableIsSet("VSGRAYSIM_REFERENCE_SKY_LIGHTING");
+        GpuContext gpu;
+        if(!reference)gpu.initialize(false,view->context().sensorDevice());
+        auto captureFrame=[&] {
+            QElapsedTimer deadline;
+            deadline.start();
+            while(deadline.elapsed()<3500) {
+                view->markActivity();
+                auto image=view->renderAndGrabFrame();
+                if(!image.isNull())return image;
+                pump(10);
+                QThread::msleep(18);
+            }
+            throw std::runtime_error("sky-lighting Vulkan capture did not produce pixels");
+        };
+        auto linearReadback=[&](const vsg::ref_ptr<vsg::ImageInfo>& source) {
+            auto* image=source->imageView.get();
+            const auto extent=image->image->extent;
+            require(image->image->format==VK_FORMAT_R16G16B16A16_SFLOAT,"expected native HDR sky image");
+            std::vector<uint16_t> pixels(size_t(extent.width)*extent.height*4);
+            gpu.readbackBatch({{image,nullptr,source->imageLayout,pixels.size()*sizeof(uint16_t),pixels.data()}});
+            std::vector<double> rgb(pixels.size());
+            for(size_t i=0;i<pixels.size();++i) {
+                const uint16_t value=pixels[i];
+                const int exponent=(value>>10)&31;
+                require(exponent!=31&&((value&0x8000)==0||value==0x8000),"sky-lighting GPU image had invalid radiance");
+                rgb[i]=std::ldexp(double((value&1023)+(exponent?1024:0)),exponent?exponent-25:-24);
+            }
+            return rgb;
+        };
+        struct WeatherCase { const char* label; const char* preset; double hour; };
+        auto& runtime=*feature->runtime();
+        json report={{"output",offscreen?"offscreen":"window"},{"reference",reference},{"exposure",1.},{"weather",json::object()}};
+        for(const auto& sample : {WeatherCase{"clear","clear",4.}, WeatherCase{"overcast","overcast",4.},
+                                  WeatherCase{"sunset","cloudy",9.72}, WeatherCase{"night","clear",17.}}) {
+            auto utc=runtime.snapshot()->utcOrigin;
+            utc["hours_utc"]=sample.hour;
+            runtime.edit(json::array({{{"kind","environment"},{"utc_origin",utc},
+                {"weather",{{"initial",{{"preset",sample.preset}}},{"enabled",true}}}}}),runtime.snapshot()->revision);
+            view->configureFeature(SkyFeature::kId,{{"exposure",1.}});
+            view->context().setSimulationTime(runtime.snapshot()->timeSeconds());
+            const auto previousCapture=(*sky->reflectionState)[0].w;
+            captureFrame();
+            const auto refreshMs=view->widget()->property("renderFrameMs").toDouble();
+            std::vector<double> steady;
+            for(int i=0;i<24;++i) {
+                view->markActivity();
+                QThread::msleep(18);
+                view->renderFrame();
+                if(i>=4)steady.push_back(view->widget()->property("renderFrameMs").toDouble());
+            }
+            const auto captures=(*sky->reflectionState)[0].w;
+            const auto image=captureFrame();
+            require(image.save(QString::fromStdString((directory/(std::string(sample.label)+".png")).string())),
+                    "sky-lighting Vulkan screenshot failed");
+            auto& row=report["weather"][sample.label];
+            row={{"utc",utc},{"refresh_render_ms",refreshMs},{"stable_render_p95_ms",percentile95(steady)}};
+            if(reference)continue;
+            require((*sky->reflectionState)[0].y>.5f&&captures>previousCapture,
+                    "weather change did not refresh the GPU environment light");
+            require((*sky->reflectionState)[0].w==captures,"stable sky unexpectedly refreshed for a fixed view");
+            const auto raw=linearReadback(sky->reflection);
+            const auto diffuse=linearReadback(sky->skyLighting);
+            const auto rawSize=sky->reflection->imageView->image->extent;
+            const auto lightSize=sky->skyLighting->imageView->image->extent;
+            std::array<double,3> integral{},irradiance{};
+            for(uint32_t y=0;y<rawSize.height;++y) {
+                const auto projectedArea=[&](uint32_t row){return std::pow(std::sin(1.5707963267948966*row/rawSize.height),2.);};
+                const double weight=(projectedArea(y+1)-projectedArea(y))/rawSize.width;
+                for(uint32_t x=0;x<rawSize.width;++x)
+                    for(size_t c=0;c<3;++c)integral[c]+=raw[(size_t(y)*rawSize.width+x)*4+c]*weight;
+            }
+            for(uint32_t x=0;x<lightSize.width;++x)
+                for(size_t c=0;c<3;++c)irradiance[c]+=diffuse[(size_t(lightSize.height-1)*lightSize.width+x)*4+c]/lightSize.width;
+            for(size_t c=0;c<3;++c)require(std::abs(irradiance[c]-integral[c])<.12*integral[c]+.0005,
+                "GPU shared diffuse light disagrees with the independent solid-angle integral");
+            row["sky_rgb_integral"]=integral;
+            row["diffuse_gpu_rgb"]=irradiance;
+            row["capture_revision"]=captures;
+        }
+        auto luminance=[](const json& value){
+            const auto rgb=value.at("diffuse_gpu_rgb").get<std::array<double,3>>();
+            return .2126*rgb[0]+.7152*rgb[1]+.0722*rgb[2];
+        };
+        if(!reference) {
+            require(luminance(report["weather"]["night"])<.05*luminance(report["weather"]["clear"]),
+                "day and night environment light had the same energy");
+            auto utc=runtime.snapshot()->utcOrigin;
+            utc["hours_utc"]=4.;
+            runtime.edit(json::array({{{"kind","environment"},{"utc_origin",utc},
+                {"weather",{{"enabled",true},{"initial",{{"preset","clear"}}},
+                    {"transitions",json::array({{{"at_seconds",0.},{"duration_seconds",24.},
+                                                {"state",{{"preset","overcast"}}}}})}}}}}),runtime.snapshot()->revision);
+            view->context().setSimulationTime(0.);
+            captureFrame();
+            captureFrame();
+            const auto captureStart=(*sky->reflectionState)[0].w;
+            std::vector<double> transition;
+            for(int frame=1;frame<=32;++frame) {
+                view->context().setSimulationTime(.05*frame);
+                view->markActivity();
+                QThread::msleep(18);
+                view->renderFrame();
+                transition.push_back(view->widget()->property("renderFrameMs").toDouble());
+            }
+            const auto refreshes=(*sky->reflectionState)[0].w-captureStart;
+            require(refreshes>=2&&refreshes<transition.size()/2,
+                "sky capture did not follow the weather transition at a bounded cadence");
+            report["transition"]={{"samples",transition.size()},{"capture_refreshes",refreshes},
+                                  {"render_p95_ms",percentile95(transition)}};
+        }
+        std::ofstream(directory/"lighting.json")<<report.dump(2)<<'\n';
+        std::cout<<report.dump()<<'\n';
+    } else if(mode==EarthTopicCapture::RenderFlight) {
+        namespace fs=std::filesystem;
+        const auto directory=fs::absolute(output.toStdString());
+        fs::create_directories(directory);
+        view->setAutoFrame(false);view->setIdleSuspend(false);
+        view->widget()->requestSceneHdr(true);
+        const auto chart=simcore::geo::makeEnuToWorldMatrix(snapshot->anchor);
+        const auto camera=view->context().camera()->viewMatrix.cast<vsg::LookAt>();
+        require(bool(camera),"flight capture requires a LookAt camera");
+        const auto upper=chart*vsg::dvec4(0,1,0,0);
+        const vsg::dvec3 start(25.,46.,15.),end(17.,44.5,0.),target(1.5,44.8,-2.);
+        std::vector<double> renderMs,readbackMs,readbackCpuMs;
+        unsigned historyFrames=0;
+        constexpr int frameCount=72;
+        for(int i=-8;i<frameCount;++i){
+            const double t=std::max(0,i)/double(frameCount-1);
+            camera->eye=chart*(start*(1.-t)+end*t);
+            camera->center=chart*target;
+            camera->up={upper.x,upper.y,upper.z};
+            view->markActivity();
+            QElapsedTimer frameTime;frameTime.start();
+            auto image=view->renderAndGrabFrame();
+            require(!image.isNull(),"flight Vulkan readback failed");
+            if(i<0)continue;
+            readbackMs.push_back(frameTime.nsecsElapsed()/1e6);
+            renderMs.push_back(view->widget()->property("renderFrameMs").toDouble());
+            readbackCpuMs.push_back(view->widget()->property("readbackCpuMs").toDouble());
+            historyFrames+=view->widget()->property("sceneTaaHistory").toBool();
+            const auto name=QStringLiteral("frame-%1.png").arg(i,4,10,QChar('0'));
+            require(image.save(QString::fromStdString((directory/name.toStdString()).string()),"PNG",100),
+                    "cannot save flight framebuffer");
+        }
+        require(feature->runtime()->snapshot()==snapshot,"flight capture changed the simulation tick");
+        auto* widget = view->widget();
+        const auto allocationCount = [&] { return widget->property("readbackAllocationCount").toULongLong(); };
+        const auto resizeCount = [&] { return widget->property("swapchainResizeCount").toULongLong(); };
+        const auto graphMs = [&] { return widget->property("graphPreparationTotalMs").toDouble(); };
+        const auto steadyAllocations = allocationCount();
+        const auto initialGraphMs = graphMs();
+        double shrinkSwapchainMs = 0.;
+        if (!offscreen) {
+            const auto beforeResize = resizeCount();
+            // Resize the native child while the frame pump is paused.
+            widget->setFixedSize(912,512);
+            widget->setFixedSize(880,496);
+            widget->setFixedSize(832,468);
+            pump(70);
+            require(resizeCount()==beforeResize,"resize events rebuilt the swapchain before the frame");
+            view->markActivity();
+            const auto resized=view->renderAndGrabFrame();
+            require(resized.width()==832&&resized.height()==468,"flight viewport failed after resizing");
+            require(resizeCount()==beforeResize+1,"resize events did not coalesce to one swapchain rebuild");
+            require(allocationCount()==steadyAllocations,"shrinking the viewport replaced the readback buffer");
+            require(!widget->property("sceneTaaHistory").toBool(),"resized viewport reused history");
+            shrinkSwapchainMs = widget->property("swapchainResizeMs").toDouble();
+        }
+        const double resizeGraphMs = graphMs()-initialGraphMs;
+        view->applyConfig(config);
+        QElapsedTimer reload;
+        reload.start();
+        VoxelSceneFeature* reopened = nullptr;
+        while (reload.elapsed() < 30000) {
+            view->renderFrame();
+            pump(10);
+            reopened = view->featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+            if (reopened && (reopened->runtime() || !reopened->lastError().empty())) break;
+        }
+        require(reopened && reopened->runtime(), "flight scene failed to reopen");
+        const auto reopenedSnapshot = reopened->runtime()->snapshot();
+        require(reopenedSnapshot->contentRevision == snapshot->contentRevision &&
+                reopenedSnapshot->tick == snapshot->tick &&
+                reopened->display().contentRevision == reopenedSnapshot->contentRevision,
+                "reopened flight scene changed snapshot");
+        const auto reopenedFrame = view->renderAndGrabFrame();
+        require(reopenedFrame.size()==(offscreen ? QSize(960, 540) : QSize(832, 468)),
+                "reopened flight viewport failed to render");
+        const double reopenGraphMs = graphMs()-initialGraphMs-resizeGraphMs;
+        if (!offscreen) {
+            widget->setFixedSize(1024,576);
+            pump(70);
+            const auto grown = view->renderAndGrabFrame();
+            require(grown.width()==1024 && grown.height()==576,"flight viewport failed after growing");
+            require(allocationCount()==steadyAllocations+1,"growing the viewport did not allocate one readback buffer");
+            require(!widget->property("sceneTaaHistory").toBool(),"grown viewport reused history");
+        }
+        const auto vector=[](const vsg::dvec3& v){return json::array({v.x,v.y,v.z});};
+        const json report={{"utc",snapshot->utcOrigin},{"simulation_seconds",snapshot->timeSeconds()},
+            {"frame_count",frameCount},{"video_fps",24},{"hdr",view->widget()->property("sceneHdr").toBool()},
+            {"render_output",offscreen?"offscreen":"window"},{"resize_verified",!offscreen},{"reopen_verified",true},
+            {"coalesced_resize_events",offscreen?0:3},{"swapchain_rebuilds_for_resize_burst",offscreen?0:1},
+            {"readback_allocations_before_resize",steadyAllocations},{"readback_allocations_total",allocationCount()},
+            {"initial_graph_preparation_ms",initialGraphMs},{"resize_graph_preparation_ms",resizeGraphMs},
+            {"reopen_graph_preparation_ms",reopenGraphMs},{"shrink_swapchain_ms",shrinkSwapchainMs},
+            {"readback_cpu_p95_ms",percentile95(readbackCpuMs)},
+            {"temporal_history_frames",historyFrames},{"eye_start_m",vector(start)},{"eye_end_m",vector(end)},
+            {"look_at_m",vector(target)},{"fenced",view->widget()->property("renderFrameFenced").toBool()},
+            {"render_p95_ms",percentile95(renderMs)},{"render_plus_readback_p95_ms",percentile95(readbackMs)}};
+        std::ofstream stats(directory/"flight.json");
+        stats<<report.dump(2)<<'\n';
+        require(bool(stats),"cannot save flight timing report");
+        std::cout<<report.dump()<<'\n';
+    } else if (mode == EarthTopicCapture::TerrainTraverse) {
         runPageTraversal(*feature, *view, topic, output, firstFrameMs, physicsReadyMs);
     } else if (mode == EarthTopicCapture::TerrainCollision) {
         runTerrainCollision(*feature,*view,output);
@@ -1563,6 +4114,24 @@ void runEarthTopicStillCapture(const QString& topic, const QString& output, Eart
     } else {
         const auto frame = view->grabFrame();
         require(!frame.isNull() && frame.save(output), "could not save topic Vulkan framebuffer");
+        if (qEnvironmentVariableIsSet("VSGRAYSIM_BENCHMARK_FENCES")) {
+            std::vector<double> samples;
+            auto* widget = view->widget();
+            auto lastFrame = widget->property("renderFrameSerial").toULongLong();
+            timer.restart();
+            while (samples.size() < 60 && timer.elapsed() < 10000) {
+                view->markActivity();
+                pump(5);
+                const auto currentFrame = widget->property("renderFrameSerial").toULongLong();
+                if (currentFrame == lastFrame) continue;
+                lastFrame = currentFrame;
+                require(widget->property("renderFrameFenced").toBool(), "topic render sample did not wait for its fence");
+                samples.push_back(widget->property("renderFrameMs").toDouble());
+            }
+            require(samples.size() == 60, "missing stable topic render samples");
+            std::cout << json{{"stable_render_fenced_p95_ms", percentile95(samples)},
+                              {"frames", samples.size()}, {"width", frame.width()}, {"height", frame.height()}}.dump() << '\n';
+        }
     }
     window.hide();
     pump(20);
@@ -1595,7 +4164,7 @@ void runEarthTargetDestruction(const QString& output,int maxDimension,const QStr
     const auto& aircraft=initial->objects.at("aircraft");
     const auto box=aircraft.localBounds();
     const auto com=aircraft.localCentreOfMass();
-    const double span=vsg::length(box.max-box.min);
+    const double span=glm::length(box.max-box.min);
     const auto ground=raycastVoxelScene(*initial,{0,5000,0},{0,-1,0},10000,true);
     require(bool(ground),"destruction fixture has no physical DEM ground");
     double groundY=ground->position.y;
@@ -1628,7 +4197,7 @@ void runEarthTargetDestruction(const QString& output,int maxDimension,const QStr
     auto* feature=view->featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
     auto& scene=*feature->runtime();
     auto camera=view->context().camera()->viewMatrix.cast<vsg::LookAt>();
-    const vsg::dvec3 focus=offset+com-vsg::dvec3(0,3,0);
+    const vsg::dvec3 focus=offset+simcore::toScene(com)-vsg::dvec3(0,3,0);
     camera->eye=chart*(focus+vsg::dvec3(.80,.56,.95)*span*1.65);
     camera->center=chart*focus;
     const auto up=chart*vsg::dvec4(0,1,0,0);camera->up={up.x,up.y,up.z};
@@ -1652,9 +4221,7 @@ void runEarthTargetDestruction(const QString& output,int maxDimension,const QStr
     if(compare) {
         auto options=vsg::Options::create(*view->context().options());
         options->sceneCoordinateConvention=vsg::CoordinateConvention::Y_UP;
-        options->setValue(vsgXchange::assimp::two_sided,true);
-        options->setValue(vsgXchange::assimp::culling,false);
-        auto raw=vsgXchange::assimp::create()->read(asset.string(),options).cast<vsg::Node>();
+        auto raw=readDisplayAsset(asset.string(),options,true);
         require(bool(raw),"original mesh viewer could not load comparison asset");
         auto sourceTransform=vsg::MatrixTransform::create(chart*vsg::translate(offset)*
                                 vsg::scale(unitsToMetres,unitsToMetres,unitsToMetres));
@@ -1674,7 +4241,7 @@ void runEarthTargetDestruction(const QString& output,int maxDimension,const QStr
         auto voxelChildren=std::move(placement->children);
         auto perspective=view->context().camera()->projectionMatrix.cast<vsg::Perspective>();
         perspective->fieldOfViewY=38.;
-        const auto focus=offset+centre;
+        const auto focus=offset+simcore::toScene(centre);
         const std::array eyes{focus+vsg::dvec3(.71,.34,.91)*span,
                               focus+vsg::dvec3(.72,.32,-.91)*span};
         camera->center=chart*focus;
@@ -1749,7 +4316,7 @@ void runEarthTargetDestruction(const QString& output,int maxDimension,const QStr
                     {"blast_impulse_ns",aircraft.massKg()*5.}});
     GpuSensorSpec ir;ir.id=191;ir.period_seconds=.08;ir.output=ProductStage::Scene;ir.profile.width=9;ir.profile.height=7;ir.profile.fov_deg=2;
     ir.profile.detector.integration_ms=1;ir.profile.band=BandSpec::make(BandType::MWIR);auto tv=ir;tv.id=192;tv.profile.band=BandSpec::make(BandType::TV);
-    VoxelSensorSession measurements(scene,{ir,tv},view->context().window()->getOrCreateDevice(),"target-contact-sensors");
+    VoxelSensorSession measurements(scene,{ir,tv},view->context().sensorDevice(),"target-contact-sensors");
     auto aperture=[&](uint32_t,double seconds){const auto state=scene.sample(seconds);const auto& o=state->objects.at("aircraft");const auto centre=o.pose(state->tick,state->fixedStep)*o.localCentreOfMass();GpuAperture a;a.position={centre.x+.137,ground->position.y+50.,centre.z+.193};a.forward={0,-1,0};a.up={0,0,-1};return a;};
     auto environment=[](uint32_t,double,const BandSpec&){EnvAnswer e;e.sigma_per_km=0;e.sky_radiance=0;e.sun_irradiance=100;e.sun_el_deg=90;e.sun_az_deg=0;return e;};
     std::map<uint32_t,size_t> measuredFrames;double maximumGpuRangeError=0;
@@ -1771,16 +4338,16 @@ void runEarthTargetDestruction(const QString& output,int maxDimension,const QStr
             sensor=makeVoxelSceneSensorData(s);
             for(const auto& instance:sensor.instances) {
                 auto group=display.placements.at(instance.id)->children.at(0).cast<vsg::StateGroup>();auto draw=group->children.at(0).cast<vsg::VertexIndexDraw>();
-                const auto* a=draw->arrays[0]->data.cast<vsg::vec3Array>().get();const auto* b=instance.geometry->arrays[0]->data.cast<vsg::vec3Array>().get();
-                require(a&&b&&a->size()==b->size()&&std::equal(a->begin(),a->end(),b->begin()),"native target display/sensor vertices differ");
-                const auto* ai=draw->indices->data.cast<vsg::uintArray>().get();const auto* bi=instance.geometry->indices->data.cast<vsg::uintArray>().get();
+                const auto* a=draw->arrays[0]->data.cast<vsg::vec3Array>().get();const auto* b=&instance.geometry->positions;
+                require(a&&b&&a->size()==b->size()&&std::equal(a->begin(),a->end(),b->begin(),[](const auto& x,const auto& y){return simcore::toBody(x)==y;}),"native target display/sensor vertices differ");
+                const auto* ai=draw->indices->data.cast<vsg::uintArray>().get();const auto* bi=&instance.geometry->indices;
                 require(ai&&bi&&ai->size()==bi->size()&&std::equal(ai->begin(),ai->end(),bi->begin()),"native target display/sensor triangles differ");
             }
         }
         for(auto& instance:sensor.instances) {
-            const auto& o=s->objects.at(instance.id);instance.transform=o.pose(s->tick,s->fixedStep);
-            require(instance.transform==display.placements.at(instance.id)->matrix,"target display/sensor transforms disagree");
-            if(o.body.motion=="dynamic") {const auto offset=o.pose(s->tick,s->fixedStep)*vsg::dvec4(o.localCentreOfMass(),0.);maximumComSpeed=std::max(maximumComSpeed,vsg::length(o.velocity+vsg::cross(o.angularVelocity,vsg::dvec3(offset.x,offset.y,offset.z))));maximumAngularSpeed=std::max(maximumAngularSpeed,vsg::length(o.angularVelocity));}
+            const auto& o=s->objects.at(instance.id);instance.transform=(o.pose(s->tick,s->fixedStep));
+            require(simcore::toScene(instance.transform)==display.placements.at(instance.id)->matrix,"target display/sensor transforms disagree");
+            if(o.body.motion=="dynamic") {const auto offset=o.pose(s->tick,s->fixedStep)*glm::dvec4(o.localCentreOfMass(),0.);maximumComSpeed=std::max(maximumComSpeed,glm::length(o.velocity+glm::cross(o.angularVelocity,glm::dvec3(offset.x,offset.y,offset.z))));maximumAngularSpeed=std::max(maximumAngularSpeed,glm::length(o.angularVelocity));}
         }
         std::vector<GpuMeasurementProduct> products;QElapsedTimer sensorTime;sensorTime.start();
         measurements.advanceTo(s->timeSeconds(),aperture,environment,[&](GpuMeasurementProduct&& product){products.push_back(std::move(product));});
@@ -1795,7 +4362,7 @@ void runEarthTargetDestruction(const QString& output,int maxDimension,const QStr
         }
         for(int z=-3;z<=3;++z)for(int x=-3;x<=3;++x) {
             // Avoid rays lying exactly on a voxel edge: Bullet uses float while DDA uses double.
-            const vsg::dvec3 origin{3.*x+.137,ground->position.y+50.,3.*z+.193};
+            const glm::dvec3 origin{3.*x+.137,ground->position.y+50.,3.*z+.193};
             const auto a=scene.raycast(origin,{0,-1,0},100),b=scene.rigidRaycast(origin,{0,-1,0},100);
             require(bool(a)==bool(b),"damaged target lost geometric collision agreement");
             if(a&&b)maximumRayError=std::max(maximumRayError,std::abs(a->distance-b->distance));
@@ -1886,8 +4453,8 @@ void runUnifiedEarth(const QString& sceneFile,const QString& contextMap,const QS
     auto binding=globe->sceneCloud(model);require(binding->resources==resources,"Earth sensor bound a separate cloud instance");
     GpuSensorSpec ir;ir.id=91;ir.period_seconds=initial->fixedStep;ir.output=ProductStage::Scene;ir.profile.width=9;ir.profile.height=7;ir.profile.fov_deg=4;
     ir.profile.detector.integration_ms=1;ir.profile.band=BandSpec::make(BandType::MWIR);auto tv=ir;tv.id=92;tv.profile.band=BandSpec::make(BandType::TV);
-    VoxelSensorSession clear(scene,{ir,tv},view->context().window()->getOrCreateDevice(),"earth-clear-reference");
-    VoxelSensorSession measured(scene,{ir,tv},view->context().window()->getOrCreateDevice(),"earth-shared-cloud",binding);
+    VoxelSensorSession clear(scene,{ir,tv},view->context().sensorDevice(),"earth-clear-reference");
+    VoxelSensorSession measured(scene,{ir,tv},view->context().sensorDevice(),"earth-shared-cloud",binding);
     std::map<uint32_t,std::vector<GpuMeasurementProduct>> reference,products;
     auto aperture=[&](uint32_t,double seconds){const auto s=scene.sample(seconds);const auto& o=s->objects.at("ground-MQ9");const auto p=o.pose(s->tick,s->fixedStep)*occupiedCentre(o);GpuAperture a;a.position={p.x,1500,p.z};a.forward={0,-1,0};a.up={0,0,-1};return a;};
     auto environment=[&](uint32_t,double time,const BandSpec& band){EnvAnswer e;e.sigma_per_km=0;e.sky_radiance=0;e.sun_irradiance=band.type==BandType::TV?100:0;
@@ -1939,7 +4506,7 @@ void runUnifiedEarth(const QString& sceneFile,const QString& contextMap,const QS
     require(scene.snapshot()->journal[1]["removed_voxels"].get<size_t>()>0,"Earth terrain damage was not executed");
     require(minimumTransmission<.99,"native Earth cloud had no effect on the shared sensor path");
     require(scene.snapshot()->objects.at("earth-terrain").terrainMode=="hd"&&globe->weather()&&globe->weather()->clouds,"Earth context or physical cloud disappeared after terrain mode changes");
-    const auto flight=scene.snapshot()->objects.at("flying-AH64");const auto point=flight.pose(scene.snapshot()->tick,initial->fixedStep)*flight.localCentreOfMass();pose(point+vsg::dvec3(-70,35,110),point);capture("earth-aircraft-in-cloud");
+    const auto flight=scene.snapshot()->objects.at("flying-AH64");const auto point=flight.pose(scene.snapshot()->tick,initial->fixedStep)*flight.localCentreOfMass();pose(simcore::toScene(point)+vsg::dvec3(-70,35,110),simcore::toScene(point));capture("earth-aircraft-in-cloud");
     scene.saveCheckpoint((directory/"earth-physical-checkpoint.json").string());
     json report={{"program","sim_earth_gui_tests"},{"scene",std::filesystem::absolute(sceneFile.toStdString()).string()},{"earth_context",std::filesystem::absolute(contextMap.toStdString()).string()},
         {"vulkan_device",std::string(view->context().window()->getOrCreateDevice()->getPhysicalDevice()->getProperties().deviceName)},
@@ -1989,10 +4556,10 @@ void runEarthTerrainRegionCapture(const QString& output,bool highResolution) {
     const auto& surface=baseline?baseline->snapshot()->objects.at("taipei-terrain").surface():terrain.surface();
     for(size_t i=0;i<surface.vertices().size();++i) {
         const auto& p=surface.vertices()[i];if(std::abs(p.x)>28000||std::abs(p.z)>28000)continue;
-        if(p.y>peak.y)peak=p;
+        if(p.y>peak.y)peak=simcore::toScene(p);
         if(p.y>20&&p.y<500&&!surface.surface_normals.empty()&&surface.surface_normals[i].y>.98) {
             const double score=1.-surface.surface_normals[i].y+vsg::length(vsg::dvec3(p.x,0,p.z))*1e-8;
-            if(score<flat){flat=score;gentle=p;}
+            if(score<flat){flat=score;gentle=simcore::toScene(p);}
         }
     }
     require(peak.y>500&&flat<1e8,"real DEM must contain both mountain relief and gently sloping land");
@@ -2007,7 +4574,7 @@ void runEarthTerrainRegionCapture(const QString& output,bool highResolution) {
         {"source",terrain.earth->provenance()},{"grid_cell_size_m",terrain.volume->resolution_m},{"terrain_quality",surfaceQuality(terrain.surface()).json()},{"cameras",json::array()},
         {"comparison",highResolution?"existing coarse DEM/RGB versus public GLO-30 DSM/Sentinel-2; same camera and UTC":"blocks versus smooth DEM"},{"source_import_ms",importMs}};
     for(const auto& c:cameras)report["cameras"].push_back({{"name",c.name},{"eye",{c.eye.x,c.eye.y,c.eye.z}},{"focus",{c.focus.x,c.focus.y,c.focus.z}},{"fov_y",c.fov}});
-    auto probe=[&]{double maximum=0;auto& scene=*feature->runtime();for(int z=-2;z<=2;++z)for(int x=-2;x<=2;++x){const vsg::dvec3 p{12000.*x+73,15000,12000.*z+137};const auto a=scene.raycast(p,{0,-1,0},30000),b=scene.rigidRaycast(p,{0,-1,0},30000);require(bool(a)==bool(b),"regional DEM collider hit mask mismatch");if(a){require(a->object==b->object,"regional collider hit a different object");maximum=std::max(maximum,std::abs(a->distance-b->distance));}}require(maximum<.03,"regional DEM collision/range error exceeds 3 cm");return maximum;};
+    auto probe=[&]{double maximum=0;auto& scene=*feature->runtime();for(int z=-2;z<=2;++z)for(int x=-2;x<=2;++x){const glm::dvec3 p{12000.*x+73,15000,12000.*z+137};const auto a=scene.raycast(p,{0,-1,0},30000),b=scene.rigidRaycast(p,{0,-1,0},30000);require(bool(a)==bool(b),"regional DEM collider hit mask mismatch");if(a){require(a->object==b->object,"regional collider hit a different object");maximum=std::max(maximum,std::abs(a->distance-b->distance));}}require(maximum<.03,"regional DEM collision/range error exceeds 3 cm");return maximum;};
     for(const std::string phase:{"before","after"}) {
         if(phase=="after") {
             if(highResolution) {
@@ -2174,18 +4741,19 @@ void runEarthUrbanCapture(const QString& baseline, const QString& district, cons
         require(view->widget()->supportsClusteredDraws(),"cluster comparison Vulkan graphics queue lacks compute support");
         require(!feature->runtime()->snapshot()->ocean,"cluster comparison needs the land scene");
         require(bool(clusters),"cluster comparison did not activate GPU clustered rendering");
-        GpuContext device;device.initialize(false,view->context().window()->getOrCreateDevice());
-        uint64_t available=0,visible=0,triangles=0,lowerTriangles=0,selected=0,selectedLower=0;
+        GpuContext device;device.initialize(false,view->context().sensorDevice());
+        uint64_t available=0,parents=0,visible=0,triangles=0,lowerTriangles=0,selected=0,selectedLower=0;
         const auto batches=clusters->indirectDraws();
         for(const auto& draw:batches) {
             std::vector<VkDrawIndexedIndirectCommand> data(draw.count+1);
             device.readbackBatch({{nullptr,draw.buffer.get(),VK_IMAGE_LAYOUT_UNDEFINED,data.size()*sizeof(data.front()),data.data()}});
             available+=draw.count;triangles+=draw.sourceTriangles;lowerTriangles+=draw.lowerLodTriangles;
+            parents+=draw.parentCount;
             uint64_t batchIndices=0;
             for(size_t i=1;i<data.size();++i) {
                 const auto& command=data[i];
                 require(command.indexCount%3==0&&command.instanceCount==1&&command.firstInstance==0&&
-                        uint64_t(command.firstIndex)+command.indexCount<=3*(draw.sourceTriangles+draw.lowerLodTriangles),
+                        uint64_t(command.firstIndex)+command.indexCount<=3*draw.packedTriangles,
                         "cluster GPU produced an invalid indirect draw");
                 visible+=command.indexCount!=0;selected+=command.indexCount/3;
                 selectedLower+=command.indexCount!=0&&command.firstIndex>=3*draw.sourceTriangles;
@@ -2194,9 +4762,9 @@ void runEarthUrbanCapture(const QString& baseline, const QString& district, cons
             require(data.front().indexCount==batchIndices&&data.front().firstIndex==0&&data.front().instanceCount==1,
                     "cluster dispatch did not compact its selected indices into the combined draw");
         }
-        require(triangles>0&&selected>0&&selected<triangles&&visible<available&&selectedLower>0&&lowerTriangles<triangles,
+        require(parents>0&&parents<available&&triangles>0&&selected>0&&selected<triangles&&visible<available&&selectedLower>0&&lowerTriangles<triangles,
                 "cluster compute did not cull visible-cut geometry or build a terrain LOD");
-        return json{{"draw_batches",batches.size()},{"input_clusters",available},{"visible_clusters",visible},{"triangles_input",triangles},
+        return json{{"draw_batches",batches.size()},{"parent_clusters",parents},{"input_clusters",available},{"visible_clusters",visible},{"triangles_input",triangles},
                     {"triangles_selected",selected},{"lower_lod_visible_clusters",selectedLower},
                     {"triangles_with_all_lower_levels",lowerTriangles}};
     };
@@ -2239,11 +4807,40 @@ void runEarthUrbanCapture(const QString& baseline, const QString& district, cons
         else report[phase+"_stable_render_ms"]=renderStatistics();
     }
     auto& scene=*feature->runtime();
+    if (compareClusters && !std::getenv("VSGRAYSIM_SCENE_REBUILD_ALL")) {
+        const auto previous=scene.snapshot();
+        const auto& gpuBefore=feature->display();
+        const auto existingVersion=gpuBefore.drawings.at(building).geometryRevision;
+        auto imported=std::make_shared<VoxelSceneSnapshot>();
+        imported->anchor=previous->anchor;
+        imported->tick=previous->tick;
+        imported->fixedStep=previous->fixedStep;
+        auto copy=previous->objects.at(building);
+        copy.id="gpu-delta-acceptance";
+        copy.role="target";
+        copy.basePose=spatial::translation(1000.,0.,0.)*copy.basePose;
+        const auto id=copy.id;
+        imported->objects.emplace(id,std::move(copy));
+        scene.edit(json::array(),previous->revision,imported);
+        render();
+        const auto& after=feature->display();
+        require(after.compiledObjects==std::vector<std::string>{id} &&
+                after.drawings.at(building).geometryRevision==existingVersion &&
+                after.drawings.at(id).node==after.drawings.at(building).node &&
+                after.stagedTextureBytes==0,"voxel addition touched unchanged GPU objects");
+        report["gpu_addition"]={{"compiled_objects",after.compiledObjects},
+            {"reused_drawings",after.reusedDrawings},{"staged_texture_bytes",after.stagedTextureBytes},
+            {"compile_ms",after.incrementalCompileMs}};
+        scene.edit(json::array({{{"kind","remove"},{"object",id}}}),scene.snapshot()->revision);
+        render();
+        require(feature->display().compiledObjects.empty()&&!feature->display().placements.contains(id),
+                "voxel removal recompiled unchanged GPU objects");
+    }
     const auto initialProbe=street?xyz(plan.at("road_point_m")):roof+vsg::dvec3(.03,0,.03);
     const auto origin=initialProbe+vsg::dvec3(0,30,0);
     const vsg::dvec3 down(0,-1,0);
     auto probe=[&](const vsg::dvec3& origin) {
-        const auto hit=scene.raycast(origin,down,600.),rigid=scene.rigidRaycast(origin,down,600.);
+        const auto hit=scene.raycast(simcore::toBody(origin),simcore::toBody(down),600.),rigid=scene.rigidRaycast(simcore::toBody(origin),simcore::toBody(down),600.);
         require(hit&&rigid&&hit->object==rigid->object&&std::abs(hit->distance-rigid->distance)<.03,
                 "urban authoritative surface and collision disagree");
         return *hit;
@@ -2272,20 +4869,34 @@ void runEarthUrbanCapture(const QString& baseline, const QString& district, cons
         probe(center+vsg::dvec3(x*span/8.+.31,240.,z*span/8.+.17));++n;
     }
     auto sensorData=makeVoxelSceneSensorData(scene.snapshot());
+    const auto& display=feature->display();
+    std::map<std::string,vsg::ref_ptr<vsg::StateGroup>> instancedGeometry;
+    for(const auto& [batchId,batch]:display.instances) {
+        const auto node=batch.node.cast<vsg::StateGroup>();
+        const auto draw=node->children.front().cast<vsg::VertexIndexDraw>();
+        require(draw&&draw->instanceCount==batch.members.size(),"urban GPU instance count is incorrect");
+        for(size_t i=0;i<batch.members.size();++i) {
+            const auto& id=batch.members[i];
+            require(batch.poses[i]==display.placements.at(id)->matrix,"urban instance pose disagrees with scene pose");
+            instancedGeometry.emplace(id,node);
+        }
+    }
     for(const auto& instance:sensorData.instances) {
-        const auto& drawing=feature->display().drawings.at(instance.id);
-        const auto node=drawing.node.cast<vsg::StateGroup>();
+        const auto drawing=display.drawings.find(instance.id);
+        const auto node=drawing!=display.drawings.end()?drawing->second.node.cast<vsg::StateGroup>():
+            instancedGeometry.at(instance.id);
         auto draw=node->children.front().cast<vsg::VertexIndexDraw>();
-        const auto a=draw->arrays[0]->data.cast<vsg::vec3Array>(),b=instance.geometry->arrays[0]->data.cast<vsg::vec3Array>();
-        const auto ai=draw->indices->data.cast<vsg::uintArray>(),bi=instance.geometry->indices->data.cast<vsg::uintArray>();
-        require(a&&b&&a->size()==b->size()&&std::equal(a->begin(),a->end(),b->begin())&&ai&&bi&&ai->size()==bi->size()
+        const auto a=draw->arrays[0]->data.cast<vsg::vec3Array>();const auto* b=&instance.geometry->positions;
+        const auto ai=draw->indices->data.cast<vsg::uintArray>();const auto* bi=&instance.geometry->indices;
+        require(a&&b&&a->size()==b->size()&&std::equal(a->begin(),a->end(),b->begin(),[](const auto& x,const auto& y){return simcore::toBody(x)==y;})&&ai&&bi&&ai->size()==bi->size()
                 &&std::equal(ai->begin(),ai->end(),bi->begin()),"urban renderer and sensor geometry differ");
     }
     report["sensor_instances"]=sensorData.instances.size();
+    report["gpu_batched_instances"]=instancedGeometry.size();
     report["sensor_texture_layers"]=sensorData.textures.layers.size();
     if(!sensorData.textures.layers.empty()) {
-        const auto layer=sensorData.textures.layers.front().cast<vsg::ubvec4Array2D>();
-        report["sensor_texture_bytes"]=size_t(layer->width())*layer->height()*4*sensorData.textures.layers.size();
+        const auto layer=sensorData.textures.layers.front();
+        report["sensor_texture_bytes"]=size_t(layer->width)*layer->height*4*sensorData.textures.layers.size();
     }
     report["collision_probes"]=n+1;
     sensorData={};
@@ -2304,9 +4915,9 @@ void runEarthUrbanCapture(const QString& baseline, const QString& district, cons
     infrared.profile.detector.integration_ms=1.;infrared.profile.band=BandSpec::make(BandType::MWIR);
     auto visible=infrared;visible.id=82;visible.profile.band=BandSpec::make(BandType::TV);
     timer.start();
-    VoxelSensorSession measurements(scene,{infrared,visible},view->context().window()->getOrCreateDevice(),"urban-sensors");
+    VoxelSensorSession measurements(scene,{infrared,visible},view->context().sensorDevice(),"urban-sensors");
     report["sensor_initial_prepare_ms"]=timer.nsecsElapsed()/1e6;
-    auto aperture=[&](uint32_t,double){GpuAperture a;a.position=origin;a.forward=down;a.up={0,0,-1};return a;};
+    auto aperture=[&](uint32_t,double){GpuAperture a;a.position=simcore::toBody(origin);a.forward=simcore::toBody(down);a.up={0,0,-1};return a;};
     auto environment=[](uint32_t,double,const BandSpec&){EnvAnswer e;e.sigma_per_km=0;e.sky_radiance=0;e.sun_irradiance=100;e.sun_el_deg=70;e.sun_az_deg=0;return e;};
     size_t irFrames=0,tvFrames=0;
     double maxGpuError=0.;
@@ -2317,7 +4928,7 @@ void runEarthUrbanCapture(const QString& baseline, const QString& district, cons
             require(product.rgba.size()>pixel+3,"urban GPU product has no centre pixel");
             if(product.sensor_id==infrared.id) {
                 const auto truth=scene.sample(.5*(product.start_time+product.end_time));
-                const auto hit=raycastVoxelScene(*truth,origin,down,600.);
+                const auto hit=raycastVoxelScene(*truth,simcore::toBody(origin),simcore::toBody(down),600.);
                 require(hit&&product.rgba[pixel+1]>1,"urban GPU range lost the authored surface");
                 maxGpuError=std::max(maxGpuError,std::abs(product.rgba[pixel+3]*1000-hit->distance));
                 ++irFrames;
@@ -2345,6 +4956,21 @@ void runEarthUrbanCapture(const QString& baseline, const QString& district, cons
     report["damage"]={{"advance_publish_ms",damageMs},{"render_after_update_ms",render()},
                       {street?"road_before_m":"roof_before_m",surfaceBefore.position.y},
                       {street?"road_after_m":"roof_after_m",surfaceAfter.position.y}};
+    const auto& damagedDisplay=feature->display();
+    report["damage"]["gpu_delta"]={{"compiled_objects",damagedDisplay.compiledObjects},
+        {"reused_drawings",damagedDisplay.reusedDrawings},{"rebuilt_drawings",damagedDisplay.builtDrawings},
+        {"staged_texture_bytes",damagedDisplay.stagedTextureBytes},
+        {"reused_texture_bytes",damagedDisplay.reusedTextureBytes},{"compile_ms",damagedDisplay.incrementalCompileMs}};
+    if(compareClusters&&!std::getenv("VSGRAYSIM_SCENE_REBUILD_ALL")) {
+        require(!damagedDisplay.compiledObjects.empty()&&damagedDisplay.reusedDrawings>0,
+                "damage did not exercise incremental GPU publication");
+        for(const auto& id:damagedDisplay.compiledObjects) {
+            const auto previous=undamaged->objects.find(id);
+            const auto& changed=scene.snapshot()->objects.at(id);
+            require(previous==undamaged->objects.end() || &previous->second.surface()!=&changed.surface(),
+                    "damage compiled an unaffected object");
+        }
+    }
     measure();
     const auto previousFrames=irFrames;
     for(int i=0;i<3;++i) {advance();measure();}

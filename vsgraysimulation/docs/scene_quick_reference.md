@@ -14,8 +14,8 @@
     "alt": 0.0,
     "heading_deg": 0.0
   },
-  "terrain_ref": "",       // 地形工程 (.ter/.vsgterrain) | rocky 地形包
-                           // (.map.json) | 空 = 仅 rocky 地球粗底图
+  "terrain_ref": "",       // 地形工程 (.ter/.vsgterrain) | 地球地图配置
+                           // (.map.json) | 空 = 未指定独立地形工程
                            // (OBJ 地表模型放 objects[], type="terrain")
   "ground": {              // 传感器地面材质缺省 (terrain 对象面组命中时覆盖)
     "temp_k": 290.0,
@@ -170,9 +170,9 @@
 
 ### 3.1 世界坐标系
 - **Y轴向上** (Y-up), 原点 = 场景 `geo_anchor` 的锚点 ENU 切平面
-  (X=East, Y=Up, Z=-North), 由 rocky 地球基座钉到地表
+  (X=East, Y=Up, Z=-North), 通过 GeoFrame 与地球 ECEF 坐标对应
 - 重力方向: `(0, -9.81, 0)`
-- 地面: rocky 地表高程 (传感器链: .vsgterrain 地形 > rocky 高程网格 > 平面兜底)
+- 地面: 场景发布的地表高程与体素占用；传感器查询使用对应场景版本，不能将缺失数据当作真实平地。
 - X-Z 平面为锚点切平面
 
 ### 3.2 位置与方向

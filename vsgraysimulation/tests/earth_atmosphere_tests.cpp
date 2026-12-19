@@ -3,10 +3,7 @@
 #include <rocky_env/RuntimePaths.h>
 #include <rocky_env/EnvPhysicsService.h>
 #include <rocky_env/SensorApi.h>
-#include <simcore/GeoFrame.h>
-#if VSGRAYSIM_WITH_ROCKY
-#include <rocky/vsg/VSGContext.h>
-#endif
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 #include <vsg/all.h>
 #include "../env_modules/src/AtmosphereLUT.h"
 #include "../env_modules/src/EnvCommon.h"
@@ -160,8 +157,8 @@ void lazyOceanContracts(){
     require(stack.ocean.samples==48&&absent.foam_fraction==0&&absent.sea_surface_temp_k==0&&absent.beaufort==-1,"unbinding retained the old ocean sampler or metadata");
     std::cout<<"PASS: zero-sample atmosphere queries, exact lazy ocean means, concurrent reuse and time/weather invalidation\n";
 }
-void headlessConsistency(void* context) {
-    EnvironmentStackParams parameters;parameters.enable_cloud=false;parameters.enable_ocean=false;parameters.sky.rocky_context=context;parameters.sky.voxel_earth=!context;
+void headlessConsistency() {
+    EnvironmentStackParams parameters;parameters.enable_cloud=false;parameters.enable_ocean=false;
     auto stack=createEnvironmentStack(parameters);require(bool(stack),"environment stack creation failed");
     EnvPhysicsService graphical,headless;graphical.bind(stack.get());
     EnvRequest request;request.band=BandSpec::make(BandType::TV);request.los_el_deg=30;request.alt=2000;
@@ -185,8 +182,8 @@ void headlessConsistency(void* context) {
     clear.precipitation=1;clear.cloud_cover=.8f;clear.visibility=1000;headless.update(clear);const auto wet=headless.answer(request);
     require(wet.sigma_per_km>day.sigma_per_km&&wet.sun_irradiance<day.sun_irradiance,"headless rain/cloud extinction was not applied");
 }
-void coordinateAndLut(void* context) {
-    SkyParams parameters;parameters.rocky_context=context;parameters.voxel_earth=!context;parameters.use_bruneton_lut=true;
+void coordinateAndLut() {
+    SkyParams parameters;parameters.use_bruneton_lut=true;
     auto sky=createSkyModule(parameters);require(bool(sky),"LUT sky creation failed");
     InspectSky inspection;sky->rootNode()->accept(inspection);
     require(inspection.lut&&inspection.separate,"actual sky graph did not bind LUT textures with separate vertex arrays");
@@ -291,11 +288,7 @@ int main(){
         const auto approximate=vsg::mat4(prepared.view_proj)*vsg::vec4(10,20,30,1);
         require(std::abs(exact.x/exact.w-approximate.x/approximate.w)<1e-5 &&
             std::abs(exact.y/exact.w-approximate.y/approximate.w)<1e-5,"local effects lost precision through ECEF float cancellation");
-        siderealTimeContract();lazyOceanContracts();headlessConsistency(nullptr);coordinateAndLut(nullptr);
-#if VSGRAYSIM_WITH_ROCKY
-        auto viewer=vsg::Viewer::create();auto context=rocky::VSGContextFactory::create(viewer);
-        headlessConsistency(context.get());coordinateAndLut(context.get());
-#endif
+        siderealTimeContract();lazyOceanContracts();headlessConsistency();coordinateAndLut();
         std::cout<<"PASS: WGS84 atmospheric paths, shared GUI/headless weather spectra, north-clockwise sunlight, real LUT binding and immutable table caching\n";return 0;
     } catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}
 }

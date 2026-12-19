@@ -14,10 +14,10 @@
 #ifndef ROCKY_ENV_SENSOR_INSTANCE_H
 #define ROCKY_ENV_SENSOR_INSTANCE_H
 
-#include "rocky_env/SceneSource.h"
+#include "rocky_env/SensorScenario.h"
 #include "rocky_env/SensorApi.h"
 
-#include <vsg/maths/vec3.h>
+
 
 #include <string>
 #include <vector>
@@ -29,8 +29,8 @@ namespace sensor {
 struct SensorInstance {
     const SensorDesc* desc = nullptr;   ///< 场景来源描述 (SceneData 持有, 非拥有)
     SensorProfile profile;              ///< 渲染链完整参数 (kind→BandSpec 映射)
-    vsg::dvec3 position_enu{0.0, 0.0, 0.0};  ///< 平台位置 + aperture_offset (世界系, m)
-    vsg::dvec3 los_dir{0.0, 0.0, -1.0};      ///< 初始 LOS (机体系 direction, 单位化)
+    glm::dvec3 position_enu{0.0, 0.0, 0.0};  ///< 平台位置 + aperture_offset (世界系, m)
+    glm::dvec3 los_dir{0.0, 0.0, -1.0};      ///< 初始 LOS (机体系 direction, 单位化)
     bool renderable = false;            ///< 成像类可进渲染链; RADAR 仅注册
 };
 

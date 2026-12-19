@@ -1,3 +1,4 @@
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 #include <vsgraysim/earth/VoxelSceneSensors.h>
 #include <vsgraysim/broker/VoxelEquipmentSource.h>
 
@@ -25,6 +26,7 @@
 namespace {
 using namespace vsgraysim::earth;
 using namespace vsgraysim::viewport3d;
+using vsgraysim::earth::operator*;
 using D=vsg::dvec3;
 using json=nlohmann::json;
 namespace fs=std::filesystem;
@@ -34,7 +36,7 @@ void pump(int milliseconds) {
     QElapsedTimer clock;clock.start();
     while(clock.elapsed()<milliseconds) {QApplication::processEvents(QEventLoop::AllEvents,5);QThread::msleep(1);}
 }
-bool near(const vsg::dmat4& a,const vsg::dmat4& b) {
+bool near(const glm::dmat4& a,const glm::dmat4& b) {
     for(int i=0;i<4;++i)for(int k=0;k<4;++k)if(std::abs(a[i][k]-b[i][k])>1e-8)return false;
     return true;
 }
@@ -43,7 +45,7 @@ void verifyRotors(const VoxelSceneSnapshot& snapshot) {
     const auto carrier=root.pose(snapshot.tick,snapshot.fixedStep);
     for(auto id:rotors) {
         const auto& part=snapshot.objects.at(id);const auto& drive=part.rotor.value();
-        const auto expected=carrier*vsg::translate(drive.pivot)*vsg::rotate(
+        const auto expected=carrier*vsgraysim::earth::spatial::translation(drive.pivot)*vsgraysim::earth::spatial::rotation(
             vsg::radians(drive.phaseDeg)+snapshot.timeSeconds()*drive.rpm*(vsg::PI/30.),drive.axis);
         require(near(expected,part.pose(snapshot.tick,snapshot.fixedStep)),"rotor phase or hub does not follow the carrier");
     }
@@ -59,8 +61,8 @@ void verifyPublishedRotorTelemetry(VoxelSceneSnapshotPtr snapshot) {
         const auto& data=published.at(id);
         const auto& rotor=snapshot->objects.at(id);
         require(data["tick"]==snapshot->tick&&data["rpm"]==rotor.rotor->rpm,"rotor telemetry timestamp or speed mismatch");
-        const auto pose=carrier*vsg::translate(rotor.rotor->pivot)*
-            vsg::rotate(vsg::radians(data["angle_deg"].get<double>()),rotor.rotor->axis);
+        const auto pose=carrier*vsgraysim::earth::spatial::translation(rotor.rotor->pivot)*
+            vsgraysim::earth::spatial::rotation(vsg::radians(data["angle_deg"].get<double>()),rotor.rotor->axis);
         require(near(pose,rotor.pose(snapshot->tick,snapshot->fixedStep)),"telemetry angle differs from rendered rotor");
     }
 }
@@ -70,16 +72,16 @@ void checkCollisionRays(VoxelScene& scene) {
     for(auto id:rotors) {
         const auto& part=t->objects.at(id);
         const auto placement=part.pose(t->tick,t->fixedStep);
-        const auto axis4=placement*vsg::dvec4(part.rotor->axis,0.);
-        const D axis(axis4.x,axis4.y,axis4.z);
+        const auto axis4=placement*glm::dvec4(part.rotor->axis,0.);
+        const glm::dvec3 axis(axis4.x,axis4.y,axis4.z);
         const auto counts=part.volume->dimensions();
         const double cell=part.volume->resolution_m;
         unsigned hits=0;
         for(size_t i=0;i<part.volume->cellCount()&&hits<4;++i) {
             if(!part.volume->occupancy()[i])continue;
-            const D point=part.volume->gridOrigin()+(D(i%counts[0],i/counts[0]%counts[1],i/(size_t(counts[0])*counts[1]))+D(.5,.5,.5))*cell;
-            if(vsg::length(point)<.65)continue; // hit the blade, away from neighbouring hub surfaces
-            const D origin=placement*point+axis*.35;
+            const glm::dvec3 point=part.volume->gridOrigin()+(glm::dvec3(i%counts[0],i/counts[0]%counts[1],i/(size_t(counts[0])*counts[1]))+glm::dvec3(.5,.5,.5))*cell;
+            if(glm::length(point)<.65)continue; // hit the blade, away from neighbouring hub surfaces
+            const glm::dvec3 origin=placement*point+axis*.35;
             const auto hit=scene.raycast(origin,-axis,1.);
             const auto bullet=scene.rigidRaycast(origin,-axis,1.);
             if(hit&&bullet&&hit->object==id&&bullet->object==id&&std::abs(hit->distance-bullet->distance)<.002)++hits;
@@ -104,7 +106,7 @@ void checkRotatingContact() {
         for(const auto& contact:scene->snapshot()->contacts)
             if((contact.a=="spinning"&&contact.b=="probe")||(contact.a=="probe"&&contact.b=="spinning"))touched=true;
     }
-    require(touched&&vsg::length(scene->snapshot()->objects.at("probe").velocity)>.001,
+    require(touched&&glm::length(scene->snapshot()->objects.at("probe").velocity)>.001,
             "a moving prescribed rotor did not produce a Bullet contact response");
 }
 
@@ -186,7 +188,7 @@ void runEarthAh64RotorCapture(const QString& scenePath,const QString& output) {
         do {view.renderFrame();if(view.widget()->property("renderFrameSerial").toULongLong()>serial)break;pump(17);}
         while(limit.elapsed()<1500);
         require(view.widget()->property("renderFrameSerial").toULongLong()>serial,"AH-64 frame did not present");
-        for(auto id:rotors)require(near(voxel->display().placements.at(id)->matrix,state->objects.at(id).pose(state->tick,state->fixedStep)),"display used a different rotor pose");
+        for(auto id:rotors)require(near(simcore::toBody(voxel->display().placements.at(id)->matrix),state->objects.at(id).pose(state->tick,state->fixedStep)),"display used a different rotor pose");
         const auto img=view.grabFrame();require(!img.isNull(),"AH-64 readback failed");return img;
     };
     const auto save=[&](const QImage& image,const QString& filename){require(image.save(output+"/"+filename),"failed to save AH-64 frame");};

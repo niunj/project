@@ -139,14 +139,17 @@ flowchart LR
 
 ## 共用地球基座
 
-设计器、仿真主控和显控的三维地球面板复用 RockyMapFeature 与相同的天空、云、
+设计器、仿真主控和显控的三维地球面板复用 EarthView/EarthViewFeature 与相同的天空、云、
 海洋预设。场景保存 `geo_anchor` 和 `earth` 配置；主控将地表版本、绝对数据包路径、
 锚点、日期、仿真时刻及天气随 Broker 心跳发布。显控校验并装订相同地表版本，
 随后按平台真实遥测定位；装订失败显示原因并停止旧地球画面。
 
 共享数据链为：离线 DEM/TMS 数据包 → EarthDataService 不可变地表快照 →
 GUI 地面查询/海岸查询、Bullet 三角网格、CPU BVH 和 GPU 测量几何。
-Rocky 从同一包加载显示图层，按相机执行可视 LOD；物理/测量网格按场景覆盖范围和
+原生视口由 NativeEarthViewSession 准备同源地表并交给 NativeVoxelRenderer 绘制；
+VSG 兼容视口通过 EarthViewFeature 接入。RockyMapFeature 仅为兼容类型别名，
+`rocky_map` 仅为旧场景配置标识，均不表示调用第三方 Rocky。
+显示侧按相机选择细节；物理/测量网格按场景覆盖范围和
 grid_size 固定采样，并非随相机变化。两者精度需要按源数据分辨率验收。
 旧实验地形类改名为 TerrainSubsystem，仅保留 CPU 编辑产品接口，移除未实现的
 独立分块渲染入口，避免与已有编辑器 TerrainSystem 符号冲突。

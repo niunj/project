@@ -10,7 +10,6 @@
 #include "ScrollableImageView.h"
 #include <vsgraysim/broker/EquipmentInfo.h>
 #include "viewport3d/AircraftExterior.h"
-#include <vsgXchange/all.h>
 #include "display/WorkspaceProfile.h"
 #include "viewport3d/AircraftCockpitFeature.h"
 #include "viewport3d/Viewport3DView.h"
@@ -19,7 +18,7 @@
 #include "viewport3d/VsgQtWidget.h"
 #include "base/ThemeManager.h"
 #include "PlatformManager.h"
-#include <simcore/Orientation.h>
+#include <vsgraysim/scene_adapter/Orientation.h>
 #include <vsgraysim/broker/BrokerNet.h>
 #include <vsgraysim/layer0_phys/PhysicsEngine.h>
 #include <vsg/all.h>
@@ -91,18 +90,23 @@ void instrumentContract(){
 void fleetContract(){
     const auto profiles=CockpitProfile::builtInProfiles();require(profiles.size()==4,"startup selector did not discover four complete consoles");require(QDir().mkpath("build/fleet-cockpit-ui"),"cannot create fleet UI artifacts");
     ConsoleSelector selector(nullptr,"mq9");selector.show();pump(20);const auto cards=selector.findChildren<QPushButton*>(QRegularExpression("console_.*"));require(cards.size()==4,"startup cards omitted an airframe");for(auto* card:cards)require(card->height()>=240&&card->width()>=300,"global button styling collapsed the console preview cards");require(selector.grab().save("build/fleet-cockpit-ui/selector.png"),"cannot capture startup selector");widget<QPushButton>(selector,"console_ah64d")->click();require(selector.result()==QDialog::Accepted&&selector.selectedProfile().endsWith("ah64d.json"),"startup selection opened the wrong console");
-    auto options=vsg::Options::create();options->add(vsgXchange::all::create());auto& net=BrokerNet::instance();
+    auto options=vsg::Options::create();auto& net=BrokerNet::instance();
     for(const auto& path:profiles){const auto profile=CockpitProfile::load(path);AircraftCockpitPanel panel;widget<QComboBox>(panel,"cockpit_view_mode")->setCurrentIndex(0);QString error;require(panel.loadCockpitProfile(path,error),"airframe console load failed");panel.resize(1440,980);panel.show();panel.updateState(json::object(),json::array({telemetry()}),2.5,true,false,net.flightSessionId(),true,77);pump(20);
         require(panel.instrumentPanel()->profile().id==profile.id,"runtime model selection retained the prior panel");require(panel.grab().save("build/fleet-cockpit-ui/"+profile.id+"-panel.png"),"cannot capture fleet panel");
-        bool representative=false;const auto model=vsgraysim::viewport3d::loadAircraftExterior(profile.modelPath.toStdString(),profile.modelUpAxis.toStdString(),profile.modelKind.toStdString(),profile.modelMaximumDimension,options,representative);require(bool(model)&&representative==(profile.id=="a320"),"existing aircraft model did not load or airliner placeholder was concealed");
-        vsg::ComputeBounds bounds;model->accept(bounds);require(bounds.bounds.valid(),"exterior model has no display bounds");const auto extent=bounds.bounds.max-bounds.bounds.min;require(std::abs(std::max({extent.x,extent.y,extent.z})-profile.modelMaximumDimension)<.01,"per-airframe exterior dimensions were ignored");
+        bool missing=false;const auto model=vsgraysim::viewport3d::loadAircraftExterior(profile.modelPath.toStdString(),profile.modelUpAxis.toStdString(),profile.modelKind.toStdString(),profile.modelMaximumDimension,options,missing);
+        require(profile.id=="a320"?missing&&!model:!missing&&bool(model),"exterior should display only a supplied aircraft model");
+        if(model){
+            vsg::ComputeBounds bounds;model->accept(bounds);require(bounds.bounds.valid(),"exterior model has no display bounds");
+            const auto extent=bounds.bounds.max-bounds.bounds.min;
+            require(std::abs(std::max({extent.x,extent.y,extent.z})-profile.modelMaximumDimension)<.01,"per-airframe exterior dimensions were ignored");
+        }
         const auto chase=AircraftCockpitFeature::chaseCamera({},telemetry(),profile.chaseDistance);require(std::abs(vsg::length(chase.eye-chase.center)-profile.chaseDistance)<1e-7,"exterior follow distance did not use airframe configuration");panel.hide();
     }
     JoystickInput device;device.configure(CockpitProfile::load("config/cockpits/mq9.json").joystickMapping);int changes=0,releases=0;device.axesChanged=[&](const auto&){++changes;};device.releasePressed=[&]{++releases;};require(!device.demands(),"joystick invented unreceived axis positions");
     device.consumePacket(0x82,0,-32768);device.consumePacket(0x82,1,16384);device.consumePacket(0x82,2,-32768);require(changes==0,"partial joystick initialization sent a flight command");device.consumePacket(0x82,3,100);const auto axes=device.demands();require(axes&&(*axes)[0]==1&&(*axes)[1]>.45&&(*axes)[1]<.5&&(*axes)[2]==-1&&(*axes)[3]==0,"USB packet mapping, throttle direction or deadzone incorrect");
     device.consumePacket(0x81,7,1);require(releases==0,"initial button state caused a release action");device.consumePacket(1,7,1);require(releases==1,"explicit joystick release button was ignored");device.consumePacket(2,99,32767);require(device.demands()==axes,"out-of-range USB axis corrupted the state");
     bool rejected=false;try{device.configure({{"roll_axis",0},{"pitch_axis",0}});}catch(const std::exception&){rejected=true;}require(rejected&&device.demands()==axes,"invalid device mapping partially replaced live axes");device.closeDevice();require(!device.connected()&&!device.demands(),"device close retained active hardware demand");
-    std::cout<<"PASS: four model consoles/startup selection, real exterior meshes, explicit airliner illustration, chase cameras and USB decoder/calibration\n";
+    std::cout<<"PASS: four model consoles, local exterior assets, chase cameras and USB decoder/calibration\n";
 }
 void cameraContract(){
     auto sample=telemetry();simcore::geo::GeoAnchor anchor;anchor.heading_deg=37;const auto inverse=vsg::inverse(simcore::geo::makeEnuToWorldMatrix(anchor));

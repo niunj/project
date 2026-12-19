@@ -223,30 +223,12 @@ nlohmann::json PlatformMotionFactory::buildMotionConfig(
 MotionState PlatformMotionFactory::buildInitialState(const Entity& entity) {
     MotionState state;
 
-    // 从 Transform 提取位置
     state.position = entity.world_transform.translation;
-    state.rotation = entity.world_transform.rotation;
-
-    // 从四元数提取欧拉角
-    vsg::dquat& q = state.rotation;
-    // 偏航角 (绕 Y 轴)
-    double siny = 2.0 * (q.w * q.y + q.x * q.z);
-    double cosy = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
-    state.yaw = std::atan2(siny, cosy) * 180.0 / M_PI;
-
-    // 俯仰角 (绕 X 轴)
-    double sinp = 2.0 * (q.w * q.x - q.y * q.z);
-    state.pitch = std::asin(std::clamp(sinp, -1.0, 1.0)) * 180.0 / M_PI;
-
-    // 滚转角 (绕 Z 轴)
-    double sinr = 2.0 * (q.w * q.z + q.x * q.y);
-    double cosr = 1.0 - 2.0 * (q.z * q.z + q.x * q.x);
-    state.roll = std::atan2(sinr, cosr) * 180.0 / M_PI;
-
-    // 初始速度为零
-    state.velocity = {0, 0, 0};
-    state.accel = {0, 0, 0};
-
+    state.rotation = simcore::unitBodyQuat(entity.world_transform.rotation);
+    const auto angles = simcore::bodyHeadingAngles(state.rotation);
+    state.yaw = angles.x;
+    state.pitch = angles.y;
+    state.roll = angles.z;
     return state;
 }
 
@@ -374,17 +356,10 @@ uint32_t PlatformMotionFactory::createFromJSON(
     // 构建初始运动状态
     MotionState initial;
     if (entity_json.contains("world_transform") || entity_json.contains("transform")) {
-        auto& trans = entity_json.contains("world_transform") ? entity_json["world_transform"] : entity_json["transform"];
-        if (trans.contains("translation")) {
-            auto& t = trans["translation"];
-            initial.position = {t[0], t[1], t[2]};
-        }
-        if (trans.contains("rotation") && trans["rotation"].is_array()) {
-            auto& r = trans["rotation"];
-            if (r.size() >= 4) {
-                initial.rotation = vsg::dquat(r[0], r[1], r[2], r[3]);
-            }
-        }
+        const auto& trans = entity_json.contains("world_transform") ? entity_json["world_transform"] : entity_json["transform"];
+        Entity entity;
+        trans.get_to(entity.world_transform);
+        initial = buildInitialState(entity);
     } else if (entity_json.contains("position")) {
         auto& p = entity_json["position"];
         initial.position = {p[0], p[1], p[2]};
@@ -438,7 +413,7 @@ uint32_t PlatformMotionFactory::createFromObjectJSON(
 
     // 位置
     MotionState initial;
-    const auto read_position = [](const nlohmann::json& j, vsg::dvec3& pos) {
+    const auto read_position = [](const nlohmann::json& j, glm::dvec3& pos) {
         if (j.is_array() && j.size() >= 3) pos = {j[0].get<double>(), j[1].get<double>(), j[2].get<double>()};
     };
     if (obj_json.contains("position")) {
@@ -453,7 +428,7 @@ uint32_t PlatformMotionFactory::createFromObjectJSON(
             initial.pitch=r[0].get<double>(); initial.yaw=r[1].get<double>(); initial.roll=r[2].get<double>();
         }
     }
-    initial.rotation=simcore::headingRotation(initial.yaw,initial.pitch,initial.roll);
+    initial.rotation=simcore::bodyHeading(initial.yaw,initial.pitch,initial.roll);
     if (obj_json.contains("physics") && obj_json["physics"].contains("initial_velocity"))
         read_position(obj_json["physics"]["initial_velocity"],initial.velocity);
 

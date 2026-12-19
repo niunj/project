@@ -1,0 +1,4 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define NATIVE_TEMPORAL_FORMAT rgba32f
+#include "native_voxel_temporal.glsl"

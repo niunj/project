@@ -18,12 +18,8 @@
 #ifndef VSGRAYSIM_PRODUCTS_SCENE_PRODUCT_H
 #define VSGRAYSIM_PRODUCTS_SCENE_PRODUCT_H
 
-#include <vsg/maths/vec2.h>
-#include <vsg/maths/vec3.h>
-#include <vsg/maths/quat.h>
-#include <vsg/maths/mat4.h>
-#include <vsg/maths/transform.h>
-#include <vsg/core/ref_ptr.h>
+#include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 #include <string>
 #include <vector>
@@ -44,24 +40,24 @@ class AssetRef;
 
 /// Transform component (world space)
 struct Transform {
-    vsg::dvec3 translation = {0, 0, 0};
-    vsg::dquat rotation = {0, 0, 0, 1};
-    vsg::dvec3 scale = {1, 1, 1};
+    glm::dvec3 translation = {0, 0, 0};
+    glm::dquat rotation = {1, 0, 0, 0};
+    glm::dvec3 scale = {1, 1, 1};
 
-    vsg::dmat4 matrix() const;
-    static Transform fromMatrix(const vsg::dmat4& m);
+    glm::dmat4 matrix() const;
+    static Transform fromMatrix(const glm::dmat4& m);
 };
 
 /// Physics description for an entity/prefab
 struct PhysicsDesc {
     enum class Type { Static, Kinematic, Dynamic, Character } type = Type::Static;
     double mass = 1.0;
-    vsg::dvec3 inertia = {1, 1, 1};
-    vsg::dvec3 com_offset = {0, 0, 0};  // Center of mass offset
+    glm::dvec3 inertia = {1, 1, 1};
+    glm::dvec3 com_offset = {0, 0, 0};  // Center of mass offset
 
     struct Collider {
         enum class Shape { Box, Sphere, Capsule, Cylinder, ConvexHull, TriangleMesh, Heightfield } shape;
-        vsg::dvec3 half_extents = {1, 1, 1};  // Box
+        glm::dvec3 half_extents = {1, 1, 1};  // Box
         double radius = 1.0;                    // Sphere/Capsule/Cylinder
         double height = 2.0;                    // Capsule/Cylinder
         std::string mesh_path;                  // ConvexHull/TriangleMesh
@@ -146,12 +142,12 @@ struct EnvironmentSettings {
     // Sky
     std::string sky_type = "physical";  // "physical", "hdri", "gradient", "simple"
     std::string hdri_path;
-    vsg::vec3 ground_color = {0.3f, 0.3f, 0.3f};
-    vsg::vec3 zenith_color = {0.5f, 0.7f, 1.0f};
+    glm::vec3 ground_color = {0.3f, 0.3f, 0.3f};
+    glm::vec3 zenith_color = {0.5f, 0.7f, 1.0f};
 
     // Sun
-    vsg::dvec3 sun_direction = {0.3, -0.5, -0.8};  // Normalized, pointing TO sun
-    vsg::vec3 sun_color = {1.0f, 0.95f, 0.8f};
+    glm::dvec3 sun_direction = {0.3, -0.5, -0.8};  // Normalized, pointing TO sun
+    glm::vec3 sun_color = {1.0f, 0.95f, 0.8f};
     double sun_intensity = 100000.0;  // lux
     double sun_angular_diameter = 0.53;  // degrees
 
@@ -159,11 +155,11 @@ struct EnvironmentSettings {
     bool enable_atmosphere = true;
     double rayleigh_scale = 1.0;
     double mie_scale = 0.001;
-    vsg::vec3 absorption = {0.0, 0.0, 0.0};
+    glm::vec3 absorption = {0.0, 0.0, 0.0};
 
     // Fog
     bool enable_fog = true;
-    vsg::vec3 fog_color = {0.7f, 0.75f, 0.8f};
+    glm::vec3 fog_color = {0.7f, 0.75f, 0.8f};
     double fog_density = 0.0001;
     double fog_start = 0.0;
     double fog_end = 10000.0;
@@ -171,7 +167,7 @@ struct EnvironmentSettings {
     // Ocean / water
     bool enable_ocean = false;
     double ocean_level = 0.0;
-    vsg::vec3 water_color = {0.05f, 0.15f, 0.25f};
+    glm::vec3 water_color = {0.05f, 0.15f, 0.25f};
     double wave_amplitude = 0.5;
     double wave_wavelength = 50.0;
     double wave_speed = 5.0;
@@ -284,7 +280,7 @@ inline void from_json(const nlohmann::json& j, Transform& t) {
     }
     if (j.contains("rotation")) {
         auto& v = j["rotation"];
-        t.rotation = {v[0], v[1], v[2], v[3]};
+        t.rotation = {v[3], v[0], v[1], v[2]};
     }
     if (j.contains("scale")) {
         auto& v = j["scale"];

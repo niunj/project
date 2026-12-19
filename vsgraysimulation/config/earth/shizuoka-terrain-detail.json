@@ -1,0 +1,20 @@
+{
+  "format": "vsgraysim-terrain-detail-v1",
+  "ground_material_detail": true,
+  "terrain_recipe": "recipe.json",
+  "osm": {
+    "source": "features/terrain-semantics.osm",
+    "catalog": "https://www.openstreetmap.org/copyright"
+  },
+  "recognition": {
+    "unmapped_buildings": "publish",
+    "grass": {"density_m2": 0.04, "max_tufts": 8000},
+    "max_vehicles": 20
+  },
+  "vehicle_detector": {
+    "source": "../../shared/recognition/yolo11n-obb.pt",
+    "catalog": "https://docs.ultralytics.com/models/yolo11/",
+    "confidence": 0.54
+  },
+  "shoreline": {"wet_band_m": 7.0}
+}

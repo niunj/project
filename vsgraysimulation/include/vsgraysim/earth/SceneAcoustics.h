@@ -12,7 +12,7 @@ using AcousticBands=std::array<double,acousticBands.size()>;
 
 struct AcousticPath {
     std::string key, cue;
-    vsg::dvec3 arrivalDirection, sourcePosition;
+    glm::dvec3 arrivalDirection, sourcePosition;
     AcousticBands bandEnergy{}; // (Pa / 20 µPa)²
     double emissionTime=0., delay=0., doppler=1., pitch=1., playbackOffset=0.;
     double highBandLoss=0.;
@@ -46,13 +46,13 @@ private:
 class SceneAcoustics {
 public:
     void ingest(const VoxelSceneSnapshot&, const nlohmann::json& presentation, std::string_view epoch={});
-    AcousticReading listen(const VoxelSceneSnapshot&, const vsg::dvec3& receiver,
-        const vsg::dvec3& receiverVelocity={}, bool reflections=true) const;
+    AcousticReading listen(const VoxelSceneSnapshot&, const glm::dvec3& receiver,
+        const glm::dvec3& receiverVelocity={}, bool reflections=true) const;
     static constexpr double maxPathSeconds=20.;
 private:
     struct Emission {
         std::string cue;
-        vsg::dvec3 position{}, velocity{}, forward{};
+        glm::dvec3 position{}, velocity{}, forward{};
         AcousticBands bands{};
         double time=0., reference=1., minimumDistance=1., pitch=1., duration=0., directivity=0.;
         bool oneShot=false, enabled=true, estimated=true, underwater=false;

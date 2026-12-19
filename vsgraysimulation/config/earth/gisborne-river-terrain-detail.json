@@ -1,0 +1,30 @@
+{
+  "format": "vsgraysim-terrain-detail-v1",
+  "ground_material_detail": true,
+  "terrain_recipe": "../../../../../config/earth/gisborne-river-terrain-region.json",
+  "appearance_sources": {
+    "source": "street-appearance/references.json"
+  },
+  "osm": {
+    "source": "features/terrain-semantics.osm",
+    "catalog": "https://www.openstreetmap.org/copyright"
+  },
+  "recognition": {
+    "unmapped_buildings": "review",
+    "grass": {"density_m2": 0.042, "max_tufts": 3000},
+    "max_vehicles": 24
+  },
+  "vehicle_detector": {
+    "source": "../../shared/recognition/yolo11n-obb.pt",
+    "catalog": "https://docs.ultralytics.com/models/yolo11/",
+    "confidence": 0.48
+  },
+  "surface": {
+    "source": "bridge-pilot/dsm.tif",
+    "mode": "paired-dsm",
+    "catalog": "https://portal.opentopography.org/datasetMetadata?otCollectionID=OT.022024.2193.1"
+  },
+  "shoreline": {"wet_band_m": 5.0},
+  "water": {"river_display_gain": [0.679, 0.593, 0.526]},
+  "surroundings": {"survey": "features/padded-dem/surface.tif", "radius_m": 1500, "max_level": 16}
+}

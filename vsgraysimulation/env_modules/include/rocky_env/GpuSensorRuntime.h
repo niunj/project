@@ -1,9 +1,9 @@
 #pragma once
+#include <rocky_env/SensorDevice.h>
 #include <rocky_env/DynamicScene.h>
-#include <rocky_env/SharedSceneResources.h>
+#include <rocky_env/SensorMaterial.h>
 #include <rocky_env/SensorApi.h>
-#include <rocky_env/RadarChain.h>
-#include <rocky_env/VoxelWeather.h>
+namespace rockyenv::sensor { struct SensorCloudSource; }
 #include <simcore/SensorRuntime.h>
 #include <functional>
 #include <optional>
@@ -17,7 +17,7 @@ struct GpuSensorSpec {
     bool echo_only=false; // SAR acquisition: raw echo, no fabricated focused image
     ProductStage output=ProductStage::Image;
 };
-struct GpuAperture { vsg::dvec3 position{},forward{0,0,-1},up{0,1,0}; };
+struct GpuAperture { glm::dvec3 position{},forward{0,0,-1},up{0,1,0}; };
 struct GpuMeasurementProduct {
     uint32_t sensor_id=0,width=0,height=0;
     uint64_t frame_id=0;
@@ -26,15 +26,17 @@ struct GpuMeasurementProduct {
     bool coherent=false,echo_only=false;
     double sample_rate_hz=0,prf=0,carrier_hz=0,range_min_m=0;
     std::vector<float> rgba;
+    std::vector<float> cameraRaw;
+    std::vector<float> cameraAperture;
     std::vector<std::complex<float>> iq;
-    std::vector<vsg::vec4> terrain_footprint; // scene-local delta from center pulse, relative power
+    std::vector<glm::vec4> terrain_footprint; // scene-local delta from center pulse, relative power
 };
 /// Device-owned offscreen backend for all registered sensor instances. Each
 /// measurement/pulse updates scene truth and executes its own shader resources.
 /// Host products own their data; completion fences precede every reuse/readback.
 class GpuSensorRuntime {
 public:
-    using Truth=std::function<void(uint32_t,double,GpuAperture&,std::vector<vsg::dmat4>&,std::vector<bool>&)>;
+    using Truth=std::function<void(uint32_t,double,GpuAperture&,std::vector<glm::dmat4>&,std::vector<bool>&)>;
     using Environment=std::function<EnvAnswer(uint32_t,double,const BandSpec&)>;
     using Sink=std::function<void(GpuMeasurementProduct&&)>;
     GpuSensorRuntime();
@@ -42,26 +44,26 @@ public:
     /// Bind a version controlled cloud scene before initialize. The owner
     /// must fence cloud evolution before advancing measurements and provide
     /// the field at their acquisition time; live preview state is not truth.
-    void setVoxelCloud(std::shared_ptr<CloudSceneBinding>);
+    void setVoxelCloud(std::shared_ptr<SensorCloudSource>);
     void initialize(const std::vector<SceneInstance>&,const std::vector<RadarMaterial>&,
-                    const std::vector<GpuSensorSpec>&,bool validation=false,vsg::Device* shared_device=nullptr,
-                    const SharedSceneResources::TexArraySpec* textures=nullptr);
+                    const std::vector<GpuSensorSpec>&,bool validation=false,rockyenv::sensor::SensorDevicePtr shared_device=nullptr,
+                    const SensorTextures* textures=nullptr);
     using SceneBuilder = std::function<void(GpuSensorRuntime&, const std::vector<SceneInstance>&,
                                              const std::vector<RadarMaterial>&)>;
     SceneBuilder captureSceneBuilder() const;
     using TexturedSceneBuilder=std::function<void(GpuSensorRuntime&,const std::vector<SceneInstance>&,
-        const std::vector<RadarMaterial>&,const SharedSceneResources::TexArraySpec*)>;
-    TexturedSceneBuilder captureTexturedSceneBuilder(bool reuse=true) const;
+        const std::vector<RadarMaterial>&,const SensorTextures*)>;
+    TexturedSceneBuilder captureTexturedSceneBuilder(bool reuse=true,std::function<bool(uint32_t)> demand={}) const;
     uint64_t rejectedSceneWindows()const{return rejected_scene_windows_;}
     void swap(GpuSensorRuntime& other) noexcept { impl_.swap(other.impl_); }
     void replaceScene(const std::vector<SceneInstance>&,const std::vector<RadarMaterial>&,
-                      const SharedSceneResources::TexArraySpec* textures=nullptr);
+                      const SensorTextures* textures=nullptr);
     void advanceTo(double time,const Truth&,const Environment&,const Sink&,
                    const std::function<bool(uint32_t)>& enabled={}, double sceneValidFrom=0);
     const std::string& deviceName() const;
     bool hardwareRayTracing() const;
     struct SceneBuildStatistics {
-        SharedSceneResources::Stats resources;
+        SceneResourceStats resources;
         double resourcesMs=0,accelerationSubmitMs=0,graphsMs=0;
         bool hardware=false;
     };

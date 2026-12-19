@@ -1,6 +1,5 @@
+#include "native_earth/ProductViewport.h"
 #include "SmartDeploymentPanel.h"
-#include "viewport3d/VsgQtWidget.h"
-#include <vsg/maths/transform.h>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -35,7 +34,7 @@ QString resource(const QString& file) {
 }
 }
 
-SmartDeploymentPanel::SmartDeploymentPanel(Host host,VsgQtWidget* view,QWidget* parent)
+SmartDeploymentPanel::SmartDeploymentPanel(Host host,ViewportInput* view,QWidget* parent)
     :QWidget(parent),host_(std::move(host)),view_(view),network_(new QNetworkAccessManager(this)),poll_(new QTimer(this)) {
     network_->setProxy(QNetworkProxy::NoProxy);
     auto* layout=new QVBoxLayout(this);
@@ -120,15 +119,16 @@ SmartDeploymentPanel::SmartDeploymentPanel(Host host,VsgQtWidget* view,QWidget* 
     updateButtons();
 }
 
-earth::VoxelScene& SmartDeploymentPanel::scene() const {
+engine::IWorldEditor& SmartDeploymentPanel::scene() const {
     auto* runtime=host_.runtime();
     if(!runtime||host_.path().isEmpty()||!runtime->paused())
         throw std::logic_error("请打开地球体素专题，并等待场景加载及暂停");
     return *runtime;
 }
 
-std::optional<vsg::dvec3> SmartDeploymentPanel::selectedPoint() const {
-    return pointScene_==host_.runtime()&&pointTopic_==host_.path()?point_:std::nullopt;
+std::optional<glm::dvec3> SmartDeploymentPanel::selectedPoint() const {
+    const auto* editor=host_.runtime();
+    return editor&&pointScene_.lock()==editor->snapshot()&&pointTopic_==host_.path()?point_:std::nullopt;
 }
 
 bool SmartDeploymentPanel::eventFilter(QObject* object,QEvent* event) {
@@ -139,15 +139,16 @@ bool SmartDeploymentPanel::eventFilter(QObject* object,QEvent* event) {
     try {
         const auto& runtime=scene();
         const auto snapshot=runtime.snapshot();
-        vsg::dvec3 origin,direction;
+        glm::dvec3 origin,direction;
         if(!view_->mouseRay(mouse->position().toPoint(),origin,direction))
             throw std::runtime_error("当前视口无法拾取地图点");
-        const auto inverse=vsg::inverse(simcore::geo::makeEnuToWorldMatrix(snapshot->anchor));
-        const auto ray=inverse*vsg::dvec4(direction,0.);
-        const auto hit=earth::raycastVoxelScene(*snapshot,inverse*origin,{ray.x,ray.y,ray.z},1e7,true);
+        const auto inverse=glm::inverse(simcore::geo::nativegeo::makeEnuToWorldMatrix(snapshot->anchor));
+        const auto ray=inverse*glm::dvec4(direction,0.);
+        const auto localOrigin=simcore::geo::nativegeo::ecefToLocal(snapshot->anchor,origin);
+        const auto hit=engine::IWorldReader::raycast(*snapshot,localOrigin,{ray.x,ray.y,ray.z},1e7,true);
         if(!hit) throw std::runtime_error("点选位置未命中专题中的体素地形");
         point_=hit->position;
-        pointScene_=&runtime;
+        pointScene_=snapshot;
         pointTopic_=host_.path();
         pointLabel_->setText(tr("地图点 E %1 m · U %2 m · S %3 m")
             .arg(point_->x,0,'f',1).arg(point_->y,0,'f',1).arg(point_->z,0,'f',1));
@@ -249,7 +250,7 @@ void SmartDeploymentPanel::apply() {
             throw std::logic_error("场景已更新，请重新预检");
         if(staged_->imports.at("objects").empty()) commit();
         else {
-            preparing_.emplace(earth::VoxelScene::prepareImportAsync(staged_->imports));
+            preparing_.emplace(engine::assets().prepare(staged_->imports));
             status_->setText(tr("在后台准备体素模型…"));
             poll_->start(60);
         }

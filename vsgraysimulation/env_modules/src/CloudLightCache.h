@@ -9,6 +9,7 @@ class CloudLightCache {
   public:
     CloudLightCache(vsg::Device*,vsg::ref_ptr<vsg::vec4Array>);
     void update(const VoxelWeatherFrame&);
+    void deferBake() {if(work_)work_->setAllChildren(false);}
     vsg::ref_ptr<vsg::ImageInfo> image;
     vsg::ref_ptr<vsg::vec4Array> state;
     // Device-written baked keys; never dirty/upload this after compilation.

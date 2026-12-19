@@ -42,7 +42,7 @@ public:
     std::shared_ptr<const TiledVoxelTerrain> snapshot() const {return terrain_;}
 
     /// Local ENU origin of the active window (metres).
-    const vsg::dvec3& windowOrigin() const { return window_.min; }
+    const glm::dvec3& windowOrigin() const { return window_.min; }
 
 private:
     std::vector<std::vector<std::array<double,2>>> currentRuns() const;

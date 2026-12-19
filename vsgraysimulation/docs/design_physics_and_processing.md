@@ -2,7 +2,7 @@
 
 本文档记录 vsgraysimulation 中两套子系统在项目中的落地设计：
 
-1. **物理引擎（Layer 0.5）**：基于 Bullet3 + vsgBullet 的刚体动力学，为场景对象提供真实运动/碰撞，并作为传感器平台（载体）。
+1. **物理引擎（Layer 0.5）**提供基于 Bullet3 的刚体动力学。仿真平台和传感器共用物理时序与状态。
 2. **处理系统（挂载 + 信号链路）**：传感器孔径挂载到运动平台，平台速度注入雷达多普勒处理。
 
 ---
@@ -19,7 +19,7 @@
                          │  raycast() / setVelocity() / forces      │
                          └───────────────┬──────────────────────────┘
                                          │ 持有
-                          vsgbDynamics::World (btDiscreteDynamicsWorld)
+                          Bullet btDiscreteDynamicsWorld
                                          │
                     ┌────────────────────┼─────────────────────┐
                     │                    │                     │
@@ -27,9 +27,9 @@
             碰撞形状（box / convex hull / BVH tri-mesh）      （写入场景图）
 ```
 
-- 每个物理对象 = 一个 `btRigidBody` + 一个 `vsg::MatrixTransform`（`mt`）。
-- `mt` 由 `SceneBuilder` 挂到场景根下；**矩阵由 Bullet 的 MotionState 每物理步重写**，场景图其他部分（光追、传感器、可视化）读取同一节点，天然保持同步。
-- 坐标约定：**Y 轴向上**，重力 `(0, -9.81, 0)`；固定子步积分 120 Hz（`stepSimulation(dt, 8, 1/120)`），保证任意帧率下稳定。
+- 每个物理对象有独立的 `btRigidBody`。兼容视口的网格对象还持有 `vsg::MatrixTransform`（`mt`）。
+- 物理步后，从 Bullet 的权威刚体位姿更新视觉矩阵并发布状态。传感器按测量时刻查询物理历史。
+- **Y 轴向上**，重力为 `(0, -9.81, 0)`。默认子步上限为 1/120 秒，引擎反复调用 Bullet 以消耗完整的仿真时间差。
 
 ### 1.2 刚体创建流程（createRigidBodyFromMesh）
 
@@ -48,12 +48,9 @@ mesh (VSG 子树)
    │      use_convex_hull_shape         → btConvexHullShape（动态）
    │      否则                          → btBoxShape(half)
    │
-   └─► CreationRecord：
-          setSceneGraphNode(mt)
-          setParentTransform(poser 矩阵)      ← 视觉放置（起点）
-          setCenterOfMass(mesh_center)        ← COM 与形状共用 mesh 局部系
-       → vsgbDynamics::createRigidBody(cr, shape)
-       → setLinearVelocity / CF_STATIC_OBJECT → addRigidBody
+   └─► btDefaultMotionState 与 btRigidBody
+       → 按形状计算惯量，设置初速、摩擦与恢复系数
+       → 注册到 btDiscreteDynamicsWorld
 ```
 
 ### 1.3 网格几何收集（MeshGeometryCollector）
@@ -63,37 +60,23 @@ mesh (VSG 子树)
 
 ### 1.4 COM 与 Parent 语义（关键约定）
 
-vsgBullet 的 `MotionState` 约定（源码 `vsgbDynamics/MotionState.cpp`）：
+引擎按模型局部包围盒中心近似刚体质心。模型转换与质心偏移只应用一次。
 
 ```
-初始刚体位姿：  world0 = parentTransform · T(com_local)     (resetTransform)
-每步写入视觉：  mt->matrix = world_pose · T(−com_local)    (setWorldTransform)
+初始刚体位姿：  body0 = T(−origin_offset) · model0 · T(com_local)
+视觉模型位姿：  model = T(origin_offset) · body · T(−com_local)
 ```
 
-本项目取值：
-
-| 项 | 值 | 含义 |
-|---|---|---|
-| `parentTransform` | `T(start_position)·R(euler)`（poser） | 网格作者系下的起始放置 |
-| `com`（传给 vsgBullet） | `mesh_center`（**mesh 局部** bounds 中心） | 与碰撞形状共用同一局部系 |
-| `coms_[i]`（引擎内部） | `mesh_center` | 用于从视觉矩阵还原刚体位姿 |
-
-由此得到（无旋转时精确、有旋转时平移分量依然正确）：
-
-```
-position() = mt->matrix[3] + coms_[i]   = 刚体世界原点（= 世界 COM）
-```
-
-> 注意：**不是** `poser·mesh_center`（世界 COM）。早期实现把 poser 变换后的 COM 也加进矩阵偏移，导致双重偏移（下落体报告 y=5.5 而非 0.5）。
+浮动原点只影响 Bullet 坐标。公开位姿、变换矩阵和射线查询都返回统一的双精度场景坐标。
 
 ### 1.5 数据结构与 API
 
 ```cpp
 class PhysicsEngine {
-    world_      // vsgbDynamics::World（btDiscreteDynamicsWorld）
-    transforms_ // vsg::MatrixTransform*（视觉节点，MotionState 写入）
+    resources_  // 直接拥有 Bullet 世界、碰撞分派器、宽相、求解器和场景刚体
+    transforms_ // 兼容网格的视觉节点，由统一物理步同步
     coms_       // 每刚体的 mesh 局部 COM（与形状共用系）
-    bodies_     // btRigidBody*（所有权归 Bullet world）
+    bodies_     // btRigidBody*（内部资源或外部调用者持有）
     index_      // object_id → 序号
 };
 ```
@@ -102,12 +85,9 @@ class PhysicsEngine {
 控制：`setVelocity() / applyCentralForce() / setGravity()`；
 场景：`addGroundPlane(y=0)`（无限静态平面，摩擦 0.9）。
 
-### 1.6 测试覆盖（test/test_physics.cpp）
+### 1.6 测试覆盖
 
-- 动态 box（2 s / 60 Hz）：下落 → 落地 y≈0.5、静止、水平位移符合初始速度×时间±摩擦；
-- 静态 box：位置不变；
-- MotionState 同步：`|m[3][i] − pos[i]| < 0.1`（视觉矩阵与查询位姿一致）；
-- raycast：命中地面、命中点高度正确。
+`simulation_world_truth` 覆盖远地坐标、浮动原点、刚体复用、子步真值、落地、约束与射线查询。`voxel_vsg_asset_contracts` 覆盖旧模型的碰撞几何导入、碎块和检查点。
 
 ---
 
@@ -183,15 +163,8 @@ physics_->step(dt)
 ## 3. 构建与运行
 
 ```bash
-cd build
-ninja vsgraysim_app test_physics
-
-# 单元测试（需 vsgBullet/bullet3 运行时）
-LD_LIBRARY_PATH=/home/mte/Code/vsgBullet/install/lib:/home/mte/Code/bullet3/install/lib \
-  ./test_physics          # 期望：ALL PASSED
-
-# 端到端演示（雷达多普勒 = 真实平台速度）
-LD_LIBRARY_PATH=… ./vsgraysim_app --mode headless --object ../config/tank_physics_demo.json --frames 3
+cmake --build build --target sim_world_tests sim_voxel_asset_import_tests sim_voxel_fracture_tests
+ctest --test-dir build -R '^(simulation_world_truth|voxel_vsg_asset_contracts|voxel_structural_fracture)$' --output-on-failure
 ```
 
 ## 4. 关键文件

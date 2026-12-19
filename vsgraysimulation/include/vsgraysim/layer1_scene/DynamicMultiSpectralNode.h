@@ -21,7 +21,7 @@ struct PendingDynUpdate {
     float    turbulence        = -1.0f;  ///< -1 = unchanged
 };
 
-class DynamicMultiSpectralNode : public vsg::Inherit<MultiSpectralGeometryNode, DynamicMultiSpectralNode> {
+class DynamicMultiSpectralNode : public MultiSpectralGeometryNode {
 public:
     DynamicMultiSpectralNode() = default;
 

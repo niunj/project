@@ -1,5 +1,0 @@
-include(CMakeFindDependencyMacro)
-
-@FIND_DEPENDENCY_OUT@
-
-include("${CMAKE_CURRENT_LIST_DIR}/vsgXchangeTargets.cmake")

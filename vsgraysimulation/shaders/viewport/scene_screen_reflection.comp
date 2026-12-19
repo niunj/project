@@ -1,0 +1,148 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "scene_depth_trace.glsl"
+
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0) uniform sampler2D opaqueColor;
+layout(set=0,binding=1) uniform sampler2D opaqueDepth;
+layout(set=0,binding=2) uniform sampler2D depthPyramid;
+layout(set=0,binding=3) uniform sampler2D wetSurface;
+layout(set=0,binding=4,rgba16f) uniform writeonly image2D reflectedScene;
+layout(set=0,binding=5) uniform ScreenCamera {
+    mat4 projection;
+    mat4 inverseProjection;
+    vec4 depthQuery;
+    mat4 previousFromRasterClip;
+} camera;
+layout(set=0,binding=6) uniform sampler2D previousRadiance;
+layout(set=0,binding=7) uniform sampler2D previousGeometry;
+layout(set=0,binding=8,rgba16f) uniform writeonly image2D currentRadiance;
+layout(set=0,binding=9,rgba16f) uniform writeonly image2D currentGeometry;
+
+vec3 positionAt(ivec2 pixel,float depth,ivec2 size) {
+    vec2 ndc = (vec2(pixel)+.5)*2./vec2(size)-1.;
+    vec4 view = camera.inverseProjection*vec4(ndc,depth,1.);
+    return view.xyz/view.w;
+}
+
+vec3 wetDerivative(ivec2 pixel,ivec2 step,ivec2 size,vec3 origin) {
+    vec3 best = vec3(0.);
+    float closest = max(.12,-origin.z*.035);
+    for (int side=-1; side<=1; side+=2) {
+        ivec2 p = pixel+side*step;
+        if (any(lessThan(p,ivec2(0))) || any(greaterThanEqual(p,size))) continue;
+        float depth = texelFetch(opaqueDepth,p,0).r;
+        if (depth<=0. || texelFetch(opaqueColor,p,0).a>=0.) continue;
+        vec3 difference = positionAt(p,depth,size)-origin;
+        float distance = length(difference);
+        if (distance<closest) {
+            best = float(side)*difference;
+            closest = distance;
+        }
+    }
+    return best;
+}
+
+bool previousSample(vec2 uv,float depth,out vec3 previous) {
+    vec4 clip=camera.previousFromRasterClip*vec4(uv*2.-1.,depth,1.);
+    if(clip.w<=0.) return false;
+    previous=clip.xyz/clip.w;
+    previous.xy=previous.xy*.5+.5;
+    return all(greaterThanEqual(previous,vec3(0.))) &&
+           all(lessThan(previous,vec3(1.,1.,1.00001)));
+}
+
+bool compatibleDepth(float a,float b,float relative) {
+    return a>0. && b>0. && abs(a-b)<=max(2.e-5,relative*max(a,b));
+}
+
+vec3 filterHit(DepthTraceHit hit,ivec2 size,float roughness,float distance,
+               out vec3 low,out vec3 high) {
+    vec3 center=texelFetch(opaqueColor,hit.pixel,0).rgb;
+    low=high=center;
+    if(camera.depthQuery.w<.5) return center;
+    // Gather around the center of the lobe while keeping foreground surfaces
+    // and geometry behind the hit out of the filtered radiance.
+    float radius=clamp(roughness*roughness*distance*1.9,1.,4.);
+    const vec2 offsets[]=vec2[](vec2(1.,.35),vec2(-.35,1.),vec2(-1.,-.35),vec2(.35,-1.));
+    vec3 sum=center*2.;
+    float weights=2.;
+    for(int index=0;index<4;++index) {
+        ivec2 point=hit.pixel+ivec2(round(offsets[index]*radius));
+        if(any(lessThan(point,ivec2(0))) || any(greaterThanEqual(point,size))) continue;
+        float sampleDepth=texelFetch(opaqueDepth,point,0).r;
+        if(!compatibleDepth(sampleDepth,hit.depth,.055)) continue;
+        vec3 sampleColor=texelFetch(opaqueColor,point,0).rgb;
+        sum+=sampleColor;
+        weights+=1.;
+        low=min(low,sampleColor);
+        high=max(high,sampleColor);
+    }
+    return sum/weights;
+}
+
+vec3 temporalIncident(ivec2 pixel,ivec2 size,float depth,vec2 hitUv,float hitDepth,
+                      vec3 incident,vec3 low,vec3 high,float confidence,out float weight) {
+    weight=0.;
+    if(camera.depthQuery.z<.5) return incident;
+    vec2 uv=(vec2(pixel)+.5)/vec2(size);
+    vec3 receiver,source;
+    if(!previousSample(uv,depth,receiver) || !previousSample(hitUv,hitDepth,source)) return incident;
+    ivec2 previousPixel=ivec2(receiver.xy*vec2(size));
+    vec4 geometry=texelFetch(previousGeometry,previousPixel,0);
+    if(!compatibleDepth(abs(geometry.w),receiver.z,.025) ||
+       !compatibleDepth(geometry.z,source.z,.03)) return incident;
+    float hitMotion=length((geometry.xy-source.xy)*vec2(size));
+    if(hitMotion>=3.5) return incident;
+    vec4 history=texelFetch(previousRadiance,previousPixel,0);
+    weight=.78*min(history.a,confidence)*(1.-smoothstep(1.25,3.5,hitMotion));
+    vec3 margin=max(vec3(.008),.12*(high-low));
+    return mix(incident,clamp(history.rgb,low-margin,high+margin),weight);
+}
+
+bool renderReflection(ivec2 pixel,ivec2 size,vec4 base,float depth,vec4 coat) {
+    if (coat.a<.002 || depth<=0.) return false;
+    vec3 origin = positionAt(pixel,depth,size);
+    if (origin.z < -110.) return false;
+    vec3 n = cross(wetDerivative(pixel,ivec2(1,0),size,origin),wetDerivative(pixel,ivec2(0,1),size,origin));
+    float area = dot(n,n);
+    if (area<1.e-18) return false;
+    n *= inversesqrt(area);
+    if (dot(n,origin)>0.) n = -n;
+    vec3 direction = reflect(normalize(origin),n);
+    vec3 start = origin+n*max(.015,-origin.z*.0006)+direction*.045;
+    float maximum = 90.;
+    if (direction.z>0.) maximum = min(maximum,(camera.depthQuery.y-start.z)/direction.z);
+    if (maximum<=.06) return false;
+    DepthTraceHit hit = traceSceneDepth(opaqueDepth,depthPyramid,camera.projection*vec4(start,1.),
+        camera.projection*vec4(start+direction*maximum,1.),96,0.,camera.depthQuery.x>.5);
+    if (!hit.found || all(lessThanEqual(abs(hit.pixel-pixel),ivec2(1)))) return false;
+    vec2 hitUv = (vec2(hit.pixel)+.5)/vec2(size);
+    vec2 edge = min(hitUv,1.-hitUv);
+    float distance = length(positionAt(hit.pixel,hit.depth,size)-origin);
+    float confidence = smoothstep(0.,.065,min(edge.x,edge.y))*(1.-smoothstep(52.,90.,distance))*
+        (1.-smoothstep(75.,110.,-origin.z));
+    if(confidence<=0.) return false;
+    vec3 low,high;
+    float historyWeight;
+    vec3 incident=filterHit(hit,size,-base.a,distance,low,high);
+    incident=temporalIncident(pixel,size,depth,hitUv,hit.depth,incident,low,high,confidence,historyWeight);
+    // Replace the prefiltered environment term at a visible hit. Preserve
+    // the terrain's diffuse light and the environment fallback at a miss.
+    vec3 result = max(base.rgb+confidence*(incident*coat.a-coat.rgb),vec3(0.));
+    imageStore(reflectedScene,pixel,vec4(min(result,vec3(65504.)),1.));
+    imageStore(currentRadiance,pixel,vec4(min(incident,vec3(65504.)),confidence));
+    imageStore(currentGeometry,pixel,vec4(hitUv,hit.depth,historyWeight>0. ? -depth : depth));
+    return true;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(reflectedScene);
+    if (any(greaterThanEqual(pixel,size))) return;
+    vec4 base = texelFetch(opaqueColor,pixel,0);
+    if(base.a<0. && renderReflection(pixel,size,base,texelFetch(opaqueDepth,pixel,0).r,
+                                    texelFetch(wetSurface,pixel,0))) return;
+    // An invalid receiver depth prevents the stale radiance from ever being sampled.
+    imageStore(currentGeometry,pixel,vec4(0.));
+}

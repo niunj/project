@@ -1,12 +1,8 @@
+#include "native_earth/ProductViewport.h"
 /// @file TerrainEditFacade.cpp
 /// @brief 地形编辑门面实现 (见 TerrainEditFacade.h)。
 #include "TerrainEditFacade.h"
 
-#include "AnalysisOverlayFeature.h"
-#include "BrushEditFeature.h"
-#include "TerrainLayerFeature.h"
-#include "Viewport3DView.h"
-#include "EarthView.h"
 #include "GeoTerrainExporter.h"
 
 #include "TerrainAnalyzer.h"
@@ -49,7 +45,7 @@ TerrainEditFacade::TerrainEditFacade(Viewport3DView* view, QObject* parent)
             });
     }
     // 启动注入: 就绪后冲刷排队操作。
-    connect(view_, &Viewport3DView::vsgReady, this, [this] {
+    connect(view_, &Viewport3DView::viewportReady, this, [this] {
         auto pending = std::move(pending_);
         pending_.clear();
         for (auto& fn : pending) fn();

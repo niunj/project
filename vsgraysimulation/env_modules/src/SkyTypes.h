@@ -2,8 +2,8 @@
 /// @file SkyTypes.h
 /// @brief rocky_env 内部: 天空后端抽象 (ISkyBackend) 与天体/光照中间结构。
 ///
-/// 唯一后端: RockySkyBackend (ECEF 地心模式, 封装 rocky::SkyNode; rocky 硬依赖)。
-/// 原生平面天空后端已随"全产品线 rocky 化"删除。
+/// 当前兼容视口后端: NativeSkyBackend (ECEF 星历与 VSG 场景灯光)。
+/// 天空像素由自研穹顶生成, 不创建第三方 Rocky SkyNode。
 /// SkyModule 作为 facade 持有后端, 并对外实现 IEnvModule/ISunProvider/ILightingProvider。
 #ifndef ROCKY_ENV_SKY_TYPES_H
 #define ROCKY_ENV_SKY_TYPES_H
@@ -53,7 +53,7 @@ public:
     /// 挂到场景的节点 (由 facade 包进 Switch)。
     virtual vsg::Node* node() = 0;
 
-    /// true=ECEF 世界根 (rocky 地球天空)。
+    /// true=ECEF 世界根 (地球天空)。
     virtual bool worldMounted() const = 0;
 
     /// 每帧更新 (相机/时间/UBO)。

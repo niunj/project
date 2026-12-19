@@ -13,6 +13,7 @@
 #include <rocky_env/SensorApi.h>      // SensorProfile, BandRadianceLut, EnvAnswer
 
 #include <vsg/core/ref_ptr.h>
+#include <vsg/core/Array.h>
 #include <vsg/maths/mat4.h>
 
 #include <string>
@@ -79,11 +80,23 @@ public:
     ///   海面细节禁用 (恒等退化)。像素角 (fov/宽度, build 期) 随 oceanOpt.z
     ///   下发驱动视距滤波。数值去重。
     void setOceanWave(const float* wave64, int waveCount, float q);
+    // Authoritative VoxelOcean harmonics: A,k,dx,dz,omega,phase (six floats).
+    // No generated replacement spectrum or collision geometry changes.
+    void setSceneOceanSpectrum(const float* harmonics,uint32_t count,float seconds,float windSpeed);
+    // x,z,birth,amplitude,width,speed,lifetime,k; same radial packet as VoxelOcean.
+    void setSceneOceanWakes(const float* packets,uint32_t count);
+    // Optional band-grey atmosphere and height-dependent cloud source function.
+    // Existing callers retain their previous path until explicitly configured.
+    void setSpectralEnvironment(float airK,float lapseKPerM,float extinctionPerM,float scaleHeightM,float cloudSingleScatterAlbedo);
+    void setSpectralCloudReference(bool enabled); // diagnostic all-object integration
 
     /// #2 观察口共享: 天空图/天空采样器 (云体已 3D 化, 无云图视图)。
     vsg::ref_ptr<vsg::ImageView> skyView() const { return skyView_; }
     vsg::ref_ptr<vsg::Sampler> skySampler() const { return skySampler_; }
 
+    void setOceanFoam(const float* deposits,uint32_t count,float seconds,float currentX,float currentZ);
+    void setExhaustMedia(const float* media,uint32_t count);
+    void setNativeCloudField(const float* sceneToCloud,const float* objects,uint32_t count);
     vsg::ref_ptr<vsg::ImageView> p0;       ///< P0 输出 (STORAGE|SAMPLED, GENERAL)
     vsg::ref_ptr<vsg::Commands> commands;  ///< [P0→GENERAL] + dispatch + barrier
 
@@ -92,10 +105,8 @@ public:
 
 private:
     vsg::ref_ptr<vsg::floatArray> envData_;   ///< env UBO (仅回退路径: 池缺失时本地更新)
-    vsg::ref_ptr<vsg::floatArray> bandData_;  ///< 波段差量 UBO (92 float = 23 vec4:
-                                              ///<  band/band2/体积云 band3/band4 +
-                                              ///<  #4 oceanWave[16]+oceanOpt +
-                                              ///<  #6 thermal + r10 band5.x 云型, 动态)
+    vsg::ref_ptr<vsg::floatArray> bandData_;  ///< BandUbo: 3984 floats / 15936 bytes;
+                                              ///< environment, clouds, optical media, foam and scene ocean packets.
     float volCache_[11] = {};                 ///< setCloudVolume 数值去重缓存
     float waveCache_[66] = {};                ///< setOceanWave 数值去重缓存 (64+count+Q)
     float pxAngRad_ = 0.0f;                   ///< #4 像素角 rad/px (build 期由 fov/宽度算, 视距滤波真值)

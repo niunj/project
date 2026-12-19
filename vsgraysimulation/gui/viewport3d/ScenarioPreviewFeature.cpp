@@ -13,7 +13,7 @@
 #include <vsgraysim/earth/EarthDataService.h>
 
 #include "vsgraysim/workspace/Workspace.h"
-#include <simcore/Orientation.h>
+#include <vsgraysim/scene_adapter/Orientation.h>
 
 #include <vsg/nodes/Group.h>
 #include <vsg/nodes/MatrixTransform.h>

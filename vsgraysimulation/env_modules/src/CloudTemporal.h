@@ -12,7 +12,9 @@ class CloudTemporal {
     vsg::ref_ptr<vsg::vec4Array> motions;
     vsg::ref_ptr<vsg::Switch> display, commands;
     void setDraws(vsg::ref_ptr<vsg::Node> direct, vsg::ref_ptr<vsg::Node> raw);
-    bool update(vsg::Camera *, uint32_t width, uint32_t height, const VoxelWeatherFrame &);
+    bool update(vsg::Camera *, uint32_t width, uint32_t height, const VoxelWeatherFrame &,
+                bool lightingChanged,bool reuseForSky,bool preview,float coarse,
+                const VoxelWeather::RetireResources& retire);
 
   private:
     struct Impl;

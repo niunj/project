@@ -1,7 +1,7 @@
 #include "VoxelDynamics.h"
 #include "VoxelTerrain.h"
 #include "VoxelSensorMaterials.h"
-#include <vsg/maths/transform.h>
+#include <vsgraysim/earth/VoxelSpatialMath.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -9,7 +9,7 @@
 namespace vsgraysim::earth {
 namespace {
 using Cell=std::array<int,3>;
-using D=vsg::dvec3;
+using D=glm::dvec3;
 struct Grid {
     D origin;
     double cell;
@@ -29,15 +29,15 @@ double smoothFalloff(double value) {
 }
 
 std::shared_ptr<const VoxelSurfaceAppearance> crushAppearance(const VoxelSurfaceAppearance& source,
-    const Grid& from,const Grid& to,const std::vector<bool>& original,const std::vector<bool>& occupied,
+    const Grid& from,const Grid& to,const voxel::Occupancy& original,const std::vector<bool>& occupied,
     const std::vector<uint32_t>& destinations,size_t patchVertexBudget) {
     constexpr int tile=VoxelSurfaceAppearance::tileSize;
-    const int clippedColumns=source.detailed()&&source.flatFaceCells.empty()
-        ?int(std::ceil(std::sqrt(source.patches.size()+1.))):0;
-    const int originalTile=clippedColumns?std::clamp(int(source.width)/clippedColumns,1,tile):tile;
+    const auto knownTile=source.tileTexels();
+    const auto oldColumns=uint32_t(std::ceil(std::sqrt(double(source.patches.size()+1))));
+    const auto originalTile=knownTile?knownTile:std::clamp(source.width/oldColumns,1u,unsigned(tile));
     const uint32_t columns=std::max(1u,source.width/unsigned(originalTile));
     const bool retainPatches=source.detailed();
-    const auto slotFromUv=[&](const vsg::vec2& uv){
+    const auto slotFromUv=[&](const glm::vec2& uv){
         const auto px=std::min(source.width-1,uint32_t(uv.x*source.width));
         const auto py=std::min(source.height-1,uint32_t(uv.y*source.height));
         return (py/originalTile)*columns+std::min(columns-1,px/originalTile);
@@ -50,12 +50,13 @@ std::shared_ptr<const VoxelSurfaceAppearance> crushAppearance(const VoxelSurface
     for(uint32_t i=0;i<destinations.size();++i){
         const auto dest=destinations[i];
         if(dest==std::numeric_limits<uint32_t>::max())continue;
-        const auto old=source.cellAt(from.centre(from.at(i)));
+        const auto centre=from.centre(from.at(i));
+        const auto old=source.cellAt({centre.x,centre.y,centre.z});
         if(old<0)continue;
         const auto start=std::lower_bound(source.patches.begin(),source.patches.end(),old,
             [](const auto& p,int64_t o){return p.cell<o;});
         const auto q=to.at(dest);
-        if(retainPatches&&vsg::length(to.centre(q)-from.centre(from.at(i)))<1.e-7*to.cell&&
+        if(retainPatches&&glm::length(to.centre(q)-from.centre(from.at(i)))<1.e-7*to.cell&&
             (source.flatFaceCells.empty()||!source.flatFaceCells[size_t(old)])){
             bool keep=true;
             for(int a=0;a<3;++a)for(int sign:{-1,1}){
@@ -90,7 +91,7 @@ std::shared_ptr<const VoxelSurfaceAppearance> crushAppearance(const VoxelSurface
         }
     }
     auto out=std::make_shared<VoxelSurfaceAppearance>();
-    out->origin=to.origin;out->dimensions=to.size;out->cellSize=to.cell;
+    out->origin={to.origin.x,to.origin.y,to.origin.z};out->dimensions=to.size;out->cellSize=to.cell;
     if(retainPatches){
         size_t vertices=0;
         for(const auto& patch:source.patches)if(patchDestination[patch.cell]>=0){
@@ -108,7 +109,7 @@ std::shared_ptr<const VoxelSurfaceAppearance> crushAppearance(const VoxelSurface
         }
     }
     const auto width=uint32_t(std::ceil(std::sqrt(double(tiles.size()))));
-    out->width=width*tile;out->height=uint32_t((tiles.size()+width-1)/width)*tile;
+    out->width=width*tile;out->height=uint32_t((tiles.size()+width-1)/width)*tile;out->atlasTileTexels=tile;
     const size_t bytes=size_t(out->width)*out->height*4;
     if(bytes>64ULL*1024*1024)return {};
     const auto copy=[&](const auto& fromPixels,auto& toPixels){
@@ -147,10 +148,10 @@ bool crushVoxelObject(VoxelSceneObject& object,uint64_t tick,double step,const V
     const double force=std::clamp((impact.closingSpeed/object.body.crushYieldSpeed-1.)*.85,0.,1.);
     const double strain=force*object.body.crushMaxStrain;
     if(radius<cell||strain<.04)return false;
-    const auto pose=object.pose(tick,step),inverse=vsg::inverse(pose);
+    const auto pose=object.pose(tick,step),inverse=glm::inverse(pose);
     const auto point=inverse*impact.point;
-    const auto q=inverse*vsg::dvec4(impact.normal,0.);
-    const D normal=vsg::normalize(D{q.x,q.y,q.z});
+    const auto q=inverse*glm::dvec4(impact.normal,0.);
+    const D normal=glm::normalize(D{q.x,q.y,q.z});
     int axis=0;
     for(int a=1;a<3;++a)if(std::abs(normal[a])>std::abs(normal[axis]))axis=a;
     const int sign=normal[axis]>=0.?1:-1,u=(axis+1)%3,v=(axis+2)%3;
@@ -164,7 +165,7 @@ bool crushVoxelObject(VoxelSceneObject& object,uint64_t tick,double step,const V
     std::vector<uint32_t> destinations(from.count(),empty);
     std::vector<bool> occupied(to.count(),false);
     std::vector<uint32_t> movable;
-    for(uint32_t i=0;i<from.count();++i)if(volume.occupancy()[i]){
+    for(uint32_t i=0;i<from.count();++i)if(volume.cells()[i]){
         auto x=from.at(i);const auto d=from.centre(x)-point;
         x[u]+=pad;x[v]+=pad;
         destinations[i]=to.id(x);occupied[destinations[i]]=true;
@@ -189,7 +190,7 @@ bool crushVoxelObject(VoxelSceneObject& object,uint64_t tick,double step,const V
         auto wanted=old;wanted[axis]-=sign*shift;
         const auto available=[&](const Cell& candidate){
             if(!to.contains(candidate)||occupied[to.id(candidate)])return false;
-            if(vsg::dot(to.centre(candidate)-point,normal)<support-.20*cell)return false;
+            if(glm::dot(to.centre(candidate)-point,normal)<support-.20*cell)return false;
             for(int a=0;a<3;++a)for(int side:{-1,1}){
                 auto adjacent=candidate;adjacent[a]+=side;
                 if(to.contains(adjacent)&&occupied[to.id(adjacent)]&&to.id(adjacent)!=start)return true;
@@ -220,13 +221,14 @@ bool crushVoxelObject(VoxelSceneObject& object,uint64_t tick,double step,const V
         if(!to.contains(q)||!occupied[to.id(q)])++faces;
         if(faces>std::min(maximumVertices,size_t(2'000'000))/4)return false;
     }
-    auto deformed=VoxelTerrain::fromOccupancy(to.origin,cell,to.size[0],to.size[1],to.size[2],occupied);
+    std::shared_ptr<const VoxelSurfaceAppearance> remapped;
     if(const auto atlas=volume.appearance()){
-        const auto remapped=crushAppearance(*atlas,from,to,volume.occupancy(),occupied,destinations,
-                                            std::min(maximumVertices,size_t(4'000'000))-faces*4);
+        remapped=crushAppearance(*atlas,from,to,volume.cells(),occupied,destinations,
+                                 std::min(maximumVertices,size_t(4'000'000))-faces*4);
         if(!remapped)return false;
-        deformed->setAppearance(remapped);
     }
+    auto deformed=VoxelTerrain::fromPages({to.origin,cell,to.size},voxel::Occupancy::fromDense(occupied),
+                                           false,std::move(remapped));
     if(object.sensorMaterials)object.sensorMaterials=object.sensorMaterials->remapped(volume,*deformed,destinations);
     const auto oldMassCentre=object.localCentreOfMass();
     if(object.body.ballastMassKg>0.){
@@ -246,8 +248,8 @@ bool crushVoxelObject(VoxelSceneObject& object,uint64_t tick,double step,const V
     }
     object.brokenBonds=std::move(broken);
     object.volume=std::move(deformed);object.geometry.reset();object.collision.reset();
-    const auto offset=pose*vsg::dvec4(oldMassCentre-object.localCentreOfMass(),0.);
-    object.velocity+=vsg::cross(object.angularVelocity,D{offset.x,offset.y,offset.z});
+    const auto offset=pose*glm::dvec4(oldMassCentre-object.localCentreOfMass(),0.);
+    object.velocity+=glm::cross(object.angularVelocity,D{offset.x,offset.y,offset.z});
     object.crushedAtTick=tick;
     return true;
 }

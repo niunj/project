@@ -12,22 +12,6 @@ vec3 enuToCelestial(vec3 ray,float lst,float latitude) {
                 ray.y*sin(latitude)+north*cos(latitude));
 }
 
-float galacticHash(vec3 p) {
-    p=fract(p*.1031);
-    p+=dot(p,p.yzx+31.32);
-    return fract((p.x+p.y)*p.z);
-}
-float galacticNoise(vec3 p) {
-    vec3 i=floor(p),t=smoothstep(vec3(0),vec3(1),fract(p));
-    vec4 lo=vec4(galacticHash(i),galacticHash(i+vec3(1,0,0)),
-                 galacticHash(i+vec3(0,1,0)),galacticHash(i+vec3(1,1,0)));
-    i.z+=1.;
-    vec4 hi=vec4(galacticHash(i),galacticHash(i+vec3(1,0,0)),
-                 galacticHash(i+vec3(0,1,0)),galacticHash(i+vec3(1,1,0)));
-    vec4 n=mix(lo,hi,t.z);
-    return mix(mix(n.x,n.y,t.x),mix(n.z,n.w,t.x),t.y);
-}
-
 vec3 celestialSky(vec3 ray,vec3 viewTrans,vec3 scattered,bool atmosphere,float lunarCoverage) {
     // In vacuum there is no twilight. The solar disc and the display still
     // mask nearby stars through the local radiance term below.
@@ -58,16 +42,7 @@ vec3 celestialSky(vec3 ray,vec3 viewTrans,vec3 scattered,bool atmosphere,float l
     float wash=1./(1.+lunar*(1.05+3.2*halo)+10.*background);
     stars*=2.13*mix(dark,brightStars,bright)*wash;
 
-    // Unresolved galactic light, with the dust lane and the brighter bulge
-    // near the galactic centre. Resolved bright stars come from the catalog.
-    const vec3 GALACTIC_POLE=vec3(-.8677,-.1981,.4560);
-    const vec3 GALACTIC_CENTRE=vec3(-.0549,-.8734,-.4838);
-    float galLat=dot(c,GALACTIC_POLE);
-    float bulge=pow(max(dot(c,GALACTIC_CENTRE),0.),8.);
-    float structure=galacticNoise(c*15.+4.);
-    float dust=exp(-pow((galLat+.022*(structure-.5))/.024,2.));
-    float band=exp(-pow(galLat/(.067+.038*bulge),2.));
-    vec3 milkyWay=vec3(.76,.79,.85)*band*(.017+.079*bulge)*(.35+.65*structure)*(1.-.60*dust);
+    vec3 milkyWay=earthGalacticRadiance(c);
     float meanTrans=dot(viewTrans,vec3(.2126,.7152,.0722));
     vec3 starTrans=mix(vec3(meanTrans),viewTrans,.65);
     vec3 result=(stars+milkyWay*dark*wash)*starTrans*(1.-lunarCoverage);

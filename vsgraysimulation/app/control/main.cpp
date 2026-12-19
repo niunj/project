@@ -21,6 +21,8 @@
 #include <QSurfaceFormat>
 #include <QTimer>
 #include <QMessageBox>
+#include <QMenuBar>
+#include "ServiceConnection.h"
 #include <QFileInfo>
 #include <QSaveFile>
 #include <QCryptographicHash>
@@ -118,6 +120,8 @@ int main(int argc, char** argv) {
     const auto consoleView=argValue(argc,argv,"console-view");
     const auto viewState=argValue(argc,argv,"view-state");
     const auto viewScene=argValue(argc,argv,"view-scene");
+    const auto serviceRun=argValue(argc,argv,"service-run");
+    const auto serviceEndpoint=argValue(argc,argv,"service-url");
     const bool managed=argValue(argc,argv,"view-managed")=="1";
     QString cockpit_profile=argValue(argc,argv,"cockpit-profile");
     QStringList forced_eq = equip_str.split(QLatin1Char(','), Qt::SkipEmptyParts);
@@ -126,7 +130,19 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     app.setApplicationName("vsgraysim_control");
     app.setOrganizationName("vsgraysim");
-    app.setApplicationDisplayName("VSG Display-Control Workbench");
+    app.setApplicationDisplayName(QObject::tr("VSG Qt 显控"));
+    using namespace vsgraysim::gui::display;
+    const auto endpoint = serviceEndpoint.isEmpty() ? localServiceUrl() : QUrl(serviceEndpoint);
+    ServiceConnection binding;
+    if (!serviceRun.isEmpty()) {
+        QString error;
+        binding = resolveServiceConnection(endpoint, serviceRun, error);
+        if (binding.ipcDirectory.isEmpty()) {
+            QMessageBox::warning(nullptr, QObject::tr("共享会话连接失败"), error);
+            return 69;
+        }
+        qputenv("VSGRAYSIM_IPC_DIRECTORY", QFile::encodeName(binding.ipcDirectory));
+    }
     vsgraysim::ui::ThemeManager::applyDarkTheme(&app);
     if(!cockpit_profile.isEmpty()&&!cockpit_profile.endsWith(".json"))cockpit_profile="config/cockpits/"+cockpit_profile+".json";
     auto voxel_equipment=argValue(argc,argv,"voxel-equipment");
@@ -175,13 +191,23 @@ int main(int argc, char** argv) {
         const bool platformMode=QStringList{"aircraft","helicopter","airliner","uav","aircraft_cockpit","uav_cockpit"}.contains(workmode);
         const bool separate=equipmentView.isEmpty()&&consoleView.isEmpty()&&!platformMode&&!qEnvironmentVariableIsSet("VSGRAYSIM_INLINE_DISPLAY_REFERENCE");
         vsgraysim::gui::display::ControlWorkbench window(workmode, forced_eq,nullptr,true,separate,!equipmentView.isEmpty());
-        window.setExpectedScene(viewScene.toStdString());window.setPreferredPlatform(argValue(argc,argv,"preferred-platform").toUInt());
+        window.setExpectedScene((binding.sceneSession.isEmpty() ? viewScene : binding.sceneSession).toStdString());
+        window.setPreferredPlatform(argValue(argc,argv,"preferred-platform").toUInt());
+        if (separate) {
+            if (!serviceRun.isEmpty()) window.setWindowTitle(window.windowTitle() + " · " + serviceRun);
+            window.menuBar()->addAction(QObject::tr("连接共享会话…"), &window,
+                [&window, endpoint] { openServiceDisplay(endpoint, &window); });
+        }
         if(!cockpit_profile.isEmpty()){QString error;if(!window.setCockpitProfile(cockpit_profile,error))QMessageBox::warning(&window,QObject::tr("无法打开机型显控台"),error);}
         if(!workspace_file.isEmpty()) {
             QString error;
             if(!window.importWorkspace(QFileInfo(workspace_file).absoluteFilePath(),error))
                 QMessageBox::warning(&window,QObject::tr("无法载入工作台"),error);
         }
+#ifdef VSGRAYSIM_FORMAL_VALIDATION
+        if(qEnvironmentVariableIsSet("VSGRAYSIM_NATIVE_PRODUCT_PROBE"))
+            window.setAttribute(Qt::WA_ShowWithoutActivating);
+#endif
         window.show();
         if(!equipmentView.isEmpty())window.resize(900,650);
         QTimer stateTimer;stateTimer.setInterval(200);
@@ -204,9 +230,12 @@ int main(int argc, char** argv) {
 
         spdlog::info("Control Workbench entering event loop");
         rc = app.exec();
+        if(qEnvironmentVariableIsSet("VSGRAYSIM_NATIVE_PRODUCT_PROBE"))spdlog::info("Display event loop ended");
 
         }
+        if(qEnvironmentVariableIsSet("VSGRAYSIM_NATIVE_PRODUCT_PROBE"))spdlog::info("Display window released");
         vsgraysim::BrokerNet::instance().stop();
+        if(qEnvironmentVariableIsSet("VSGRAYSIM_NATIVE_PRODUCT_PROBE"))spdlog::info("Display transport stopped");
         health_timer->stop();
         telemetry->shutdown();
         spdlog::info("Control Workbench exiting");

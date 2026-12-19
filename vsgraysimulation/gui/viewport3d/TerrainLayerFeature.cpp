@@ -13,6 +13,10 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cstring>
+#include <vsg/utils/Builder.h>
+#include <vsg/nodes/VertexIndexDraw.h>
+#include <vsg/nodes/StateGroup.h>
 
 namespace vsgraysim { namespace viewport3d {
 
@@ -61,6 +65,78 @@ private:
 // ---------------------------------------------------------------------------
 // 生命周期
 // ---------------------------------------------------------------------------
+// The compatibility window owns its upload mirrors. The editable height field
+// and headless simulation can be constructed without a device or a window.
+struct TerrainLayerFeature::Presentation {
+    struct Layer {
+        vsg::ref_ptr<vsg::VertexIndexDraw> draw;
+        vsg::ref_ptr<vsg::vec3Array> positions,normals;
+        vsg::ref_ptr<vsg::vec2Array> uv;
+        vsg::ref_ptr<vsg::uintArray> indices;
+        vsg::ref_ptr<vsg::ubvec4Array2D> texture;
+        uint64_t geometry=0, color=0;
+
+        void attach(vsg::MatrixTransform& parent, const TerrainSystem::Surface& src, bool water) {
+            positions=vsg::vec3Array::create(src.positions.size());
+            normals=vsg::vec3Array::create(src.normals.size());
+            uv=vsg::vec2Array::create(src.uv.size());
+            indices=vsg::uintArray::create(src.indices.size());
+            texture=vsg::ubvec4Array2D::create(TerrainSystem::textureSize,TerrainSystem::textureSize,
+                vsg::Data::Properties{VK_FORMAT_R8G8B8A8_UNORM});
+            positions->properties.dataVariance=normals->properties.dataVariance=vsg::DYNAMIC_DATA;
+            texture->properties.dataVariance=vsg::DYNAMIC_DATA;
+            if(water) uv->properties.dataVariance=indices->properties.dataVariance=vsg::DYNAMIC_DATA;
+            draw=vsg::VertexIndexDraw::create();
+            draw->assignArrays({positions,normals,uv});
+            draw->assignIndices(indices);
+            draw->instanceCount=1;
+            vsg::StateInfo state;
+            state.lighting=state.two_sided=true;
+            state.blending=water;
+            state.image=texture;
+            auto builder=vsg::Builder::create();
+            builder->options=vsg::Options::create();
+            auto group=builder->createStateGroup(state);
+            group->addChild(draw);
+            parent.addChild(group);
+            sync(src,true);
+        }
+
+        void sync(const TerrainSystem::Surface& src, bool initial=false) {
+            if(initial || geometry!=src.geometryRevision) {
+                const bool topology=initial || indices->properties.dataVariance==vsg::DYNAMIC_DATA;
+                for(uint32_t i=0;i<src.vertexCount;++i) {
+                    const auto& p=src.positions[i]; const auto& n=src.normals[i];
+                    (*positions)[i].set(p.x,p.y,p.z);
+                    (*normals)[i].set(n.x,n.y,n.z);
+                    if(topology) (*uv)[i].set(src.uv[i].x,src.uv[i].y);
+                }
+                if(topology) {
+                    std::copy_n(src.indices.begin(),src.indexCount,indices->begin());
+                    indices->dirty(); uv->dirty();
+                }
+                positions->dirty(); normals->dirty();
+                draw->indexCount=src.indexCount;
+                geometry=src.geometryRevision;
+            }
+            if(initial || color!=src.textureRevision) {
+                static_assert(sizeof(glm::u8vec4)==4 && sizeof(vsg::ubvec4)==4);
+                std::memcpy(texture->dataPointer(),src.rgba.data(),src.rgba.size()*4);
+                texture->dirty();
+                color=src.textureRevision;
+            }
+        }
+    } land,water;
+};
+
+void TerrainLayerFeature::publishTerrain() {
+    terrain_mt_->children.clear();
+    presentation_=std::make_shared<Presentation>();
+    presentation_->land.attach(*terrain_mt_,terrain_->terrainSurface(),false);
+    presentation_->water.attach(*terrain_mt_,terrain_->waterSurface(),true);
+    gen_seen_=terrain_->nodeGeneration();
+}
+
 TerrainLayerFeature::~TerrainLayerFeature() = default;
 
 void TerrainLayerFeature::onAttach(ViewportContext& ctx)
@@ -81,7 +157,7 @@ void TerrainLayerFeature::onAttach(ViewportContext& ctx)
     applyParams();
 
     terrain_mt_->matrix = vsg::translate(-offset_, 0.0, -offset_);
-    terrain_mt_->addChild(terrain_->node());
+    publishTerrain();
     // geo 模式挂到锚点 ENU 内容根 (精细编辑区落到地球表面); 否则挂世界根。
     if (auto root = ctx.contentRoot()) root->addChild(terrain_mt_);
     loaded_ = true;
@@ -99,6 +175,7 @@ void TerrainLayerFeature::onDetach(ViewportContext& ctx)
     if (loaded_ && terrain_mt_) ctx.removeFromWorld(terrain_mt_);
     loaded_ = false;
     terrain_mt_ = {};
+    presentation_.reset();
     terrain_.reset();
     ctx_ = nullptr;
 }
@@ -109,9 +186,12 @@ void TerrainLayerFeature::onFrame(ViewportContext& ctx, const FrameTick& tick)
     if (!terrain_) return;
     terrain_->flushPending();
     // 网格分辨率等改变 → 新顶点数组 → 需要增量编译。
-    if (gen_seen_ != terrain_->nodeGeneration()) {
-        gen_seen_ = terrain_->nodeGeneration();
+    if (!presentation_ || gen_seen_ != terrain_->nodeGeneration()) {
+        publishTerrain();
         ctx.requestCompile();
+    } else {
+        presentation_->land.sync(terrain_->terrainSurface());
+        presentation_->water.sync(terrain_->waterSurface());
     }
 }
 
@@ -178,7 +258,7 @@ bool TerrainLayerFeature::loadHeightmapFile(const std::string& ter_path)
     terrain_ = std::move(t);
     if (!terrain_mt_) terrain_mt_ = vsg::MatrixTransform::create();
     terrain_mt_->children.clear();
-    terrain_mt_->addChild(terrain_->node());
+    publishTerrain();
     recenter();
 
     if (ctx_) {
@@ -203,6 +283,7 @@ void TerrainLayerFeature::clearTerrain()
     if (!loaded_) { terrain_.reset(); return; }
     if (ctx_) ctx_->removeFromWorld(terrain_mt_);
     if (terrain_mt_) terrain_mt_->children.clear();
+    presentation_.reset();
     terrain_.reset();
     loaded_ = false;
     ++edit_version_;

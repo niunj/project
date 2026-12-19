@@ -2,6 +2,7 @@
 
 #include <vsgraysim/earth/VoxelScene.h>
 #include <condition_variable>
+#include <glm/glm.hpp>
 #include <filesystem>
 #include <mutex>
 #include <thread>
@@ -14,8 +15,8 @@ public:
     BrowserEarthSurface(std::filesystem::path directory, std::string generation);
     ~BrowserEarthSurface();
     void submit(earth::VoxelSceneSnapshotPtr snapshot);
-    static std::optional<vsg::dvec3> intersect(const std::filesystem::path&,const nlohmann::json&,
-                                               const vsg::dvec3& origin,const vsg::dvec3& direction,double limit);
+    static std::optional<glm::dvec3> intersect(const std::filesystem::path&,const nlohmann::json&,
+                                               const glm::dvec3& origin,const glm::dvec3& direction,double limit);
 
 private:
     void run();

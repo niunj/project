@@ -1,0 +1,246 @@
+{
+  "anchor": [22.319905692, 114.1706334, -2.736, 0],
+  "georeference": "Mong Kok local East/Up/South chart; scene anchor EPSG:2326 E835625 N820100; Y and mounting planes fit to source mesh",
+  "sources": {
+    "street-name-data": "https://data.gov.hk/en-data/dataset/hk-hyd-csdi-street-name-plate",
+    "street-name-specification": "https://www.hyd.gov.hk/en/technical_references/standard_drawings/hyd_standard_drawings/doc/section_2/pdf/h2206d.pdf",
+    "aerial": "https://www.landsd.gov.hk/en/spatial-data/3d-mapping/3d-visualisation-map.html",
+    "photos": "Street-level observations from Wikimedia Commons CC0 photography. The Hang Seng face is a perspective-rectified image crop of the cited file.",
+    "legacy-street-name-specification": "https://www.hyd.gov.hk/en/technical_references/technical_document/guidance_notes/pdf/gn031b.pdf"
+  },
+  "disclaimer": "Street-plate XY locations come from the authority. Mounting heights, widths where variable, panel orientations and facade planes are reconstructed. The Argyle Street billboard carries sample artwork and does not represent an actual campaign.",
+  "signs": [
+    {
+      "id": "sign-nathan-road-west",
+      "kind": "street",
+      "label": "彌敦道",
+      "subtitle": "Nathan Road",
+      "center_m": [
+        -134.744,
+        9.7423,
+        105.477
+      ],
+      "normal": [
+        0.982,
+        0,
+        -0.189
+      ],
+      "size_m": [
+        1.05,
+        0.324
+      ],
+      "ground_m": 7.5423,
+      "both_faces": true,
+      "source": [
+        "Highways Department Street Name Plates, SNP KL11504090E1309",
+        "HyD H 2206D"
+      ],
+      "placement": "Official mapped point; plate height and axis inferred from road alignment."
+    },
+    {
+      "id": "sign-nathan-road-east",
+      "kind": "street",
+      "label": "彌敦道",
+      "subtitle": "Nathan Road",
+      "center_m": [
+        -114.543,
+        9.546,
+        89.884
+      ],
+      "normal": [
+        -0.982,
+        0,
+        0.189
+      ],
+      "size_m": [
+        1.05,
+        0.324
+      ],
+      "ground_m": 7.346,
+      "both_faces": true,
+      "source": [
+        "Highways Department Street Name Plates, SNP KL11504096E1309",
+        "HyD H 2206D"
+      ],
+      "placement": "Official mapped point; plate height and axis inferred from road alignment."
+    },
+    {
+      "id": "sign-argyle-street-east",
+      "kind": "street",
+      "label": "亞皆老街",
+      "subtitle": "Argyle Street",
+      "center_m": [
+        -102.996,
+        10.338,
+        68.631
+      ],
+      "normal": [
+        0.189,
+        0,
+        0.982
+      ],
+      "size_m": [
+        1.19,
+        0.324
+      ],
+      "ground_m": 8.138,
+      "both_faces": true,
+      "source": [
+        "Highways Department Street Name Plates, SNP KL10027082E1309",
+        "HyD H 2206D"
+      ],
+      "placement": "Official mapped point; plate height and axis inferred from road alignment."
+    },
+    {
+      "id": "sign-argyle-street-west",
+      "kind": "street",
+      "label": "亞皆老街",
+      "subtitle": "Argyle Street",
+      "center_m": [
+        -152.446,
+        10,
+        77.761
+      ],
+      "normal": [
+        0.189,
+        0,
+        0.982
+      ],
+      "size_m": [
+        1.19,
+        0.324
+      ],
+      "ground_m": 7.8,
+      "both_faces": true,
+      "source": [
+        "Highways Department Street Name Plates, SNP KL10027085E1309",
+        "HyD H 2206D"
+      ],
+      "placement": "Official mapped point; plate height and axis inferred from road alignment."
+    },
+    {
+      "id": "sign-hang-seng-bank",
+      "kind": "photograph",
+      "label": "恒生銀行",
+      "subtitle": "HANG SENG BANK",
+      "center_m": [
+        -153.66,
+        10.79,
+        53.4
+      ],
+      "normal": [
+        0.189,
+        0,
+        0.982
+      ],
+      "size_m": [
+        4.36,
+        0.987
+      ],
+      "thickness_m": 0.07,
+      "emission": 0.1,
+      "source": [
+        "https://www.hangseng.com/cross-border-banking/personal/account-opening/select-branch/",
+        "https://commons.wikimedia.org/wiki/File:HK_MK_%E6%97%BA%E8%A7%92_Mongkok_%E5%BD%8C%E6%95%A6%E9%81%93_Nathan_Road_Hang_Seng_Bank_Argyle_Street_November_2025_N13P_18.jpg"
+      ],
+      "placement": "Verified 677 Nathan Road Hang Seng branch at Argyle Street. Its CC0 photographed fascia was perspective-rectified and fit to the photogrammetric facade; the placement and dimensions are approximate.",
+      "photo": {
+        "path": "bank.jpg",
+        "original_image": "https://upload.wikimedia.org/wikipedia/commons/f/f4/HK_MK_%E6%97%BA%E8%A7%92_Mongkok_%E5%BD%8C%E6%95%A6%E9%81%93_Nathan_Road_Hang_Seng_Bank_Argyle_Street_November_2025_N13P_18.jpg",
+        "author": "Belsadnay Boratdm Sandsy",
+        "license": "CC0 1.0",
+        "date": "2025-11-07",
+        "quad_ul_ll_lr_ur": [
+          [
+            1400,
+            396
+          ],
+          [
+            1400,
+            888
+          ],
+          [
+            3572,
+            792
+          ],
+          [
+            3568,
+            224
+          ]
+        ],
+        "output_size": [
+          1536,
+          348
+        ]
+      }
+    },
+    {
+      "id": "sign-argyle-67-banner",
+      "kind": "billboard",
+      "label": "旺角街景",
+      "subtitle": "MONG KOK · ARGYLE STREET",
+      "center_m": [
+        -48.7048,
+        18.75,
+        23.9443
+      ],
+      "normal": [
+        0.985,
+        0,
+        -0.174
+      ],
+      "size_m": [
+        8.49,
+        8.66
+      ],
+      "thickness_m": 0.1,
+      "emission": 0.035,
+      "source": [
+        "https://adintime.hk/en/2557-67-argyle-street.html"
+      ],
+      "placement": "Documented frontlit billboard at 67 Argyle Street by MTR Exit D, facing Sai Yeung Choi Street South. Width and height follow the operator listing. Frontage position, panel elevation and normal are estimated by matching the city mesh, with a 0.32 m standoff from the initial fitted face to clear the facade moulding. The panel artwork is a reconstruction sample.",
+      "mount_depth_m": 0.65
+    }
+  ],
+  "cameras": {
+    "street": {
+      "eye": [
+        -110,
+        10.220056,
+        135
+      ],
+      "target": [
+        -130,
+        17.220056,
+        55
+      ],
+      "vertical_fov_degrees": 52
+    },
+    "bank": {
+      "eye": [
+        -144,
+        9.6,
+        66
+      ],
+      "target": [
+        -153.66,
+        10.79,
+        53.4
+      ],
+      "vertical_fov_degrees": 43
+    },
+    "argyle-banner": {
+      "eye": [
+        -35.5,
+        10.0,
+        29.2
+      ],
+      "target": [
+        -49.02,
+        18.75,
+        24.0
+      ],
+      "vertical_fov_degrees": 48
+    }
+  }
+}

@@ -113,7 +113,7 @@ Json pack(const earth::VoxelSceneSnapshot& scene,const earth::VoxelSceneObject& 
         const auto& oldChunks=previous.at("changed");
         if(!oldChunks.empty() && oldChunks.front().at("image")==image) {
             std::array<bool,divisions*divisions> changedChunks{};
-            if(visitVoxelEarthChangedColumns(*previousObject,object,[&](const vsg::dbox& changed) {
+            if(visitVoxelEarthChangedColumns(*previousObject,object,[&](const auto& changed) {
                 const auto x0=bin(changed.min.x,terrain.min_x,width),x1=bin(changed.max.x,terrain.min_x,width);
                 const auto z0=bin(changed.min.z,terrain.min_z,depth),z1=bin(changed.max.z,terrain.min_z,depth);
                 for(int z=z0;z<=z1;++z)for(int x=x0;x<=x1;++x)changedChunks[z*divisions+x]=true;
@@ -145,7 +145,7 @@ Json pack(const earth::VoxelSceneSnapshot& scene,const earth::VoxelSceneObject& 
         auto& triangles=groups[id];
         if (triangles.empty()) continue;
         // Fixed chunk origins keep unchanged terrain byte-identical after a local edit.
-        const vsg::dvec3 center(terrain.min_x+(id%divisions+.5)*width/divisions,0,
+        const glm::dvec3 center(terrain.min_x+(id%divisions+.5)*width/divisions,0,
                                 terrain.min_z+(id/divisions+.5)*depth/divisions);
         QByteArray records;
         records.reserve(std::min<qsizetype>(maxChunkSize,qsizetype(triangles.size())*8));
@@ -156,9 +156,9 @@ Json pack(const earth::VoxelSceneSnapshot& scene,const earth::VoxelSceneObject& 
                 remap[i]=uint32_t(touched.size());
                 touched.push_back(i);
                 const auto& position=vertices[i];
-                const auto p=position-center;
-                radius=std::max(radius,vsg::length(p));
-                const auto tex=uv?terrain.imagery_uv[i]:vsg::vec2(0.5f,0.5f);
+                const auto p=glm::dvec3(position.x,position.y,position.z)-center;
+                radius=std::max(radius,glm::length(p));
+                const auto tex=uv?glm::vec2(terrain.imagery_uv[i].x,terrain.imagery_uv[i].y):glm::vec2(0.5f,0.5f);
                 for (const float f:{float(p.x),float(p.y),float(p.z),tex.x,tex.y,1.f}) {
                     uint32_t bits;
                     std::memcpy(&bits,&f,sizeof(bits));
@@ -212,16 +212,16 @@ void BrowserEarthSurface::submit(earth::VoxelSceneSnapshotPtr snapshot) {
     changed_.notify_one();
 }
 
-std::optional<vsg::dvec3> BrowserEarthSurface::intersect(const std::filesystem::path& directory,const Json& catalog,
-        const vsg::dvec3& origin,const vsg::dvec3& direction,double limit) {
+std::optional<glm::dvec3> BrowserEarthSurface::intersect(const std::filesystem::path& directory,const Json& catalog,
+        const glm::dvec3& origin,const glm::dvec3& direction,double limit) {
     double nearest=limit;
     bool hit=false;
     for (const auto& chunk:catalog.at("changed")) {
         const auto coordinates=chunk.at("center_m").get<std::array<double,3>>();
-        const vsg::dvec3 center{coordinates[0],coordinates[1],coordinates[2]};
+        const glm::dvec3 center{coordinates[0],coordinates[1],coordinates[2]};
         const auto relative=center-origin;
-        const auto t=std::clamp(vsg::dot(relative,direction),0.,nearest);
-        if (vsg::length(relative-direction*t)>chunk.at("radius_m").get<double>()) continue;
+        const auto t=std::clamp(glm::dot(relative,direction),0.,nearest);
+        if (glm::length(relative-direction*t)>chunk.at("radius_m").get<double>()) continue;
         QFile file(QString::fromStdString((directory/chunk.at("mesh").get<std::string>()).string()));
         if (!file.open(QIODevice::ReadOnly) || file.size()>maxChunkSize)
             throw std::runtime_error("browser terrain mesh unavailable for picking");
@@ -234,7 +234,7 @@ std::optional<vsg::dvec3> BrowserEarthSurface::intersect(const std::filesystem::
             throw std::runtime_error("invalid browser terrain mesh extent");
         const auto position=[&](uint32_t index) {
             if (index>=vertexCount) throw std::runtime_error("invalid browser terrain vertex index");
-            vsg::dvec3 value;
+            glm::dvec3 value;
             for (int axis=0;axis<3;++axis) {
                 const auto bits=u32(12+qsizetype(index)*24+axis*4);
                 float coordinate;
@@ -246,16 +246,16 @@ std::optional<vsg::dvec3> BrowserEarthSurface::intersect(const std::filesystem::
         const auto rayOrigin=origin-center;
         for (qsizetype i=indexBegin;i<bytes.size();i+=12) {
             const auto a=position(u32(i)), b=position(u32(i+4))-a, c=position(u32(i+8))-a;
-            const auto h=vsg::cross(direction,c);
-            const auto determinant=vsg::dot(b,h);
+            const auto h=glm::cross(direction,c);
+            const auto determinant=glm::dot(b,h);
             if (std::abs(determinant)<1e-8) continue;
             const auto s=rayOrigin-a;
-            const auto u=vsg::dot(s,h)/determinant;
+            const auto u=glm::dot(s,h)/determinant;
             if (u<0 || u>1) continue;
-            const auto q=vsg::cross(s,b);
-            const auto v=vsg::dot(direction,q)/determinant;
+            const auto q=glm::cross(s,b);
+            const auto v=glm::dot(direction,q)/determinant;
             if (v<0 || u+v>1) continue;
-            const auto distance=vsg::dot(c,q)/determinant;
+            const auto distance=glm::dot(c,q)/determinant;
             if (distance>0 && distance<nearest) {nearest=distance;hit=true;}
         }
     }

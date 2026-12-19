@@ -212,6 +212,20 @@ def validate(url, *, recover=False):
     single = clock(coast, coast_clock, "step", expected_tick=str(paused))
     assert int(single["applied_at"]["tick"]) == paused + 1 and status(coast)["tick"] == paused + 1
     land_measured = status(land)
+    gpu_step = None
+    if "measurement_pipeline" in land_measured:
+        clock(land, land_clock, "pause")
+        before = status(land)
+        assert before["measurement_pipeline"]["pending"] == 0
+        assert before["measurement_pipeline"]["completed_tick"] == before["tick"]
+        clock(land, land_clock, "step", expected_tick=str(before["tick"]))
+        after = status(land)
+        queue = after["measurement_pipeline"]
+        assert after["tick"] == before["tick"] + 1 == queue["completed_tick"] and queue["pending"] == 0
+        assert 1 <= queue["high_watermark"] <= queue["capacity"]
+        gpu_step = after["tick"]
+        clock(land, land_clock, "play")
+        wait(lambda: status(land)["tick"] > gpu_step, tick=renew)
     recovered = None
     if recover:
         # Sacrifice only the fresh run created by this test. The other run stays active.
@@ -237,12 +251,16 @@ def validate(url, *, recover=False):
     supervisor.close()
     return {
         "coast": {k: coast_live[k] for k in ("run_id", "generation_id", "pid", "load_ms", "tick", "simulation_cycle_p95_ms")},
-        "land": {k: land_measured[k] for k in ("run_id", "generation_id", "pid", "load_ms", "tick", "simulation_cycle_p95_ms", "measurement_batches", "measurement_roundtrips")},
+        "land": {k: land_measured[k] for k in (
+            "run_id", "generation_id", "pid", "load_ms", "tick", "simulation_cycle_p95_ms",
+            "measurement_batches", "measurement_roundtrips", "measurement_pipeline"
+        ) if k in land_measured},
         "platforms": {str(k): {field: p[field] for field in ("name", "yaw", "speed", "position")}
                       for k, p in platform_by_id.items()},
         "products": [fix, depth, visual, thermal],
         "depth_frame_after_other_viewer_left": depth_after["frame_id"],
         "single_step_tick": paused + 1,
+        "gpu_single_step_tick": gpu_step,
         "recovered": {k: recovered[k] for k in ("pid", "generation_id", "tick", "state")} if recovered else None,
     }
 

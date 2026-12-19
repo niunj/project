@@ -4,6 +4,10 @@
 namespace vsgraysim::earth {
 class EarthDataService {
 public:
+    // Called before the first raster load. Deployment environment overrides
+    // take precedence over configured or locally discovered directories.
+    static void configureLocalSources(const nlohmann::json& options);
+
     /// earth:{map,coverage:{min_x,max_x,min_z,max_z},grid_size,strict,
     /// vertical_datum}. Anchor always comes from scenario.geo_anchor.
     /// No earth/terrain_ref returns nullptr. Explicit but unusable data throws.

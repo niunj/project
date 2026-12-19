@@ -1,20 +1,12 @@
-#include "SceneAudioFeature.h"
-#include "FeatureRegistry.h"
-#include "ViewportContext.h"
-#include "VoxelSceneFeature.h"
-#include "VsgQtWidget.h"
+#include "native_earth/ProductViewport.h"
 #include "../audio/SceneAudioOutput.h"
 #include <vsgraysim/earth/ScenePresentation.h>
-#include <vsgraysim/earth/SceneAcoustics.h>
+#include <vsgraysim/engine/Runtime.h>
 #pragma push_macro("slots")
 #undef slots
 #include <vsgraysim/earth/VoxelEquipmentRuntime.h>
 #pragma pop_macro("slots")
 
-#include <simcore/GeoFrame.h>
-#include <vsg/app/Camera.h>
-#include <vsg/app/ViewMatrix.h>
-#include <vsg/maths/transform.h>
 #include <QVariant>
 #include <chrono>
 #include <condition_variable>
@@ -27,7 +19,7 @@ struct AcousticInput {
     earth::VoxelSceneSnapshotPtr scene;
     nlohmann::json data;
     std::string epoch, probe;
-    vsg::dvec3 listener, velocity, right;
+    glm::dvec3 listener, velocity, right;
     bool playing=false;
 };
 
@@ -53,10 +45,7 @@ public:
     }
 private:
     void run(){
-        earth::SceneAcoustics solver;
-        earth::AcousticMeter meter;
-        std::string meterKey,epoch;
-        double previous=-1.;
+        auto listener=engine::createListener();
         for(;;){
             AcousticInput input;
             {
@@ -66,16 +55,8 @@ private:
                 input=std::move(*request_);request_.reset();
             }
             try{
-                solver.ingest(*input.scene,input.data,input.epoch);
-                const auto reading=solver.listen(*input.scene,input.listener,input.velocity);
-                const auto time=input.scene->timeSeconds();
-                if(meterKey!=input.probe||epoch!=input.epoch||time<previous){meter={};meterKey=input.probe;epoch=input.epoch;}
-                previous=time;
-                meter.observe(time,reading);
-                auto result=reading.encode();
-                result.update(meter.encode());
-                result["sample_s"]=time;
-                result["probe"]=input.probe;
+                auto [reading,result]=listener->sample(*input.scene,input.data,input.epoch,
+                    input.probe,input.listener,input.velocity);
                 auto legacy=input.data;
                 for(const auto* field:{"loops","events"})if(legacy.contains(field)){
                     auto& list=legacy.at(field);
@@ -107,7 +88,7 @@ struct SceneAudioFeature::Impl {
     nlohmann::json acoustics;
     std::unique_ptr<AcousticWorker> worker;
     std::unique_ptr<audio::SceneAudioOutput> output;
-    vsg::dvec3 previousPosition{};
+    glm::dvec3 previousPosition{};
     double previousTime=-1.;
     std::string previousProbe;
     std::chrono::steady_clock::time_point lastRequest;
@@ -146,7 +127,7 @@ void SceneAudioFeature::onDetach(ViewportContext& ctx) {
 
 void SceneAudioFeature::onFrame(ViewportContext& ctx,const FrameTick&) {
     auto* widget=ctx.widget();
-    const auto* feature=ctx.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+    const auto* feature=owner->featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
     const auto state=feature?feature->snapshot():nullptr;
     const bool requested=widget&&widget->isVisible()&&widget->property("sceneAudioRequested").toBool();
     if(!requested||!state){
@@ -193,13 +174,12 @@ void SceneAudioFeature::onFrame(ViewportContext& ctx,const FrameTick&) {
     const bool playing=feature->runtime()?!feature->runtime()->paused():widget->property("sceneAudioPlaying").toBool();
     const auto epoch=widget->property("sceneAudioEpoch").toString().toStdString();
     if(!playing&&impl_->output)impl_->output->submit({epoch,state->tick,false,{}});
-    const auto lookAt=ctx.camera()?ctx.camera()->viewMatrix.cast<vsg::LookAt>():nullptr;
-    if(!lookAt)return;
-    const auto fromWorld=vsg::inverse(simcore::geo::makeEnuToWorldMatrix(state->anchor));
-    auto listener=fromWorld*lookAt->eye;
-    const auto direction=vsg::cross(lookAt->center-lookAt->eye,lookAt->up);
-    vsg::dvec4 right{};
-    if(vsg::length(direction)>1e-10)right=fromWorld*vsg::dvec4(vsg::normalize(direction),0.);
+    const auto* lookAt=ctx.camera();
+    const auto fromWorld=glm::inverse(simcore::geo::nativegeo::makeEnuToWorldMatrix(state->anchor));
+    auto listener=glm::dvec3(fromWorld*glm::dvec4(lookAt->eye,1.));
+    const auto direction=glm::cross(lookAt->center-lookAt->eye,lookAt->up);
+    glm::dvec4 right{};
+    if(glm::length(direction)>1e-10)right=fromWorld*glm::dvec4(glm::normalize(direction),0.);
     auto probe=widget->property("sceneAcousticProbe").toString().toStdString();
     bool fixed=false;
     if(const auto probes=data->find("acoustic_probes");probes!=data->end()&&probes->is_array()){
@@ -212,11 +192,11 @@ void SceneAudioFeature::onFrame(ViewportContext& ctx,const FrameTick&) {
     if(!impl_->worker)impl_->worker=std::make_unique<AcousticWorker>();
     const auto wall=std::chrono::steady_clock::now();
     if(wall-impl_->lastRequest>=std::chrono::milliseconds(45)){
-        vsg::dvec3 velocity{};
+        glm::dvec3 velocity{};
         const auto time=state->timeSeconds(),dt=time-impl_->previousTime;
         if(!fixed&&impl_->previousProbe==probe&&impl_->previousTime>=0.&&dt>0.&&dt<.5){
             velocity=(listener-impl_->previousPosition)/dt;
-            if(vsg::length(velocity)>100.)velocity={};
+            if(glm::length(velocity)>100.)velocity={};
         }
         impl_->previousTime=time;impl_->previousPosition=listener;impl_->previousProbe=probe;
         impl_->worker->submit({state,*data,epoch,probe,listener,velocity,{right.x,right.y,right.z},playing});
@@ -233,5 +213,4 @@ void SceneAudioFeature::onFrame(ViewportContext& ctx,const FrameTick&) {
     }
 }
 
-VSGVP_REGISTER_FEATURE(SceneAudioFeature);
 }

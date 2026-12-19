@@ -1,10 +1,14 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#define SHARED_MARINE_SKY
 #include "voxel_ocean_field.glsl"
 #include "../earth_atmosphere_optics.glsl"
 #include "marine_fog.glsl"
 #include "marine_specular.glsl"
+#include "marine_water_radiance.glsl"
 #include "rain_water.glsl"
+#include "sky_lighting.glsl"
+#include "surface_cloud_shadow.glsl"
 layout(set=0,binding=5)uniform sampler2D airTransmission;
 layout(set=0,binding=1)uniform sampler2D albedoMap;
 layout(set=0,binding=2)uniform sampler2D normalMap;
@@ -13,13 +17,30 @@ layout(set=0,binding=6)uniform sampler2D emissiveMap;
 layout(set=0,binding=7)uniform sampler2D weatherReflection;
 layout(set=0,binding=8)uniform sampler2D foamMap;
 layout(set=0,binding=9)uniform ReflectionState {vec4 state;vec4 eye;} probe;
-vec2 weatherUV(vec3 direction){
+layout(set=0,binding=10)uniform sampler2DArray skyLighting;
+layout(set=0,binding=11)uniform sampler2D surfaceCloudShadow;
+layout(set=0,binding=12)uniform CloudShadowChart {SurfaceCloudShadowChart value;} cloudShadow;
+layout(constant_id=0) const uint referenceMarineSkyLobe=0u;
+vec3 oceanSkyDirection(vec3 direction){
     mat3 chart=mat3(ocean.p[161].xyz,ocean.p[162].xyz,ocean.p[163].xyz);
-    vec3 ray=normalize(chart*direction),up=earthAirUp(probe.eye.xyz);
-    vec3 east=normalize(vec3(-probe.eye.y,probe.eye.x,0)),north=cross(up,east);
-    return vec2(atan(dot(ray,north),dot(ray,east))/6.28318530718,asin(clamp(dot(ray,up),0.,1.))/1.57079632679);
+    return transpose(skyProbeBasis(probe.eye.xyz))*chart*direction;
+}
+vec3 marineSkyIrradiance(vec3 normal){
+    return probe.state.y>.5?skyDiffuse(skyLighting,oceanSkyDirection(normal)):ocean.p[53].rgb;
+}
+vec2 weatherUV(vec3 direction){
+    return skyHemisphereUv(oceanSkyDirection(direction));
 }
 float weatherBeam(vec3 direction){return probe.state.x>.5?clamp(1.-textureLod(weatherReflection,weatherUV(direction),0.).a,.02,1.):1.;}
+float marineSkyBeam(vec3 direction){return probe.state.y>.5?weatherBeam(direction):1.;}
+float waterSurfaceBeam(vec3 point,vec3 direction,bool moon) {
+    if(ocean.p[166].w>.5)return weatherBeam(direction);
+    mat4 chart=mat4(ocean.p[161],ocean.p[162],ocean.p[163],ocean.p[164]);
+    vec3 world=(chart*vec4(point,1.)).xyz;
+    float weight;
+    float transmittance=lookupSurfaceCloudShadow(surfaceCloudShadow,cloudShadow.value,world,moon,weight);
+    return weight>=.9999?transmittance:mix(weatherBeam(direction),transmittance,weight);
+}
 vec3 reflectedSkyTap(vec3 ray,vec3 water){
     vec3 skyRadiance=textureLod(weatherReflection,weatherUV(ray),0.).rgb;
     return mix(water,skyRadiance,smoothstep(-.075,.025,ray.y));
@@ -43,13 +64,22 @@ layout(location=2)in vec2 texcoord;
 layout(location=0)out vec4 color;
 const float PI=3.14159265359;
 float fresnel(float cosine,float n1,float n2){float sin2=(n1/n2)*(n1/n2)*(1.-cosine*cosine);if(sin2>=1.)return 1.;float ct=sqrt(1.-sin2);float a=(n1*cosine-n2*ct)/(n1*cosine+n2*ct),b=(n2*cosine-n1*ct)/(n2*cosine+n1*ct);return .5*(a*a+b*b);}
-vec3 sky(vec3 direction,bool disks,float variance){
+vec3 sky(vec3 direction,bool disks,float variance,float roughness,vec3 water){
     float up=clamp(direction.y,0.,1.);
     if(ocean.p[166].w<.5)up=clamp(sqrt(up*up+(.003+.00512*ocean.p[7].w)*.5),0.,1.);
     float elevation=ocean.p[166].w>.5?pow(up,.45):(pow(up+.025,.45)-pow(.025,.45))/(pow(1.025,.45)-pow(.025,.45));
-    vec3 water=waterAmbient()*.52;
-    vec3 c=probe.state.x>.5?cachedWeather(direction,variance,water):
-        mix(water,mix(ocean.p[4].rgb,ocean.p[5].rgb,elevation),smoothstep(-.075,.025,direction.y));
+    vec3 c;
+    if(probe.state.x>.5&&probe.state.y>.5&&!disks){
+        // The HDR sky convolution and direct sun glint share the same
+        // filtered slopes, so distant wave bands lose detail together.
+        float prefilterRoughness=referenceMarineSkyLobe!=0u||ocean.p[166].w>.5 ?
+            clamp(.10+.007*ocean.p[7].w+sqrt(variance)*.8,.08,.65) : roughness;
+        vec4 reflected=skySpecularSample(skyLighting,oceanSkyDirection(direction),prefilterRoughness);
+        c=reflected.rgb+water*(1.-reflected.a);
+    }else{
+        c=probe.state.x>.5?cachedWeather(direction,variance,water):
+            mix(water,mix(ocean.p[4].rgb,ocean.p[5].rgb,elevation),smoothstep(-.075,.025,direction.y));
+    }
     // Above water the finite rough sun/moon reflection is the GGX term below.
     // Keep actual disks for transmitted Snell-window views, never add them twice.
     if(disks){
@@ -90,13 +120,22 @@ float hullAeration(vec2 xz){float foam=0.;for(int i=0;i<int(ocean.p[216].x);++i)
 vec2 relative=abs(q)/max(a.zw,vec2(.1));float edge=(pow(pow(relative.x,2.6)+pow(relative.y,2.6),1./2.6)-1.)*min(a.z,a.w);
 float width=.12+min(b.z,5.)*.065;float breakup=foamNoise(xz*2.3-ocean.p[50].xy*ocean.p[0].x*2.3);float ring=exp(-pow((edge-.08)/(width*(.65+breakup)),2.));foam=max(foam,ring*b.w*(.3+.7*breakup));}return foam;}
 float knownWaterGeometry(vec2 xz){float known=0.;for(int i=0;i<8;++i){vec4 r=ocean.p[153+i];if(r.z<=r.x)continue;float edge=min(min(xz.x-r.x,xz.y-r.y),min(r.z-xz.x,r.w-xz.y));known=max(known,smoothstep(0.,8.,edge));}return known;}
-void main(){if(ocean.p[9].x>2.5){float r=dot(texcoord,texcoord);if(r>1.)discard;float alpha=pow(1.-r,2.)*sceneNormal.z*.65;vec3 light=(ocean.p[53].rgb*1.4+ocean.p[52].rgb*.35+ocean.p[54].rgb*.8)*vec3(.92,.97,1.);color=vec4(displayWater(oceanAir(light,scenePosition)),alpha);return;}
+void main(){if(ocean.p[9].x>2.5){float r=dot(texcoord,texcoord);if(r>1.)discard;float alpha=pow(1.-r,2.)*sceneNormal.z*.65;vec3 light=(marineSkyIrradiance(vec3(0,1,0))*1.4+ocean.p[52].rgb*.35+ocean.p[54].rgb*.8)*vec3(.92,.97,1.);color=vec4(displayWater(oceanAir(light,scenePosition)),alpha);return;}
 if(ocean.p[9].x>.5&&ocean.p[9].x<1.5&&max(abs(scenePosition.x),abs(scenePosition.z))>ocean.p[51].x)discard;if(ocean.p[9].x>.5&&ocean.p[9].x<1.5&&ocean.p[9].y<-.5){color=vec4(0);return;}vec3 eye=ocean.p[1].xyz,p=scenePosition,V=normalize(eye-p),N=normalize(sceneNormal),L=normalize(ocean.p[2].xyz);bool wetEye=eye.y<ocean.p[51].y;float maximumSea=ocean.p[0].y+ocean.p[128].w+ocean.p[50].w;vec2 optical=vec2(maximumSea,0);if(ocean.p[9].x<.5&&(ocean.p[128].y>.5||p.y<=maximumSea))optical=ocean.p[128].y>.5?vec2(oceanHeight(p.xz),0):oceanOpticalSurface(p.xz);float level=optical.x;
 if(ocean.p[9].x>1.5){vec3 direction=normalize(p-eye);if(wetEye){vec3 rgb=waterInscatter(eye,direction);color=vec4(displayWater(rgb),1);return;}if(ocean.p[166].w>.5||direction.y>=-.00001)discard;
 // A deep-water backing behind the transparent interface replaces the old
 // rectangular known-geometry opacity mask. Actual underwater objects retain
 // their depth, absorption and collision geometry in front of this backing.
-float range=(oceanMean(eye.xz).x-eye.y)/direction.y;for(int i=0;i<4;++i){vec3 q=eye+direction*range;vec3 mean=oceanMean(q.xz);float derivative=direction.y-dot(mean.yz,direction.xz);if(abs(derivative)<.00001)break;range-=clamp((q.y-mean.x)/derivative,-20000.,20000.);}vec3 q=eye+direction*range;if(range<=0.||max(abs(q.x),abs(q.z))>ocean.p[51].x||abs(q.y-oceanMean(q.xz).x)>1.)discard;vec3 backing=waterAmbient()*.78;if(ocean.p[166].x>0.||range>1500.)backing=oceanAir(backing,q);float backingWeight=1.-smoothstep(ocean.p[51].x*.92,ocean.p[51].x,max(abs(q.x),abs(q.z)));color=vec4(displayWater(backing),backingWeight);return;}
+float range=(oceanMean(eye.xz).x-eye.y)/direction.y;for(int i=0;i<4;++i){vec3 q=eye+direction*range;vec3 mean=oceanMean(q.xz);float derivative=direction.y-dot(mean.yz,direction.xz);if(abs(derivative)<.00001)break;range-=clamp((q.y-mean.x)/derivative,-20000.,20000.);}vec3 q=eye+direction*range;if(range<=0.||max(abs(q.x),abs(q.z))>ocean.p[51].x||abs(q.y-oceanMean(q.xz).x)>1.)discard;
+vec3 backing;
+if(referenceMarineRadiance!=0u)backing=waterAmbient()*.78;
+else {
+    vec3 sun=ocean.p[52].rgb*max(0.,L.y)*waterSurfaceBeam(q,L,false);
+    vec3 moon=ocean.p[54].rgb*max(0.,ocean.p[3].y);
+    if(dot(moon,vec3(1))>1e-7)moon*=waterSurfaceBeam(q,ocean.p[3].xyz,true);
+    backing=deepWaterRadiance(ocean.p[6].rgb,ocean.p[7].rgb,marineSkyIrradiance(vec3(0,1,0)),sun+moon,ocean.p[6].w);
+}
+if(ocean.p[166].x>0.||range>1500.)backing=oceanAir(backing,q);float backingWeight=1.-smoothstep(ocean.p[51].x*.92,ocean.p[51].x,max(abs(q.x),abs(q.z)));color=vec4(displayWater(backing),backingWeight);return;}
 if(ocean.p[9].x>.5){
 float distance=length(eye-p);
 // The screen ray remains continuous across mesh triangles and wave crests.
@@ -115,6 +154,17 @@ if(ocean.p[166].w>.5){float frequency=1.8,weight=mix(.12,.055,smoothstep(15.,90.
 else{
 // Wind-driven capillary groups are aperiodic in two dimensions. Resolved
 // slopes perturb reflection; unresolved energy becomes BRDF roughness below.
+if(referenceMarineSkyLobe==0u) {
+    // Bridge the low-frequency swell and short ripples with a two-dimensional
+    // wind-sea band. This only perturbs the optical normal.
+    float bandWeight=1.-smoothstep(.28,.95,footprint*.13);
+    float bandSlope=.14*smoothstep(.55,9.5,speed);
+    if(bandWeight>0.&&bandSlope>0.) {
+        vec2 wave=windSimplex(windPosition*vec2(.072,.13)+vec2(57.3,11.7)).yz;
+        detail+=(wind*wave.x+across*wave.y*.13/.072)*bandSlope*bandWeight;
+    }
+    unresolvedSlopes+=.18*bandSlope*bandSlope*(1.-bandWeight*bandWeight);
+}
 float frequency=.42,weight=.008+.18*smoothstep(.35,10.8,speed)+.08*smoothstep(8.,22.,speed);
 for(int band=0;band<3;++band){float resolvedBand=1.-smoothstep(.25,1.1,footprint*frequency);
     vec2 uv=windPosition*frequency*vec2(1.,1.35)+float(band)*vec2(17.3,4.9);
@@ -130,7 +180,7 @@ if(!wetEye&&ocean.p[166].w<.5&&distance<80.) {
     detail+=rainImpactSlope(p.xz,ocean.p[219].x,ocean.p[166].z,footprint)*(1.-smoothstep(42.,80.,distance));
 }
 N=normalize(N+vec3(detail.x,0,detail.y));
-if(wetEye){vec3 facing=-N;float cosine=max(0.,dot(facing,V)),F=fresnel(cosine,ocean.p[6].w,1.);vec3 through=refract(-V,facing,ocean.p[6].w);vec3 reflection=waterAmbient()*.45;vec3 rgb=length(through)<.01?reflection:mix(sky(through,true,0.),reflection,F);vec3 transmission=waterTransmission(distance);rgb=rgb*transmission+waterInscatter(eye,normalize(p-eye))*(1.-transmission);color=vec4(displayWater(rgb),1);return;}
+if(wetEye){vec3 facing=-N;float cosine=max(0.,dot(facing,V)),F=fresnel(cosine,ocean.p[6].w,1.);vec3 through=refract(-V,facing,ocean.p[6].w);vec3 ambient=waterAmbient();vec3 reflection=ambient*.45;vec3 rgb=length(through)<.01?reflection:mix(sky(through,true,0.,0.,ambient*.52),reflection,F);vec3 transmission=waterTransmission(distance);rgb=rgb*transmission+waterInscatter(eye,normalize(p-eye))*(1.-transmission);color=vec4(displayWater(rgb),1);return;}
 // The filtered normal already depends on the pixel footprint. Estimating its
 // variance with screen derivatives would implicitly use undefined higher derivatives.
 float variance=min(.30,unresolvedSlopes);
@@ -139,9 +189,34 @@ if(ocean.p[166].w<.5){
     variance+=.28*grazing*dot(resolved.yz,resolved.yz);
     N=normalize(mix(N,vec3(0,1,0),.52*grazing));
 }
-float cosine=max(0.,dot(N,V)),F=fresnel(cosine,1.,ocean.p[6].w);vec3 reflected=sky(reflect(-V,N),false,variance);vec3 H=waterHalfVector(L,V,N);float baseRoughness=ocean.p[166].w>.5?.10+ocean.p[7].w*.007:ocean.p[165].z;float rough=waterSpecularRoughness(clamp(baseRoughness+footprint*.09+ocean.p[166].z*.12,.065,.48),variance);float ndl=max(.001,dot(N,L)),ndv=max(.001,dot(N,V));float a=rough*rough;float gv=2.*ndv/(ndv+sqrt(a*a+(1.-a*a)*ndv*ndv));float gl=2.*ndl/(ndl+sqrt(a*a+(1.-a*a)*ndl*ndl));float fh=fresnel(max(0.,dot(H,V)),1.,ocean.p[6].w);float spec=ggx(max(0.,dot(N,H)),rough)*gv*gl*fh/(4.*ndl*ndv+.0001);
-vec3 glint=ocean.p[52].rgb*weatherBeam(L)*min(spec,60.)*max(0.,dot(N,L));if(ocean.p[166].w>.5){reflected+=ocean.p[52].rgb*min(spec,14.)*ndl;glint=vec3(0);}else if(dot(ocean.p[54].rgb,vec3(1))>1e-7){vec3 M=normalize(ocean.p[3].xyz),HM=waterHalfVector(M,V,N);float ml=max(.001,dot(N,M)),gm=2.*ml/(ml+sqrt(a*a+(1.-a*a)*ml*ml));float mf=fresnel(max(0.,dot(HM,V)),1.,ocean.p[6].w);float ms=ggx(max(0.,dot(N,HM)),rough)*gv*gm*mf/(4.*ml*ndv+.0001);glint+=ocean.p[54].rgb*weatherBeam(M)*min(ms,60.)*max(0.,dot(N,M));}
-vec3 scatter=waterAmbient()*.78;
+float baseRoughness=ocean.p[166].w>.5?.10+ocean.p[7].w*.007:ocean.p[165].z;
+float rough=waterSpecularRoughness(clamp(baseRoughness+footprint*.09+ocean.p[166].z*.12,.065,.48),variance);
+vec3 moonDirection=normalize(ocean.p[3].xyz);
+vec3 solarBeam=ocean.p[52].rgb*waterSurfaceBeam(p,L,false);
+vec3 lunarBeam=ocean.p[54].rgb;
+if(dot(lunarBeam,vec3(1))>1e-7)lunarBeam*=waterSurfaceBeam(p,moonDirection,true);
+bool fallbackRadiance=referenceMarineRadiance!=0u||ocean.p[166].w>.5;
+vec3 scatter=fallbackRadiance?waterAmbient(marineSkyIrradiance(vec3(0,1,0)),solarBeam,lunarBeam)*.78:
+    deepWaterRadiance(ocean.p[6].rgb,ocean.p[7].rgb,marineSkyIrradiance(vec3(0,1,0)),
+                      solarBeam*max(0.,L.y)+lunarBeam*max(0.,moonDirection.y),ocean.p[6].w);
+if(ocean.p[166].w>.5)scatter=waterAmbient()*.78;
+vec3 reflected=sky(reflect(-V,N),false,variance,rough,fallbackRadiance?waterAmbient()*.52:scatter);
+float cosine=max(0.,dot(N,V)),F=fresnel(cosine,1.,ocean.p[6].w);
+vec3 H=waterHalfVector(L,V,N);
+float ndl=max(.001,dot(N,L)),ndv=max(.001,dot(N,V)),a=rough*rough;
+float gv=2.*ndv/(ndv+sqrt(a*a+(1.-a*a)*ndv*ndv));
+float gl=2.*ndl/(ndl+sqrt(a*a+(1.-a*a)*ndl*ndl));
+float fh=fresnel(max(0.,dot(H,V)),1.,ocean.p[6].w);
+float spec=ggx(max(0.,dot(N,H)),rough)*gv*gl*fh/(4.*ndl*ndv+.0001);
+vec3 glint=solarBeam*min(spec,60.)*max(0.,dot(N,L));
+if(ocean.p[166].w>.5){reflected+=ocean.p[52].rgb*min(spec,14.)*ndl;glint=vec3(0);}
+else if(dot(lunarBeam,vec3(1))>1e-7){
+    vec3 HM=waterHalfVector(moonDirection,V,N);
+    float ml=max(.001,dot(N,moonDirection)),gm=2.*ml/(ml+sqrt(a*a+(1.-a*a)*ml*ml));
+    float mf=fresnel(max(0.,dot(HM,V)),1.,ocean.p[6].w);
+    float ms=ggx(max(0.,dot(N,HM)),rough)*gv*gm*mf/(4.*ml*ndv+.0001);
+    glint+=lunarBeam*min(ms,60.)*max(0.,dot(N,moonDirection));
+}
 // Crest foam is intermittent and advected, not a sine painted along every
 // long-wave ridge. Wake foam comes from checkpointed body-emitted packets.
 float whitecapCoverage=ocean.p[165].w;
@@ -165,6 +240,31 @@ float poreWeight=1.-smoothstep(.1,.52,footprint*3.8);
 float pores=poreWeight>0.&&(whitecap>0.||aerated>0.)?windSimplex(advected*3.8+vec2(-.18,.23)*ocean.p[0].x).x+.5:.5;
 float persistent=0.;if(ocean.p[217].w>.5){vec2 uv=(p.xz-ocean.p[217].xy)*ocean.p[217].z;if(all(greaterThanEqual(uv,vec2(0)))&&all(lessThanEqual(uv,vec2(1))))persistent=(1.-exp(-texture(foamMap,uv).r))*smoothstep(0.,.04,min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y)));}
 float foam=clamp(max(max(max(whitecap*.64,aerated),persistent),ocean.p[166].w<.5?hullAeration(p.xz):0.)*(1.-.28*clamp(pores,0.,1.)*poreWeight),0.,.82);
+// Subsurface scattering: sunlight transmitted through backlit wave crests.
+// Light enters the windward face and exits toward the viewer; absorption
+// filters the beam toward the transmitted colour of the water body. The
+// crest geometry comes from the resolved field, so fade the term once the
+// optical footprint outruns the waves that carry it.
+vec3 crestScatter=vec3(0);
+if(ocean.p[166].w<.5&&dot(solarBeam,vec3(1))>1e-7){
+    vec3 transmitted=normalize(L+N*.30);
+    float backlit=pow(max(0.,dot(-V,transmitted)),3.);
+    // Aggregate crest translucency blends out more slowly than a single
+    // resolved wave, so keep a wider footprint window than the foam detail.
+    float sssRange=1.-smoothstep(4.,14.,footprint);
+    if(backlit>0.&&sssRange>0.){
+        // Continuous slope response: moderate seas never reach the foam
+        // crest threshold, yet their steep faces still transmit light.
+        float sssCrest=smoothstep(.06,.22,steepness+.20*length(detail));
+        float thickness=.35+2.2*max(crest,sssCrest)+.9*steepness;
+        vec3 filtered=exp(-ocean.p[6].rgb*thickness);
+        // Keep a finite gate just below the horizon: the backlit crest case
+        // lives at low sun, where max(0,L.y) would zero the whole term.
+        float sunGate=smoothstep(-.02,.12,L.y);
+        crestScatter=solarBeam*sunGate*backlit*filtered*
+            (.10+.45*max(crest,sssCrest)+.18*steepness)*sssRange;
+    }
+}
 float scatterWeight=.32;
 if(ocean.p[166].w<.5){
     // The background channel has no seafloor depth. Allow close underwater
@@ -175,12 +275,36 @@ if(ocean.p[166].w<.5){
     scatterWeight=1.-(1.-scatterWeight)*exp(-clearExtinction*effectivePath);
 }
 float opacity=F+(1.-F)*scatterWeight;
-vec3 rgb=(reflected*F+glint+scatter*(1.-F)*scatterWeight)/max(opacity,.001);
+vec3 rgb=(reflected*F+glint+(scatter*scatterWeight+crestScatter)*(1.-F))/max(opacity,.001);
 if(ocean.p[128].y<.5&&ocean.p[166].w>.5){float known=knownWaterGeometry(p.xz);rgb=mix(reflected*F+glint+scatter*(1.-F),rgb,known);opacity=mix(1.,opacity,known);}
-vec3 foamLight=(ocean.p[53].rgb*1.6+ocean.p[52].rgb*weatherBeam(L)*max(.12,L.y)*.42+ocean.p[54].rgb*.8)*vec3(.9,.96,1.);
+vec3 foamLight=(marineSkyIrradiance(N)*1.6+solarBeam*max(.12,L.y)*.42+lunarBeam*.8)*vec3(.9,.96,1.);
 rgb=mix(rgb,foamLight,foam);opacity=mix(opacity,.97,foam);
 float fog=0.;if(ocean.p[128].y>.5){fog=1.-exp(-distance*max(.0001,ocean.p[4].w*.001));rgb=mix(rgb,ocean.p[4].rgb,fog);}else rgb=oceanAir(rgb,p);float edge=1.-smoothstep(ocean.p[51].x*.92,ocean.p[51].x,max(abs(p.x),abs(p.z)));color=vec4(displayWater(rgb),max(fog*.9,opacity)*edge);return;}
-vec3 albedo=texture(albedoMap,texcoord).rgb*ocean.p[8].rgb;float rough=.55,metal=0.;if(ocean.p[9].w>.5){vec4 mr=texture(mrMap,texcoord);rough=clamp(mr.g,.05,1.);metal=mr.b;}
+vec3 albedo=texture(albedoMap,texcoord).rgb*ocean.p[8].rgb;
+float rough=.55,metal=0.,ambientOcclusion=1.;
+if(ocean.p[9].w>.5){
+    vec4 material=texture(mrMap,texcoord);
+    ambientOcclusion=material.r;
+    rough=clamp(material.g,.05,1.);
+    metal=material.b;
+}
 if(ocean.p[9].z>.5){vec3 map=texture(normalMap,texcoord).xyz*2.-1.;vec3 q0=dFdx(p),q1=dFdy(p);vec2 st0=dFdx(texcoord),st1=dFdy(texcoord);vec3 T=q0*st1.y-q1*st0.y;if(length(T)>1e-5){T=normalize(T-N*dot(T,N));N=normalize(T*map.x+normalize(cross(N,T))*map.y+N*map.z);}}
-bool wet=p.y<level;vec3 sunlight=ocean.p[52].rgb;vec3 ambient=ocean.p[53].rgb;float caustic=1.;if(wet){L=-refract(-L,vec3(0,1,0),1./ocean.p[6].w);float depth=level-p.y;sunlight*=waterTransmission(depth/max(.12,L.y))*.98;ambient*=waterTransmission(depth*.7);caustic=ocean.p[128].y>.5?waterCaustic(p):clamp(1.+optical.y*min(depth,8.)*.7,.45,2.3);rough=max(.08,rough*.7);}
-vec3 H=waterHalfVector(L,V,N);float ndl=max(0.,dot(N,L)),ndv=max(.03,dot(N,V)),ndh=max(0.,dot(N,H));vec3 f0=mix(vec3(.04),albedo,metal);vec3 f=f0+(1.-f0)*pow(1.-max(0.,dot(H,V)),5.);vec3 spec=ggx(ndh,rough)*f/(4.*max(.02,ndl)*ndv+.05);vec3 rgb=albedo*(ambient*.8+sunlight*ndl*caustic*(1.-metal))+sunlight*spec*ndl*.3;rgb+=albedo*ocean.p[54].rgb*max(0.,dot(N,normalize(ocean.p[3].xyz)));rgb+=texture(emissiveMap,texcoord).rgb*mix(.08,2.,1.-smoothstep(-.02,.12,ocean.p[2].y));rgb=waterTransport(rgb,p,level);if(ocean.p[128].y<.5)rgb=oceanAir(rgb,p);color=vec4(displayWater(rgb),1);}
+bool sharedSky=probe.state.y>.5;
+bool wet=p.y<level;vec3 sunlight=ocean.p[52].rgb*(sharedSky?waterSurfaceBeam(p,L,false):1.);
+vec3 ambient=marineSkyIrradiance(N);
+float caustic=1.;if(wet){L=-refract(-L,vec3(0,1,0),1./ocean.p[6].w);float depth=level-p.y;sunlight*=waterTransmission(depth/max(.12,L.y))*.98;ambient*=waterTransmission(depth*.7);caustic=ocean.p[128].y>.5?waterCaustic(p):clamp(1.+optical.y*min(depth,8.)*.7,.45,2.3);rough=max(.08,rough*.7);}
+vec3 H=waterHalfVector(L,V,N);
+float ndl=max(0.,dot(N,L)),ndv=max(.03,dot(N,V)),ndh=max(0.,dot(N,H));
+vec3 f0=mix(vec3(.04),albedo,metal);
+vec3 f=f0+(1.-f0)*pow(1.-max(0.,dot(H,V)),5.);
+vec3 spec=ggx(ndh,rough)*f/(4.*max(.02,ndl)*ndv+.05);
+vec3 indirect=albedo*ambient*ambientOcclusion*(sharedSky?.96*(1.-metal):.8);
+if(sharedSky&&!wet) {
+    indirect+=skySpecular(skyLighting,oceanSkyDirection(reflect(-V,N)),rough)*
+              skySpecularFactor(skyLighting,f0,ndv,rough)*ambientOcclusion;
+}
+vec3 rgb=indirect+albedo*sunlight*ndl*caustic*(1.-metal)+sunlight*spec*ndl*.3;
+rgb+=albedo*ocean.p[54].rgb*max(0.,dot(N,normalize(ocean.p[3].xyz)))*
+     (sharedSky?waterSurfaceBeam(p,ocean.p[3].xyz,true):1.);
+rgb+=texture(emissiveMap,texcoord).rgb*mix(.08,2.,1.-smoothstep(-.02,.12,ocean.p[2].y));
+rgb=waterTransport(rgb,p,level);if(ocean.p[128].y<.5)rgb=oceanAir(rgb,p);color=vec4(displayWater(rgb),1);}

@@ -1,0 +1,105 @@
+{
+  "schema": "vsgraysim.retired_graphics_removal",
+  "version": 1,
+  "archive_directory": "/home/mte/FOLD/LegacyGraphicsArchive/vsgraysimulation-20261217-221838",
+  "removed_inputs": [
+    {
+      "original": "legacy_graphics",
+      "stored": "legacy_graphics",
+      "kind": "archive_tree"
+    },
+    {
+      "original": "cmake/LegacyGraphics.cmake",
+      "stored": "removed-project-inputs/cmake/LegacyGraphics.cmake",
+      "kind": "file"
+    },
+    {
+      "original": "build/third_party/vsg",
+      "stored": "removed-project-inputs/build/third_party/vsg",
+      "kind": "directory"
+    },
+    {
+      "original": "build/third_party/vsgBullet",
+      "stored": "removed-project-inputs/build/third_party/vsgBullet",
+      "kind": "symlink",
+      "link_target": "../../legacy_graphics/artifacts/main/vsgBullet"
+    },
+    {
+      "original": "build-layout-check/source-release/third_party/vsgBullet",
+      "stored": "removed-project-inputs/build-layout-check/source-release/third_party/vsgBullet",
+      "kind": "symlink",
+      "link_target": "../../../legacy_graphics/artifacts/layout-check/vsgBullet"
+    },
+    {
+      "original": "build-layout-check/source-release/third_party/vsgXchange",
+      "stored": "removed-project-inputs/build-layout-check/source-release/third_party/vsgXchange",
+      "kind": "symlink",
+      "link_target": "../../../legacy_graphics/artifacts/layout-check/vsgXchange"
+    },
+    {
+      "original": "build-layout-check/source-release/third_party/vsgImGui",
+      "stored": "removed-project-inputs/build-layout-check/source-release/third_party/vsgImGui",
+      "kind": "symlink",
+      "link_target": "../../../legacy_graphics/artifacts/layout-check/vsgImGui"
+    },
+    {
+      "original": "build-layout-check/source-release/CMakeFiles/vsgImGui.dir",
+      "stored": "removed-project-inputs/build-layout-check/source-release/CMakeFiles/vsgImGui.dir",
+      "kind": "symlink",
+      "link_target": "../../../legacy_graphics/artifacts/layout-check/auxiliary/CMakeFiles/vsgImGui.dir"
+    },
+    {
+      "original": "build-layout-check/source-release/share/rocky",
+      "stored": "removed-project-inputs/build-layout-check/source-release/share/rocky",
+      "kind": "symlink",
+      "link_target": "../../../legacy_graphics/artifacts/layout-check/auxiliary/share/rocky"
+    },
+    {
+      "original": "build-layout-check/source-release/CMakeFiles/vsgbCollision.dir",
+      "stored": "removed-project-inputs/build-layout-check/source-release/CMakeFiles/vsgbCollision.dir",
+      "kind": "symlink",
+      "link_target": "../../../legacy_graphics/artifacts/layout-check/auxiliary/CMakeFiles/vsgbCollision.dir"
+    },
+    {
+      "original": "build-layout-check/source-release/CMakeFiles/vsgbDynamics.dir",
+      "stored": "removed-project-inputs/build-layout-check/source-release/CMakeFiles/vsgbDynamics.dir",
+      "kind": "symlink",
+      "link_target": "../../../legacy_graphics/artifacts/layout-check/auxiliary/CMakeFiles/vsgbDynamics.dir"
+    },
+    {
+      "original": "build-layout-check/source-release/third_party/rocky",
+      "stored": "removed-project-inputs/build-layout-check/source-release/third_party/rocky",
+      "kind": "symlink",
+      "link_target": "../../../legacy_graphics/artifacts/layout-check/rocky"
+    },
+    {
+      "original": "build/cmake/local-packages/vsg",
+      "stored": "removed-project-inputs/build/cmake/local-packages/vsg",
+      "kind": "directory"
+    },
+    {
+      "original": "build-layout-check/source-release/third_party/vsg",
+      "stored": "removed-project-inputs/build-layout-check/source-release/third_party/vsg",
+      "kind": "symlink",
+      "link_target": "../../../legacy_graphics/artifacts/layout-check/vsg"
+    },
+    {
+      "original": "build-layout-check/source-release/cmake/local-packages/vsg",
+      "stored": "removed-project-inputs/build-layout-check/source-release/cmake/local-packages/vsg",
+      "kind": "directory"
+    },
+    {
+      "original": "build-layout-check/source-release/cmake/local-packages/vsgXchange",
+      "stored": "removed-project-inputs/build-layout-check/source-release/cmake/local-packages/vsgXchange",
+      "kind": "symlink",
+      "link_target": "../../../../legacy_graphics/artifacts/layout-check/auxiliary/cmake/local-packages/vsgXchange"
+    },
+    {
+      "original": "build-layout-check/source-release/cmake/local-packages/vsgImGui",
+      "stored": "removed-project-inputs/build-layout-check/source-release/cmake/local-packages/vsgImGui",
+      "kind": "symlink",
+      "link_target": "../../../../legacy_graphics/artifacts/layout-check/auxiliary/cmake/local-packages/vsgImGui"
+    }
+  ],
+  "policy": "No compatibility symlinks remain in the project. Old application call sites remain to expose compile failures. Bullet and Dear ImGui are retained."
+}

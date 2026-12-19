@@ -11,7 +11,7 @@
 #include "vsgraysim/layer1_scene/SceneBuilder.h"
 #include "vsgraysim/layer2_rt/SensorProcessor.h"
 #include "vsgraysim/layer0_phys/PhysParamManager.h"
-#include <simcore/WorldState.h>
+#include <simcore/PhysicsState.h>
 
 namespace vsgraysim {
 
@@ -125,8 +125,8 @@ private:
         std::size_t body = 0;
         Vec3 center{};                           ///< bounding sphere at this measurement time
         float radius = 0.0f;
-        vsg::dmat4 inverse;
-        vsg::dquat rotation;
+        glm::dmat4 inverse;
+        glm::dquat rotation;
     };
 };
 

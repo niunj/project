@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "anchor": [22.319905692, 114.1706334, -2.736, 0],
+  "bounds_xz_m": [-202.0, -47.0, -79.0, 172.0],
+  "center_xz_m": [-129.6, 73.5],
+  "along_xz": [0.189, 0.982],
+  "stations": [
+    [-112, 7.479], [-98, 7.490], [-82, 7.493], [-64, 7.497],
+    [-45, 7.500], [-26, 7.507], [-17, 7.505], [-10, 7.468],
+    [0, 7.410], [10, 7.386], [20, 7.345], [32, 7.395],
+    [49, 7.437], [64, 7.473], [77, 7.502], [88, 7.527]
+  ],
+  "drive_half_m": 9.8,
+  "sidewalk_m": 3.4,
+  "junctions": [
+    {"station_m": -7.1, "half_span_m": 7.3, "left_length_m": 41.0, "right_length_m": 41.0}
+  ],
+  "traffic_signals": [
+    {"id": "TD-1096781", "xz_m": [-142.89, 60.822], "heading_deg": 78.975, "active": "green"},
+    {"id": "TD-1096841", "xz_m": [-121.002, 54.09], "heading_deg": 258.336, "active": "green"},
+    {"id": "TD-1096956", "xz_m": [-140.537, 76.166], "heading_deg": 349.569, "active": "red"},
+    {"id": "TD-1096907", "xz_m": [-117.859, 73.977], "heading_deg": 170.08, "active": "red"},
+    {"id": "TD-1096903", "xz_m": [-136.585, 95.469], "heading_deg": 350.559},
+    {"id": "TD-1096965", "xz_m": [-114.071, 91.23], "heading_deg": 170.08}
+  ],
+  "lamps": [
+    {"station_m": -81, "side": 1},
+    {"station_m": -59, "side": -1},
+    {"station_m": -37, "side": 1},
+    {"station_m": 38, "side": -1},
+    {"station_m": 58, "side": 1},
+    {"station_m": 76, "side": -1}
+  ],
+  "provenance": {
+    "georeference": "Mong Kok East/Up/South tangent chart at LandsD anchor, all geometry in metres.",
+    "road_alignment": "Transport Department Road Network features ID_010302, ID_010304, ID_011198 and ID_012244, combined Nathan Road centerline. ID_010303 and ID_033574 fix the Argyle Street crossing. https://data.gov.hk/en-data/dataset/hk-td-tis_15-road-network-v2/resource/5688ce09-ae08-417e-889d-18185aa3afe6",
+    "heights": "Continuous approximate road grade fitted to existing LandsD oblique-surface road heights, with inferred camber and sidewalk rise. The width, cross-section and bridge clearance are not surveying results.",
+    "signal_positions": "Transport Department Traffic Aids Drawings v2 point layer, EPSG:2326. Housing style, mount height, signal phase and street lamp positions are examples. https://static.data.gov.hk/td/traffic-aids-drawings-v2/DTAD_TRAFFIC_LIGHT_PT.gml",
+    "markings": "Hong Kong Transport Department road markings guidance informed the example arrangement. Lane widths and placement of individual markings are inferred. https://www.td.gov.hk/en/road_safety/road_users_code/index/chapter_8_the_language_of_the_road/road_markings_giving_orders_/index.html"
+  }
+}

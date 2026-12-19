@@ -1,0 +1,37 @@
+{
+  "format": "earth-scene-topic-v1",
+  "name": "台北近海 · 空地反射几何",
+  "scene": "../earth/taipei-80km-ocean.vscene.json",
+  "earth_map": "../earth/default.map.json",
+  "paused": true,
+  "camera": {
+    "eye_m": [10650, 1870, -11060],
+    "target_m": [9100, 225, -14500]
+  },
+  "sky": {
+    "show_atmosphere": true,
+    "time_scale": 1
+  },
+  "clouds": {
+    "cover": 0,
+    "cumulus_count": 0
+  },
+  "equipment": {
+    "format": "voxel-equipment-v1",
+    "visual_only": true,
+    "equipment": []
+  },
+  "radio_validation": {
+    "format": "radio-study-v1",
+    "links": [
+      {
+        "id": "sea-reference",
+        "name": "海面平面镜面几何参考",
+        "from_m": [7600, 780, -14500],
+        "to_m": [10400, 110, -14500],
+        "frequency_hz": 2400000000,
+        "step_m": 30
+      }
+    ]
+  }
+}

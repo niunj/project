@@ -1,0 +1,7 @@
+VOXEL_ENGINE_1 {
+    global:
+        extern "C++" {
+            vsgraysim::sdk::*;
+        };
+    local: *;
+};

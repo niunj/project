@@ -7,8 +7,9 @@
 #include "rocky_env/SharedSceneResources.h"
 
 #include <vsg/all.h>
-#include <vsg/raytracing/BottomLevelAccelerationStructure.h>
-#include <vsg/raytracing/TopLevelAccelerationStructure.h>
+#include <rocky_env/SensorAcceleration.h>
+#include "SensorRayScene.h"
+#include <rocky_env/SensorRecorderBridge.h>
 
 #include <algorithm>
 #include <chrono>
@@ -20,6 +21,7 @@
 
 namespace rockyenv {
 namespace sensor {
+namespace {std::vector<uint32_t> meshIndices(vsg::VertexIndexDraw&);}
 
 // ===========================================================================
 // 几何抽取 + 共享资源构建 (P0.1 / P0.2 / P0.3 静态部分)
@@ -35,16 +37,16 @@ SharedSceneResources::Result SharedSceneResources::build(
         vsg::ref_ptr<vsg::Node> scene,
         const std::vector<RadarMaterial>* materials,
         const TexArraySpec* texSpec) {
-    return buildResources(deviceArg,scene,materials,texSpec,nullptr,nullptr);
+    return buildResources(SensorRecorderBridge::share(&deviceArg),scene,materials,texSpec,nullptr,nullptr);
 }
 
 SharedSceneResources::Result SharedSceneResources::buildResources(
-        vsg::Device& deviceArg,vsg::ref_ptr<vsg::Node> scene,const std::vector<RadarMaterial>* materials,
+        SensorDevicePtr device,vsg::ref_ptr<vsg::Node> scene,const std::vector<RadarMaterial>* materials,
         const TexArraySpec* texSpec,const std::vector<SceneInstance>* instances,const SharedSceneResources* previous) {
     Result result;
     stats_.geometryBuilds++;
-    auto device = vsg::ref_ptr<vsg::Device>(&deviceArg);
-    if(previous==this||(previous&&previous->resourceDevice_!=device))previous=nullptr;
+    if(!device)throw std::invalid_argument("scene needs a sensor device");
+    if(previous==this||(previous&&(!previous->resourceDevice_||previous->resourceDevice_->vk()!=device->vk())))previous=nullptr;
     resourceDevice_=device;
 
     // ---- 场景抽取: 单 VertexIndexDraw 契约 (binding0 pos / 1 props / 2 mat_idx) ----
@@ -194,8 +196,8 @@ SharedSceneResources::Result SharedSceneResources::buildResources(
             const size_t size=size_t(image.extent.width)*image.extent.height*4;
             for(size_t i=0;i<texSpec->layers.size();++i) {
                 const auto& layer=texSpec->layers[i];
-                if(!layer||layer->width()!=image.extent.width||layer->height()!=image.extent.height||layer->dataSize()!=size||
-                   std::memcmp(bytes+i*size,layer->dataPointer(),size)!=0)return false;
+                if(!layer||layer->width!=image.extent.width||layer->height!=image.extent.height||layer->pixels.size()*4!=size||
+                   std::memcmp(bytes+i*size,layer->pixels.data(),size)!=0)return false;
             }
             return true;
         };
@@ -215,28 +217,21 @@ SharedSceneResources::Result SharedSceneResources::buildResources(
         if (!texSpec->layers.empty()) {
             const uint32_t nL = uint32_t(texSpec->layers.size());
             if(!texSpec->layers.front())throw std::invalid_argument("missing sensor texture layer");
-            const uint32_t tw = texSpec->layers.front()->width();
-            const uint32_t th = texSpec->layers.front()->height();
+            const uint32_t tw = texSpec->layers.front()->width;
+            const uint32_t th = texSpec->layers.front()->height;
             auto arr = vsg::ubvec4Array3D::create(tw, th, nL);   // 每元素 RGBA8 4B
             arr->properties.format = VK_FORMAT_R8G8B8A8_UNORM;
+            arr->properties.imageViewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
             for (uint32_t l = 0; l < nL; ++l) {
                 const auto& ld = texSpec->layers[l];
-                if(!ld||ld->width()!=tw||ld->height()!=th||ld->dataSize()!=size_t(tw)*th*4)
+                if(!ld||ld->width!=tw||ld->height!=th||ld->pixels.size()*4!=size_t(tw)*th*4)
                     throw std::invalid_argument("inconsistent sensor texture layer extent");
                 std::memcpy(reinterpret_cast<unsigned char*>(arr->dataPointer()) + size_t(l) * tw * th * 4,
-                            ld->dataPointer(), size_t(tw) * th * 4);
+                            ld->pixels.data(), size_t(tw) * th * 4);
             }
-            auto img = vsg::Image::create();
-            img->imageType = VK_IMAGE_TYPE_2D;
-            img->format = VK_FORMAT_R8G8B8A8_UNORM;
-            img->extent = VkExtent3D{tw, th, nL};
-            img->mipLevels = 1;
-            img->arrayLayers = nL;
-            img->samples = VK_SAMPLE_COUNT_1_BIT;
-            img->tiling = VK_IMAGE_TILING_OPTIMAL;
+            auto img = vsg::Image::create(arr);
             // TRANSFER_DST 必须保留: 缺失时 VSG 上传跳过 → 采样恒 0 (与 LUT 同坑)
             img->usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-            img->data = arr;
             texArrayView = vsg::ImageView::create(img);
             texArrayView->viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
             texLayerCount = nL;
@@ -248,8 +243,14 @@ SharedSceneResources::Result SharedSceneResources::buildResources(
 
     // ---- 单 BLAS + 单实例 TLAS (恒等变换; 视角由 rgen push 下发) ----
     sceneGeometry_=vid;
-    if(instances)installInstances(*device,*instances,previous);
-    else installInstances(*device,{{"scene",vsg::ref_ptr<vsg::VertexIndexDraw>(vid),vsg::dmat4(),true}},previous);
+    if(instances)installInstances(device,*instances,previous);
+    else {
+        auto mesh=std::make_shared<SensorMesh>();
+        mesh->positions.reserve(nVerts);
+        for(const auto& v:*posArr)mesh->positions.emplace_back(v.x,v.y,v.z);
+        mesh->indices=meshIndices(*vid);
+        installInstances(device,{{"scene",mesh,glm::dmat4(1.),true}},previous);
+    }
 
     // ---- P0.2 sampler 共享 (clamp + linear, 与 BandRT/SensorPipeline 同配置) ----
     sampler = vsg::Sampler::create();
@@ -302,217 +303,88 @@ std::vector<uint32_t> meshIndices(vsg::VertexIndexDraw& mesh) {
 }
 class Refit : public vsg::Inherit<vsg::Command,Refit> {
 public:
-    explicit Refit(vsg::ref_ptr<DynamicTlas> tlas):tlas_(tlas) {}
-    void compile(vsg::Context& context) override { tlas_->compile(context); }
-    void record(vsg::CommandBuffer& command) const override {
-        auto update=tlas_->updateCommand();
-        if(!update) throw std::logic_error("dynamic TLAS was not compiled");
-        update->record(command);
-    }
-private: vsg::ref_ptr<DynamicTlas> tlas_;
+    explicit Refit(std::shared_ptr<RayScene> scene):scene_(std::move(scene)) {}
+    void record(vsg::CommandBuffer& command) const override {scene_->recordRefit(command.vk());}
+private:
+    std::shared_ptr<RayScene> scene_;
 };
 }
-SharedSceneResources::Result SharedSceneResources::buildInstances(vsg::Device& device,
+SharedSceneResources::Result SharedSceneResources::buildInstances(SensorDevicePtr device,
         const std::vector<SceneInstance>& instances,const std::vector<RadarMaterial>& materials,const TexArraySpec* textures,
         const SharedSceneResources* previous) {
     if(instances.empty()) {
         // Vulkan descriptors and acceleration structures still need valid
         // storage after every target has been destroyed. A masked, zero-area
         // primitive is internal storage only; callers retain zero instances.
-        auto draw=vsg::VertexIndexDraw::create();
-        draw->assignArrays({vsg::vec3Array::create(3,vsg::vec3(0,0,0)),
-            vsg::vec2Array::create(3,vsg::vec2(0,0)),vsg::uintArray::create(3,0u),
-            vsg::vec2Array::create(3,vsg::vec2(0,0)),vsg::uintArray::create(3,0u)});
-        draw->assignIndices(vsg::uintArray::create({0,1,2}));draw->indexCount=3;draw->instanceCount=1;
+        auto draw=std::make_shared<SensorMesh>();
+        draw->positions.resize(3);draw->thermal.resize(3);draw->material.resize(3);
+        draw->indices={0,1,2};
         const auto fallback=materials.empty()?std::vector<RadarMaterial>(1):materials;
-        auto result=buildInstances(device,{{"",draw,vsg::dmat4(),false}},fallback,textures,previous);
+        auto result=buildInstances(device,{{"",draw,glm::dmat4(1.),false}},fallback,textures,previous);
         if(result.ok){instanceCount=0;triangleCount=0;sceneGeometry_->indexCount=0;}
         return result;
     }
-    std::vector<vsg::vec3> positions;
-    std::vector<vsg::vec2> props,uvs;
-    std::vector<vsg::vec4> normals;
-    std::vector<uint32_t> materialIds,slots,indices;
-    const bool needNormals = std::any_of(instances.begin(),instances.end(),[](const auto& instance) {
-        return instance.geometry->arrays.size()>5;
-    });
+    size_t vertices=0,indices=0;
+    bool needNormals=false;
     for(const auto& instance:instances) {
-        auto& geometry=*instance.geometry;
-        const auto* pos=geometry.arrays.at(0)->data->cast<vsg::vec3Array>();
-        const auto* prop=geometry.arrays.at(1)->data->cast<vsg::vec2Array>();
-        const auto* mat=geometry.arrays.at(2)->data->cast<vsg::uintArray>();
-        if(!pos || !prop || !mat || prop->size()!=pos->size() || mat->size()!=pos->size())
-            throw std::invalid_argument("invalid instance thermal vertex arrays");
-        const auto* uv=geometry.arrays.size()>3?geometry.arrays[3]->data->cast<vsg::vec2Array>():nullptr;
-        const auto* slot=geometry.arrays.size()>4?geometry.arrays[4]->data->cast<vsg::uintArray>():nullptr;
-        const auto* shading=geometry.arrays.size()>5?geometry.arrays[5]->data->cast<vsg::vec4Array>():nullptr;
-        if((uv&&uv->size()!=pos->size())||(slot&&slot->size()!=pos->size()))throw std::invalid_argument("invalid instance texture arrays");
-        if(shading&&shading->size()!=pos->size())throw std::invalid_argument("invalid instance thermal normal array");
-        const auto offset=uint32_t(positions.size());
-        for(auto index:meshIndices(geometry)) indices.push_back(offset+index);
-        for(std::size_t i=0;i<pos->size();++i) {
-            if((*mat)[i]>=materials.size()) throw std::invalid_argument("GPU material index out of bounds");
-            positions.push_back((*pos)[i]); props.push_back((*prop)[i]); materialIds.push_back((*mat)[i]);
-            const auto textureSlot=slot?(*slot)[i]:0u;
-            if(textureSlot&&(!textures||textureSlot>=textures->slotData.size()))throw std::invalid_argument("GPU texture slot index out of bounds");
-            uvs.push_back(uv?(*uv)[i]:vsg::vec2(0,0));slots.push_back(textureSlot);
-            if(needNormals) normals.push_back(shading?(*shading)[i]:vsg::vec4{});
+        if(!instance.geometry)throw std::invalid_argument("missing sensor geometry");
+        const auto& mesh=*instance.geometry;
+        mesh.validate();
+        vertices+=mesh.positions.size();
+        indices+=mesh.indices.size();
+        needNormals|=!mesh.normals.empty();
+        if(vertices>UINT32_MAX||indices>UINT32_MAX)throw std::overflow_error("sensor scene exceeds index range");
+    }
+    // One allocation per packed stream. Retain local indices for BLAS reuse.
+    auto pos=vsg::vec3Array::create(vertices);
+    auto prop=vsg::vec2Array::create(vertices);
+    auto mat=vsg::uintArray::create(vertices);
+    auto uv=vsg::vec2Array::create(vertices);
+    auto slot=vsg::uintArray::create(vertices);
+    auto index=vsg::uintArray::create(indices);
+    auto shading=needNormals?vsg::vec4Array::create(vertices):nullptr;
+    uint32_t base=0;
+    size_t dst=0;
+    for(const auto& instance:instances) {
+        const auto& m=*instance.geometry;
+        for(auto i:m.indices)(*index)[dst++]=base+i;
+        for(size_t i=0;i<m.positions.size();++i) {
+            if(m.material[i]>=materials.size())throw std::invalid_argument("GPU material index out of bounds");
+            const auto texture=m.slot.empty()?0u:m.slot[i];
+            if(texture&&(!textures||texture>=textures->slotData.size()))throw std::invalid_argument("GPU texture slot index out of bounds");
+            const auto& p=m.positions[i];const auto& t=m.thermal[i];
+            const auto u=m.uv.empty()?glm::vec2(0):m.uv[i];
+            (*pos)[base]={p.x,p.y,p.z};(*prop)[base]={t.x,t.y};
+            (*mat)[base]=m.material[i];(*uv)[base]={u.x,u.y};(*slot)[base]=texture;
+            if(shading) {
+                const auto n=m.normals.empty()?glm::vec4(0):m.normals[i];
+                (*shading)[base]=vsg::vec4(n.x,n.y,n.z,n.w);
+            }
+            ++base;
         }
     }
     auto draw=vsg::VertexIndexDraw::create();
-    auto pos=vsg::vec3Array::create(positions.size()); auto prop=vsg::vec2Array::create(props.size());
-    auto mat=vsg::uintArray::create(materialIds.size()); auto uv=vsg::vec2Array::create(uvs.size()); auto slot=vsg::uintArray::create(slots.size());
-    auto index=vsg::uintArray::create(indices.size());
-    std::copy(positions.begin(),positions.end(),pos->begin()); std::copy(props.begin(),props.end(),prop->begin());
-    std::copy(materialIds.begin(),materialIds.end(),mat->begin()); std::copy(uvs.begin(),uvs.end(),uv->begin());
-    std::copy(slots.begin(),slots.end(),slot->begin()); std::copy(indices.begin(),indices.end(),index->begin());
-    if (needNormals) {
-        auto shading=vsg::vec4Array::create(normals.size());
-        std::copy(normals.begin(),normals.end(),shading->begin());
-        draw->assignArrays({pos,prop,mat,uv,slot,shading});
-    } else draw->assignArrays({pos,prop,mat,uv,slot});
-    draw->assignIndices(index); draw->indexCount=uint32_t(index->size()); draw->instanceCount=1;
+    if(shading)draw->assignArrays({pos,prop,mat,uv,slot,shading});
+    else draw->assignArrays({pos,prop,mat,uv,slot});
+    draw->assignIndices(index);draw->indexCount=uint32_t(indices);draw->instanceCount=1;
     return buildResources(device,draw,&materials,textures,&instances,previous);
 }
-struct SharedSceneResources::MeshAcceleration {
-    vsg::ref_ptr<vsg::vec3Array> vertices;
-    std::vector<uint32_t> indices;
-    std::vector<GpuBvhNode> nodes;
-    std::vector<uint32_t> primitives;
-    vsg::ref_ptr<vsg::BottomLevelAccelerationStructure> blas;
-
-    void build(vsg::Device& device,bool hardware) {
-        if(hardware) {
-            auto localIndices=vsg::uintArray::create(indices.size());
-            std::copy(indices.begin(),indices.end(),localIndices->begin());
-            auto geometry=vsg::AccelerationGeometry::create();
-            geometry->assignVertices(vertices);geometry->assignIndices(localIndices);
-            blas=vsg::BottomLevelAccelerationStructure::create(&device);
-            blas->geometries.push_back(geometry);
-            return;
-        }
-        const auto triangles=indices.size()/3;
-        std::vector<uint32_t> order(triangles);
-        std::iota(order.begin(),order.end(),0);
-        primitives.reserve(triangles);
-        const auto vertex=[&](uint32_t triangle,int corner){return (*vertices)[indices[3*triangle+corner]];};
-        const auto centroid=[&](uint32_t triangle){return (vertex(triangle,0)+vertex(triangle,1)+vertex(triangle,2))/3.f;};
-        const auto subdivide=[&](const auto& self,size_t begin,size_t end)->uint32_t {
-            const auto index=uint32_t(nodes.size());nodes.emplace_back();
-            vsg::vec3 lo(1e30f,1e30f,1e30f),hi(-1e30f,-1e30f,-1e30f);
-            for(auto i=begin;i<end;++i)for(int corner=0;corner<3;++corner) {
-                const auto p=vertex(order[i],corner);
-                for(int axis=0;axis<3;++axis){lo[axis]=std::min(lo[axis],p[axis]);hi[axis]=std::max(hi[axis],p[axis]);}
-            }
-            nodes[index].lo=vsg::vec4(lo,0);nodes[index].hi=vsg::vec4(hi,0);
-            if(end-begin<=8) {
-                const auto first=uint32_t(primitives.size());
-                primitives.insert(primitives.end(),order.begin()+begin,order.begin()+end);
-                nodes[index].links=vsg::uivec4(0,0,first,uint32_t(end-begin));
-            } else {
-                const auto extent=hi-lo;int axis=extent.y>extent.x?1:0;if(extent.z>extent[axis])axis=2;
-                const auto middle=begin+(end-begin)/2;
-                std::nth_element(order.begin()+begin,order.begin()+middle,order.begin()+end,
-                    [&](uint32_t a,uint32_t b){return centroid(a)[axis]<centroid(b)[axis];});
-                const auto left=self(self,begin,middle),right=self(self,middle,end);
-                nodes[index].links=vsg::uivec4(left,right,0,0);
-            }
-            return index;
-        };
-        subdivide(subdivide,0,triangles);
-    }
-};
-
-void SharedSceneResources::installInstances(vsg::Device& device,const std::vector<SceneInstance>& instances,
+void SharedSceneResources::installInstances(const SensorDevicePtr& device,const std::vector<SceneInstance>& instances,
                                             const SharedSceneResources* previous) {
-    const auto begin=std::chrono::steady_clock::now();
-    meshAccelerations_.clear();computeInstanceSpans_.clear();
-    stats_.accelerationBuilt=stats_.accelerationReused=0;stats_.accelerationTrianglesBuilt=0;
-    std::vector<GpuBvhNode> nodes;
-    std::vector<uint32_t> primitives,roots;
-    std::vector<GpuSceneInstance> packed;
-    dynamicTlas_={};tlas={};bvhInfo={};primitiveInfo={};instanceInfo={};instanceData_={};
-    const bool hardware=device.supportsDeviceExtension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)&&
-        device.supportsDeviceExtension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
-    if(hardware)dynamicTlas_=DynamicTlas::create(&device);
-    uint32_t triangleBase=0;
-    for(const auto& instance:instances) {
-        auto& mesh=*instance.geometry;
-        const auto* vertices=mesh.arrays[0]->data->cast<vsg::vec3Array>();
-        auto indices=meshIndices(mesh);
-        const auto triangles=uint32_t(indices.size()/3);
-        if(!triangles)throw std::invalid_argument("empty GPU instance geometry");
-        const MeshKey key{instance.id,instance.geometryPart};
-        std::shared_ptr<const MeshAcceleration> acceleration;
-        if(previous) {
-            const auto saved=previous->meshAccelerations_.find(key);
-            if(saved!=previous->meshAccelerations_.end()) {
-                const auto& old=*saved->second;
-                if(old.indices==indices&&old.vertices->size()==vertices->size()&&
-                   std::equal(old.vertices->begin(),old.vertices->end(),vertices->begin())) acceleration=saved->second;
-            }
-        }
-        if(acceleration)++stats_.accelerationReused;
-        else {
-            auto built=std::make_shared<MeshAcceleration>();
-            built->indices=std::move(indices);built->vertices=vsg::vec3Array::create(vertices->size());
-            std::copy(vertices->begin(),vertices->end(),built->vertices->begin());
-            built->build(device,hardware);acceleration=std::move(built);
-            ++stats_.accelerationBuilt;stats_.accelerationTrianglesBuilt+=triangles;
-        }
-        meshAccelerations_[key]=acceleration;
-        if(hardware) {
-            // The SBT's instance index is the current packed triangle offset.
-            // A shared BLAS never carries indices from a prior revision's buffers.
-            if(triangleBase>0xffffffu||triangles>0x1000000u-triangleBase)
-                throw std::invalid_argument("TLAS triangle range exceeds 24-bit instance index");
-            auto entry=vsg::GeometryInstance::create();entry->id=triangleBase;entry->mask=instance.visible?255:0;
-            entry->flags=VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;entry->shaderOffset=0;
-            entry->transform=vsg::mat4(instance.transform);entry->accelerationStructure=acceleration->blas;
-            dynamicTlas_->geometryInstances.push_back(entry);
-        } else {
-            const auto base=uint32_t(nodes.size()),leafBase=uint32_t(primitives.size());
-            roots.push_back(base);
-            for(auto node:acceleration->nodes) {
-                if(node.links.w)node.links.z+=leafBase;
-                else {node.links.x+=base;node.links.y+=base;}
-                nodes.push_back(node);
-            }
-            for(const auto primitive:acceleration->primitives)primitives.push_back(triangleBase+primitive);
-        }
-        triangleBase+=triangles;
-    }
-    sceneUpdates=vsg::Commands::create();instanceCount=uint32_t(instances.size());
-    if(hardware){tlas=dynamicTlas_;sceneUpdates->addChild(Refit::create(dynamicTlas_));}
-    else {
-        // A small hierarchy of block roots keeps compute traversal at one
-        // matrix pair per logical object, even for terrain split into 64 blocks.
-        const auto join=[&](const auto& self,size_t first,size_t last)->uint32_t {
-            if(last-first==1)return roots[first];
-            vsg::vec4 lo=nodes[roots[first]].lo,hi=nodes[roots[first]].hi;
-            for(size_t i=first+1;i<last;++i)for(int axis=0;axis<3;++axis) {
-                lo[axis]=std::min(lo[axis],nodes[roots[i]].lo[axis]);
-                hi[axis]=std::max(hi[axis],nodes[roots[i]].hi[axis]);
-            }
-            const auto extent=hi-lo;int axis=extent.y>extent.x?1:0;if(extent.z>extent[axis])axis=2;
-            const auto middle=first+(last-first)/2;
-            std::nth_element(roots.begin()+first,roots.begin()+middle,roots.begin()+last,[&](uint32_t a,uint32_t b) {
-                return nodes[a].lo[axis]+nodes[a].hi[axis]<nodes[b].lo[axis]+nodes[b].hi[axis];
-            });
-            const auto left=self(self,first,middle),right=self(self,middle,last);
-            nodes.push_back({lo,hi,{left,right,0,0}});return uint32_t(nodes.size()-1);
-        };
-        for(size_t first=0;first<instances.size();) {
-            const auto& owner=instances[first];size_t end=first+1;
-            if(owner.geometryPart)while(end<instances.size()&&instances[end].geometryPart&&instances[end].id==owner.id) {
-                if(instances[end].transform!=owner.transform||instances[end].visible!=owner.visible)
-                    throw std::invalid_argument("GPU geometry parts must share one object pose and mask");
-                ++end;
-            }
-            packed.push_back({vsg::mat4(owner.transform),vsg::mat4(vsg::inverse(owner.transform)),
-                              {join(join,first,end),owner.visible?1u:0u,0,0}});
-            computeInstanceSpans_.emplace_back(first,end);first=end;
-        }
+    SensorAcceleration::Streams upload;
+    acceleration_=std::make_shared<SensorAcceleration>(device,instances,upload,stats_,
+        previous?previous->acceleration_.get():nullptr);
+    tlas=acceleration_->rayScene();
+    instanceCount=uint32_t(instances.size());
+    sceneUpdates=vsg::Commands::create();
+    bvhInfo={};primitiveInfo={};instanceInfo={};instanceData_={};
+    computeInstances_=std::move(upload.instances);
+    if(tlas) {
+        sceneUpdates->addChild(Refit::create(tlas));
+    } else {
+        const auto& nodes=upload.nodes;
+        const auto& primitives=upload.primitives;
+        const auto& packed=computeInstances_;
         auto nodeData=vsg::ubyteArray::create(nodes.size()*sizeof(GpuBvhNode));
         std::memcpy(nodeData->data(),nodes.data(),nodeData->size());
         auto primitiveData=vsg::uintArray::create(primitives.size());
@@ -523,21 +395,15 @@ void SharedSceneResources::installInstances(vsg::Device& device,const std::vecto
         bvhInfo=vsg::BufferInfo::create(nodeData);primitiveInfo=vsg::BufferInfo::create(primitiveData);
         instanceInfo=vsg::BufferInfo::create(instanceData_);
     }
-    stats_.accelerationHostMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
 }
-void SharedSceneResources::setTransforms(const std::vector<vsg::dmat4>& transforms,const std::vector<bool>& visible) {
+void SharedSceneResources::setTransforms(const std::vector<glm::dmat4>& transforms,const std::vector<bool>& visible) {
     if(transforms.size()!=instanceCount||visible.size()!=instanceCount)throw std::invalid_argument("GPU instance topology mismatch");
-    if(!instanceCount)return; // keep the internal empty-scene primitive masked
-    if(dynamicTlas_){dynamicTlas_->update(transforms,visible);return;}
-    auto* instances=reinterpret_cast<GpuSceneInstance*>(instanceData_->data());
-    for(size_t i=0;i<computeInstanceSpans_.size();++i) {
-        const auto [first,last]=computeInstanceSpans_[i];
-        for(size_t part=first+1;part<last;++part)if(transforms[first]!=transforms[part]||visible[first]!=visible[part])
-            throw std::invalid_argument("GPU geometry parts must retain one object pose and mask");
-        instances[i].objectToWorld=vsg::mat4(transforms[first]);instances[i].worldToObject=vsg::mat4(vsg::inverse(transforms[first]));
-        instances[i].meta.y=visible[first]?1u:0u;
+    if(!instanceCount)return;
+    acceleration_->setTransforms(transforms,visible,computeInstances_);
+    if(!tlas) {
+        std::memcpy(instanceData_->data(),computeInstances_.data(),instanceData_->size());
+        instanceData_->dirty();
     }
-    instanceData_->dirty();
 }
 
 vsg::ref_ptr<vsg::ImageView> SharedSceneResources::lutView(const BandRadianceLut& lut) {

@@ -1,7 +1,8 @@
+#include <vsgraysim/engine/World.h>
+#include <simcore/NativeGeodesy.h>
 #include "VoxelDeploymentAdapter.h"
 #include <vsgraysim/earth/VoxelEquipmentRuntime.h>
 #include <vsgraysim/earth/VoxelEarthPatch.h>
-#include <vsg/maths/transform.h>
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -9,10 +10,11 @@
 #include <stdexcept>
 
 namespace vsgraysim::earth::deployment {
+using vsgraysim::earth::operator*;
 namespace {
-Json xyz(const vsg::dvec3& p) { return Json::array({p.x,p.y,p.z}); }
+Json xyz(const glm::dvec3& p) { return Json::array({p.x,p.y,p.z}); }
 
-vsg::dvec3 vec(const Json& p) { return {p[0].get<double>(),p[1].get<double>(),p[2].get<double>()}; }
+glm::dvec3 vec(const Json& p) { return {p[0].get<double>(),p[1].get<double>(),p[2].get<double>()}; }
 
 Json equipmentOf(const Json& topic) { return topic.value("equipment",Json()); }
 
@@ -33,15 +35,15 @@ void mergeMaterial(Json& base,const Json& patch) {
     }
 }
 
-vsg::dvec3 resolve(const Json& position,const VoxelSceneSnapshot& scene,std::optional<vsg::dvec3> mapPoint) {
-    vsg::dvec3 result;
+glm::dvec3 resolve(const Json& position,const VoxelSceneSnapshot& scene,std::optional<glm::dvec3> mapPoint) {
+    glm::dvec3 result;
     if(position.contains("local_m")) result=vec(position.at("local_m"));
     else if(position.contains("relative_m")) {
         if(!mapPoint) throw std::invalid_argument("relative_m requires a selected map point");
         result=*mapPoint+vec(position.at("relative_m"));
     } else {
         const auto p=vec(position.at("wgs84"));
-        result=simcore::geo::ecefToLocal(scene.anchor,simcore::geo::geodeticToECEF(p.x,p.y,p.z));
+        result=simcore::geo::nativegeo::ecefToLocal(scene.anchor,simcore::geo::nativegeo::geodeticToECEF(p.x,p.y,p.z));
     }
     if(position.contains("agl_m")) {
         const auto hit=raycastVoxelScene(scene,{result.x,35000,result.z},{0,-1,0},70000,true);
@@ -53,15 +55,15 @@ vsg::dvec3 resolve(const Json& position,const VoxelSceneSnapshot& scene,std::opt
     return result;
 }
 
-Json routeKeys(const Json& action,const VoxelSceneSnapshot& scene,std::optional<vsg::dvec3> point) {
-    std::vector<vsg::dvec3> points;
+Json routeKeys(const Json& action,const VoxelSceneSnapshot& scene,std::optional<glm::dvec3> point) {
+    std::vector<glm::dvec3> points;
     for(const auto& input:action.at("points")) points.push_back(resolve(input,scene,point));
     double time=scene.timeSeconds(),speed=action.at("speed_mps").get<double>();
     auto keys=Json::array();
     for(size_t i=0;i<points.size();++i) {
         const auto delta=i+1<points.size()?points[i+1]-points[i]:points[i]-points[i-1];
         if(i) {
-            const double interval=vsg::length(points[i]-points[i-1])/speed;
+            const double interval=glm::length(points[i]-points[i-1])/speed;
             if(interval<.0015) throw std::invalid_argument("route has coincident or too closely spaced points");
             time+=interval;
         }
@@ -69,9 +71,8 @@ Json routeKeys(const Json& action,const VoxelSceneSnapshot& scene,std::optional<
         // The catalog models use +Z forward. yaw followed by pitch aligns it to the route.
         const double yaw=std::atan2(delta.x,delta.z);
         const double pitch=-std::atan2(delta.y,std::hypot(delta.x,delta.z));
-        const vsg::dquat rotation(std::sin(pitch*.5)*std::cos(yaw*.5),
-            std::sin(yaw*.5)*std::cos(pitch*.5),-std::sin(yaw*.5)*std::sin(pitch*.5),
-            std::cos(yaw*.5)*std::cos(pitch*.5));
+        const glm::dquat rotation(std::cos(yaw*.5)*std::cos(pitch*.5),std::sin(pitch*.5)*std::cos(yaw*.5),
+            std::sin(yaw*.5)*std::cos(pitch*.5),-std::sin(yaw*.5)*std::sin(pitch*.5));
         keys.push_back({{"seconds",time},{"position_m",xyz(points[i])},
             {"rotation_xyzw",{rotation.x,rotation.y,rotation.z,rotation.w}}});
     }
@@ -79,10 +80,10 @@ Json routeKeys(const Json& action,const VoxelSceneSnapshot& scene,std::optional<
 }
 
 void checkSensorFootprint(const VoxelSceneSnapshot& scene,const VoxelEquipmentSpec& device,
-                          const vsg::dmat4& pose) {
+                          const glm::dmat4& pose) {
     const auto& aperture=device.aperture;
-    const auto forward=pose*vsg::dvec4(aperture.forward,0.);
-    const auto up=pose*vsg::dvec4(aperture.up,0.);
+    const auto forward=pose*glm::dvec4(aperture.forward,0.);
+    const auto up=pose*glm::dvec4(aperture.up,0.);
     const auto& profile=device.sensor.profile;
     try {
         validateVoxelEarthView(scene,pose*aperture.position,{forward.x,forward.y,forward.z},{up.x,up.y,up.z},
@@ -123,7 +124,7 @@ Adapter::Adapter(const std::filesystem::path& catalog) {
 }
 
 Json Adapter::context(const VoxelSceneSnapshot& scene,const std::string& selected,
-                      std::optional<vsg::dvec3> mapPoint) const {
+                      std::optional<glm::dvec3> mapPoint) const {
     const auto& a=scene.anchor;
     Json result={{"anchor_wgs84",{a.lat_deg,a.lon_deg,a.alt_m}},{"heading_deg",a.heading_deg},
         {"models",concise(catalog_.at("models"))},{"sensor_profiles",concise(catalog_.at("sensors"))},
@@ -131,7 +132,7 @@ Json Adapter::context(const VoxelSceneSnapshot& scene,const std::string& selecte
         {"objects",Json::array()}};
     for(const auto& [id,object]:scene.objects) {
         if(!object.parentId.empty()&&id!=selected) continue;
-        const auto p=object.pose(scene.tick,scene.fixedStep)*vsg::dvec3{};
+        const auto p=object.pose(scene.tick,scene.fixedStep)*glm::dvec3{};
         result["objects"].push_back({{"id",id},{"role",object.role},{"local_m",xyz(p)}});
     }
     if(scene.objects.count(selected)) result["selected_object"]=selected;
@@ -140,7 +141,7 @@ Json Adapter::context(const VoxelSceneSnapshot& scene,const std::string& selecte
 }
 
 Edit Adapter::stage(const Json& input,VoxelSceneSnapshotPtr scene,const Json& topic,
-                    const std::string& topicPath,std::optional<vsg::dvec3> mapPoint) const {
+                    const std::string& topicPath,std::optional<glm::dvec3> mapPoint) const {
     if(!scene||!topic.is_object()) throw std::invalid_argument("open a voxel topic before staging deployment");
     const auto plan=scene_deployment::validate(input);
     Edit edit;
@@ -157,7 +158,7 @@ Edit Adapter::stage(const Json& input,VoxelSceneSnapshotPtr scene,const Json& to
     if(!equipment.contains("platforms")) equipment["platforms"]=Json::array();
     std::set<std::string> planned,hasRoute;
     std::set<uint32_t> attached;
-    std::map<std::string,std::vector<vsg::dmat4>> plannedPoses;
+    std::map<std::string,std::vector<glm::dmat4>> plannedPoses;
     bool equipmentChanged=false;
     const auto& actions=plan.at("actions");
     for(size_t index=0;index<actions.size();++index) {
@@ -175,7 +176,7 @@ Edit Adapter::stage(const Json& input,VoxelSceneSnapshotPtr scene,const Json& to
                 source["path"]=path.string();
                 auto material=model.value("material",Json::object());
                 const auto position=resolve(action.at("position"),*scene,mapPoint);
-                plannedPoses[id]={vsg::translate(position)};
+                plannedPoses[id]={vsgraysim::earth::spatial::translation(position)};
                 edit.imports["objects"].push_back({{"id",id},{"role","target"},{"source",source},{"material",material},
                     {"position_m",xyz(position)},{"physics",{{"motion","prescribed"}}}});
                 equipment["platforms"].push_back({{"id",newId(equipment,true)},{"object",id},
@@ -198,9 +199,9 @@ Edit Adapter::stage(const Json& input,VoxelSceneSnapshotPtr scene,const Json& to
             if(op=="place") {
                 if(hasRoute.count(id)||(existing&&existing->poseTrack)) throw std::invalid_argument("use route to move an object with a trajectory");
                 if(existing&&existing->earth) throw std::invalid_argument("cannot move a georeferenced terrain");
-                auto pose=existing?existing->pose(scene->tick,scene->fixedStep):vsg::dmat4();
+                auto pose=existing?existing->pose(scene->tick,scene->fixedStep):glm::dmat4();
                 const auto p=resolve(action.at("position"),*scene,mapPoint);
-                pose[3]=vsg::dvec4(p,1.);
+                pose[3]=glm::dvec4(p,1.);
                 plannedPoses[id]={pose};
                 auto matrix=Json::array();
                 for(size_t column=0;column<4;++column)
@@ -216,8 +217,8 @@ Edit Adapter::stage(const Json& input,VoxelSceneSnapshotPtr scene,const Json& to
                 poses.clear();
                 for(const auto& key:keys) {
                     const auto& q=key.at("rotation_xyzw");
-                    poses.push_back(vsg::translate(vec(key.at("position_m")))*vsg::rotate(vsg::dquat(
-                        q[0].get<double>(),q[1].get<double>(),q[2].get<double>(),q[3].get<double>())));
+                    poses.push_back(vsgraysim::earth::spatial::translation(vec(key.at("position_m")))*vsgraysim::earth::spatial::rotation(glm::dquat(
+                        q[3].get<double>(),q[0].get<double>(),q[1].get<double>(),q[2].get<double>())));
                 }
                 edit.commands.push_back({{"kind","pose_track"},{"object",id},{"keys",std::move(keys)}});
             } else if(op=="attach_sensor") {
@@ -241,7 +242,7 @@ Edit Adapter::stage(const Json& input,VoxelSceneSnapshotPtr scene,const Json& to
                     aperture["mount_object"]=id;
                     if(!existing) throw std::invalid_argument("catalog platform has no sensor mount");
                     const auto bounds=existing->localBounds();
-                    const vsg::dvec3 p{(bounds.min.x+bounds.max.x)*.5,bounds.min.y-.05,(bounds.min.z+bounds.max.z)*.5};
+                    const glm::dvec3 p{(bounds.min.x+bounds.max.x)*.5,bounds.min.y-.05,(bounds.min.z+bounds.max.z)*.5};
                     aperture["position_m"]=xyz(p);
                     aperture["look_at_m"]=xyz(p+vec(profile.at("settings").at("aperture").at("look_at_m"))-
                                                vec(profile.at("settings").at("aperture").at("position_m")));
@@ -262,7 +263,7 @@ Edit Adapter::stage(const Json& input,VoxelSceneSnapshotPtr scene,const Json& to
                 auto region=action.value("region",Json());
                 if(region.contains("center")){
                     const auto pose=plannedPoses.count(id)?plannedPoses.at(id).front():existing->pose(scene->tick,scene->fixedStep);
-                    const auto center=vsg::inverse(pose)*resolve(region.at("center"),*scene,mapPoint);
+                    const auto center=glm::inverse(pose)*resolve(region.at("center"),*scene,mapPoint);
                     const auto halfSize=vec(region.at("size_m"))*.5;
                     region={{"min_m",xyz(center-halfSize)},{"max_m",xyz(center+halfSize)}};
                 }
@@ -303,7 +304,8 @@ void Adapter::applyInWorker(VoxelScene& runtime, Json& topic, const Json& plan, 
     commit(runtime,topic,edit,std::move(prepared));
 }
 
-Undo Adapter::commit(VoxelScene& runtime,Json& topic,const Edit& edit,VoxelSceneSnapshotPtr prepared) {
+template<class World>
+static Undo commitEdit(World& runtime,Json& topic,const Edit& edit,VoxelSceneSnapshotPtr prepared) {
     if(runtime.snapshot()!=edit.before||equipmentOf(topic)!=edit.equipmentBefore||!runtime.paused())
         throw std::logic_error("scene or equipment changed after the deployment preview");
     const auto& imports=edit.imports.at("objects");
@@ -321,7 +323,8 @@ Undo Adapter::commit(VoxelScene& runtime,Json& topic,const Edit& edit,VoxelScene
     return undo;
 }
 
-void Adapter::undo(VoxelScene& runtime,Json& topic,const Undo& undo) {
+template<class World>
+static void undoEdit(World& runtime,Json& topic,const Undo& undo) {
     if(runtime.snapshot()!=undo.after||equipmentOf(topic)!=undo.equipmentAfter||!runtime.paused())
         throw std::logic_error("scene or equipment changed after deployment; cannot undo");
     auto candidate=topic;
@@ -329,4 +332,13 @@ void Adapter::undo(VoxelScene& runtime,Json& topic,const Undo& undo) {
     if(undo.before!=undo.after) runtime.restoreAuthored(undo.before,undo.after->revision);
     topic.swap(candidate);
 }
+
+Undo Adapter::commit(VoxelScene& scene,Json& topic,const Edit& edit,VoxelSceneSnapshotPtr prepared) {
+    return commitEdit(scene,topic,edit,std::move(prepared));
+}
+Undo Adapter::commit(engine::IWorldEditor& scene,Json& topic,const Edit& edit,VoxelSceneSnapshotPtr prepared) {
+    return commitEdit(scene,topic,edit,std::move(prepared));
+}
+void Adapter::undo(VoxelScene& scene,Json& topic,const Undo& undo) {undoEdit(scene,topic,undo);}
+void Adapter::undo(engine::IWorldEditor& scene,Json& topic,const Undo& undo) {undoEdit(scene,topic,undo);}
 }

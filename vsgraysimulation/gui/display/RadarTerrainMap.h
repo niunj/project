@@ -19,7 +19,7 @@ private:
     std::shared_ptr<Load> inFlight_;
     earth::EarthSurfaceSnapshotPtr surface_;
     std::optional<simcore::geo::GeoAnchor> attempt_;
-    vsg::dvec3 station_;
+    glm::dvec3 station_;
     double radius_=0;
     double bearing_=0;
 };

@@ -1,4 +1,77 @@
 cmake_minimum_required(VERSION 3.22)
+include(cmake/NoLegacyGraphics.cmake)
+
+option(VSGRAYSIM_PHYSICS_ONLY "Build and verify the standalone Bullet physics library" OFF)
+if(VSGRAYSIM_PHYSICS_ONLY)
+    project(vsgraysimulation_physics LANGUAGES C CXX)
+    include(CTest)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    set(VSGRAYSIM_DEPENDENCY_SOURCE "${PROJECT_SOURCE_DIR}/third_party")
+    set(JSON_INCLUDE_DIR "${VSGRAYSIM_DEPENDENCY_SOURCE}/support/json/include")
+    add_library(spdlog::spdlog INTERFACE IMPORTED)
+    set_property(TARGET spdlog::spdlog PROPERTY INTERFACE_INCLUDE_DIRECTORIES
+        "${VSGRAYSIM_DEPENDENCY_SOURCE}/support/spdlog/include")
+    include(cmake/SourceBullet.cmake)
+    add_subdirectory(lib/simcore)
+    add_subdirectory(lib/objloader)
+    include(cmake/NativePhysics.cmake)
+    include(cmake/NativeBoundary.cmake)
+    return()
+endif()
+
+option(VSGRAYSIM_RENDER_ONLY "Build the standalone native Vulkan renderer" OFF)
+option(VSGRAYSIM_NATIVE_EARTH "Include local raster/volume catalogs in the standalone Vulkan viewer" OFF)
+if(VSGRAYSIM_RENDER_ONLY)
+    project(vsgraysimulation LANGUAGES CXX)
+    include(CTest)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    if(VULKAN_SDK)
+        set(ENV{VULKAN_SDK} "${VULKAN_SDK}")
+        list(PREPEND CMAKE_PREFIX_PATH "${VULKAN_SDK}")
+    endif()
+    find_package(Vulkan REQUIRED)
+    add_subdirectory(lib/voxel_vulkan)
+    option(VSGRAYSIM_NATIVE_ASSETS "Build the native model page compiler" OFF)
+    if(VSGRAYSIM_NATIVE_EARTH OR VSGRAYSIM_NATIVE_ASSETS)
+        enable_language(C)
+        set(VSGRAYSIM_DEPENDENCY_SOURCE "${PROJECT_SOURCE_DIR}/third_party")
+        include(cmake/ThirdPartyBase.cmake)
+        vsgraysim_prepare_base()
+    endif()
+    if(VSGRAYSIM_NATIVE_ASSETS)
+        set(ZLIB_INCLUDE_DIR "${VSGRAYSIM_BASE_ROOT}/include" CACHE PATH "Bundled zlib headers")
+        set(ZLIB_LIBRARY "${VSGRAYSIM_BASE_ROOT}/lib/x86_64-linux-gnu/libz.so" CACHE FILEPATH "Bundled zlib")
+        find_package(ZLIB REQUIRED)
+        include(cmake/SourceAssimp.cmake)
+        option(VSGRAYSIM_ENABLE_USD "Build OpenUSD for native model import" OFF)
+        if(VSGRAYSIM_ENABLE_USD)
+            include(cmake/SourceOpenUSD.cmake)
+        endif()
+        add_subdirectory(lib/voxel_assets)
+    endif()
+    if(VSGRAYSIM_NATIVE_EARTH)
+        set(SIM_GDAL_INCLUDE "${VSGRAYSIM_BASE_ROOT}/include")
+        set(SIM_GDAL_LIBRARY "${VSGRAYSIM_BASE_ROOT}/lib/libgdal.so")
+        add_subdirectory(lib/earth_tiles)
+        add_subdirectory(lib/terrain_stream)
+    endif()
+    if(NOT TARGET vsgraysim_solid_compiler)
+        add_subdirectory(lib/solid_compiler)
+    endif()
+    add_subdirectory(lib/rendering)
+    option(VSGRAYSIM_NATIVE_QT "Build the Qt Vulkan Earth window with the local catalog adapter" OFF)
+    if(VSGRAYSIM_NATIVE_QT)
+        if(NOT VSGRAYSIM_NATIVE_EARTH)
+            message(FATAL_ERROR "The Vulkan Earth window requires VSGRAYSIM_NATIVE_EARTH=ON")
+        endif()
+        set(QT_SKIP_AUTO_PLUGIN_INCLUSION ON)
+        find_package(Qt6 6.12 REQUIRED COMPONENTS Gui)
+        add_subdirectory(gui/native_earth)
+    endif()
+    include(cmake/NativeBoundary.cmake)
+    include(cmake/NativeVoxelPackage.cmake)
+    return()
+endif()
 
 # Resolve the site SDKs before enabling CUDA. On a new machine CMake can
 # use CUDACXX, nvcc on PATH or its normal CUDA installation discovery.
@@ -48,6 +121,7 @@ endif()
 # External SDK roots are configured above and recorded in dependency-report.json.
 option(VSGRAYSIM_BUILD_GUI "Build Qt software front-ends" ON)
 option(VSGRAYSIM_BUILD_SERVICE "Build the independent simulation service" ON)
+option(VSGRAYSIM_ENABLE_VSG "Retired graphics compatibility flag (forced OFF)" OFF)
 include(cmake/Dependencies.cmake)
 
 option(VSGRAYSIM_ENABLE_USD "Build OpenUSD from source and enable scene USD export" ON)
@@ -57,26 +131,32 @@ endif()
 
 add_subdirectory(lib/objloader)
 add_subdirectory(lib/simcore)
+include(lib/adapters/Dependencies.cmake)
+add_subdirectory(lib/adapters)
 add_subdirectory(lib/usd_bridge)
 add_subdirectory(lib/scene_authoring)
+add_subdirectory(lib/radio_propagation)
 
 # -----------------------------------------------------------------------------
 # vsgraysim_product_dispatch — B5 分发时序桥接 (ProductFrame → 传输帧映射 +
-# stages/链接/供电门控)。先于 env_modules 定义, env_viewer 与后续仿真控制
-# 软件共享单一实现 (见 lib/product_dispatch/CMakeLists.txt)。
+# stages/链接/供电门控)。与仿真控制共享实现 (见 lib/product_dispatch/CMakeLists.txt)。
 # -----------------------------------------------------------------------------
 add_subdirectory(lib/product_dispatch)
 
 # -----------------------------------------------------------------------------
 # rocky_env: sky / cloud / ocean environment modules (independent static lib;
-# see env_modules/). The voxel sky uses VSG; Rocky support is optional.
+# see env_modules/). Scene publication is independent of viewport execution.
 # -----------------------------------------------------------------------------
 set(VSGRAYSIM_EARTH_PRODUCT_ADAPTERS ON)
 add_subdirectory(lib/voxel_earth)
+add_subdirectory(lib/terrain_stream)
+add_subdirectory(lib/scene_publication)
+add_subdirectory(lib/voxel_scene_graph)
 add_subdirectory(env_modules)
+add_subdirectory(lib/rendering)
 
 # -----------------------------------------------------------------------------
-# Global include dirs
+# Full-product compatibility dependencies
 # -----------------------------------------------------------------------------
 add_library(vsgraysim_common INTERFACE)
 target_link_libraries(vsgraysim_common INTERFACE vsgraysim_simcore)
@@ -85,20 +165,12 @@ target_include_directories(vsgraysim_common INTERFACE
     ${JSON_INCLUDE_DIR}
     ${GLM_INCLUDE_DIR}
     ${SPDLOG_INCLUDE_DIR}
-    ${BULLET_INCLUDE_DIRS}
 )
 target_link_libraries(vsgraysim_common INTERFACE
-    vsg::vsg
-    vsgXchange::vsgXchange
     Vulkan::Vulkan
     CUDA::cudart
     CUDA::cuda_driver
     Threads::Threads
-    vsgImGui::vsgImGui
-    vsgbDynamics
-    vsgbCollision
-    ${VSGRAYSIM_BULLET_EXTRA_LIBRARIES}
-    ${BULLET_LIBRARIES}
     ZLIB::ZLIB
 )
 
@@ -108,7 +180,7 @@ target_link_libraries(vsgraysim_common INTERFACE
 add_library(vsgraysim_cuda SHARED
     cuda/signal_processing.cu
 )
-target_link_libraries(vsgraysim_cuda PRIVATE vsgraysim_common)
+target_link_libraries(vsgraysim_cuda PRIVATE CUDA::cudart)
 target_include_directories(vsgraysim_cuda PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 set_target_properties(vsgraysim_cuda PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
 
@@ -116,67 +188,113 @@ set_target_properties(vsgraysim_cuda PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
 # Core simulation static library (Layers 0-5 + kernel + broker)
 # -----------------------------------------------------------------------------
 file(GLOB_RECURSE VSGRAYSIM_SRC
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/layer0_phys/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/layer1_scene/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/layer2_rt/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/layer3_cuda/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/layer3b_signal/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/layer4_sched/*.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/layer5_vis/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Simulation.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/broker/*.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/products/*.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/*.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/project/*.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/terrain/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/broker/EquipmentDataSource.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/broker/VoxelEquipmentProcess.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/broker/VoxelEquipmentSource.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/workspace/*.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/earth/VoxelTerrainDebris.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/earth/VoxelSensorSession.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/earth/VoxelEquipmentRuntime.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/earth/ScenePresentation.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/earth/SceneAcoustics.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/earth/DepthSounder.cpp"
 )
 
-add_library(vsgraysim_core STATIC ${VSGRAYSIM_SRC})
-target_include_directories(vsgraysim_core PUBLIC "${SIM_GDAL_INCLUDE}")
-target_link_libraries(vsgraysim_core PUBLIC "${SIM_GDAL_LIBRARY}")
+add_library(vsgraysim_radio_scene STATIC src/earth/RadioStudy.cpp src/earth/RadioValidation.cpp)
+target_link_libraries(vsgraysim_radio_scene PUBLIC vsgraysim_voxel_domain vsgraysim_radio_products)
+target_include_directories(vsgraysim_radio_scene PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/env_modules/include")
+
+include(cmake/NativePhysics.cmake)
+add_library(vsgraysim_acoustics STATIC src/earth/SceneAcoustics.cpp src/earth/DepthSounder.cpp)
+target_link_libraries(vsgraysim_acoustics PUBLIC vsgraysim_voxel_domain)
+add_library(vsgraysim_terrain_debris STATIC src/earth/VoxelTerrainDebris.cpp)
+target_link_libraries(vsgraysim_terrain_debris PUBLIC vsgraysim_physics vsgraysim_voxel_domain)
+# Keep the historical scatter API on the same native device and ray kernel.
+list(REMOVE_ITEM VSGRAYSIM_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/layer2_rt/RayTracingPipelineWrap.cpp")
+add_library(vsgraysim_ray_dispatch STATIC src/layer2_rt/RayTracingPipelineWrap.cpp)
+target_include_directories(vsgraysim_ray_dispatch PUBLIC "${JSON_INCLUDE_DIR}")
+target_link_libraries(vsgraysim_ray_dispatch PUBLIC vsgraysim_sensor_vulkan PRIVATE spdlog::spdlog)
+set_target_properties(vsgraysim_ray_dispatch PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# Authoring and serialization must remain usable without a graphics device.
+add_library(vsgraysim_project STATIC
+    src/products/SceneProduct.cpp src/products/TerrainProduct.cpp
+    src/project/ProjectManager.cpp src/project/ProjectSerializer.cpp src/project/UndoRedoSystem.cpp
+    src/terrain/BrushEngine.cpp src/terrain/LayerStack.cpp src/terrain/TerrainSystem.cpp src/terrain/TileStore.cpp)
+target_include_directories(vsgraysim_project PUBLIC include PRIVATE "${VSGRAYSIM_BASE_ROOT}/include")
+target_link_libraries(vsgraysim_project PUBLIC glm::glm nlohmann_json::nlohmann_json
+    PRIVATE vsgraysim_usd_bridge spdlog::spdlog ZLIB::ZLIB "${VSGRAYSIM_BASE_ROOT}/lib/libzip.so")
+
+# Control, IPC and recorder clients never construct a scene graph or viewport.
+add_library(vsgraysim_broker STATIC
+    src/broker/BrokerNet.cpp src/broker/EquipmentRegistry.cpp
+    src/broker/FrameRecorder.cpp src/broker/GpuBuffer.cpp src/broker/RadarFrameCodec.cpp
+    src/broker/SimDataBroker.cpp)
+target_include_directories(vsgraysim_broker PUBLIC include)
+target_link_libraries(vsgraysim_broker PUBLIC vsgraysim_ipc CUDA::cudart nlohmann_json::nlohmann_json
+    PRIVATE spdlog::spdlog)
+add_library(vsgraysim_clock STATIC src/kernel/TimingBus.cpp)
+target_link_libraries(vsgraysim_clock PUBLIC vsgraysim_simcore vsgraysim_project PRIVATE spdlog::spdlog)
+
+set(scene_sources
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/layer1_scene/SceneBuilder.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/layer1_scene/DynamicMultiSpectralNode.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/layer1_scene/MultiSpectralGeometryNode.cpp")
+add_library(vsgraysim_simulation_scene STATIC ${scene_sources})
+target_link_libraries(vsgraysim_simulation_scene PUBLIC vsgraysim_physics vsgraysim_voxel_domain
+    PRIVATE vsgraysim_asset_stream vsgraysim_obj_mesh spdlog::spdlog)
+list(REMOVE_ITEM VSGRAYSIM_SRC ${scene_sources} "${CMAKE_CURRENT_SOURCE_DIR}/src/layer1_scene/DisplayAsset.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/layer1_scene/TerrainSystem.cpp")
+add_library(vsgraysim_editable_terrain STATIC src/layer1_scene/TerrainSystem.cpp)
+target_include_directories(vsgraysim_editable_terrain PUBLIC include)
+target_link_libraries(vsgraysim_editable_terrain PUBLIC glm::glm PRIVATE spdlog::spdlog)
+add_subdirectory(lib/world_runtime)
+add_library(vsgraysim_runtime STATIC ${VSGRAYSIM_SRC})
+target_link_libraries(vsgraysim_runtime PUBLIC vsgraysim::world_runtime vsgraysim_simulation_scene vsgraysim_editable_terrain vsgraysim_ray_dispatch vsgraysim_clock vsgraysim_broker)
 # BrokerNet (src/broker) 依赖 IPC 传输层 (ShmTransport) 实现跨进程链路网关
-target_link_libraries(vsgraysim_core PUBLIC vsgraysim_voxel_earth vsgraysim_common vsgraysim_cuda vsgraysim_ipc
-                                            vsgraysim_objloader vsgraysim_rocky_env "${VSGRAYSIM_BASE_ROOT}/lib/libzip.so")
-target_link_libraries(vsgraysim_core PRIVATE vsgraysim_usd_bridge)
+target_link_libraries(vsgraysim_runtime PUBLIC vsgraysim_acoustics vsgraysim_terrain_debris vsgraysim_sensor_scene vsgraysim_common vsgraysim_cuda vsgraysim_ipc
+                                            vsgraysim_obj_mesh vsgraysim_native_receiver "${VSGRAYSIM_BASE_ROOT}/lib/libzip.so")
+target_link_libraries(vsgraysim_runtime PRIVATE vsgraysim::process_runtime vsgraysim_asset_stream vsgraysim_radio_scene)
+# The standalone window and product applications use the same native viewport.
+# A server-only build must not gain a Qt Widgets or window-system dependency.
+add_library(vsgraysim_core STATIC src/layer5_vis/SimulationWindow.cpp)
+target_link_libraries(vsgraysim_core PUBLIC vsgraysim_runtime vsgraysim_native_publication)
+if(VSGRAYSIM_BUILD_GUI)
+    target_sources(vsgraysim_core PRIVATE src/layer5_vis/Visualizer.cpp src/layer5_vis/RadarScope.cpp)
+    target_compile_definitions(vsgraysim_core PRIVATE VOXEL_WINDOWED_SDK=1)
+    target_link_libraries(vsgraysim_core PRIVATE vsgraysim_viewport3d)
+endif()
 add_library(vsgraysim_deployment_adapter STATIC lib/scene_authoring/VoxelDeploymentAdapter.cpp)
-target_link_libraries(vsgraysim_deployment_adapter PUBLIC scene_deployment vsgraysim_core)
+target_link_libraries(vsgraysim_deployment_adapter PUBLIC scene_deployment vsgraysim_runtime)
+add_subdirectory(lib/engine)
 
 
-add_executable(voxel_target_sim EXCLUDE_FROM_ALL tools/voxel_target_sim.cpp)
+add_executable(voxel_target_sim tools/voxel_target_sim.cpp)
 target_include_directories(voxel_target_sim PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/earth" "${CMAKE_CURRENT_SOURCE_DIR}/env_modules/src")
 target_compile_definitions(voxel_target_sim PRIVATE SIM_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(voxel_target_sim PRIVATE vsgraysim_core)
+target_link_libraries(voxel_target_sim PRIVATE vsgraysim_terrain_debris)
 target_link_options(voxel_target_sim PRIVATE "-Wl,--disable-new-dtags")
 
 add_executable(voxel_scene tools/voxel_scene.cpp)
-target_link_libraries(voxel_scene PRIVATE vsgraysim_voxel_earth)
-target_include_directories(voxel_scene PRIVATE ${BULLET_INCLUDE_DIRS})
-set_target_properties(voxel_scene PROPERTIES BUILD_RPATH "${ROCKY_EARTH3P_DIR}/lib")
+target_link_libraries(voxel_scene PRIVATE vsgraysim_radio_scene spdlog::spdlog)
+voxel_use_adapter(voxel_scene bullet)
+set_target_properties(voxel_scene PROPERTIES BUILD_RPATH "${VSGRAYSIM_BASE_ROOT}/lib")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(voxel_scene PRIVATE "-Wl,--disable-new-dtags")
 endif()
 
+add_executable(vsgraysim_native_export tools/native_voxel_export.cpp tools/native_voxel_coast_display.cpp)
+target_include_directories(vsgraysim_native_export SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/assimp/contrib/stb")
+target_link_libraries(vsgraysim_native_export PRIVATE vsgraysim_native_publication)
+
 add_executable(earth_voxel_bake tools/earth_voxel_bake.cpp)
-target_link_libraries(earth_voxel_bake PRIVATE vsgraysim_core)
-set_target_properties(earth_voxel_bake PROPERTIES BUILD_RPATH "${ROCKY_EARTH3P_DIR}/lib")
+target_link_libraries(earth_voxel_bake PRIVATE vsgraysim_voxel_domain)
+set_target_properties(earth_voxel_bake PROPERTIES BUILD_RPATH "${VSGRAYSIM_BASE_ROOT}/lib")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(earth_voxel_bake PRIVATE "-Wl,--disable-new-dtags")
-endif()
-
-# env_viewer (env_modules 内定义, 合并了原 sensor_viewer) 的传感器分支消费
-# SimDataBroker/EquipmentRegistry (无 Qt), 其实现在 vsgraysim_core (src/broker);
-# vsgraysim_cuda 传递提供 CUDAToolkit include (GpuBuffer.h 需 cuda_runtime.h)。
-# CMP0079 NEW 允许跨目录补链。
-if(TARGET env_viewer)
-    target_link_libraries(env_viewer PRIVATE vsgraysim_core)
 endif()
 
 # -----------------------------------------------------------------------------
@@ -188,7 +306,7 @@ endif()
 # -----------------------------------------------------------------------------
 
 # Bake RPATHs into the binary so users do not have to manually set
-# LD_LIBRARY_PATH for VSG / Vulkan / CUDA / vsgXchange / project libs.
+# LD_LIBRARY_PATH for full-product Vulkan, vendor and project libraries.
 set(_rpath_dirs
     "${CMAKE_BINARY_DIR}"
     "${VULKAN_SDK}/lib"
@@ -202,11 +320,12 @@ if(VSGRAYSIM_ENABLE_USD)
     list(APPEND _rpath_dirs "${USD_ROOT}/lib")
 endif()
 list(REMOVE_DUPLICATES _rpath_dirs)
+set_target_properties(voxel_target_sim PROPERTIES BUILD_RPATH "${_rpath_dirs}")
 file(RELATIVE_PATH _rel "${CMAKE_BINARY_DIR}" "${CMAKE_SOURCE_DIR}")
 set_target_properties(vsgraysim_cuda PROPERTIES
     BUILD_RPATH_USE_ORIGIN TRUE
-    INSTALL_RPATH "$ORIGIN;$ORIGIN/../lib"
-    BUILD_RPATH "$ORIGIN;${_rpath_dirs}")
+    BUILD_RPATH "$<TARGET_FILE_DIR:CUDA::cudart>"
+    INSTALL_RPATH "$ORIGIN;$ORIGIN/../lib")
 
 # -----------------------------------------------------------------------------
 # GLSL -> SPIR-V assets from the selected Vulkan SDK
@@ -230,6 +349,15 @@ endforeach()
 # -----------------------------------------------------------------------------
 # Install shaders & config next to the binary
 # -----------------------------------------------------------------------------
+if(NOT CMAKE_BINARY_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/workspace")
+    if(NOT EXISTS "${CMAKE_BINARY_DIR}/models" AND NOT IS_SYMLINK "${CMAKE_BINARY_DIR}/models")
+        file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/models" "${CMAKE_BINARY_DIR}/models" SYMBOLIC)
+    endif()
+    if(NOT EXISTS "${CMAKE_BINARY_DIR}/workspace/terrains" AND NOT IS_SYMLINK "${CMAKE_BINARY_DIR}/workspace/terrains")
+        file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/models/Terrain/Templates" "${CMAKE_BINARY_DIR}/workspace/terrains" SYMBOLIC)
+    endif()
+endif()
 add_custom_target(vsgraysim_assets ALL
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders
@@ -238,11 +366,8 @@ add_custom_target(vsgraysim_assets ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/config
         ${CMAKE_BINARY_DIR}/config
     COMMAND ${CMAKE_COMMAND} -E copy_directory
-        ${CMAKE_CURRENT_SOURCE_DIR}/models
-        ${CMAKE_BINARY_DIR}/models
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        ${CMAKE_CURRENT_SOURCE_DIR}/workspace
-        ${CMAKE_BINARY_DIR}/workspace
+        ${CMAKE_CURRENT_SOURCE_DIR}/workspace/scenes
+        ${CMAKE_BINARY_DIR}/workspace/scenes
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         ${CMAKE_CURRENT_SOURCE_DIR}/fonts
         ${CMAKE_BINARY_DIR}/fonts
@@ -255,6 +380,10 @@ add_custom_target(vsgraysim_assets ALL
 )
 
 # -----------------------------------------------------------------------------
+if(TARGET sim_native_sensor_vulkan)
+    add_dependencies(sim_native_sensor_vulkan vsgraysim_assets)
+endif()
+
 # 算法抽象层 (不依赖 Qt)
 # -----------------------------------------------------------------------------
 add_subdirectory(lib/algo)
@@ -275,8 +404,8 @@ add_subdirectory(lib/telemetry)
 add_subdirectory(lib/platform)
 if(BUILD_TESTING)
     add_executable(scene_package tools/scene_package.cpp)
-    target_link_libraries(scene_package PRIVATE vsgraysim_core)
-    set_target_properties(scene_package PROPERTIES BUILD_RPATH "${ROCKY_EARTH3P_DIR}/lib")
+    target_link_libraries(scene_package PRIVATE vsgraysim_runtime)
+    set_target_properties(scene_package PROPERTIES BUILD_RPATH "${VSGRAYSIM_BASE_ROOT}/lib")
     target_link_options(scene_package PRIVATE "-Wl,--disable-new-dtags")
     add_subdirectory(tests)
 endif()
@@ -323,4 +452,5 @@ if(VSGRAYSIM_BUILD_GUI OR VSGRAYSIM_BUILD_SERVICE)
     endif()
 endif()
 
+include(cmake/NativeBoundary.cmake)
 vsgraysim_write_dependency_report()

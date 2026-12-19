@@ -1,0 +1,10 @@
+#include "EarthShaderArchive.h"
+#include <stdexcept>
+#include <string>
+
+@shader_includes@
+namespace vsgraysim::earth {
+EarthShaderCode earthShaderCode(std::string_view name) {
+@shader_cases@    throw std::invalid_argument("unknown Earth shader: " + std::string(name));
+}
+}

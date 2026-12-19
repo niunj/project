@@ -1,9 +1,10 @@
 #include <vsgraysim/earth/OrbitalGlobe.h>
 #include "EarthShader.h"
-#include <simcore/GeoFrame.h>
+#include "VsgGraphicsPipelineBinding.h"
+#include "VsgVoxelDraw.h"
+#include <vsgraysim/earth/OrbitalGeometry.h>
 #include <stdexcept>
 #include <vsg/core/Array2D.h>
-#include <vsg/utils/LineSegmentIntersector.h>
 #include <vsg/io/Options.h>
 #include <vsg/nodes/VertexIndexDraw.h>
 #include <vsg/state/ShaderStage.h>
@@ -13,28 +14,6 @@
 #include <numeric>
 
 namespace vsgraysim::earth {
-namespace {
-vsg::vec4 footprint(const OrbitalGlobe::TileKey& tile) {
-    if (tile[0]<0 || tile[0]>22) throw std::invalid_argument("invalid globe tile level");
-    const int rows=1<<tile[0];
-    if (tile[1]<0 || tile[1]>=2*rows || tile[2]<0 || tile[2]>=rows)
-        throw std::invalid_argument("invalid globe tile address");
-    return {float(tile[1]-1)/(2*rows),3.f/(2*rows),
-            float(std::max(0,tile[2]-1))/rows,float(std::min(rows,tile[2]+2))/rows};
-}
-}
-
-std::optional<double> OrbitalSurface::top(double lat,double lon) const {
-    if(!side || side>256 || heights.size()!=2ULL*side*side) return {};
-    if(!std::isfinite(lat) || std::abs(lat)>90 || !std::isfinite(lon)) return {};
-    double u=std::fmod(lon+180.,360.);
-    if(u<0) u+=360.;
-    const auto i=std::min(unsigned(u*side/180.),2*side-1);
-    const auto j=std::min(unsigned((90.-lat)*side/180.),side-1);
-    const double h=heights[j*2*side+i];
-    return std::isfinite(h) ? std::optional<double>(h) : std::nullopt;
-}
-
 OrbitalGlobe::OrbitalGlobe(std::shared_ptr<const OrbitalSurface> data,
                          std::shared_ptr<rockyenv::CloudGpuResources> cloud) : source(std::move(data)) {
     if(!cloud)cloud=rockyenv::createCloudGpuResources();
@@ -42,74 +21,20 @@ OrbitalGlobe::OrbitalGlobe(std::shared_ptr<const OrbitalSurface> data,
         source->heights.size()!=2ULL*source->side*source->side ||
         source->rgba.size()!=8ULL*source->texture_side*source->texture_side)
         throw std::invalid_argument("invalid orbital voxel grid or imagery dimensions");
-    const unsigned n=source->side,t=source->texture_side;
-    // Curvature tessellation stays independent of the resolution of the measured volume.
-    const unsigned subdivisions=(96+n-1)/n, segments=n*subdivisions;
-    std::vector<vsg::vec3> vertices,normals;
-    std::vector<vsg::vec2> coords;
-    vertices.reserve(8ULL*segments*segments);
-    coords.reserve(vertices.capacity());
-    const auto height=[&](unsigned col,unsigned row) {
-        return source->heights[(row/subdivisions)*2*n+(col%(2*segments))/subdivisions];
-    };
-    // Triangles are accumulated per source column so the final index order can
-    // be height-sorted (low columns first). At orbital zoom this lets the
-    // early depth test reject the hidden fills of tall continental columns
-    // instead of shading them first and overdrawing everything in front.
-    std::vector<std::vector<uint32_t>> columnElements(2ULL*n*n);
-    const auto heightAt=[&](unsigned col,unsigned row) {
-        return source->heights[row*2*n+(col%(2*n))];
-    };
-    const auto append=[&](unsigned x,unsigned y,double h) {
-        const double u=double(x)/(2*segments),v=double(y)/segments;
-        coords.emplace_back(float(u),float(v));
-        vertices.emplace_back(simcore::geo::geodeticToECEF(90-180*v,u*360-180,h));
-        normals.emplace_back(simcore::geo::geoUp(90-180*v,u*360-180));
-    };
-    for(unsigned row=0;row<segments;++row) for(unsigned col=0;col<2*segments;++col) {
-        const double h=height(col,row);
-        if(!std::isfinite(h)) continue;
-        const auto first=uint32_t(vertices.size());
-        append(col,row,h);append(col+1,row,h);
-        append(col,row+1,h);append(col+1,row+1,h);
-        auto& out=columnElements[(row/subdivisions)*2*n+(col/subdivisions)%(2*n)];
-        if(row!=0) out.insert(out.end(),{first,first+2,first+1});
-        if(row+1!=segments) out.insert(out.end(),{first+1,first+2,first+3});
-        // Join unequal column tops once at each shared boundary, including the date line.
-        auto wall=[&](uint32_t a,uint32_t b,unsigned ax,unsigned ay,unsigned bx,unsigned by,double neighbour) {
-            if(!std::isfinite(neighbour) || h==neighbour) return;
-            uint32_t next=vertices.size();
-            append(ax,ay,neighbour);append(bx,by,neighbour);
-            // Wall vertices need their own geometric normals. Reusing the
-            // cap normals incorrectly illuminates vertical cliffs as ground.
-            const auto normal=vsg::normalize(vsg::cross(vertices[b]-vertices[a],vertices[next+1]-vertices[a]));
-            const auto topA=uint32_t(vertices.size());vertices.push_back(vertices[a]);coords.push_back(coords[a]);normals.push_back(normal);
-            const auto topB=uint32_t(vertices.size());vertices.push_back(vertices[b]);coords.push_back(coords[b]);normals.push_back(normal);
-            normals[next]=normals[next+1]=normal;
-            out.insert(out.end(),{topA,topB,next+1,topA,next+1,next});
-        };
-        wall(first+1,first+3,col+1,row,col+1,row+1,height(col+1,row));
-        if(row+1<segments) wall(first+3,first+2,col+1,row+1,col,row+1,height(col,row+1));
+    const unsigned t=source->texture_side;
+    const OrbitalGeometry geometry(*source,true);
+    const auto& elements=geometry.elements;
+    auto positions=vsg::vec3Array::create(geometry.vertices.size());
+    auto uv=vsg::vec2Array::create(geometry.coords.size());
+    auto normalArray=vsg::vec3Array::create(geometry.normals.size());
+    for(size_t i=0;i<geometry.vertices.size();++i) {
+        const auto& v=geometry.vertices[i];
+        const auto& n=geometry.normals[i];
+        const auto& st=geometry.coords[i];
+        (*positions)[i].set(v.x,v.y,v.z);
+        (*normalArray)[i].set(n.x,n.y,n.z);
+        (*uv)[i].set(st.x,st.y);
     }
-    // Emit columns ordered by ascending top height (NaN/empty columns first).
-    std::vector<uint32_t> order(2ULL*n*n);
-    std::iota(order.begin(),order.end(),0u);
-    std::stable_sort(order.begin(),order.end(),[&](uint32_t a,uint32_t b){
-        const double ha=heightAt(a%(2*n),a/(2*n)),hb=heightAt(b%(2*n),b/(2*n));
-        const double va=std::isfinite(ha)?ha:-1e9,vb=std::isfinite(hb)?hb:-1e9;
-        return va<vb;
-    });
-    std::vector<uint32_t> elements;
-    elements.reserve(vertices.capacity()*3/2);
-    for(const auto column:order) {
-        auto& quads=columnElements[column];
-        elements.insert(elements.end(),quads.begin(),quads.end());
-    }
-    auto positions=vsg::vec3Array::create(vertices.size());
-    auto uv=vsg::vec2Array::create(coords.size());
-    auto normalArray=vsg::vec3Array::create(normals.size());std::copy(normals.begin(),normals.end(),normalArray->begin());
-    std::copy(vertices.begin(),vertices.end(),positions->begin());
-    std::copy(coords.begin(),coords.end(),uv->begin());
     auto texture=vsg::ubvec4Array2D::create(2*t,t);
     std::memcpy(texture->dataPointer(),source->rgba.data(),source->rgba.size());
     texture->properties.format=VK_FORMAT_R8G8B8A8_SRGB;
@@ -147,10 +72,7 @@ OrbitalGlobe::OrbitalGlobe(std::shared_ptr<const OrbitalSurface> data,
     auto sparseSampler=vsg::Sampler::create();
     sparseSampler->addressModeU=sparseSampler->addressModeV=sparseSampler->addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sparseSampler->maxLod=0;
-    auto pageSampler=vsg::Sampler::create();
-    pageSampler->addressModeU=pageSampler->addressModeV=pageSampler->addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    pageSampler->magFilter=pageSampler->minFilter=VK_FILTER_NEAREST;pageSampler->maxLod=0;
-    pipeline->assignTexture("sparseCloudPages",planetSparseCloudPageTable(),pageSampler);
+    pipeline->assignTexture("sparseCloudPages",planetSparseCloudPageTable(),planetSparseCloudPageSampler());
     pipeline->assignTexture("sparseCloudAtlas",planetSparseCloudAtlas(),sparseSampler);
     pipeline->assignDescriptor("sparseCloud",planetSparseCloudParameters());
     pipeline->assignTexture("gpuCloudState",vsg::ImageInfoList{cloud->image});
@@ -165,7 +87,8 @@ OrbitalGlobe::OrbitalGlobe(std::shared_ptr<const OrbitalSurface> data,
     pipeline->init();
     node=vsg::StateGroup::create();
     pipeline->copyTo(node);
-    auto draw=vsg::VertexIndexDraw::create();
+    render::bindNativeVoxelGraphics(*node);
+    auto draw=render::VsgVoxelIndexedDraw::create();
     draw->assignArrays(arrays);
     auto indices=vsg::uintArray::create(elements.size());
     std::copy(elements.begin(),elements.end(),indices->begin());
@@ -190,26 +113,22 @@ void OrbitalGlobe::setSun(const vsg::vec3& direction) {
     if(value!=(*windows_)[2]) { (*windows_)[2]=value;windows_->dirty(); }
 }
 bool OrbitalGlobe::intersect(const vsg::dvec3& origin,const vsg::dvec3& direction,vsg::dvec3& hit) const {
-    auto ray=vsg::LineSegmentIntersector::create(origin,origin+direction*1e8);
-    node->accept(*ray);
-    double best=2.;
-    for(const auto& candidate:ray->intersections) {
-        if(candidate->ratio>=best || candidate->arrays.size()<2) continue;
-        auto* texcoord=candidate->arrays[1]->cast<vsg::vec2Array>();
-        if(!texcoord) continue;
-        vsg::dvec2 uv{};
-        for(const auto& vertex:candidate->indexRatios) uv+=vsg::dvec2((*texcoord)[vertex.index])*vertex.ratio;
-        bool hidden=false;
-        for(unsigned i=0;i<2;++i) {
-            const auto r=(*windows_)[i];
-            const double x=uv.x-r.x;
-            hidden|=(x-std::floor(x)<r.y && uv.y>=r.z && uv.y<r.w);
-        }
-        if(!hidden) {best=candidate->ratio;hit=candidate->worldIntersection;}
+    if(!query_)query_=std::make_shared<OrbitalGeometry>(*source);
+    std::array<glm::vec4,2> bounds{};
+    for(unsigned i=0;i<bounds.size();++i) {
+        const auto& w=(*windows_)[i];
+        bounds[i]=glm::vec4(w.x,w.y,w.z,w.w);
     }
-    return best<=1.;
+    glm::dvec3 point;
+    if(!query_->intersect({origin.x,origin.y,origin.z},{direction.x,direction.y,direction.z},bounds,point))return false;
+    hit.set(point.x,point.y,point.z);
+    return true;
 }
 void OrbitalGlobe::setWindows(const TileKey& active, std::optional<TileKey> observer) {
+    const auto footprint=[](const TileKey& key) {
+        const auto v=OrbitalGeometry::footprint(key);
+        return vsg::vec4(v.x,v.y,v.z,v.w);
+    };
     (*windows_)[0]=footprint(active);
     (*windows_)[1]=observer?footprint(*observer):vsg::vec4{};
     windows_->dirty();

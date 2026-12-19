@@ -1,34 +1,67 @@
+#include <vsgraysim/scene_adapter/GeoFrame.h>
+#include "viewport3d/SceneSpectralOutput.h"
+#include "../src/earth/VoxelTerrain.h"
 #include "display/VoxelEquipmentWorkbench.h"
+#include "display/EarthPanel.h"
+#include "display/AircraftCockpitPanel.h"
+#include "display/CockpitProfile.h"
+#include "display/FlightPanel.h"
+#include "PlatformManager.h"
+#include "SceneDesignerWindow.h"
 #include <set>
 #include "terrain_stream_benchmark.h"
 #include "earth_unified_capture.h"
 #include "earth_detail_capture.h"
 #include "earth_ocean_capture.h"
 #include "earth_aviation_capture.h"
+#include <vsgraysim/earth/VoxelOcean.h>
+#include "../tools/native_voxel_view.h"
+#include "earth_archive_roam.h"
 #include "viewport3d/GeoTerrainExporter.h"
 #include <vsg/app/Viewer.h>
 #include <vsg/app/View.h>
 #include <vsg/state/GraphicsPipeline.h>
 #include <vsg/state/ViewDependentState.h>
 #include <vsg/app/Window.h>
+#include <vsg/lighting/DirectionalLight.h>
 #include "viewport3d/RockyMapFeature.h"
 #include "viewport3d/EnvFeatures.h"
 #include "viewport3d/Viewport3DView.h"
+#include "viewport3d/QtNativeVoxelOutput.h"
+#include <vsgraysim/render/PublishedCloudVolume.h>
+#include <vsgraysim/broker/VoxelEquipmentSource.h>
 #include "viewport3d/VsgQtWidget.h"
+#include "viewport3d/VoxelSceneFeature.h"
+#include "viewport3d/AircraftCockpitFeature.h"
 #include <QKeyEvent>
-#include <simcore/GeoNavigation.h>
+#include <QMenu>
+#include <QMouseEvent>
+#include <QLabel>
+#include <QWindow>
+#include <vsgraysim/scene_adapter/GeoNavigation.h>
+#include <vsgraysim/scene_adapter/Orientation.h>
+#include <vsg/maths/transform.h>
 #include <vsgraysim/earth/EarthDataService.h>
+#include <vsgraysim/earth/NativeEarthViewSession.h>
 #include <vsgraysim/earth/TerrainDisplay.h>
+#include <vsgraysim/broker/BrokerNet.h>
+#include <vsgraysim/layer0_phys/PhysicsEngine.h>
+#include <vsgraysim/render/VulkanSceneRenderer.h>
 #include <vsg/utils/LineSegmentIntersector.h>
 #include <vsgraysim/layer1_scene/TerrainSystem.h>
 #include <vsgraysim/terrain/TerrainSubsystem.h>
 #include <QApplication>
+#include <QComboBox>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFileInfo>
+#include <QPainter>
+#include <QPushButton>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QTimer>
+#include <QWindow>
 #include <gdal.h>
 #include <algorithm>
 #include <cmath>
@@ -42,14 +75,892 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
+#include <vector>
+using vsgraysim::earth::operator*;
 namespace {
 void require(bool value,const char* text){if(!value)throw std::runtime_error(text);}
 void pump(int milliseconds) {
     QElapsedTimer elapsed;elapsed.start();
     do{QApplication::processEvents(QEventLoop::AllEvents,10);QThread::msleep(2);}while(elapsed.elapsed()<milliseconds);
+}
+
+void captureSpectralProject(const QString& topic,const QString& directory,bool recordMotion=false,bool recordSequence=false) {
+    using namespace vsgraysim::viewport3d;
+    using Json=nlohmann::json;
+    Json document;
+    std::ifstream(topic.toStdString())>>document;
+    auto config=ViewportConfig::fromTopicFile(topic.toStdString());
+    const auto entries=config.entries();
+    for(const auto& entry:entries)if(entry.id==VoxelSceneFeature::kId) {
+        auto params=entry.params;
+        params["paused"]=true;
+        config.add(entry.id,params);
+    }
+    for(const auto* layer:{"reference_grid","trajectory","trail","sensor_fov","engagement_visual"})
+        config.setEnabled(layer,false);
+    const auto camera=document.at("camera");
+    const auto local=[&](const char* key) {
+        const auto point=camera.at(key).get<std::array<double,3>>();
+        return vsg::dvec3(point[0],point[1],point[2]);
+    };
+
+    Viewport3DView view;
+    view.resize(1440,900);
+    installNativeVoxelOutput(view);
+    view.applyConfig(config);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    std::optional<simcore::geo::CameraPose> matchedPose;
+    vsg::dvec3 motionEye{},motionTarget{},followOrigin{};
+    std::string followObject;
+    bool motionCamera=false;
+    QObject::connect(&view,&Viewport3DView::beforeFrameTick,&view,[&] {
+        const auto* feature=view.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+        const auto scene=feature?feature->snapshot():nullptr;
+        if(!scene||!view.camera())return;
+        auto target=motionCamera?motionTarget:local("target_m");
+        auto eye=motionCamera?motionEye:local("eye_m");
+        if(!followObject.empty()) {
+            const auto delta=simcore::toScene(scene->objects.at(followObject).pose(scene->tick,scene->fixedStep)*glm::dvec3{})-followOrigin;
+            target+=delta;eye+=delta;
+        }
+        matchedPose=simcore::geo::workspaceEarthCamera(scene->anchor,false,{},target,eye-target);
+        if(auto look=view.camera()->viewMatrix.cast<vsg::LookAt>()) {
+            look->eye=matchedPose->eye;
+            look->center=matchedPose->center;
+            look->up=matchedPose->up;
+        }
+        if(auto projection=view.camera()->projectionMatrix.cast<vsg::Perspective>()) {
+            const auto clip=simcore::geo::cameraClip(*matchedPose);
+            projection->fieldOfViewY=60.;
+            projection->nearDistance=clip.first;
+            projection->farDistance=clip.second;
+        }
+    });
+    view.show();
+    view.setAutoFrame(true,30);
+    while(elapsed.elapsed()<55000) {
+        pump(20);
+        const auto* feature=view.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+        if(feature&&!feature->lastError().empty())throw std::runtime_error(feature->lastError());
+        if(matchedPose&&view.property("renderBackend").toString()==QStringLiteral("native_vulkan")&&
+           view.property("nativePresentedRevision").toULongLong()>0) break;
+    }
+    require(matchedPose&&view.property("renderBackend").toString()==QStringLiteral("native_vulkan"),
+        "Qt did not present the project through native Vulkan");
+    const auto firstFrameMs=elapsed.elapsed();
+    view.setAutoFrame(false);
+    for(int i=0;i<12;++i) {view.renderFrame();pump(35);}
+    QElapsedTimer terrainDeadline;
+    terrainDeadline.start();
+    while(view.property("nativeTerrainPending").toBool()&&terrainDeadline.elapsed()<20000) {
+        view.renderFrame();
+        pump(75);
+    }
+    const auto image=view.renderAndGrabFrame();
+    require(!image.isNull()&&QDir().mkpath(directory)&&image.save(QDir(directory).filePath("qt-taipei.png")),
+        "cannot save Qt project native Vulkan output");
+    const auto* voxel=view.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+    require(voxel->snapshot()->tick==0,"Qt authoring scene advanced during the matched-camera capture");
+    vsgraysim::earth::NativeEarthCamera rendered;
+    require(view.readPresentationCamera(rendered),"cannot read back Qt presentation camera");
+    const int benchmarkFrames=std::clamp(qEnvironmentVariableIntValue("VSGRAYSIM_SPECTRAL_BENCH_FRAMES"),12,120);
+    Json report={{"backend","native_vulkan"},{"sensor_backend","spectral_vulkan"},{"utc_origin",voxel->snapshot()->utcOrigin},
+        {"stable_samples_per_band",benchmarkFrames-2},{"first_frame_ms",firstFrameMs},{"tick",voxel->snapshot()->tick},
+        {"eye",rendered.eye},{"target",rendered.target},{"up",rendered.up},{"fov_rad",rendered.verticalFovRadians},
+        {"size",{image.width(),image.height()}},{"scene_revision",voxel->snapshot()->revision},
+        {"ground_revision",view.property("nativeGroundRevision").toULongLong()},
+        {"terrain_pending",view.property("nativeTerrainPending").toBool()},
+        {"terrain_tiles",view.property("nativeTerrainTiles").toUInt()}};
+    std::ofstream(QDir(directory).filePath("qt-taipei.json").toStdString())<<report.dump(2)<<'\n';
+    std::cout<<"PASS: Qt project native Vulkan first frame in "<<firstFrameMs<<" ms\n";
+
+    for(const auto* band:{"TV","SWIR","MWIR","LWIR"}) {
+        installSceneSpectralOutput(view,band);
+        std::vector<double> samples,totals,frames;
+        std::vector<std::vector<double>> gpuStages,hostStages;
+        double firstSensorMs=0,firstViewportMs=0;
+        QImage spectral;
+        for(int sample=0;sample<benchmarkFrames;++sample) {
+            QElapsedTimer frameTimer;frameTimer.start();
+            spectral=view.renderAndGrabFrame();
+            const double viewportMs=frameTimer.nsecsElapsed()*1e-6;
+            if(spectral.isNull()||view.property("renderBackend").toString()!="spectral_vulkan")
+                throw std::runtime_error("scene spectral capture failed: "+view.property("nativeRenderError").toString().toStdString());
+            vsgraysim::earth::NativeEarthCamera sensorCamera;
+            require(view.readPresentationCamera(sensorCamera)&&sensorCamera.eye==rendered.eye&&
+                sensorCamera.target==rendered.target&&sensorCamera.up==rendered.up&&
+                sensorCamera.verticalFovRadians==rendered.verticalFovRadians&&
+                view.property("spectralSceneTick").toULongLong()==0,"spectral camera or scene time drifted");
+            if(sample==0){firstSensorMs=view.property("spectralTotalMs").toDouble();firstViewportMs=viewportMs;}
+            if(sample>=2) {samples.push_back(view.property("spectralFrameMs").toDouble());totals.push_back(view.property("spectralTotalMs").toDouble());frames.push_back(viewportMs);
+                const auto gpu=view.property("spectralGpuStagesMs").toString();
+                if(!gpu.isEmpty())gpuStages.push_back(Json::parse(gpu.toStdString()).get<std::vector<double>>());
+                const auto host=view.property("spectralHostStagesMs").toString();
+                if(!host.isEmpty())hostStages.push_back(Json::parse(host.toStdString()).get<std::vector<double>>());
+            }
+        }
+        view.setProperty("spectralCaptureProducts",true);
+        spectral=view.renderAndGrabFrame();
+        view.setProperty("spectralCaptureProducts",false);
+        for(const auto& [key,suffix]:{std::pair{"spectralP0","-p0-rgba32f.bin"},std::pair{"spectralRaw","-raw-rgba32f.bin"}}) {
+            const auto values=view.property(key).toByteArray();
+            require(values.size()==spectral.width()*spectral.height()*16,"invalid spectral product size");
+            std::ofstream file(QDir(directory).filePath(QString::fromLatin1(band)+suffix).toStdString(),std::ios::binary);
+            file.write(values.data(),values.size());require(bool(file),"cannot save spectral diagnostic product");
+        }
+        const auto longRaw=view.property("spectralLongRaw").toByteArray();
+        if(!longRaw.isEmpty()) {
+            require(longRaw.size()==spectral.width()*spectral.height()*16,"long RAW size");
+            std::ofstream file(QDir(directory).filePath(QString::fromLatin1(band)+"-long-raw-rgba32f.bin").toStdString(),std::ios::binary);
+            file.write(longRaw.data(),longRaw.size());require(bool(file),"long RAW save");
+        }
+        require(spectral.save(QDir(directory).filePath(QString::fromLatin1(band)+".png")),"spectral PNG failed");
+        std::sort(samples.begin(),samples.end());
+        std::sort(totals.begin(),totals.end());
+        std::sort(frames.begin(),frames.end());
+        Json stageMetrics=Json::array();
+        if(!gpuStages.empty())for(size_t stage=0;stage<gpuStages.front().size();++stage) {
+            std::vector<double> values;for(const auto& sample:gpuStages)values.push_back(sample.at(stage));
+            std::sort(values.begin(),values.end());stageMetrics.push_back({{"median_ms",values[values.size()/2]},
+                {"p95_ms",values[size_t(std::ceil(values.size()*.95))-1]}});
+        }
+        Json hostMetrics=Json::array();
+        if(!hostStages.empty())for(size_t stage=0;stage<hostStages.front().size();++stage) {
+            std::vector<double> values;for(const auto& sample:hostStages)values.push_back(sample.at(stage));
+            std::sort(values.begin(),values.end());hostMetrics.push_back({{"median_ms",values[values.size()/2]},
+                {"p95_ms",values[size_t(std::ceil(values.size()*.95))-1]}});
+        }
+        report["bands"][band]={{"host_stages_submit_readback_convert",hostMetrics},{"gpu_stages_trace_shade_lens_detector_isp",stageMetrics},{"environment",Json::parse(view.property("spectralEnvironmentParameters").toString().toStdString())},{"sensor",Json::parse(view.property("spectralSensorParameters").toString().toStdString())},
+            {"tick",view.property("spectralSceneTick").toULongLong()},
+            {"first_sensor_frame_ms",firstSensorMs},{"first_viewport_frame_ms",firstViewportMs},
+            {"viewport_frame_median_ms",frames[frames.size()/2]},{"viewport_frame_p95_ms",frames[size_t(std::ceil(frames.size()*.95))-1]},{"total_preview_median_ms",totals[totals.size()/2]},{"total_preview_p95_ms",totals[size_t(std::ceil(totals.size()*.95))-1]},
+            {"render_readback_median_ms",samples[samples.size()/2]},
+            {"render_readback_p95_ms",samples[size_t(std::ceil(samples.size()*.95))-1]},{"size",{spectral.width(),spectral.height()}}};
+    }
+    if(voxel->snapshot()->objects.contains("air-f16")&&voxel->snapshot()->objects.contains("ah64-body")) {
+        const auto before=voxel->snapshot();auto* runtime=const_cast<VoxelSceneFeature*>(voxel)->runtime();
+        runtime->setPaused(false);runtime->advanceTo(before->fixedStep,1);runtime->setPaused(true);
+        const auto after=runtime->snapshot();require(after->tick==1,"airborne scene did not advance one authoritative tick");
+        for(const auto* id:{"air-f16","ah64-body"}) {
+            const auto& old=before->objects.at(id);const auto& moved=after->objects.at(id);
+            const auto p=old.pose(0,before->fixedStep)*glm::dvec3();
+            const auto q=moved.pose(1,after->fixedStep)*glm::dvec3();
+            require(glm::length(q-p-old.velocity*before->fixedStep)<1e-8,"aircraft motion lost scene time or metre units");
+        }
+        for(const auto* id:{"ah64-main-rotor","ah64-tail-rotor"}) {
+            const auto& part=after->objects.at(id);const auto& drive=*part.rotor;
+            const auto pose=part.pose(after->tick,after->fixedStep);
+            const auto expected=after->objects.at(drive.carrier).pose(after->tick,after->fixedStep)*vsgraysim::earth::spatial::translation(drive.pivot)*
+                vsgraysim::earth::spatial::rotation(glm::radians(drive.phaseDeg)+after->timeSeconds()*drive.rpm*(glm::pi<double>()/30.),drive.axis);
+            for(int c=0;c<4;++c)for(int r=0;r<4;++r)require(std::abs(pose[c][r]-expected[c][r])<1e-8,"rotor pose disagrees with scene clock");
+            const auto& skin=part.surface();unsigned hits=0;
+            for(size_t i=0;i+2<skin.indices().size()&&hits<3;i+=3*std::max(size_t(1),skin.indices().size()/120)) {
+                const auto a=skin.vertices()[skin.indices()[i]],b=skin.vertices()[skin.indices()[i+1]],c=skin.vertices()[skin.indices()[i+2]];
+                const auto point=(a+b+c)/3.;const auto cross=glm::cross(b-a,c-a);
+                if(glm::length(cross)<1e-10||glm::length(point)<1.)continue;
+                const auto n4=pose*glm::dvec4(glm::normalize(cross),0.);const glm::dvec3 normal(n4.x,n4.y,n4.z);
+                const auto origin=pose*point+normal*.15;
+                const auto occupied=runtime->raycast(origin,-normal,.3),collision=runtime->rigidRaycast(origin,-normal,.3);
+                if(occupied&&collision&&occupied->object==id&&collision->object==id&&std::abs(occupied->distance-collision->distance)<.003)++hits;
+            }
+            require(hits==3,"rotating airframe optical surface and collision queries disagreed");
+            report["motion_check"][id]={{"rpm",drive.rpm},{"matched_rays",hits}};
+        }
+        const auto moving=view.renderAndGrabFrame();
+        require(!moving.isNull()&&view.property("spectralSceneTick").toULongLong()==1,"sensor did not consume advanced rotor snapshot");
+        require(moving.save(QDir(directory).filePath("LWIR-motion.png")),"cannot save moving snapshot");
+        report["motion_check"]["tick"]=1;
+    }
+    installNativeVoxelOutput(view);
+    QElapsedTimer restoreTimer;restoreTimer.start();
+    QImage restored;
+    while(restoreTimer.elapsed()<30000) {
+        view.renderFrame();pump(20);
+        if(view.property("renderBackend").toString()=="native_vulkan") {
+            restored=view.renderAndGrabFrame();
+            if(!restored.isNull())break;
+        }
+    }
+    if(restored.isNull()||view.property("renderBackend").toString()!="native_vulkan") {
+        std::cerr<<"Restore state ready="<<view.isReady()<<" visible="<<view.isVisible()<<" backend="
+            <<view.property("renderBackend").toString().toStdString()<<" detail="
+            <<view.property("nativeRenderError").toString().toStdString()<<'\n';
+        for(auto* window:QGuiApplication::allWindows())std::cerr<<"window "<<window->objectName().toStdString()
+            <<" exposed="<<window->isExposed()<<" visible="<<window->isVisible()<<" width="<<window->width()<<'\n';
+    }
+    require(!restored.isNull()&&view.property("renderBackend").toString()=="native_vulkan",
+        "failed to restore native scene after spectral preview");
+    report["native_restore_verified"]=true;
+    report["native_restore_ms"]=restoreTimer.elapsed();
+    if(recordMotion) {
+        Json motionCameras;
+        std::ifstream(std::filesystem::path(topic.toStdString()).parent_path()/"capture-cameras.json")>>motionCameras;
+        auto* runtime=const_cast<VoxelSceneFeature*>(voxel)->runtime();
+        const auto origin=runtime->snapshot();
+        require(origin->objects.contains("vessel")&&origin->ocean,"motion capture needs the shared sea and vessel");
+        const auto frames=QDir(directory).filePath("frames");require(QDir().mkpath(frames),"motion directory failed");
+        std::vector<double> simulationTimes,renderTimes,combinedTimes;
+        const std::array<std::string,4> names{"overview","fighter","helicopter","ship"};
+        for(int frame=0;frame<300;++frame) {
+            const int segment=frame/75;
+            const auto& name=names[segment];
+            const auto& shot=motionCameras.at(name);
+            const auto vector=[](const auto& p){return vsg::dvec3(p[0].template get<double>(),p[1].template get<double>(),p[2].template get<double>());};
+            motionEye=vector(shot.at("eye_m"));motionTarget=vector(shot.at("target_m"));motionCamera=true;
+            followObject=shot.value("follow_object",std::string{});
+            if(!followObject.empty())followOrigin=simcore::toScene(origin->objects.at(followObject).pose(origin->tick,origin->fixedStep)*glm::dvec3{});
+            QElapsedTimer clock;clock.start();
+            runtime->setPaused(false);const auto step=runtime->advanceTo(origin->timeSeconds()+(frame+1)*.04,4);runtime->setPaused(true);
+            require(!step.pendingSteps,"motion footage lost a fixed simulation step");
+            simulationTimes.push_back(clock.nsecsElapsed()*1e-6);
+            clock.restart();const auto pixels=view.renderAndGrabFrame();renderTimes.push_back(clock.nsecsElapsed()*1e-6);
+            combinedTimes.push_back(simulationTimes.back()+renderTimes.back());
+            require(!pixels.isNull()&&view.property("renderBackend").toString()=="native_vulkan","native motion frame failed");
+            require(pixels.save(QDir(frames).filePath(QString("frame-%1.png").arg(frame,4,10,QChar('0')))),"motion frame save failed");
+        }
+        const auto moving=runtime->snapshot();
+        require(!moving->ocean->wakes.empty()&&!moving->ocean->foam.empty(),"vessel did not generate wake and foam history");
+        report["motion_video"]={{"fps",25},{"frames",300},{"time_seconds",moving->timeSeconds()},
+            {"wakes",moving->ocean->wakes.size()},{"foam",moving->ocean->foam.size()},{"segments",names}};
+        for(size_t segment=0;segment<names.size();++segment) {
+            const auto stats=[&](const std::vector<double>& values) {
+                std::vector<double> samples(values.begin()+segment*75+3,values.begin()+(segment+1)*75);
+                std::sort(samples.begin(),samples.end());
+                return Json{{"median_ms",samples[36]},{"p95_ms",samples[68]},{"samples",72}};
+            };
+            report["motion_video"]["by_segment"][names[segment]]={{"simulation_40ms",stats(simulationTimes)},
+                {"native_frame",stats(renderTimes)},{"simulation_plus_capture",stats(combinedTimes)}};
+        }
+        std::sort(simulationTimes.begin(),simulationTimes.end());std::sort(renderTimes.begin(),renderTimes.end());
+        std::sort(combinedTimes.begin(),combinedTimes.end());
+        report["motion_video"]["simulation_40ms_step_median_ms"]=simulationTimes[150];
+        report["motion_video"]["simulation_40ms_step_p95_ms"]=simulationTimes[284];
+        report["motion_video"]["native_frame_median_ms"]=renderTimes[150];
+        report["motion_video"]["native_frame_p95_ms"]=renderTimes[284];
+        report["motion_video"]["simulation_plus_capture_median_ms"]=combinedTimes[150];
+        report["motion_video"]["simulation_plus_capture_p95_ms"]=combinedTimes[284];
+        for(const auto* band:{"TV","SWIR","MWIR","LWIR"}) {
+            installSceneSpectralOutput(view,band);
+            const auto pixels=view.renderAndGrabFrame();
+            require(!pixels.isNull()&&view.property("spectralSceneTick").toULongLong()==moving->tick,"moving spectrum did not use the final shared snapshot");
+            require(pixels.save(QDir(directory).filePath(QString("wake-%1.png").arg(band))),"moving spectrum image save failed");
+        }
+    }
+    if(recordSequence) {
+        Json cameras;std::ifstream(std::filesystem::path(topic.toStdString()).parent_path()/"sequence-cameras.json")>>cameras;
+        auto* runtime=const_cast<VoxelSceneFeature*>(voxel)->runtime();
+        const auto initial=runtime->snapshot();
+        const auto frames=QDir(directory).filePath("frames");require(QDir().mkpath(frames),"sequence frame directory failed");
+        const std::map<int,std::string> stages{{33,"01-ship-launch"},{78,"02-air-launch"},{121,"03-first-flash"},
+            {132,"04-breakup"},{175,"05-falling"},{230,"06-descending"},{295,"07-water"}};
+        Json evidence=Json::array();std::vector<double> simulation,rendering,breaks;
+        size_t initialCells=initial->objects.at("ah64-body").volume->occupiedCount();
+        double initialMass=initial->objects.at("ah64-body").massKg();
+        size_t maximumPieces=0;double finalHeight=100.;
+        for(int frame=0;frame<300;++frame) {
+            const char* shot=frame<50?"ship-launch":frame<100?"air-launch":frame<200?"impact":"falling";
+            const auto& camera=cameras.at(shot);const auto vector=[](const auto& p){return vsg::dvec3(p[0].template get<double>(),p[1].template get<double>(),p[2].template get<double>());};
+            motionEye=vector(camera.at("eye_m"));motionTarget=vector(camera.at("target_m"));motionCamera=true;
+            followObject=camera.at("follow_object").get<std::string>();
+            followOrigin=simcore::toScene(initial->objects.at(followObject).pose(initial->tick,initial->fixedStep)*glm::dvec3{});
+            QElapsedTimer clock;clock.start();runtime->setPaused(false);
+            const auto advanced=runtime->advanceTo(initial->timeSeconds()+(frame+1)*.04,16);runtime->setPaused(true);
+            require(!advanced.pendingSteps,"visual sequence skipped authoritative fixed steps");
+            const double stepMs=clock.nsecsElapsed()*1e-6;simulation.push_back(stepMs);
+            if(advanced.events)breaks.push_back(stepMs);
+            const auto state=runtime->snapshot();
+            size_t cells=0,pieces=0;double mass=0.;
+            for(const auto& [id,body]:state->objects)if(id=="ah64-body"||body.parentId=="ah64-body") {
+                cells+=body.volume->occupiedCount();mass+=body.massKg();if(body.massKg()>1.)++pieces;
+            }
+            require(cells==initialCells&&std::abs(mass-initialMass)<1e-5*initialMass,"authored structural cut lost material");
+            maximumPieces=std::max(maximumPieces,pieces);
+            finalHeight=(state->objects.at("ah64-body").pose(state->tick,state->fixedStep)*glm::dvec3{}).y;
+            clock.restart();auto image=view.renderAndGrabFrame();rendering.push_back(clock.nsecsElapsed()*1e-6);
+            require(!image.isNull()&&view.property("renderBackend").toString()=="native_vulkan","sequence native frame failed");
+            require(image.save(QDir(frames).filePath(QString("frame-%1.png").arg(frame,4,10,QChar('0')))),"sequence PNG failed");
+            if(const auto stage=stages.find(frame);stage!=stages.end()) {
+                const auto folder=QDir(directory).filePath(QString::fromStdString(stage->second));QDir().mkpath(folder);
+                image.save(QDir(folder).filePath("RGB.png"));
+                Json record={{"stage",stage->second},{"tick",state->tick},{"time_seconds",state->timeSeconds()},
+                    {"pieces",pieces},{"height_m",finalHeight},{"simulation_ms",stepMs}};
+                vsgraysim::earth::NativeEarthCamera stageCamera;
+                require(view.readPresentationCamera(stageCamera),"missing sequence camera");
+                record["camera"]={{"eye",stageCamera.eye},{"target",stageCamera.target},{"up",stageCamera.up}};
+                for(const auto* band:{"TV","SWIR","MWIR","LWIR"}) {
+                    installSceneSpectralOutput(view,band);view.setProperty("spectralCaptureProducts",true);
+                    clock.restart();image=view.renderAndGrabFrame();view.setProperty("spectralCaptureProducts",false);
+                    const double firstMs=clock.nsecsElapsed()*1e-6;
+                    require(!image.isNull()&&view.property("spectralSceneTick").toULongLong()==state->tick,"sequence spectral time mismatch");
+                    vsgraysim::earth::NativeEarthCamera spectralCamera;
+                    require(view.readPresentationCamera(spectralCamera)&&spectralCamera.eye==stageCamera.eye&&
+                        spectralCamera.target==stageCamera.target&&spectralCamera.up==stageCamera.up,"sequence spectral camera changed");
+                    for(const auto& [key,suffix]:{std::pair{"spectralP0","-p0-rgba32f.bin"},std::pair{"spectralRaw","-raw-rgba32f.bin"}}) {
+                        const auto values=view.property(key).toByteArray();
+                        require(values.size()==image.width()*image.height()*16,"sequence diagnostic dimensions mismatch");
+                        std::ofstream file(QDir(folder).filePath(QString(band)+suffix).toStdString(),std::ios::binary);
+                        file.write(values.data(),values.size());require(bool(file),"sequence diagnostic write failed");
+                    }
+                    require(image.save(QDir(folder).filePath(QString(band)+".png")),"sequence spectral PNG failed");
+                    record["bands"][band]={{"first_viewport_ms",firstMs},{"sensor",Json::parse(view.property("spectralSensorParameters").toString().toStdString())}};
+                }
+                evidence.push_back(record);installNativeVoxelOutput(view);
+                QElapsedTimer restoring;restoring.start();
+                do {view.renderFrame();pump(20);}while(view.property("renderBackend").toString()!="native_vulkan"&&restoring.elapsed()<30000);
+                require(view.property("renderBackend").toString()=="native_vulkan","sequence native restore failed");
+            }
+        }
+        const auto state=runtime->snapshot();
+        require(maximumPieces>=2&&finalHeight<50.,"helicopter did not separate and fall under gravity");
+        require(state->objects.at("ship-prop").massKg()==0.&&state->objects.at("air-prop").massKg()==0.,"cinematic props survived their authored end time");
+        require(state->objects.at("ah64-tail-rotor").rotor->carrier!="ah64-body","tail rotor did not follow the separated tail");
+        require(state->objects.at("ah64-main-rotor").rotor->rpmAt(state->timeSeconds())==0.,"damaged rotor failed to spin down");
+        const auto sensor=vsgraysim::earth::makeVoxelSceneSensorData(state);
+        for(const auto& [id,body]:state->objects)if(body.parentId=="ah64-body"||id=="ah64-body") {
+            const auto hit=std::find_if(sensor.instances.begin(),sensor.instances.end(),[&](const auto& instance){return instance.id==id;});
+            require(hit!=sensor.instances.end()&&hit->transform==(body.pose(state->tick,state->fixedStep)),"debris sensor transform disagreed with physics");
+        }
+        const auto statistics=[](std::vector<double> a){std::sort(a.begin(),a.end());return Json{{"median_ms",a[a.size()/2]},{"p95_ms",a[size_t(std::ceil(a.size()*.95))-1]},{"max_ms",a.back()}};};
+        report["visual_sequence"]={{"frames",300},{"fps",25},{"maximum_pieces",maximumPieces},{"mass_conserved",true},
+            {"simulation_40ms",statistics(simulation)},{"native_frame",statistics(rendering)},{"event_updates",breaks},{"stages",evidence}};
+    }
+    std::ofstream(QDir(directory).filePath("spectral.json").toStdString())<<report.dump(2);
+}
+
+void captureNativeProject(const QString& topic,const QString& directory,const QString& statusFile={},bool inspectMaterials=false) {
+    using namespace vsgraysim::viewport3d;
+    using Json=nlohmann::json;
+    Json document;
+    std::ifstream(topic.toStdString())>>document;
+    auto config=ViewportConfig::fromTopicFile(topic.toStdString());
+    vsgraysim::earth::VoxelSceneSnapshotPtr published;
+    if(!statusFile.isEmpty()) {
+        Json status;
+        std::ifstream(statusFile.toStdString())>>status;
+        vsgraysim::VoxelSceneReadView read;
+        published=read.update(status.at("earth").at("voxel_scene"));
+        require(bool(published->publishedCloud),"backend scene has no cloud volume");
+    }
+    bool bound=false;
+    const auto entries=config.entries();
+    for(const auto& entry:entries)if(entry.id==VoxelSceneFeature::kId) {
+        auto params=entry.params;
+        params["paused"]=true;
+        if(published)params["external_only"]=true;
+        config.add(entry.id,params);
+    }
+    for(const auto* layer:{"reference_grid","trajectory","trail","sensor_fov","engagement_visual"})
+        config.setEnabled(layer,false);
+    const auto camera=document.at("camera");
+    const auto local=[&](const char* key) {
+        const auto point=camera.at(key).get<std::array<double,3>>();
+        return vsg::dvec3(point[0],point[1],point[2]);
+    };
+
+    Viewport3DView view;
+    view.resize(1440,900);
+    installNativeVoxelOutput(view);
+    view.applyConfig(config);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    std::optional<simcore::geo::CameraPose> matchedPose;
+    QObject::connect(&view,&Viewport3DView::beforeFrameTick,&view,[&] {
+        auto* feature=view.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+        if(published&&!bound&&view.isReady()&&feature){feature->bindSnapshot(published);bound=true;}
+        const auto scene=feature?feature->snapshot():nullptr;
+        if(!scene||!view.camera())return;
+        const auto target=local("target_m");
+        matchedPose=simcore::geo::workspaceEarthCamera(scene->anchor,false,{},target,local("eye_m")-target);
+        if(auto look=view.camera()->viewMatrix.cast<vsg::LookAt>()) {
+            look->eye=matchedPose->eye;
+            look->center=matchedPose->center;
+            look->up=matchedPose->up;
+        }
+        if(auto projection=view.camera()->projectionMatrix.cast<vsg::Perspective>()) {
+            const auto clip=simcore::geo::cameraClip(*matchedPose);
+            projection->fieldOfViewY=60.;
+            projection->nearDistance=clip.first;
+            projection->farDistance=clip.second;
+        }
+    });
+    view.show();
+    view.setAutoFrame(true,30);
+    while(elapsed.elapsed()<55000) {
+        pump(20);
+        const auto* feature=view.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+        if(feature&&!feature->lastError().empty())throw std::runtime_error(feature->lastError());
+        if(matchedPose&&view.property("renderBackend").toString()==QStringLiteral("native_vulkan")&&
+           view.property("nativePresentedRevision").toULongLong()>0) break;
+    }
+    require(matchedPose&&view.property("renderBackend").toString()==QStringLiteral("native_vulkan"),
+        "Qt did not present the project through native Vulkan");
+    const auto firstFrameMs=elapsed.elapsed();
+    view.setAutoFrame(false);
+    for(int i=0;i<12;++i) {view.renderFrame();pump(35);}
+    QElapsedTimer terrainDeadline;
+    terrainDeadline.start();
+    while(view.property("nativeTerrainPending").toBool()&&terrainDeadline.elapsed()<20000) {
+        view.renderFrame();
+        pump(75);
+    }
+    const auto image=view.renderAndGrabFrame();
+    const auto stem=inspectMaterials?QStringLiteral("qt-project"):QStringLiteral("qt-taipei");
+    require(!image.isNull()&&QDir().mkpath(directory)&&image.save(QDir(directory).filePath(stem+".png")),
+        "cannot save Qt project native Vulkan output");
+    const auto* voxel=view.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+    require(voxel->snapshot()->tick==(published?published->tick:0),"Qt authoring scene advanced during the matched-camera capture");
+    vsgraysim::earth::NativeEarthCamera rendered;
+    require(view.readPresentationCamera(rendered),"cannot read back Qt presentation camera");
+    Json report={{"backend","native_vulkan"},{"first_frame_ms",firstFrameMs},{"tick",voxel->snapshot()->tick},
+        {"eye",rendered.eye},{"target",rendered.target},{"up",rendered.up},{"fov_rad",rendered.verticalFovRadians},
+        {"size",{image.width(),image.height()}},{"scene_revision",voxel->snapshot()->revision},
+        {"ground_revision",view.property("nativeGroundRevision").toULongLong()},
+        {"terrain_pending",view.property("nativeTerrainPending").toBool()},
+        {"terrain_tiles",view.property("nativeTerrainTiles").toUInt()}};
+    if(published) {
+        report["cloud_sha256"]=view.property("nativePresentedCloudHash").toString().toStdString();
+        require(report["cloud_sha256"]==published->publishedCloud->sha256,"Qt cloud publication missing from presentation");
+        report["cloud_revision"]=published->publishedCloud->revision;
+        report["cloud_field_tick"]=published->publishedCloud->fieldTick;
+    }
+    if(inspectMaterials) {
+        using M=vsgraysim::render::MaterialView;
+        for(const auto [mode,layer]:{std::pair{M::BaseColor,6}, {M::Roughness,9}, {M::Metalness,10},
+                {M::Occlusion,11}, {M::Normal,12}, {M::GeometricNormal,13}, {M::Shaded,0}}) {
+            require(view.setMaterialView(mode),"view rejected material layer");
+            for(int n=0;n<30;++n) {
+                view.renderFrame();
+                pump(15);
+                if(view.property("nativePresentedLayer").toInt()==layer)break;
+            }
+            require(view.property("renderBackend").toString()=="native_vulkan"&&
+                    view.property("nativePresentedLayer").isValid()&&view.property("nativePresentedLayer").toInt()==layer,
+                    "material view left native Vulkan");
+            auto channel=view.grabFrame();
+            require(!channel.isNull()&&channel.size()==image.size(),"invalid material capture");
+            if(layer==6||layer==12)require(channel.save(QDir(directory).filePath(stem+QString("-%1.png").arg(layer))),
+                                          "cannot save native diagnostic");
+            report["layers"].push_back(layer);
+        }
+    }
+    std::ofstream(QDir(directory).filePath(stem+".json").toStdString())<<report.dump(2)<<'\n';
+    std::cout<<"PASS: Qt project native Vulkan first frame in "<<firstFrameMs<<" ms\n";
+
+    if(published||inspectMaterials)return;
+    using namespace vsgraysim::earth;
+    NativeEarthViewSession trackView;
+    auto initial=std::make_shared<VoxelSceneSnapshot>(*voxel->snapshot());
+    initial->objects.at("aircraft").provenance["visual_flight_trail"]=true;
+    initial->objects.at("aircraft").velocity={20.,0.,0.};
+    NativeEarthViewRequest trackRequest{initial,initial->anchor,rendered,false,false};
+    trackRequest.overlays.observedTracks=true;
+    require(trackView.prepare(trackRequest).view.overlayLines.empty(),"observed route drew a future segment");
+    auto advanced=std::make_shared<VoxelSceneSnapshot>(*initial);
+    advanced->tick+=5;
+    ++advanced->revision;
+    trackRequest.snapshot=advanced;
+    const auto route=trackView.prepare(trackRequest).view.overlayLines;
+    require(route.size()==1&&route.front().to[0]-route.front().from[0]==2.f,
+        "observed route segment did not use two published positions");
+    require(trackView.prepare(trackRequest).view.overlayLines==route,"paused rendering duplicated the observed route");
+    trackRequest.snapshot=initial;
+    require(trackView.prepare(trackRequest).view.overlayLines.empty(),"rewind kept an old observed route segment");
+}
+
+void captureNativeFlightHud(const QString& topic,const QString& directory) {
+    using namespace vsgraysim::viewport3d;
+    vsgraysim::gui::SceneDesignerWindow window({}, {}, nullptr,topic);
+    window.resize(1200,800);
+    window.show();
+    require(QDir().mkpath(directory),"cannot create cockpit capture directory");
+    QElapsedTimer timer;
+    timer.start();
+    Viewport3DView* viewport=nullptr;
+    VoxelSceneFeature* voxel=nullptr;
+    while(!viewport&&timer.elapsed()<60000) {
+        pump(40);
+        for(auto* view:window.findChildren<Viewport3DView*>()) {
+            auto* scene=view->featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+            if(scene&&!scene->lastError().empty())throw std::runtime_error(scene->lastError());
+            if(view->isVisible()&&scene&&scene->runtime()&&scene->snapshot()->objects.count("aircraft")) {
+                viewport=view;
+                voxel=scene;
+                break;
+            }
+        }
+    }
+    require(viewport&&voxel,"Cockpit fixture did not load");
+    std::cout<<"Qt cockpit scene ready after "<<timer.elapsed()<<" ms\n";
+    viewport->setAutoFrame(false);
+    voxel->runtime()->setPaused(true);
+    const auto snapshot=voxel->snapshot();
+    const auto& aircraft=snapshot->objects.at("aircraft");
+    vsg::dvec3 position,scale;
+    vsg::dquat rotation;
+    require(vsg::decompose(simcore::toScene(aircraft.pose(snapshot->tick,snapshot->fixedStep)),position,rotation,scale),
+        "invalid published aircraft pose");
+    const auto angles=simcore::headingAngles(rotation);
+    const auto& v=aircraft.velocity;
+    const auto id=AircraftCockpitFeature::kId;
+    require(viewport->addFeature(id,{{"view_mode","pilot"},{"scene_exterior",true},{"cockpit_category","fighter"}}),
+        "could not attach flight HUD");
+    auto* cockpit=viewport->featureAs<AircraftCockpitFeature>(id);
+    require(cockpit!=nullptr,"flight HUD feature missing");
+    const nlohmann::json telemetry={{"scene_object","aircraft"},{"position",{position.x,position.y,position.z}},
+        {"velocity",{v.x,v.y,v.z}},{"speed",glm::length(v)},{"yaw",angles.x},{"pitch",angles.y},{"roll",angles.z},
+        {"sim_time",snapshot->timeSeconds()}};
+    cockpit->setAircraft(telemetry,true);
+    cockpit->configure({{"look_yaw_deg",21.},{"look_pitch_deg",-13.}});
+    vsgraysim::earth::NativeEarthCamera camera;
+    require(cockpit->readNativeCamera(camera),"could not build the native cockpit camera");
+    const auto old=AircraftCockpitFeature::pilotCamera(snapshot->anchor,telemetry,21.,-13.);
+    const auto vector=[](const auto& p){return vsg::dvec3(p[0],p[1],p[2]);};
+    require(vsg::length(vector(camera.eye)-old.eye)<1.e-5&&vsg::length(vector(camera.target)-old.center)<1.e-5&&
+        vsg::length(vector(camera.up)-old.up)<1.e-8,"native camera changed the published pose or head axes");
+    cockpit->configure({{"look_yaw_deg",0.},{"look_pitch_deg",0.}});
+    const auto draw=[&](bool visible,const QString& name) {
+        cockpit->configure({{"hud",visible}});
+        QElapsedTimer frameDeadline;
+        frameDeadline.start();
+        while(frameDeadline.elapsed()<15000) {
+            viewport->renderFrame();
+            pump(30);
+            if(viewport->property("renderBackend").toString()==QStringLiteral("native_vulkan")&&
+               viewport->property("nativePresentedHudLines").isValid()&&
+               (viewport->property("nativePresentedHudLines").toULongLong()>50)==visible) {
+                const auto shot=viewport->renderAndGrabFrame();
+                require(!shot.isNull()&&shot.save(QDir(directory).filePath(name)),"cannot read back flight HUD");
+                return shot;
+            }
+        }
+        throw std::runtime_error("native Vulkan swapchain did not display the requested flight HUD state");
+    };
+    const auto on=draw(true,QStringLiteral("flight-hud-on.png"));
+    const auto off=draw(false,QStringLiteral("flight-hud-off.png"));
+    require(on!=off&&voxel->snapshot()==snapshot&&snapshot->objects.count("aircraft"),
+        "HUD visibility did not change pixels independently from simulation truth");
+    std::cout<<"PASS: Qt native Vulkan flight HUD on/off with unchanged world snapshot\n";
+
+    using namespace vsgraysim;
+    auto& broker=BrokerNet::instance();
+    BrokerNet::Config brokerConfig;
+    brokerConfig.enabled=false;
+    broker.startSimRole(brokerConfig);
+    SimDataBroker::instance().serverOnline(true);
+    broker.setFlightControlAvailable(true);
+    PhysicsEngine physics;
+    platform::PlatformManager manager;
+    require(manager.initialize({}),"cannot initialize authoritative cockpit controls");
+    manager.setPhysicsEngine(&physics);
+    platform::MotionState initial;
+    initial.position=simcore::toBody(position);
+    initial.velocity={v.x,v.y,v.z};
+    initial.rotation=simcore::toBody(rotation);
+    initial.yaw=angles.x;initial.pitch=angles.y;initial.roll=angles.z;
+    const auto platformId=manager.createPlatform("座舱验证",platform::PlatformCategory::AIRCRAFT,{},initial);
+    manager.onStart();
+    const auto time=snapshot->timeSeconds();
+    broker.setSimMeta("native_cockpit_acceptance",time,20,false);
+
+    // Use the original operator panel and its input filter over the native
+    // native viewport. Moving it outside the capture leaves all scene pixels
+    // available for comparison.
+    gui::display::AircraftCockpitPanel controls(&window);
+    controls.move(-2000,-2000);
+    controls.show();
+    controls.setSharedSceneTarget(nullptr,viewport);
+    auto* mode=controls.findChild<QComboBox*>("cockpit_view_mode");
+    require(mode,"could not open the operator's original cockpit view");
+    mode->setCurrentIndex(mode->findData("hud"));
+    const auto publishControls=[&] {
+        auto samples=manager.getAllPlatformsSnapshot();
+        for(auto& sample:samples) {
+            sample["scene_object"]="aircraft";
+            sample["sim_time"]=time;
+        }
+        broker.setPlatformTelemetry(samples.dump());
+        controls.updateState({},samples,time,true,false,broker.flightSessionId(),true,platformId);
+    };
+    publishControls();
+    const auto photo=draw(false,QStringLiteral("f16c-native-photo.png"));
+    require(cockpit->spatialPanelActive()&&cockpit->cabinTriangles()>4500,"native F-16 photo and spatial cabin are missing");
+    const auto windows=QGuiApplication::allWindows();
+    const auto native=std::find_if(windows.begin(),windows.end(),[](QWindow* candidate) {
+        return candidate->objectName()==QStringLiteral("nativeVoxelWindow")&&candidate->isExposed();
+    });
+    require(native!=windows.end(),"native cockpit window was not exposed");
+    auto* nativeWindow=*native;
+    const auto click=[&](CabinAction action,double headPitch=0.) {
+        const auto& switches=fighterCabinControls();
+        const auto target=std::find_if(switches.begin(),switches.end(),[&](const auto& item){return item.action==action;});
+        require(target!=switches.end(),"unregistered native cockpit button");
+        vsgraysim::earth::NativeEarthCamera input;
+        require(cockpit->readNativeCamera(input),"invalid native camera when clicking cockpit switch");
+        const double width=nativeWindow->width(),height=nativeWindow->height();
+        const auto p=vsg::inverse(vsg::rotate(simcore::headingRotation(0.,headPitch)))*vsg::dvec3(target->center);
+        const auto focal=height*.5/std::tan(input.verticalFovRadians*.5);
+        const QPointF at(width*.5-p.x*focal/p.z,height*.5+p.y*focal/p.z);
+        require(cockpit->cabinPick(at.x(),at.y(),width,height)==action,"native geometry and clickable switch do not align");
+        for(const auto eventType:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}) {
+            QMouseEvent event(eventType,at,nativeWindow->mapToGlobal(at.toPoint()),Qt::LeftButton,
+                eventType==QEvent::MouseButtonPress?Qt::LeftButton:Qt::NoButton,Qt::NoModifier);
+            QCoreApplication::sendEvent(nativeWindow,&event);
+        }
+    };
+    click(CabinAction::LeftControl);
+    const auto controlPage=draw(false,QStringLiteral("f16c-native-mfd-control.png"));
+    require(photo!=controlPage,"native MFD button did not change the displayed flight data");
+    click(CabinAction::PanelLight);
+    const auto lamp=draw(false,QStringLiteral("f16c-native-panel-bright.png"));
+    require(controlPage!=lamp,"native panel dimmer did not update instrument luminance");
+    FlightControlCommand command;
+    click(CabinAction::NavLights);
+    require(!broker.pollFlightControl(&command),"native physical switch bypassed the control lease");
+    auto* take=controls.findChild<QPushButton*>("flight_take_control");
+    require(take&&take->isEnabled(),"native cockpit lost the existing control acquisition flow");
+    take->click();
+    const auto acknowledge=[&] {
+        require(broker.pollFlightControl(&command),"native operator action did not reach the simulation");
+        const auto result=manager.applyFlightControl(command,time);
+        require(result.stage=="applied","simulation did not apply the cockpit command");
+        broker.completeFlightControl(result);
+        publishControls();
+    };
+    acknowledge();
+    click(CabinAction::NavLights);
+    acknowledge();
+    require(command.aircraft_system&&command.aircraft_system->channel=="nav_lights"&&
+        manager.getPlatformSnapshot(platformId).at("flight_control").at("systems").at("nav_lights")==true,
+        "native switch did not return the authoritative navigation lights state");
+    draw(false,QStringLiteral("f16c-native-navigation-lights.png"));
+    require(voxel->snapshot()==snapshot&&snapshot->objects.count("aircraft"),
+        "native cockpit interaction changed the paused voxel world");
+    controls.releaseControl(QStringLiteral("验收完成"));
+    for(const auto& path:gui::display::CockpitProfile::builtInProfiles()) {
+        const auto profile=gui::display::CockpitProfile::load(path);
+        if(profile.id=="f16c")continue;
+        QString error;
+        require(controls.loadCockpitProfile(path,error),"could not switch the native cockpit profile");
+        publishControls();
+        const auto image=draw(false,profile.id+"-native-photo.png");
+        require(cockpit->photoPanelActive()&&!cockpit->spatialPanelActive()&&image!=photo,
+            "alternative cockpit did not render its own native photo and instruments");
+    }
+    controls.hide();
+    manager.shutdown();
+    broker.stop();
+    SimDataBroker::instance().serverOnline(false);
+    std::cout<<"PASS: Qt native Vulkan photo instruments, MFD, panel dimmer and leased navigation-light state\n";
+}
+
+void captureSolidWindow(const QString& topic,const QString& output,bool section=false) {
+    vsgraysim::gui::SceneDesignerWindow window({}, {}, nullptr,topic);
+    window.resize(1100,760);
+    window.show();
+    QElapsedTimer deadline;deadline.start();
+    while(deadline.elapsed()<45000) {
+        pump(40);
+        for(auto* view:window.findChildren<vsgraysim::viewport3d::Viewport3DView*>()) {
+            const auto count=view->property("nativePresentedSolidInstances").toUInt();
+            if(!count)continue;
+            const auto capture=view->renderAndGrabFrame();
+            require(!capture.isNull()&&capture.save(output),"Qt solid viewport could not save its Vulkan frame");
+            if(section) {
+                const auto allWindows=QGuiApplication::allWindows();
+                const auto native=std::find_if(allWindows.begin(),allWindows.end(),[](QWindow* candidate) {
+                    return candidate->objectName()==QStringLiteral("nativeVoxelWindow")&&candidate->isExposed();
+                });
+                require(native!=allWindows.end(),"Qt native window for section interaction was missing");
+                const auto mid=QPoint((*native)->width()/2,(*native)->height()/2);
+                bool selected=false;
+                QTimer::singleShot(0,qApp,[&] {
+                    if(auto* menu=qobject_cast<QMenu*>(QApplication::activePopupWidget())) {
+                        for(auto* action:menu->actions())if(action->text().contains(QStringLiteral("X 轴"))) {
+                            action->trigger();
+                            selected=true;
+                            break;
+                        }
+                        menu->close();
+                    }
+                });
+                QMouseEvent open(QEvent::MouseButtonPress,mid,(*native)->mapToGlobal(mid),
+                    Qt::RightButton,Qt::RightButton,Qt::AltModifier);
+                QApplication::sendEvent(*native,&open);
+                require(selected,"Qt section axis was not available through the native context menu");
+                pump(300);
+                const auto sectionImage=view->renderAndGrabFrame();
+                require(!sectionImage.isNull()&&sectionImage!=capture&&sectionImage.save(output+".section.png"),
+                    "Qt section did not change the completed Vulkan image");
+                QMouseEvent pick(QEvent::MouseButtonPress,mid,(*native)->mapToGlobal(mid),
+                    Qt::LeftButton,Qt::LeftButton,Qt::AltModifier);
+                QApplication::sendEvent(*native,&pick);
+                require(!view->property("nativeSectionPick").toString().isEmpty(),"Qt did not pick the presented section");
+                std::cout<<"Qt section pick "<<view->property("nativeSectionPick").toString().toStdString()<<'\n';
+            }
+            std::cout<<"PASS: Qt Vulkan swapchain presented "<<count<<" solid instances at tick "
+                     <<view->property("nativePresentedTick").toULongLong()<<'\n';
+            return;
+        }
+    }
+    throw std::runtime_error("Qt Vulkan swapchain did not present a solid voxel frame");
+}
+
+void testAtlasNormals() {
+    using namespace vsgraysim;
+    struct Card : earth::EarthSurfaceSnapshot {
+        Card(bool collapsed, std::optional<std::array<uint8_t,4>> normal) {
+            vertices_={{-1,-1,0},{1,-1,0},{1,1,0},{-1,1,0}};
+            indices_={0,1,2,0,2,3};
+            surface_normals.assign(4,{0,0,1});
+            imagery_width=imagery_height=2;
+            imagery_uv={{0,0},{1,0},{1,1},{0,1}};
+            if(collapsed)imagery_uv.assign(4,{.5f,.5f});
+            const std::array<uint8_t,4> paint{26,122,220,255},material{255,144,64,255};
+            for(int i=0;i<4;++i) {
+                imagery_rgba.insert(imagery_rgba.end(),paint.begin(),paint.end());
+                mr_rgba.insert(mr_rgba.end(),material.begin(),material.end());
+                if(normal)normal_rgba.insert(normal_rgba.end(),normal->begin(),normal->end());
+            }
+        }
+    };
+    render::VulkanSceneRenderer renderer(render::VulkanSceneRenderer::createOffscreenDevice(),{64,64},true);
+    renderer.camera()->viewMatrix=vsg::LookAt::create(vsg::dvec3(0,0,4),vsg::dvec3{},vsg::dvec3(0,1,0));
+    auto sun=vsg::DirectionalLight::create();
+    sun->direction=vsg::normalize(vsg::dvec3(-.55,0,-1));
+    sun->intensity=3.f;
+    uint64_t revision=0;
+    const auto capture=[&](bool collapsed,std::optional<std::array<uint8_t,4>> normal) {
+        renderer.root()->children={sun,earth::makeTerrainDisplay(Card(collapsed,normal),vsg::vec4(1,1,1,1))};
+        renderer.requestCompile();
+        render::FramePixels pixels;
+        require(renderer.frame({1.f,0.,++revision},true,&pixels)&&pixels.bytes.size()==64*64*4,
+            "normal atlas test needs a Vulkan frame");
+        return pixels.bytes;
+    };
+    const auto flat=capture(true,{});
+    const auto neutral=capture(true,std::array<uint8_t,4>{128,128,255,255});
+    const auto tilted=std::array<uint8_t,4>{224,128,211,255};
+    const auto collapsed=capture(true,tilted),textured=capture(false,tilted);
+    const auto difference=[&](const std::vector<uint8_t>& pixels) {
+        int total=0;
+        for(int y=24;y<40;++y)for(int x=24;x<40;++x)for(int channel=0;channel<3;++channel) {
+            const int k=(y*64+x)*4+channel;
+            total+=std::abs(int(flat[k])-int(pixels[k]));
+        }
+        return total/(16.*16.*3.);
+    };
+    require(difference(neutral)<=1.&&difference(collapsed)<=1.,
+        "collapsed atlas coordinates changed the original shading normal");
+    require(difference(textured)>5.,"a valid normal atlas chart did not perturb the normal");
+}
+
+void runRadioFormalCapture(const QString& directory) {
+    using namespace vsgraysim::viewport3d;
+    using nlohmann::json;
+    require(QApplication::platformName()=="xcb","radio acceptance requires the native Vulkan surface");
+    vsgraysim::gui::display::EarthPanel panel;
+    panel.setFixedSize(1060,720);
+    panel.show();
+    QDir root(directory);
+    auto timings=json::array();
+    for (const auto* mode:{"free","ridge","rain-blocked","weather","air-ground","terrestrial","air-ridge","sea-reflection"}) {
+        json status;
+        std::ifstream input(root.filePath(QString::fromUtf8(mode)+".json").toStdString());
+        if (!input) continue;
+        input>>status;
+        const auto& published=status.at("radio_validation");
+        require(published.at("mode")==mode,"capture file does not match its propagation mode");
+        if (std::string_view(mode)=="sea-reflection") {
+            require(published.at("status")=="reflection_geometry_only" && published.at("iq").empty() &&
+                published.at("loss_db").is_null(),"sea reflection must be published as reference geometry only");
+            const auto& overlay=published.at("overlay");
+            const auto segment=[&](const char* kind) -> const json& {
+                const auto position=std::find_if(overlay.begin(),overlay.end(),[&](const json& candidate) {
+                    return candidate.at("kind")==kind;
+                });
+                require(position!=overlay.end(),"required sea reflection stage missing");
+                return *position;
+            };
+            const auto& incident=segment("sea_reflection_incident");
+            const auto& outgoing=segment("sea_reflection_outgoing");
+            const auto& contact=segment("sea_reflection_point");
+            require(incident.at("to")==outgoing.at("from")&&contact.at("from")==incident.at("to"),
+                "reflection segments do not meet at the published contact point");
+        }
+        require(panel.updateContext(status.at("earth"),status.at("sim_time"),true,false),"Qt rejected radio scene context");
+        QElapsedTimer deadline; deadline.start();
+        Viewport3DView* view=nullptr;
+        bool committed=false;
+        while (!committed && deadline.elapsed()<60000) {
+            pump(20);
+            view=panel.findChild<Viewport3DView*>();
+            if (!view||!view->isReady()) continue;
+            auto* feature=view->featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+            const auto* earth=view->featureAs<EarthView>(EarthView::kId);
+            committed=feature&&feature->radioValidation()==published&&earth&&earth->surfaceSnapshot();
+        }
+        if(!committed) {
+            const auto* statusLabel=panel.findChild<QLabel*>("earth_context_status");
+            std::cerr<<"Expected propagation mode="<<mode
+                <<"; status="<<(statusLabel?statusLabel->text().toStdString():"unavailable");
+            if(view) {
+                const auto* feature=view->featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+                std::cerr<<"; ready="<<view->isReady()<<"; automatic frames="<<view->autoFrame()
+                    <<"; archive error="<<view->property("publishedVoxelReadError").toString().toStdString()
+                    <<"; Earth error="<<view->widget()->property("earthLoadError").toString().toStdString()
+                    <<"; rendered propagation packet="<<(feature?feature->radioValidation().dump():"feature unavailable");
+            }
+            std::cerr<<'\n';
+            throw std::runtime_error("Qt scene did not publish the matching propagation snapshot");
+        }
+        view->setAutoFrame(false);
+        pump(20);
+        if (status.at("earth").contains("voxel_camera")) {
+            const auto* feature=view->featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);
+            const auto local=status.at("earth").at("voxel_camera").at("eye_m").get<std::array<double,3>>();
+            const auto eye=simcore::geo::makeEnuToWorldMatrix(feature->snapshot()->anchor)*
+                vsg::dvec3(local[0],local[1],local[2]);
+            const auto look=view->camera()->viewMatrix.cast<vsg::LookAt>();
+            require(look&&vsg::length(look->eye-eye)<1e-3,"Qt viewport did not apply the propagation scene camera");
+        }
+        auto* readout=panel.findChild<QWidget*>("earth_radio_validation");
+        require(readout&&readout->isVisible(),"Qt I/Q panel did not bind the rendered packet");
+        require(view->geometry().bottom()<readout->geometry().top(),"Qt I/Q panel overlaps the native scene");
+        std::vector<double> renderMs;
+        for (int i=0;i<35;++i) {
+            QThread::msleep(18); // VsgQtWidget skips starts within 16 ms of the last submission.
+            const auto serial=view->widget()->property("renderFrameSerial").toULongLong();
+            QElapsedTimer timer;timer.start();
+            view->markActivity();view->renderFrame();view->context().viewer()->deviceWaitIdle();
+            require(view->widget()->property("renderFrameSerial").toULongLong()>serial,"benchmark skipped a Vulkan submission");
+            if (i>=5) renderMs.push_back(timer.nsecsElapsed()/1e6);
+        }
+        std::sort(renderMs.begin(),renderMs.end());
+        QElapsedTimer readback;readback.start();
+        const auto image=view->renderAndGrabFrame();
+        const double readbackMs=readback.nsecsElapsed()/1e6;
+        require(!image.isNull(),"radio Vulkan image unavailable");
+        const auto trace=readout->grab();
+        QImage capture(image.width(),image.height()+trace.height(),QImage::Format_RGB32);
+        QPainter painter(&capture);
+        painter.drawImage(0,0,image);
+        painter.drawPixmap(QRect(0,image.height(),image.width(),trace.height()),trace);
+        painter.end();
+        require(capture.save(root.filePath(QString("qt-%1.png").arg(QString::fromUtf8(mode)))),
+            "could not save radio validation Vulkan capture");
+        timings.push_back({{"mode",mode},{"tick",published.at("tick")},{"selection_revision",published.at("selection_revision")},
+            {"loss_db",published.at("loss_db")},{"render_ms_p50",(renderMs[14]+renderMs[15])*.5},
+            {"render_ms_p95",renderMs[28]},{"render_and_readback_ms",readbackMs}});
+    }
+    require(!timings.empty(),"no propagation snapshots found for capture");
+    std::ofstream(root.filePath("qt-timings.json").toStdString())<<timings.dump(2)<<'\n';
+    panel.hide();
+    pump(20);
 }
 // A Qt timer cannot interrupt a synchronous Vulkan call. Bound this optional
 // manual acceptance run even if driver initialization or a frame blocks.
@@ -159,7 +1070,6 @@ void nativeStreamBenchmark(const std::filesystem::path& root,bool orbital=false)
     require(view.isReady(),"native Earth viewport initialization");
     auto* globe=view.featureAs<EarthView>(EarthView::kId);
     require(globe,"native Earth view unavailable");
-    require(!view.featureAs<RockyMapFeature>(EarthView::kId)->rockyContext(),"voxel startup created a Rocky context");
     view.renderFrame();
     auto viewer=view.context().viewer();
     auto device=view.context().window()->getOrCreateDevice();
@@ -267,9 +1177,9 @@ void nativeCapture(const QString& path, bool voxel,bool tiled,bool volume,bool o
     while(!ready&&waiting.elapsed()<45000)pump(10);
     require(ready&&view.isReady(),"native Earth viewport did not emit vsgReady within 45 seconds");
     auto* globe=view.featureAs<RockyMapFeature>("rocky_map");
-    require(globe,"earth_display did not install the shared Rocky feature");
+    require(globe,"earth_display did not install the shared Earth feature");
     const auto snapshot=globe->surfaceSnapshot();
-    if(volume) require(snapshot && !globe->rockyContext() &&
+    if(volume) require(snapshot &&
             snapshot->occupiedGeodetic(snapshot->anchor.lat_deg,snapshot->anchor.lon_deg,0).has_value(),"native volume view did not load independently");
     if(tiled || volume) require(snapshot && snapshot->resident_tiles==9 && !snapshot->imagery_rgba.empty(), "native view did not bind tiled DEM imagery");
     if(voxel) require(snapshot && snapshot->backend()==vsgraysim::earth::EarthBackend::Voxel && snapshot->sampleLocal(1,1).height==120, "native view did not bind voxel terraces");
@@ -643,13 +1553,53 @@ void topicContracts(const QString& root){
     {std::ofstream file(directory/"scene.vscene.json");file<<scene.dump();}{std::ofstream file(directory/"map.json");file<<"{}";}
     nlohmann::json topic={{"format","earth-scene-topic-v1"},{"scene","scene.vscene.json"},{"earth_map","map.json"},{"clouds",{{"cover",.55}}},{"camera",{{"eye_m",{160,58,200}},{"target_m",{0,10,0}}}}};const auto path=directory/"scene.vtopic.json";{std::ofstream file(path);file<<topic.dump();}
     auto config=vsgraysim::viewport3d::ViewportConfig::fromTopicFile(path.string());bool cloud=false,runtime=false,map=false;for(const auto& entry:config.entries()){require(entry.id!="rocky_ocean","topic duplicated the authoritative scene ocean");if(entry.id=="rocky_cloud")cloud=entry.params.at("cover")==.55;if(entry.id=="rocky_map")map=entry.params.at("cloud_objects")==true&&entry.params.at("scene_context")==true;if(entry.id=="voxel_scene")runtime=entry.params.at("background_loading")==true&&entry.params.at("scene_json")==fs::weakly_canonical(directory/"scene.vscene.json").string();}
-    require(cloud&&runtime&&map,"topic lost shared cloud/terrain/background-scene configuration");topic["unexpected"]=1;{std::ofstream file(path);file<<topic.dump();}bool rejected=false;try{vsgraysim::viewport3d::ViewportConfig::fromTopicFile(path.string());}catch(const std::exception&){rejected=true;}require(rejected,"unknown topic field was silently ignored");std::cout<<"PASS: unified scene topic paths, GPU cloud configuration, background staging and schema validation\n";
+    require(cloud&&runtime&&map,"topic lost shared cloud/terrain/background-scene configuration");
+    config.useWorkspaceGlobe();
+    bool orbitalClouds=false;
+    for(const auto& entry:config.entries()) {
+        require(entry.id!="rocky_cloud","globe configured a second standalone cloud renderer");
+        if(entry.id=="rocky_map") {
+            const auto& settings=entry.params.at("orbital_clouds");
+            orbitalClouds=settings.at("enabled")==true&&settings.at("cover")==.55;
+        }
+    }
+    require(orbitalClouds,"globe did not preserve the topic's authored cloud settings");
+    topic["earth"]["scene_context"]=false;
+    {std::ofstream file(path);file<<topic.dump();}
+    const auto offshore=vsgraysim::viewport3d::ViewportConfig::fromTopicFile(path.string());
+    for(const auto& entry:offshore.entries())if(entry.id=="rocky_map")
+        require(entry.params.at("scene_context")==false,"offshore topic lost its explicit global context exclusion");
+    topic["unexpected"]=1;{std::ofstream file(path);file<<topic.dump();}bool rejected=false;try{vsgraysim::viewport3d::ViewportConfig::fromTopicFile(path.string());}catch(const std::exception&){rejected=true;}require(rejected,"unknown topic field was silently ignored");std::cout<<"PASS: unified scene topic paths, GPU cloud configuration, background staging and schema validation\n";
 }
 int main(int argc,char** argv){
+    if(argc>1&&std::string_view(argv[1])=="--native-flight")return captureNativeEarth(argc-1,argv+1);
     QApplication application(argc,argv);QTemporaryDir root;
     if(std::getenv("VSGRAYSIM_GPU_DEBUG"))vsg::Logger::instance()->level=vsg::Logger::LOGGER_DEBUG;
     try{
         const auto arguments=application.arguments();if(arguments.size()==1)topicContracts(root.path());
+        if(arguments.size()==3&&arguments[1]=="--native-roam")return roamNativeEarthArchive(arguments[2]);
+        if(arguments.size()==2&&arguments[1]=="--topic-contracts"){topicContracts(root.path());return 0;}
+        if(arguments.size()==5&&arguments[1]=="--published-cloud-capture") {
+            captureNativeProject(arguments[2],arguments[3],arguments[4]);
+            return 0;
+        }
+        if(arguments.size()==4&&arguments[1]=="--native-material-capture") {
+            captureNativeProject(arguments[2],arguments[3],{},true);
+            return 0;
+        }
+        if(arguments.size()==4&&arguments[1]=="--native-project-capture") {
+            captureNativeProject(arguments[2],arguments[3]);
+            return 0;
+        }
+        if(arguments.size()==4&&arguments[1]=="--native-hud-capture") {
+            captureNativeFlightHud(arguments[2],arguments[3]);
+            return 0;
+        }
+        if(arguments.size()==4&&(arguments[1]=="--solid-native-window-capture"||
+           arguments[1]=="--solid-native-section-capture")){
+            captureSolidWindow(arguments[2],arguments[3],arguments[1]=="--solid-native-section-capture");return 0;
+        }
+        if(arguments.size()==2&&arguments[1]=="--atlas-normals"){testAtlasNormals();return 0;}
         if(arguments.size()==3&&arguments[1]=="--aviation-fx-capture"){NativeDeadline deadline;runEarthAviationCapture(arguments[2]);return 0;}
         if(arguments.size()==3&&arguments[1]=="--aviation-video-frames"){NativeDeadline deadline(180);runEarthAviationCapture(arguments[2],true);return 0;}
         if(arguments.size()==3&&arguments[1]=="--aircraft-debris-capture"){NativeDeadline deadline;runEarthAircraftDebrisCapture(arguments[2]);return 0;}
@@ -758,6 +1708,15 @@ int main(int argc,char** argv){
         if(arguments.size()==5&&arguments[1]=="--scene-cluster-capture") {
             NativeDeadline deadline;runEarthUrbanCapture(arguments[2],arguments[2],arguments[4],arguments[3],true);return 0;
         }
+        if(arguments.size()==4&&arguments[1]=="--scene-spectral-sequence") {
+            NativeDeadline deadline(1200);captureSpectralProject(arguments[2],arguments[3],false,true);return 0;
+        }
+        if(arguments.size()==4&&arguments[1]=="--scene-spectral-motion") {
+            NativeDeadline deadline(600);captureSpectralProject(arguments[2],arguments[3],true);return 0;
+        }
+        if(arguments.size()==4&&arguments[1]=="--scene-spectral-capture") {
+            NativeDeadline deadline;captureSpectralProject(arguments[2],arguments[3]);return 0;
+        }
         if(arguments.size()==4&&arguments[1]=="--equipment-capture"){NativeDeadline deadline;return vsgraysim::gui::display::runVoxelEquipmentWorkbench(QFileInfo(arguments[2]).absoluteFilePath(),QFileInfo(arguments[3]).absoluteFilePath());}
         if(arguments.size()==4&&arguments[1]=="--earth-g63-motion"){
             NativeDeadline deadline(180);
@@ -790,6 +1749,7 @@ int main(int argc,char** argv){
         }
         if(arguments.size()==4&&(arguments[1]=="--scene-topic-capture"||arguments[1]=="--scene-topic-demo")){qputenv("VSGRAYSIM_SCENE_TOPIC",QFileInfo(arguments[2]).absoluteFilePath().toUtf8());NativeDeadline deadline;runEarthOceanCapture(arguments[3],arguments[1]=="--scene-topic-demo");return 0;}
         if(arguments.size()==3&&arguments[1]=="--scene-ocean-capture") {NativeDeadline deadline;runEarthOceanCapture(arguments[2]);return 0;}
+        if(arguments.size()==3&&arguments[1]=="--radio-formal-capture") {NativeDeadline deadline(90);runRadioFormalCapture(arguments[2]);return 0;}
         if(arguments.size()==2&&arguments[1]=="--scene-ocean-demo") {runEarthOceanCapture({},true);return 0;}
         if(arguments.size()>=4&&arguments.size()<=6&&arguments[1]=="--earth-compare-model"){
             NativeDeadline deadline(180);
@@ -805,6 +1765,81 @@ int main(int argc,char** argv){
         if (arguments.size()==4 && arguments[1]=="--scene-topic-still") {
             NativeDeadline deadline;
             runEarthTopicStillCapture(arguments[2], arguments[3]);
+            return 0;
+        }
+        if (arguments.size()==4 && arguments[1]=="--scene-render-flight") {
+            NativeDeadline deadline(180);
+            runEarthTopicStillCapture(arguments[2],arguments[3],EarthTopicCapture::RenderFlight);
+            return 0;
+        }
+        if (arguments.size()==4 && arguments[1]=="--scene-sky-lighting-capture") {
+            NativeDeadline deadline(180);
+            runEarthTopicStillCapture(arguments[2],arguments[3],EarthTopicCapture::SkyLighting);
+            return 0;
+        }
+        if (arguments.size()==4 && arguments[1]=="--scene-local-lighting-capture") {
+            NativeDeadline deadline(180);
+            runEarthTopicStillCapture(arguments[2],arguments[3],EarthTopicCapture::LocalLighting);
+            return 0;
+        }
+        if (arguments.size()==4 && arguments[1]=="--scene-local-reflection-capture") {
+            NativeDeadline deadline(180);
+            runEarthTopicStillCapture(arguments[2],arguments[3],EarthTopicCapture::LocalReflection);
+            return 0;
+        }
+        if (arguments.size()==5 && arguments[1]=="--scene-material-capture") {
+            NativeDeadline deadline(240);
+            runEarthTopicStillCapture(arguments[2],arguments[3],EarthTopicCapture::Material,arguments[4]);
+            return 0;
+        }
+        if (arguments.size()==5 && arguments[1]=="--scene-lighting-parity") {
+            NativeDeadline deadline(240);
+            runEarthTopicStillCapture(arguments[2],arguments[3],EarthTopicCapture::LightingParity,arguments[4]);
+            return 0;
+        }
+        if (arguments.size()==4 && arguments[1]=="--scene-city-orbit") {
+            NativeDeadline deadline(240);
+            runEarthTopicStillCapture(arguments[2],arguments[3],EarthTopicCapture::CityOrbit);
+            return 0;
+        }
+        if (arguments.size()==5 && arguments[1]=="--scene-frame-resources") {
+            NativeDeadline deadline(220);
+            runEarthTopicStillCapture(arguments[2],arguments[3],EarthTopicCapture::FrameResources,arguments[4]);
+            return 0;
+        }
+        if(arguments.size()==4&&arguments[1]=="--scene-environment-resources") {
+            NativeDeadline deadline(120);
+            runEarthTopicStillCapture(arguments[2],arguments[3],EarthTopicCapture::EnvironmentResources);
+            return 0;
+        }
+        if (arguments.size()==4&&arguments[1]=="--scene-shadow-attachments") {
+            NativeDeadline deadline(120);
+            runEarthShadowAttachments(arguments[2],arguments[3]);
+            return 0;
+        }
+        if (arguments.size()==4&&arguments[1]=="--scene-local-lighting-attachments") {
+            NativeDeadline deadline(120);
+            runEarthLocalLightingAttachments(arguments[2],arguments[3]);
+            return 0;
+        }
+        if (arguments.size()==4&&arguments[1]=="--scene-local-lighting-residency") {
+            NativeDeadline deadline(450);
+            runEarthLocalLightingResidency(arguments[2],arguments[3]);
+            return 0;
+        }
+        if (arguments.size()==4&&arguments[1]=="--scene-device-pages") {
+            NativeDeadline deadline(460);
+            runEarthDevicePages(arguments[2],arguments[3]);
+            return 0;
+        }
+        if (arguments.size()==4&&arguments[1]=="--scene-geometry-pages") {
+            NativeDeadline deadline(180);
+            runEarthGeometryPages(arguments[2],arguments[3]);
+            return 0;
+        }
+        if (arguments.size()==4&&arguments[1]=="--scene-texture-pages") {
+            NativeDeadline deadline(190);
+            runEarthTexturePages(arguments[2],arguments[3]);
             return 0;
         }
         if (arguments.size()==4 && arguments[1]=="--scene-terrain-page-traverse") {

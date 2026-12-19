@@ -1,13 +1,12 @@
 #pragma once
 #include <string_view>
-#include <vsg/core/ref_ptr.h>
-#include <vsg/maths/vec3.h>
+#include <vsgraysim/render/NativeVoxelScene.h>
 
-namespace vsg { class Node; }
+#include <glm/glm.hpp>
 namespace vsgraysim::viewport3d {
 // Procedural cabin in metres relative to the pilot's eyes (X right, Y up, -Z forward).
 struct CockpitInterior {
-    vsg::dvec3 eye{0, 1.2, 0}; // relative to the platform origin
+    glm::dvec3 eye{0, 1.2, 0}; // relative to the platform origin
     float halfWidth = .91f;
     float brow = -.30f;
     float windscreenDepth = 1.30f;
@@ -20,5 +19,10 @@ struct CockpitInterior {
     bool splitWindscreen = false;
 };
 CockpitInterior cockpitInterior(std::string_view category);
-vsg::ref_ptr<vsg::Node> makeCockpitInterior(const CockpitInterior&);
+struct NativeCabinInterior {
+    std::shared_ptr<const render::NativeGeometryPage> geometry;
+    std::shared_ptr<const render::NativeTexturePage> palette;
+    std::shared_ptr<const render::NativeTexturePage> finish;
+};
+NativeCabinInterior makeNativeCockpitInterior(const CockpitInterior&);
 }

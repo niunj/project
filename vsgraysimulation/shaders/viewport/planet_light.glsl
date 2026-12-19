@@ -10,7 +10,4 @@ vec3 surfaceSun(vec3 normal,vec3 source,float turbidity) {
 vec3 surfaceMoon(vec3 normal,vec3 source,float phase) {
     return vec3(.78,.83,1.)*(2.5e-6*phase*phase)*surfaceSun(normal,source,1.);
 }
-vec3 displayRadiance(vec3 linear,float exposure) {
-    vec3 x=max(linear*exposure,vec3(0));
-    return clamp(x*(2.51*x+.03)/(x*(2.43*x+.59)+.14),0.,1.);
-}
+#include "scene_color.glsl"

@@ -1,0 +1,204 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_voxel.glsl"
+
+// Local free surface on a 0.5 m staggered grid. The upper plane contains
+// elevation, east/south face velocities and entrained air. The second plane
+// records the last overturn event in world space for the spray vertex pass.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=1,rgba16f) uniform readonly image2D previous;
+layout(set=0,binding=2,rgba16f) uniform writeonly image2D nextState;
+layout(push_constant) uniform Integrator {
+    float dt,lag;
+    ivec2 scroll;
+    vec4 omega[4];
+} stepData;
+
+const ivec2 X=ivec2(1,0),Z=ivec2(0,1),history=ivec2(0,320);
+const float g=9.81,dx=.5;
+
+float bottom(ivec2 p) {
+    ivec2 i=clamp(p,ivec2(0),ivec2(318));
+    int offset=(i.y/2)*160+i.x/2;
+    ivec2 base=i/2;
+    float a=uintBitsToFloat(voxelFrame.waterCells[offset]);
+    int e=base.x<159?1:0,s=base.y<159?160:0;
+    float b=uintBitsToFloat(voxelFrame.waterCells[offset+e]);
+    float c=uintBitsToFloat(voxelFrame.waterCells[offset+s]);
+    float d=uintBitsToFloat(voxelFrame.waterCells[offset+s+e]);
+    // Exposed terrain is impermeable, including the centre of narrow reefs.
+    vec2 uv=vec2(i%2)*.5;
+    return mix(mix(a,b,uv.x),mix(c,d,uv.x),uv.y);
+}
+vec4 prior(ivec2 p) {
+    return imageLoad(previous,clamp(p,ivec2(0),ivec2(319)));
+}
+vec3 incident(vec2 pos,float depth) {
+    vec3 wave=vec3(0);
+    for(uint i=0u;i<voxelFrame.ocean.spectral.x;++i) {
+        vec4 h=voxelFrame.ocean.spectrum[i];
+        if(h.y>1.22)continue;
+        float phase=dot(h.zw,pos)*h.y+voxelFrame.ocean.phases[i].x+stepData.lag*stepData.omega[i/4u][i%4u];
+        wave+=h.x*cos(phase)*vec3(1.,h.zw*sqrt(g/max(1.,depth)));
+    }
+    return wave;
+}
+// The same interface flux is evaluated from both adjoining cells. No
+// normal velocity crosses a dry face. Limit advection in almost dry water.
+vec2 face(float a,float b,float ha,float hb,float u) {
+    if(min(a,b)<.012)return vec2(0);
+    float h=2.*a*b/(a+b);
+    float v=(u-g*stepData.dt*(hb-ha)/dx)/(1.+stepData.dt*(.14+.073*abs(u)/max(h,.08)));
+    v=clamp(v,-3.8,3.8);
+    float upstream=v>0.?a+ha:b+hb;
+    float flux=v*min(h+clamp(.5*(ha+hb),-.7*h,.25*h),max(0.,upstream));
+    return vec2(v,flux);
+}
+// Submerged cross-section changes inject displaced volume into the bow
+// shoulder and withdraw it at the stern. This is a prescribed waterline,
+// with no force or velocity fed back into Bullet.
+float section(vec2 q,vec4 hull) {
+    float station=q.x/hull.x;
+    float halfBeam=hull.y*(.5-.47*smoothstep(.23,.50,station)-.19*smoothstep(.34,.50,-station));
+    return (1.-smoothstep(-.75,.75,abs(q.y)-halfBeam))*(1.-smoothstep(.47,.5,abs(station)));
+}
+// Two Lagrangian sheets per emitter. The material grid is the broad phase.
+// Particles can leave their birth column and fold over other sheets. Use
+// current 3D separation for pressure, viscosity and short-range cohesion.
+// Positions are offsets from the birth cell, so scrolling costs no precision.
+void advectSheet(ivec2 i,ivec2 j,vec4 water,vec4 hit,vec2 hullCarry,int layer) {
+    ivec2 slot=history*(2+layer*2);
+    vec4 x=vec4(0),v=vec4(0);
+    float dt=stepData.dt;
+    if(dt>=0.&&all(greaterThanEqual(j,ivec2(1)))&&all(lessThan(j,ivec2(319)))) {
+        x=imageLoad(previous,j+slot);
+        v=imageLoad(previous,j+slot+history);
+        float delay=.135*float(layer);
+        if(dt>0.&&hit.z>.14&&hit.y>=delay&&hit.y<delay+dt&&v.w<.01) {
+            vec2 tangent=vec2(cos(hit.w),sin(hit.w));
+            vec2 world=voxelFrame.surfaceOrigin.xy+dx*vec2(i);
+            float variation=sin(dot(world,vec2(1.79,2.31))+2.7*(voxelFrame.surfaceOrigin.z-stepData.lag));
+            float chop=sin(dot(world,vec2(.77,-.54))-2.8*(voxelFrame.surfaceOrigin.z-stepData.lag));
+            float energy=sqrt(hit.z)*(.88+.12*variation+.11*chop);
+            float bow=smoothstep(.2,2.,length(hullCarry));
+            // A lip first climbs almost vertically. Its faster outer skin
+            // gets ahead of the following sheet as it loses vertical speed.
+            vec2 launch=hullCarry+tangent*(.52+energy*(layer==0?2.24:1.10))+.13*water.yz;
+            x=vec4(.13*tangent.x,hit.x+.06*bow,.13*tangent.y,0.);
+            v=vec4(launch.x,1.12+energy*(layer==0?4.10:2.78)+bow*.68,launch.y,energy);
+        } else if(dt>0.&&v.w>.0) {
+            vec3 accel=vec3(0,-g,0);
+            vec3 pressure=vec3(0),viscosity=vec3(0);
+            float neighbours=0.;
+            for(int z=-1;z<=1;z++)for(int u=-1;u<=1;u++)for(int k=0;k<2;k++) {
+                if(u==0&&z==0&&k==layer)continue;
+                ivec2 address=j+ivec2(u,z)+(2+k*2)*history;
+                vec4 otherV=imageLoad(previous,address+history);
+                if(otherV.w<=0.)continue;
+                vec3 delta=imageLoad(previous,address).xyz+vec3(dx*u,0.,dx*z)-x.xyz;
+                float r=length(delta);
+                if(r>.84)continue;
+                float w=1.-r/.84;
+                pressure+=delta/max(.04,r)*w*(min(1.4,9.*(r-.43)));
+                viscosity+=w*(otherV.xyz-v.xyz);
+                neighbours+=w;
+            }
+            accel+=(7.*pressure+2.6*viscosity)/max(1.,neighbours);
+            vec2 wind=voxelFrame.ocean.wind.xy*voxelFrame.ocean.wind.z;
+            accel.xz+=(wind-v.xz)*mix(.15,.035,smoothstep(.1,1.,neighbours));
+            v.xyz=clamp(v.xyz+dt*accel,vec3(-7.),vec3(7.));
+            x.xyz+=dt*v.xyz;
+            x.w+=dt;
+            ivec2 landing=i+ivec2(round(x.xz/dx));
+            ivec2 target=landing+stepData.scroll;
+            if(any(lessThan(target,ivec2(0)))||any(greaterThan(target,ivec2(319)))||
+               x.w>1.34||x.y<-.5||(v.y<0.&&x.y<=prior(target).x+.015)) {
+                x=vec4(0);v=vec4(0);
+            }
+        }
+    }
+    imageStore(nextState,i+slot,x);
+    imageStore(nextState,i+slot+history,v);
+}
+void main() {
+    ivec2 i=ivec2(gl_GlobalInvocationID.xy),j=i+stepData.scroll;
+    vec2 p=voxelFrame.surfaceOrigin.xy+dx*vec2(i);
+    float h=bottom(i);
+    vec3 source=incident(p,h);
+    vec4 state=vec4(source,0.),burst=vec4(0);
+    vec2 hullCarry=vec2(0);
+    float dt=stepData.dt;
+    if(h<.012)state=vec4(0);
+    else if(dt>=0.&&all(greaterThanEqual(j,ivec2(1)))&&all(lessThan(j,ivec2(319)))) {
+        vec4 q=prior(j),l=prior(j-X),r=prior(j+X),n=prior(j-Z),s=prior(j+Z);
+        burst=imageLoad(previous,j+history);
+        if(dt==0.)state=q;
+        else {
+            vec4 depths=vec4(bottom(i-X),bottom(i+X),bottom(i-Z),bottom(i+Z));
+            vec2 west=face(depths.x,h,l.x,q.x,l.y),east=face(h,depths.y,q.x,r.x,q.y);
+            vec2 north=face(depths.z,h,n.x,q.x,n.z),south=face(h,depths.w,q.x,s.x,q.z);
+            float compression=(west.y-east.y+north.y-south.y)/dx;
+            float eta=q.x+dt*compression;
+            vec2 velocity=vec2(east.x,south.x);
+            float bow=0.,inHull=0.,shoulder=0.;
+            vec2 jet=vec2(0);
+            for(uint k=0;k<voxelFrame.surfaceCounts.y;++k) {
+                vec4 pose=voxelFrame.waterHull[2*k],hull=voxelFrame.waterHull[2*k+1];
+                vec2 axis=pose.zw,side=vec2(-axis.y,axis.x);
+                vec2 local=vec2(dot(p-pose.xy,axis)+stepData.lag*hull.w,dot(p-pose.xy,side));
+                if(abs(local.x)>.56*hull.x||abs(local.y)>hull.y)continue;
+                // Keep the shoulder wave alive outside the entering hull.
+                // Otherwise open-water nudging flattens it before it can roll out.
+                shoulder=max(shoulder,(1.-smoothstep(.46,.89,abs(local.y)/hull.y))*
+                    smoothstep(.08,.31,local.x/hull.x)*smoothstep(.5,5.,hull.w));
+                float wet=section(local,hull);
+                // The moving contact line entrains some forward momentum.
+                // The second layer releases a fraction later behind the bow.
+                if(local.x>.22*hull.x&&local.x<.52*hull.x&&abs(local.y)<.62*hull.y)
+                    hullCarry=axis*min(.47*hull.w,4.7);
+                float displaced=wet-section(local+vec2(dt*hull.w,0),hull);
+                inHull=max(inHull,wet);
+                eta+=displaced*min(1.12,min(.31*h,.17*hull.z));
+                float entry=max(0.,displaced)/dt;
+                float contact=smoothstep(.08,1.7,entry)*smoothstep(.4,5.,hull.w);
+                if(contact>bow) {
+                    bow=contact;
+                    jet=side*sign(local.y)+.49*axis;
+                    velocity+=jet*min(.5,entry*dt*min(1.9,.18*hull.w));
+                }
+            }
+            float edge=min(min(float(i.x),319.-i.x),min(float(i.y),319.-i.y))*.5;
+            float sponge=smoothstep(0.,12.,edge);
+            float shallow=1.-smoothstep(2.1,5.,h);
+            float retain=sponge*exp(-dt*mix(2.65,.055,max(shallow,.91*shoulder)));
+            vec2 wall=vec2(depths.y-depths.x,depths.w-depths.z);
+            float contact=1.-smoothstep(.01,.15,min(min(depths.x,depths.y),min(depths.z,depths.w)));
+            float steepness=length(vec2(r.x-l.x,s.x-n.x));
+            float surge=smoothstep(.025,.32,compression);
+            float plunge=smoothstep(.28,.71,eta/max(.125,h))*smoothstep(.025,.18,eta);
+            float runup=contact*smoothstep(.015,.14,eta)*smoothstep(.015,.32,compression+.25*steepness);
+            float overturn=max(runup,max(plunge*surge,.7*smoothstep(.22,.54,steepness)*surge));
+            float breaker=sponge*clamp((overturn+bow)*voxelFrame.waterResponse.y,0.,1.);
+            float cap=min(1.25,.09+.65*h);
+            eta=clamp(eta,-min(.88*h,1.),cap);
+            eta*=exp(-dt*(1.2*plunge+.35*breaker));
+            velocity*=exp(-dt*(1.7*breaker+1.8*inHull));
+            // Upwind transport, entrainment at a crest, then slow bubble loss.
+            vec2 flow=clamp(velocity+voxelFrame.flowResponse.xy,vec2(-4),vec2(4))*dt/dx;
+            float foam=q.w+abs(flow.x)*((flow.x>0.?l.w:r.w)-q.w)+abs(flow.y)*((flow.y>0.?n.w:s.w)-q.w);
+            foam=mix(foam*exp(-dt*.84),1.,1.-exp(-dt*breaker*13.));
+            state=vec4(mix(source,vec3(eta,velocity),retain),clamp(foam*sponge,0.,1.));
+            // Latch a ballistic source at impact. Subsequent wave motion
+            // must not drag droplets that have already left the surface.
+            burst.y+=dt;
+            if(burst.y>1.12)burst=vec4(0);
+            if(breaker>.14&&(burst.z==0.||burst.y>.43||breaker>burst.z+.27)) {
+                vec2 direction=bow>.1?jet:wall+velocity*.24;
+                burst=vec4(max(.01,state.x),0.,breaker,atan(direction.y,direction.x+1.e-5));
+            }
+        }
+    }
+    for(int layer=0;layer<2;layer++)advectSheet(i,j,state,burst,hullCarry,layer);
+    imageStore(nextState,i,state);
+    imageStore(nextState,i+history,burst);
+}

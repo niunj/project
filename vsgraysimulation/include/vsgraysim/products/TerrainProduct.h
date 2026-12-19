@@ -17,13 +17,10 @@
 #ifndef VSGRAYSIM_PRODUCTS_TERRAIN_PRODUCT_H
 #define VSGRAYSIM_PRODUCTS_TERRAIN_PRODUCT_H
 
-#include <vsg/maths/vec2.h>
-#include <vsg/maths/vec3.h>
-#include <vsg/maths/vec4.h>
-#include <vsg/maths/box.h>
-#include <vsg/core/ref_ptr.h>
+#include <glm/glm.hpp>
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 #include <memory>
@@ -34,6 +31,13 @@
 #include <nlohmann/json.hpp>
 
 namespace vsgraysim {
+
+// An unset extent is empty, including when used as an optional import clip.
+struct TerrainBounds {
+    glm::dvec3 min{std::numeric_limits<double>::max()};
+    glm::dvec3 max{std::numeric_limits<double>::lowest()};
+    bool valid() const { return glm::all(glm::lessThanEqual(min, max)); }
+};
 
 // 物理碰撞形状缓存的前向声明
 class btHeightfieldTerrainShape;
@@ -85,7 +89,7 @@ struct TileData {
 struct VectorFeature {
     enum class Type { River, Lake, Ocean, Road, Boundary, Contour, Custom } type;
     std::string name;
-    std::vector<vsg::dvec3> vertices;  // 世界坐标 (z = 高度)
+    std::vector<glm::dvec3> vertices;  // 世界坐标 (z = 高度)
     std::unordered_map<std::string, std::string> attributes;  // 如 "flow_rate", "width", "material"
     std::any user_data;                // 管线特定（如样条控制点）
 };
@@ -94,7 +98,7 @@ struct VectorFeature {
 struct CRSInfo {
     std::string epsg_code;        // 如 "EPSG:4978" (ECEF), "EPSG:4326" (WGS84), "EPSG:3857" (Web Mercator)
     std::string wkt;              // 完整 WKT 表示
-    vsg::dvec3 local_origin;      // 局部切平面原点 (ECEF 米) 用于 LOCAL_TANGENT
+    glm::dvec3 local_origin{0.0};      // 局部切平面原点 (ECEF 米) 用于 LOCAL_TANGENT
     bool is_projected = false;    // True 表示投影坐标(米)，False 表示地理坐标(度)
 };
 
@@ -134,7 +138,7 @@ struct TerrainProduct {
 
     // 空间参考
     CRSInfo crs;
-    vsg::dbox world_bounds;          // 世界空间 AABB (米)
+    TerrainBounds world_bounds;          // 世界空间 AABB (米)
     double resolution = 1.0;          // 最高分辨率 (米/采样)
     uint32_t tile_size = 64;          // 瓦片边长顶点数 (瓦片为 (N+1)² 顶点)
 
@@ -152,7 +156,7 @@ struct TerrainProduct {
         double max_height = 1e9;
         double min_slope = 0.0;
         double max_slope = 90.0;
-        vsg::vec4 color = {0.5f, 0.5f, 0.5f, 1.0f};
+        glm::vec4 color = {0.5f, 0.5f, 0.5f, 1.0f};
         std::string material_name;    // PBR 材质引用
     };
     std::vector<BiomeRule> biome_rules;
@@ -199,7 +203,7 @@ struct TerrainProduct {
 
     /// 创建带给定规格的空产品
     static std::shared_ptr<TerrainProduct> create(const CRSInfo& crs,
-                                                  const vsg::dbox& bounds,
+                                                  const TerrainBounds& bounds,
                                                   double resolution,
                                                   uint32_t tile_size = 64);
 
@@ -335,7 +339,7 @@ inline void from_json(const nlohmann::json& j, TerrainProduct::BiomeRule& b) {
     j.at("max_slope").get_to(b.max_slope);
     if (j.contains("color")) {
         auto& c = j["color"];
-        b.color = vsg::vec4(c[0], c[1], c[2], c[3]);
+        b.color = glm::vec4(c[0], c[1], c[2], c[3]);
     }
     if (j.contains("material_name")) j.at("material_name").get_to(b.material_name);
 }

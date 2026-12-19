@@ -1,3 +1,6 @@
+#include <vsgraysim/scene_adapter/GeoFrame.h>
+#include <vsgraysim/render/SceneFrameExecutor.h>
+#include <vsgraysim/earth/OrbitalGeometry.h>
 #include <vsgraysim/earth/VoxelOcean.h>
 #include "EarthViewFeature.h"
 #include <vsgraysim/earth/OrbitalGlobe.h>
@@ -5,8 +8,6 @@
 #include "EnvFeatures.h"
 #include <rocky_env/AtmosphereRender.h>
 #include <future>
-#include <vsg/app/CompileManager.h>
-#include "RockyGlobeBackend.h"
 #include "FeatureRegistry.h"
 #include "ViewportContext.h"
 #include "VsgQtWidget.h"
@@ -14,23 +15,18 @@
 #include "VoxelSceneFeature.h"
 #include <vsgraysim/earth/VoxelScene.h>
 #include <vsgraysim/earth/EarthDataService.h>
+#include <vsgraysim/earth/EarthTileSource.h>
 #include <vsgraysim/earth/TerrainDisplay.h>
 #include <vsgraysim/earth/SurfaceMesh.h>
 #include <vsgraysim/earth/SurfaceQuality.h>
-#include <simcore/GeoNavigation.h>
+#include <vsgraysim/scene_adapter/GeoNavigation.h>
 #include <vsg/nodes/StateGroup.h>
 #include <vsg/app/Camera.h>
-#include <vsg/app/Viewer.h>
-#include <vsg/app/CompileManager.h>
 #include <spdlog/spdlog.h>
 #include <filesystem>
 
 namespace vsgraysim::viewport3d {
-#if VSGRAYSIM_WITH_ROCKY
 constexpr const char* defaultEarthMap="config/earth/default.map.json";
-#else
-constexpr const char* defaultEarthMap="config/earth/native-volume.map.json";
-#endif
 namespace {
 // Expand the same raster lattice around the pinned working surface. The
 // continuation is drawable only and is never published to a world query.
@@ -62,7 +58,7 @@ earth::EarthSurfaceSnapshotPtr rasterPreview(const earth::EarthSurfaceSnapshotPt
             for (uint32_t x = 0; x < n; ++x) {
                 const auto delta = surface->vertices()[z * n + x] -
                                    outer->vertices()[(z + offset) * expanded + x + offset];
-                if (vsg::length(delta) > 1e-5) {
+                if (glm::length(delta) > 1e-5) {
                     spdlog::warn("Earth preview context does not match the pinned DEM");
                     return surface;
                 }
@@ -89,45 +85,55 @@ public:
 
     bool geoActive() const override
     {
-        return owner_ && owner_->enu_root_;
+        return owner_ && owner_->surface_;
     }
 
     bool intersectRayGeo(const vsg::dvec3& origin, const vsg::dvec3& dir,
                          double& lat_deg, double& lon_deg, double& elev_m) const override
     {
-        if (!owner_ || !owner_->enu_root_ || vsg::length(dir)<1e-12) return false;
+        if (!geoActive() || vsg::length(dir)<1e-12) return false;
         const auto direction=vsg::normalize(dir);
         vsg::dvec3 hit;
-        if (owner_->surface_) {
-            double best=1e8;
-            bool found=false;
-            if(owner_->orbital_ && owner_->orbital_->intersect(origin,direction,hit)) {
-                best=vsg::length(hit-origin);found=true;
+        double best=1e8;
+        bool found=false;
+        if(const auto& grid=owner_->surface_->orbital) {
+            // Only build the CPU picking index on first use. The regional
+            // and observer windows move independently of the global grid.
+            using Geometry=earth::OrbitalGeometry;
+            if(!geometry_ || grid_.lock()!=grid) {
+                geometry_=std::make_unique<Geometry>(*grid);
+                grid_=grid;
             }
-            for(const auto& surface:{owner_->surface_,owner_->observerSnapshot()}) {
-                if(!surface) continue;
-                const auto model=makeEnuToWorldMatrix(surface->anchor);
-                const auto inverse=vsg::inverse(model);
-                const auto o=inverse*vsg::dvec4(origin,1.0),d=inverse*vsg::dvec4(direction,0.0);
-                vsg::dvec3 local,normal;
-                if(!surface->intersectLocal({o.x,o.y,o.z},{d.x,d.y,d.z},best,local,normal)) continue;
-                const auto world=model*vsg::dvec4(local,1.0);
-                hit={world.x,world.y,world.z};best=vsg::length(hit-origin);found=true;
+            std::array<glm::vec4,2> windows{};
+            windows[0]=Geometry::footprint(owner_->surface_->declaration.at("tile").get<Geometry::TileKey>());
+            if(auto observer=owner_->observerSnapshot();observer&&!owner_->scene_query_)
+                windows[1]=Geometry::footprint(observer->declaration.at("tile").get<Geometry::TileKey>());
+            glm::dvec3 point;
+            if(geometry_->intersect({origin.x,origin.y,origin.z},{direction.x,direction.y,direction.z},windows,point)) {
+                hit.set(point.x,point.y,point.z);
+                best=vsg::length(hit-origin);
+                found=true;
             }
-            if(!found) return false;
-        } else {
-            // Preview-only queries intersect actual loaded terrain geometry,
-            // never report an ellipsoid intersection as a terrain hit.
-            if (!owner_->rocky_->intersect(origin, direction, hit)) return false;
         }
+        for(const auto& surface:{owner_->surface_,owner_->observerSnapshot()}) {
+            if(!surface) continue;
+            const auto model=makeEnuToWorldMatrix(surface->anchor);
+            const auto inverse=vsg::inverse(model);
+            const auto o=inverse*vsg::dvec4(origin,1.0),d=inverse*vsg::dvec4(direction,0.0);
+            glm::dvec3 local,normal;
+            if(!surface->intersectLocal({o.x,o.y,o.z},{d.x,d.y,d.z},best,local,normal)) continue;
+            const auto world=model*vsg::dvec4(simcore::toScene(local),1.0);
+            hit={world.x,world.y,world.z};best=vsg::length(hit-origin);found=true;
+        }
+        if(!found) return false;
         const auto geo=ecefToGeodetic(hit.x,hit.y,hit.z);
         lat_deg=geo.x;lon_deg=geo.y;elev_m=geo.z;return true;
     }
 
     bool groundElevation(double lat_deg, double lon_deg, double& elev_m) const override
     {
-        if (!owner_ || !owner_->enu_root_) return false;
-        if(owner_->surface_ && owner_->surface_->orbital) {
+        if (!geoActive()) return false;
+        if(owner_->surface_->orbital) {
             for(const auto& candidate:{owner_->surface_,owner_->observerSnapshot()}) {
                 if(!candidate) continue;
                 const auto solid=candidate->occupiedGeodetic(lat_deg,lon_deg,0.);
@@ -141,29 +147,26 @@ public:
             if(top) elev_m=*top;
             return top.has_value();
         }
-        if (owner_->surface_) {
-            const auto& surface=*owner_->surface_;
-            const auto inverse=vsg::inverse(makeEnuToWorldMatrix(surface.anchor));
-            const auto radial=inverse*vsg::dvec4(geoUp(lat_deg,lon_deg),0.0);
-            const vsg::dvec3 up{radial.x,radial.y,radial.z};
-            double height=surface.anchor.alt_m;
-            for(int i=0;i<8;++i) {
-                const auto world=geodeticToECEF(lat_deg,lon_deg,height);
-                const auto local=inverse*vsg::dvec4(world,1.0);
-                const auto sample=surface.sampleLocal(local.x,local.z);
-                if(sample.status==earth::SurfaceStatus::NoData)return false;
-                const double denominator=vsg::dot(sample.normal,up);
-                if(std::abs(denominator)<1e-6)return false;
-                const double correction=(sample.height-local.y)*sample.normal.y/denominator;
-                height+=correction;
-                if(std::abs(correction)<1e-5){elev_m=height;return true;}
-            }
-            return false;
+        const auto& surface=*owner_->surface_;
+        const auto inverse=vsg::inverse(makeEnuToWorldMatrix(surface.anchor));
+        const auto radial=inverse*vsg::dvec4(geoUp(lat_deg,lon_deg),0.0);
+        const vsg::dvec3 up{radial.x,radial.y,radial.z};
+        double height=surface.anchor.alt_m;
+        for(int i=0;i<8;++i) {
+            const auto world=geodeticToECEF(lat_deg,lon_deg,height);
+            const auto local=inverse*vsg::dvec4(world,1.0);
+            const auto sample=surface.sampleLocal(local.x,local.z);
+            if(sample.status==earth::SurfaceStatus::NoData)return false;
+            const double denominator=vsg::dot(simcore::toScene(sample.normal),up);
+            if(std::abs(denominator)<1e-6)return false;
+            const double correction=(sample.height-local.y)*sample.normal.y/denominator;
+            height+=correction;
+            if(std::abs(correction)<1e-5){elev_m=height;return true;}
         }
-        return owner_->rocky_->elevation(lat_deg, lon_deg, elev_m);
+        return false;
     }
     uint64_t revision() const override {
-        return owner_ ? (owner_->surface_ ? owner_->surface_->revision : owner_->rocky_->revision()) : 0;
+        return geoActive()?owner_->surface_->revision:0;
     }
     bool waterBedLocal(double x,double z,double level,double& height) const override {
         if(!owner_ || !owner_->surface_) return false;
@@ -184,6 +187,8 @@ public:
     bool hasAuthoritativeSurface() const override { return owner_ && bool(owner_->surface_); }
 
 private:
+    mutable std::weak_ptr<const earth::OrbitalSurface> grid_;
+    mutable std::unique_ptr<earth::OrbitalGeometry> geometry_;
     earth::EnvironmentTerrain environment_;
     EarthViewFeature* owner_;
 };
@@ -196,7 +201,8 @@ struct EarthViewFeature::Stream {
         double contextSpan=0.;
         std::shared_ptr<earth::TerrainCloudShadow> cloudShadow;
     };
-    static std::shared_ptr<Draw> prepare(earth::EarthSurfaceSnapshotPtr surface,vsg::ref_ptr<vsg::CompileManager> manager,
+    static std::shared_ptr<Draw> prepare(earth::EarthSurfaceSnapshotPtr surface,std::shared_ptr<vsgraysim::render::SceneCompiler> manager,
+                                         vsgraysim::render::SceneCompiler::ContextSelectionFunction compileContexts,
                                          std::shared_ptr<rockyenv::CloudGpuResources> cloud) try {
         auto prepared=std::make_shared<Draw>();
         prepared->surface=surface;
@@ -213,7 +219,7 @@ struct EarthViewFeature::Stream {
             prepared->node=earth::makeTerrainDisplay(*surface);
         }
         if(manager && surface->resident_tiles) {
-            prepared->compilation=manager->compile(prepared->node);
+            prepared->compilation=manager->compile(prepared->node,std::move(compileContexts));
             if(!prepared->compilation) throw std::runtime_error("terrain viewport compilation failed: "+prepared->compilation.message);
         }
         return prepared;
@@ -234,7 +240,7 @@ struct EarthViewFeature::Stream {
     nlohmann::json initialScenario;
     std::string initialPath;
 };
-EarthViewFeature::EarthViewFeature() : stream_(std::make_unique<Stream>()),rocky_(std::make_unique<RockyGlobeBackend>()) {}
+EarthViewFeature::EarthViewFeature() : stream_(std::make_unique<Stream>()) {}
 EarthViewFeature::~EarthViewFeature() = default;
 
 void EarthViewFeature::configure(const nlohmann::json& params)
@@ -253,7 +259,7 @@ void EarthViewFeature::installCameraOverride(ViewportContext& ctx)
     auto* widget = ctx.widget();
     if (!widget) return;
     auto pose = simcore::geo::initialCamera(anchor_, view_height_);
-    if (voxel_node_ && surface_ && view_height_<1000000.) {
+    if (surface_ && (voxel_node_||!ctx.viewer()) && view_height_<1000000.) {
         const auto& terrain = *surface_;
         const vsg::dvec3 low{terrain.min_x, terrain.min_height, terrain.min_z};
         const vsg::dvec3 high{terrain.max_x, terrain.max_height, terrain.max_z};
@@ -290,16 +296,6 @@ void EarthViewFeature::installCameraOverride(ViewportContext& ctx)
     });
 }
 
-void EarthViewFeature::ensureRockyMap() {
-    if(!rocky_->skyContext()) {
-        RockyGlobeBackend::configureEnvironment(params_);
-        rocky_->attachContext(*ctx_);
-    }
-    rocky_->ensureMap(params_);
-}
-
-void* EarthViewFeature::rockyContext() const { return rocky_->skyContext(); }
-
 void EarthViewFeature::publishView(bool frameTerrain,bool compiled) {
     if (!ctx_) return;
     enu_root_->matrix = makeEnuToWorldMatrix(anchor_);
@@ -308,30 +304,40 @@ void EarthViewFeature::publishView(bool frameTerrain,bool compiled) {
     // Weather is independent of terrain storage. Raster DEM scenes must use
     // the same physical voxel cloud as native voxel terrain, not the legacy
     // local cloud sheet/sprite fallback.
-    const bool weatherPresentation = surface_ && params_.value("weather_presentation", true);
+    const bool weatherPresentation = ctx_->viewer() && surface_ && params_.value("weather_presentation", true);
     if (bool(planet_) != weatherPresentation) {
-        if(auto* pre=ctx_->preRenderRoot()) {
+        auto* lighting=ctx_->widget()->localLightingPass();
+        if(lighting&&localLightingCommands_)std::erase(lighting->children,localLightingCommands_);
+        localLightingCommands_=nullptr;
+        if(auto* pre=ctx_->environmentCompute()) {
             auto& children=pre->children;
             for(const auto& command:{gpuCloudInitialize_,gpuCloudStep_,gpuCloudTemporal_})
                 children.erase(std::remove(children.begin(),children.end(),command),children.end());
         }
-        gpuCloudInitialize_=nullptr;gpuCloudStep_=nullptr;gpuCloudTemporal_=nullptr;gpuCloudInitializeFrames_=0;
+        gpuCloudInitialize_=nullptr;gpuCloudStep_=nullptr;gpuCloudTemporal_=nullptr;
         for(auto layer : {EnvironmentLayer::GlobalSea,EnvironmentLayer::GlobalCloud})
             environmentRoot(layer)->children.clear();
         planet_.reset();
         weatherSurface_.reset();
         if (weatherPresentation) {
             auto device=ctx_->window() ? ctx_->window()->getOrCreateDevice() : vsg::ref_ptr<vsg::Device>{};
-            planet_=std::make_unique<earth::PlanetWeather>(device.get(),cloudResources_);
+            planet_=std::make_unique<earth::PlanetWeather>(device.get(),cloudResources_,lighting!=nullptr);
+            if(lighting) {
+                localLightingCommands_=vsg::Group::create();
+                localLightingCommands_->addChild(cloudResources_->localIrradiancePass);
+                localLightingCommands_->addChild(cloudResources_->localReflectionPass);
+                lighting->addChild(localLightingCommands_);
+            }
             if(orbital_)environmentRoot(EnvironmentLayer::GlobalSea)->addChild(planet_->node->children.at(0));
             environmentRoot(EnvironmentLayer::GlobalCloud)->addChild(planet_->node->children.at(1));
             environmentRoot(EnvironmentLayer::GlobalCloud)->addChild(planet_->node->children.at(2)); // depth-tested rain/snow
-            if(auto* pre=ctx_->preRenderRoot()) {
+            if(auto* pre=ctx_->environmentCompute()) {
                 gpuCloudTemporal_=vsg::ref_ptr<vsg::Switch>(static_cast<vsg::Switch*>(planet_->temporalCommands()));
                 if(auto* command=planet_->gpuInitializationCommands()) {
                     gpuCloudInitialize_=vsg::Switch::create();
                     gpuCloudInitialize_->addChild(true,vsg::ref_ptr<vsg::Node>(command));
-                    pre->addChild(gpuCloudInitialize_);gpuCloudInitializeFrames_=2;
+                    pre->addChild(gpuCloudInitialize_);
+                    gpuCloudInitializeAfter_=ctx_->widget()->property("renderFrameSerial").toULongLong();
                 }
                 if(auto* command=planet_->gpuStepCommands()) {
                     gpuCloudStep_=vsg::Switch::create();
@@ -359,11 +365,9 @@ void EarthViewFeature::publishView(bool frameTerrain,bool compiled) {
         frame->matrix = enu_root_->matrix;
         frame->addChild(voxel_node_);
         active_visibility_->addChild(!scene_query_,frame);
-    } else if (auto globe = rocky_->node()) {
-        active_visibility_->addChild(!scene_query_,globe);
     }
     terrain_root_->addChild(active_visibility_);
-    if(auto* widget=ctx_->widget()) widget->setOrbitalNavigation(bool(orbital_));
+    if(auto* widget=ctx_->widget()) widget->setOrbitalNavigation(surface_&&surface_->orbital);
     if (auto* widget=ctx_->widget(); widget && params_.value("workspace_navigation",false))
         widget->setWorkspaceEarth(anchor_,params_.value("orbital_preview",false));
     if(!scene_query_)installCameraOverride(*ctx_);
@@ -371,10 +375,30 @@ void EarthViewFeature::publishView(bool frameTerrain,bool compiled) {
     if(!compiled) ctx_->requestCompile();
 }
 
-void EarthViewFeature::onAttach(ViewportContext& ctx) {
-    if (!ctx.viewer()) return;
-    ctx_ = &ctx;
-    weather_.cloudObjects=params_.value("cloud_objects",false);
+void EarthViewFeature::enableCompatibility(ViewportContext& ctx) {
+    if(!ctx.viewer())return;
+    if(ctx.window()) {
+        auto device=ctx.window()->getOrCreateDevice();
+        if(device) {
+            rockyenv::prepareSkyLighting(*device,*cloudResources_);
+            VkFormatProperties format{};
+            vkGetPhysicalDeviceFormatProperties(*device->getPhysicalDevice(),VK_FORMAT_R16G16B16A16_SFLOAT,&format);
+            const auto required=VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+            if(auto* pre=ctx.preRenderRoot();pre&&params_.value("local_lighting",true)&&
+                cloudResources_->skyLighting->imageLayout==VK_IMAGE_LAYOUT_GENERAL&&
+                (format.optimalTilingFeatures&required)==required) {
+                auto* widget=ctx.widget();
+                localLighting_=std::make_unique<render::LocalLightingResidency>(*device,*ctx.viewer(),
+                    widget->view(),*pre,*cloudResources_,[widget](auto resource) {
+                        widget->retireSceneResource(std::move(resource));
+                    });
+                lightingActivity_=QObject::connect(widget,&gui::VsgQtWidget::lightingActivityChanged,
+                    &lightingPoll_,[this]{pollLocalLightingResidency();});
+                QObject::connect(&lightingPoll_,&QTimer::timeout,widget,[this]{pollLocalLightingResidency();});
+                lightingPoll_.start(100);
+            }
+        }
+    }
     if(ctx.window() && !weather_.cloudObjects && !cloudResources_->field) {
         auto* device=ctx.window()->getOrCreateDevice().get();
         auto initialized=rockyenv::createCloudGpuResources(params_.contains("cloud_grid")?nullptr:device);
@@ -394,6 +418,21 @@ void EarthViewFeature::onAttach(ViewportContext& ctx) {
         cloudResources_->image->imageView=initialized->image->imageView;
         cloudResources_->image->imageLayout=initialized->image->imageLayout;
     }
+    // A late switch keeps the current query, camera and geographic anchor.
+    if(surface_&&terrain_root_) {
+        if(surface_->orbital&&!orbital_) orbital_=std::make_unique<earth::OrbitalGlobe>(surface_->orbital,cloudResources_);
+        auto draw=Stream::prepare(surface_,ctx.viewer()->compileManager,ctx.sceneCompileContexts(),cloudResources_);
+        if(draw&&draw->compilation)ctx.viewer()->publish(draw->compilation);
+        voxel_node_=draw?draw->node:nullptr;
+        terrainCloudShadow_=draw?draw->cloudShadow:nullptr;
+        publishView(false);
+    }
+}
+
+void EarthViewFeature::onAttach(ViewportContext& ctx) {
+    ctx_=&ctx;
+    weather_.cloudObjects=params_.value("cloud_objects",false);
+    enableCompatibility(ctx);
     terrain_root_ = vsg::Group::create();
     observer_root_ = vsg::Group::create();
     enu_root_ = vsg::MatrixTransform::create();
@@ -402,9 +441,13 @@ void EarthViewFeature::onAttach(ViewportContext& ctx) {
     ctx.worldRoot()->addChild(enu_root_);
     ctx.setContentRoot(enu_root_);
     environmentFilter_=vsg::Switch::create();
-    for(auto& layer:layers_) {
+    for(size_t i=0;i<layers_.size();++i) {
+        auto& layer=layers_[i];
         layer=vsg::Group::create();
-        environmentFilter_->addChild(~vsg::Mask(1),layer);
+        auto display=vsg::ref_ptr<vsg::Node>(layer);
+        if(i!=size_t(EnvironmentLayer::Sky))
+            display=ctx.widget()->sceneTransparent(display,i<=size_t(EnvironmentLayer::LocalSea)?1:3);
+        environmentFilter_->addChild(~vsg::Mask(1),display);
     }
     ctx.worldRoot()->addChild(environmentFilter_);
     geo_query_ = std::make_shared<GeoQuery>(this);
@@ -412,7 +455,7 @@ void EarthViewFeature::onAttach(ViewportContext& ctx) {
     ctx.setGeoQuery(geo_query_);
     if (surface_) {
         publishSurfaceQuality(ctx_,*surface_);
-        if(surface_->orbital) orbital_=std::make_unique<earth::OrbitalGlobe>(surface_->orbital,cloudResources_);
+        if(ctx.viewer()&&surface_->orbital) orbital_=std::make_unique<earth::OrbitalGlobe>(surface_->orbital,cloudResources_);
         // Every bound dataset is drawn from its pinned DEM/imagery snapshot.
         publishView();
         return;
@@ -425,7 +468,6 @@ void EarthViewFeature::onAttach(ViewportContext& ctx) {
     std::string error;
     if (!loadEarthScenario(initial, {}, error)) {
         spdlog::warn("Earth reference surface unavailable: {}", error);
-        if(VSGRAYSIM_WITH_ROCKY && !params_.contains("map_json")) ensureRockyMap();
         publishView();
     }
 }
@@ -447,19 +489,12 @@ void EarthViewFeature::updateWeather(ViewportContext& ctx,const FrameTick& tick)
     // A paused authored world owns cloud age/wind as well as sun and moon UTC.
     // Explicit external clocks (including capture routes) take precedence.
     if(!tick.simulation_clock)if(auto* scene=ctx.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);scene&&scene->snapshot())w.seconds=scene->snapshot()->timeSeconds();
-    if (sky) {
-        int y,m,d; double hours;
-        sky->currentDateTime(tick,y,m,d,hours);
-        w.seconds=sky->clockSeconds();
-        if(auto provider=sky->sunProvider()) {
-            provider->syncDateTime(y,m,d,hours);
-            rockyenv::EnvSunInfo sun;
-            if(provider->sunInfo(sceneModel,sun)) { w.sun=provider->solarEnabled()?sun.dirECEF:vsg::vec3{}; if(orbital_)orbital_->setSun(w.sun); }
-            rockyenv::EnvSunInfo moon;
-            if(provider->moonInfo(sceneModel,moon,w.moonPhase)) w.moon=moon.dirECEF;
-            if(!provider->lunarEnabled()) w.moonPhase=0;
-            w.exposure=sky->skyParams().exposure;w.turbidity=sky->skyParams().turbidity;
-            if(orbital_)orbital_->setLighting(w.moon,w.moonPhase,w.exposure,w.turbidity);
+    const auto* light = sky ? sky->lightingFrame(ctx,tick) : nullptr;
+    if (light) {
+        light->apply(w);
+        if (orbital_) {
+            orbital_->setSun(w.sun);
+            orbital_->setLighting(w.moon,w.moonPhase,w.exposure,w.turbidity);
         }
     }
     w.clouds=cloud && cloud->enabled();
@@ -523,7 +558,24 @@ void EarthViewFeature::updateWeather(ViewportContext& ctx,const FrameTick& tick)
         ++weatherRevision_;
     }
     w.cloudAnchor=weatherModel_*vsg::dvec3(0.,0.,0.);
-    if(sceneOcean_){const double az=vsg::radians(sceneOcean_->windAzimuth);const auto dir=sceneModel*vsg::dvec4(std::sin(az),0.,-std::cos(az),0.);w.windAxis=vsg::normalize(vsg::cross(geoUp(anchor_.lat_deg,anchor_.lon_deg),vsg::dvec3(dir.x,dir.y,dir.z)));w.ocean=true;w.seaLevel=anchor_.alt_m+sceneOcean_->meanSurface(0,0).x;w.windSpeed=sceneOcean_->windSpeed;w.waves=sceneOcean_->waveHeight;w.period=std::sqrt(sceneOcean_->waveLength*6.283185307179586/9.80665);const auto local=vsg::inverse(sceneModel)*w.eye;w.seaRadius=(std::max(std::abs(local.x),std::abs(local.z))<sceneOcean_->halfExtent*.25)?-float(sceneOcean_->halfExtent):0.f;}
+    if(sceneOcean_){
+        const double az=vsg::radians(sceneOcean_->windAzimuth);
+        const auto dir=sceneModel*vsg::dvec4(std::sin(az),0.,-std::cos(az),0.);
+        w.windAxis=vsg::normalize(vsg::cross(geoUp(anchor_.lat_deg,anchor_.lon_deg),vsg::dvec3(dir.x,dir.y,dir.z)));
+        w.ocean=true;
+        w.seaLevel=anchor_.alt_m+sceneOcean_->meanSurface(0,0).x;
+        w.windSpeed=sceneOcean_->windSpeed;
+        w.waves=sceneOcean_->waveHeight;
+        w.period=std::sqrt(sceneOcean_->waveLength*6.283185307179586/9.80665);
+        w.waterAbsorption=vsg::vec3(simcore::toScene(sceneOcean_->absorption));
+        w.waterScattering=vsg::vec3(simcore::toScene(sceneOcean_->scattering));
+        const auto local=vsg::inverse(sceneModel)*w.eye;
+        w.seaRadius=(std::max(std::abs(local.x),std::abs(local.z))<sceneOcean_->halfExtent*.25)?-float(sceneOcean_->halfExtent):0.f;
+    } else {
+        const rockyenv::VoxelWeatherFrame defaults;
+        w.waterAbsorption=defaults.waterAbsorption;
+        w.waterScattering=defaults.waterScattering;
+    }
     w.detail=earth::localWeatherDetail(llh.z-w.seaLevel);
     if(auto* feature=ctx.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);feature&&feature->runtime()) {
         std::vector<rockyenv::GpuCloudCollider> bodies;const auto snapshot=feature->runtime()->snapshot();const auto scene=simcore::geo::makeEnuToWorldMatrix(snapshot->anchor);
@@ -533,40 +585,31 @@ void EarthViewFeature::updateWeather(ViewportContext& ctx,const FrameTick& tick)
             const auto& cfg=cloudResources_->field->config();const auto high=cfg.originMetres+vsg::vec3(cfg.width,cfg.height,cfg.depth)*cfg.voxelSizeMetres;
             auto chart=[&](const vsg::dvec3& p){return vsg::vec3(vsg::dot(p,east),vsg::dot(p,up),vsg::dot(p,north));};
             for(const auto& [id,o]:snapshot->objects)if(o.role=="target") {
-                const auto pose=o.pose(snapshot->tick,snapshot->fixedStep);const auto box=o.localBounds();
-                const float radius=float(vsg::length(box.max-box.min)*.5)+cfg.voxelSizeMetres*.5f; // resolved wake envelope, not a solid contact shape
-                const auto centre=chart(scene*(pose*o.localCentreOfMass())-anchor);
+                const auto pose=simcore::toScene(o.pose(snapshot->tick,snapshot->fixedStep));const auto box=o.localBounds();
+                const float radius=float(glm::length(box.max-box.min)*.5)+cfg.voxelSizeMetres*.5f; // resolved wake envelope, not a solid contact shape
+                const auto centre=chart(scene*(pose*simcore::toScene(o.localCentreOfMass()))-anchor);
                 if(centre.x+radius<cfg.originMetres.x||centre.x-radius>high.x||centre.y+radius<cfg.originMetres.y||centre.y-radius>high.y||centre.z+radius<cfg.originMetres.z||centre.z-radius>high.z)continue;
                 if(bodies.size()==cfg.maxColliders)break;
-                const auto c=pose*vsg::dvec4(o.localCentreOfMass(),0);const auto velocity=o.velocity+vsg::cross(o.angularVelocity,vsg::dvec3(c.x,c.y,c.z));const auto world=scene*vsg::dvec4(velocity,0);
+                const auto c=pose*vsg::dvec4(simcore::toScene(o.localCentreOfMass()),0);const auto velocity=simcore::toScene(o.velocity)+vsg::cross(simcore::toScene(o.angularVelocity),vsg::dvec3(c.x,c.y,c.z));const auto world=scene*vsg::dvec4(velocity,0);
                 uint64_t key=1469598103934665603ULL;for(unsigned char c:id){key^=c;key*=1099511628211ULL;}
                 bodies.push_back({key,centre,radius,chart({world.x,world.y,world.z}),1.f});
             }
         }
         planet_->setColliders(std::move(bodies));
     } else planet_->setColliders({});
-    const auto* atmosphereControl=sky ? sky->skyControl() : nullptr;
-    w.displayAtmosphere=sky && sky->enabled() &&
-        (atmosphereControl ? atmosphereControl->getShowAtmosphere() : sky->skyParams().show_atmosphere);
-    vsg::vec3 horizon{.60f,.72f,.83f};
-    vsg::vec3 zenith{.20f,.42f,.72f};
-    rockyenv::AtmosphereState atmosphere;
-    if(sky) {
-        auto* lighting=sky->lightingProvider();
-        if(lighting && lighting->getAtmosphereState(atmosphere)) {
-            horizon=atmosphere.horizon_color;
-            zenith=atmosphere.zenith_color;
-        }
-    }
+    w.displayAtmosphere=light && light->displayAtmosphere;
+    const auto horizon=light ? light->atmosphere.horizon_color : vsg::vec3(.60f,.72f,.83f);
+    const auto zenith=light ? light->atmosphere.zenith_color : vsg::vec3(.20f,.42f,.72f);
     w.fogVisibility=sceneOcean_?float(sceneOcean_->fogVisibility):params_.value("fog_visibility_m",0.f);
     w.fogHeight=sceneOcean_?float(sceneOcean_->fogHeight):params_.value("fog_height_m",180.f);w.fogLight=horizon;
     w.snow=w.wetness=w.snowCover=0;w.overcastAmount=-1;w.precipitationAltitude=float(llh.z);w.hasWindTravel=false;
     if(auto* scene=ctx.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId);scene&&scene->snapshot()&&scene->snapshot()->weather.enabled) {
         const auto weather=scene->snapshot()->weather.sample(w.seconds);
+        const auto ground=scene->snapshot()->weather.surface(w.seconds);
         w.cover=weather.cover;w.cloudBase=weather.cloudBase;w.cloudHeight=weather.cloudTop;
         w.opticalDepth=weather.opticalDepth;w.overcastAmount=weather.overcast;w.overcast=weather.overcast>.5;
         w.rain=std::clamp(float(weather.rain/40.),0.f,1.f);w.snow=std::clamp(float(weather.snow/8.),0.f,1.f);
-        w.wetness=weather.wetness;w.snowCover=weather.snowCover;
+        w.wetness=ground.wetness;w.snowCover=ground.snowCover;
         w.windSpeed=weather.windSpeed;
         const auto travel=scene->snapshot()->weather.windTravel(w.seconds);
         const auto distance=sceneModel*vsg::dvec4(travel[0],0.,-travel[1],0.);
@@ -578,10 +621,19 @@ void EarthViewFeature::updateWeather(ViewportContext& ctx,const FrameTick& tick)
     }
     planet_->update(w);
     if(gpuCloudStep_)gpuCloudStep_->setAllChildren(planet_->gpuStepRequired());
-    if(gpuCloudInitialize_ && gpuCloudInitializeFrames_>0 && --gpuCloudInitializeFrames_==0)
+    if(gpuCloudInitialize_ && ctx.widget()->property("renderFrameSerial").toULongLong()>gpuCloudInitializeAfter_)
         gpuCloudInitialize_->setAllChildren(false);
     if(orbital_)orbital_->setWeather(w);
-    if(auto* widget=ctx.widget()){const auto extent=ctx.window()->extent2D();if(planet_->updateTemporal(ctx.camera(),extent.width,extent.height,cloudPresentation_&&(!scene_query_||showsSceneContext())))ctx.requestCompile();const auto temporal=planet_->temporalState();widget->setProperty("cloudTemporalHistoryEligible",temporal.x>.5f);widget->setProperty("cloudTemporalRawWidth",int(temporal.z));widget->setProperty("cloudTemporalOutputWidth",int(temporal.w));}
+    if(auto* widget=ctx.widget()) {
+        const auto extent=ctx.window()->extent2D();
+        const auto retire=[widget](auto resource){widget->retireSceneResource(std::move(resource));};
+        if(planet_->updateTemporal(ctx.camera(),extent.width,extent.height,
+            cloudPresentation_&&(!scene_query_||showsSceneContext()),retire))ctx.requestCompile();
+        const auto temporal=planet_->temporalState();
+        widget->setProperty("cloudTemporalHistoryEligible",temporal.x>.5f);
+        widget->setProperty("cloudTemporalRawWidth",int(temporal.z));
+        widget->setProperty("cloudTemporalOutputWidth",int(temporal.w));
+    }
     if(terrainCloudShadow_) terrainCloudShadow_->update(w,horizon,zenith,w.displayAtmosphere,sceneOcean_.get());
     if(stream_->observer && stream_->observer->cloudShadow)
         stream_->observer->cloudShadow->update(w,horizon,zenith,w.displayAtmosphere,sceneOcean_.get());
@@ -616,7 +668,9 @@ void EarthViewFeature::onFrame(ViewportContext& ctx,const FrameTick& tick) {
             spdlog::error("Earth background load failed: {}",e.what());
         }
     }
-    if(scene_query_){if(showsSceneContext()&&planet_)updateWeather(ctx,tick);return;}
+    // NativeEarthViewSession owns view-dependent terrain streaming and weather.
+    if(!ctx.viewer())return;
+    if(scene_query_){if(planet_)updateWeather(ctx,tick);return;}
     if (planet_ && surface_) updateWeather(ctx,tick);
     if(!surface_ || !surface_->resident_tiles) return;
     if(!surface_->orbital && !params_.value("stream_camera",false)) return;
@@ -650,7 +704,8 @@ void EarthViewFeature::onFrame(ViewportContext& ctx,const FrameTick& tick) {
         const auto key=earth::EarthDataService::tileKey(geo.x,geo.y,level);
         if(surface_->declaration.at("tile")!=key)
             streamSurface(nlohmann::json(key).dump(),[base=surface_,geo,level]{
-                return earth::EarthDataService::selectTiles(base,geo.x,geo.y,level);
+                return earth::voxelEarthTileSource().select(base,earth::EarthTileAddress::at(geo.x,geo.y,level),
+                                                          earth::EarthTileWindow::Scene);
             });
         else if(stream_->job.valid() && stream_->job.wait_for(std::chrono::seconds(0))==std::future_status::ready)
             stream_->job={};
@@ -665,13 +720,6 @@ bool intersectWindows(const std::array<int,3>& a,const std::array<int,3>& b) {
     const double dy=(a[2]+.5)*sa-(b[2]+.5)*sb;
     return std::abs(dx)<1.5*(sa+sb) && std::abs(dy)<1.5*(sa+sb);
 }
-void waitTerrainDraws(vsg::Viewer& viewer) {
-    for(const auto& task:viewer.recordAndSubmitTasks)
-        for(size_t i=0;auto fence=task->fence(i);++i)
-            if(fence->hasDependencies() && fence->wait(UINT64_MAX)!=VK_SUCCESS)
-                throw std::runtime_error("terrain viewport submission failed");
-}
-
 }
 earth::EarthSurfaceSnapshotPtr EarthViewFeature::observerSnapshot() const {
     return stream_->observer ? stream_->observer->surface : nullptr;
@@ -698,7 +746,7 @@ void EarthViewFeature::updateOrbitalObserver(const vsg::dvec3& focus,double dist
     const bool remote=distance<1000000. && !intersectWindows(wanted,active);
     const auto key=std::to_string(surface_->orbital->dataset)+nlohmann::json(wanted).dump();
     const auto releaseObserver=[&] {
-        if(stream_->observer) waitTerrainDraws(*ctx_->viewer());
+        if(stream_->observer) render::waitForSceneDraws(*ctx_->viewer());
         stream_->observer.reset();
     };
     auto& pending=stream_->observerJob;
@@ -707,7 +755,7 @@ void EarthViewFeature::updateOrbitalObserver(const vsg::dvec3& focus,double dist
         auto prepared=pending.get();
         if(remote && stream_->observerKey==key && prepared->surface->orbital->dataset==surface_->orbital->dataset) {
             releaseObserver();
-            if(prepared->compilation) vsg::updateViewer(*ctx_->viewer(),prepared->compilation);
+            if(prepared->compilation) ctx_->viewer()->publish(prepared->compilation);
             stream_->observer=std::move(prepared);
             publishObserver();
             if(!stream_->observer->compilation) ctx_->requestCompile();
@@ -718,26 +766,76 @@ void EarthViewFeature::updateOrbitalObserver(const vsg::dvec3& focus,double dist
         // A design camera may refine the active local mesh while remaining in the scene frame.
         if(params_.value("stream_camera",false) && distance<1000000. && wanted!=active &&
            intersectWindows(wanted,active) && vsg::dot(geoUp(focus.x,focus.y),geoUp(anchor_.lat_deg,anchor_.lon_deg))>.99) {
-            streamSurface(key,[base=surface_,focus,lod]{return earth::EarthDataService::selectTiles(base,focus.x,focus.y,lod);});
+            streamSurface(key,[base=surface_,focus,lod]{
+                return earth::voxelEarthTileSource().select(base,earth::EarthTileAddress::at(focus.x,focus.y,lod),
+                                                          earth::EarthTileWindow::Scene);
+            });
         }
         return;
     }
     if(stream_->observer && stream_->observer->surface->declaration.at("tile")==wanted) return;
     stream_->observerKey=key;
-    pending=std::async(std::launch::async,[base=surface_,focus,lod,manager=ctx_->viewer()->compileManager,cloud=cloudResources_]{
-        return Stream::prepare(earth::EarthDataService::observerTiles(base,focus.x,focus.y,lod),manager,cloud);
+    pending=std::async(std::launch::async,[base=surface_,focus,lod,manager=ctx_->viewer()->compileManager,
+                                        compileContexts=ctx_->sceneCompileContexts(),cloud=cloudResources_]{
+        return Stream::prepare(earth::voxelEarthTileSource().select(base,earth::EarthTileAddress::at(focus.x,focus.y,lod),
+                    earth::EarthTileWindow::Observer),manager,compileContexts,cloud);
     });
 }
 
+bool EarthViewFeature::scheduleLocalLighting(bool needed) {
+    if(!ctx_||!localLighting_)return false;
+    auto* widget=ctx_->widget();
+    return localLighting_->refresh(widget->lightingVisible(),widget->lightingPriority(),needed);
+}
+
+void EarthViewFeature::setLocalLightingWanted(bool wanted) {
+    if(wanted==localLightingWanted_)return;
+    localLightingWanted_=wanted;
+    pollLocalLightingResidency();
+}
+
+void EarthViewFeature::pollLocalLightingResidency() try {
+    if(!ctx_||!localLighting_)return;
+    auto* widget=ctx_->widget();
+    if(!widget->lightingVisible()||!localLighting_->resident())widget->pollCompletedFrames();
+    if(!localLighting_->poll(widget->lightingVisible(),widget->lightingPriority(),localLightingWanted_))return;
+    if(auto* scene=ctx_->featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId))
+        scene->setLocalLightingResident(localLighting_->resident());
+    widget->invalidateSceneHistory();
+    emit widget->lightingResidencyChanged();
+} catch(const std::exception& error) {
+    lightingPoll_.stop();
+    spdlog::error("Local lighting residency update failed: {}",error.what());
+} catch(const vsg::Exception& error) {
+    lightingPoll_.stop();
+    spdlog::error("Local lighting residency update failed: {}",error.message);
+}
+
+render::LightingResultUsage EarthViewFeature::localLightingResults() const {
+    return localLighting_?localLighting_->usage():render::LightingResultUsage{};
+}
+
+uint64_t EarthViewFeature::localLightingResidencyRevision() const {
+    return localLighting_?localLighting_->revision():0;
+}
+
 void EarthViewFeature::onDetach(ViewportContext& ctx) {
+    lightingPoll_.stop();
+    QObject::disconnect(lightingActivity_);
     stream_=std::make_unique<Stream>(); // Join outstanding viewport preparation before detach.
     if(ctx.viewer())ctx.viewer()->deviceWaitIdle();
-    if(auto* pre=ctx.preRenderRoot()) {
+    if(auto* pre=ctx.environmentCompute()) {
         auto& children=pre->children;
         for(const auto& command:{gpuCloudInitialize_,gpuCloudStep_,gpuCloudTemporal_})
             children.erase(std::remove(children.begin(),children.end(),command),children.end());
     }
-    gpuCloudInitialize_=nullptr;gpuCloudStep_=nullptr;gpuCloudTemporal_=nullptr;gpuCloudInitializeFrames_=0;
+    if(auto* lighting=ctx.widget()->localLightingPass();lighting&&localLightingCommands_)
+        std::erase(lighting->children,localLightingCommands_);
+    localLightingCommands_=nullptr;
+    if(auto* scene=ctx.featureAs<VoxelSceneFeature>(VoxelSceneFeature::kId))scene->setLocalLightingResident(false);
+    localLighting_.reset();
+    localLightingWanted_=false;
+    gpuCloudInitialize_=nullptr;gpuCloudStep_=nullptr;gpuCloudTemporal_=nullptr;
     if (auto* widget = ctx.widget()) {
         widget->setCameraOverride(nullptr);widget->setOrbitalNavigation(false);widget->clearWorkspaceEarth();
     }
@@ -753,7 +851,6 @@ void EarthViewFeature::onDetach(ViewportContext& ctx) {
     observer_root_.reset();
     terrain_root_.reset();
     enu_root_.reset();
-    rocky_ = std::make_unique<RockyGlobeBackend>();
     ctx_ = nullptr;
 }
 void EarthViewFeature::setSceneTerrainQuery(std::shared_ptr<IGeoTerrainQuery> query) {
@@ -765,7 +862,6 @@ void EarthViewFeature::setSceneTerrainQuery(std::shared_ptr<IGeoTerrainQuery> qu
         environmentFilter_->children[size_t(layer)].mask=(scene_query_&&!showsSceneContext())||(layer==EnvironmentLayer::GlobalCloud&&!cloudPresentation_)?vsg::Mask(0):~vsg::Mask(1);
     if(scene_query_&&!showsSceneContext()) {
         if(gpuCloudStep_)gpuCloudStep_->setAllChildren(false);
-        if(gpuCloudInitialize_)gpuCloudInitialize_->setAllChildren(false);
         if(gpuCloudTemporal_)gpuCloudTemporal_->setAllChildren(false);
     }
     if(ctx_)ctx_->setGeoQuery(scene_query_?scene_query_:geo_query_);
@@ -799,9 +895,7 @@ bool EarthViewFeature::loadEarthScenario(const nlohmann::json& scenario, const s
                                          std::string& error) {
     error.clear();
     try {
-        // Configure the data lookup before reading a raster map, including
-        // when the display uses the pinned mesh without a Rocky MapNode.
-        RockyGlobeBackend::configureEnvironment(params_);
+        earth::EarthDataService::configureLocalSources(params_);
         auto declared = scenario;
         if (!declared.contains("geo_anchor"))
             declared["geo_anchor"] = {{"lat",anchor_.lat_deg},{"lon",anchor_.lon_deg},
@@ -847,9 +941,11 @@ bool EarthViewFeature::loadEarthScenario(const nlohmann::json& scenario, const s
     }
 }
 earth::PrepareSurfaceView EarthViewFeature::captureViewPreparation() {
-    auto manager=ctx_ ? ctx_->viewer()->compileManager : vsg::ref_ptr<vsg::CompileManager>{};
-    return [manager,mailbox=stream_->mailbox,cloud=cloudResources_](earth::EarthSurfaceSnapshotPtr surface) {
-        auto prepared=Stream::prepare(surface,manager,cloud);
+    if(ctx_&&!ctx_->viewer())return [](earth::EarthSurfaceSnapshotPtr){return []{};};
+    auto manager=ctx_ ? ctx_->viewer()->compileManager : std::shared_ptr<vsgraysim::render::SceneCompiler>{};
+    auto compileContexts=ctx_ ? ctx_->sceneCompileContexts() : vsgraysim::render::SceneCompiler::ContextSelectionFunction{};
+    return [manager,compileContexts,mailbox=stream_->mailbox,cloud=cloudResources_](earth::EarthSurfaceSnapshotPtr surface) {
+        auto prepared=Stream::prepare(surface,manager,compileContexts,cloud);
         return [mailbox,prepared]() mutable {
             std::lock_guard lock(mailbox->mutex);
             mailbox->published.swap(prepared);
@@ -887,26 +983,27 @@ void EarthViewFeature::bindSurface(earth::EarthSurfaceSnapshotPtr surface,bool f
     }
     std::shared_ptr<Stream::Draw> prepared;
     // Raster and voxel maps share the same immutable display/query triangles.
-    // Do not start a second, independently paged Rocky terrain behind them.
     {
         {
             std::lock_guard lock(stream_->mailbox->mutex);
             auto& slot=stream_->mailbox->published;
             if(slot && slot->surface==surface) prepared=std::move(slot);
         }
-        if(!prepared) prepared=Stream::prepare(surface,ctx_ ? ctx_->viewer()->compileManager : nullptr,cloudResources_);
+        if(!prepared&&ctx_&&ctx_->viewer()) prepared=Stream::prepare(surface,ctx_ ? ctx_->viewer()->compileManager : nullptr,
+            ctx_ ? ctx_->sceneCompileContexts() : vsgraysim::render::SceneCompiler::ContextSelectionFunction{},cloudResources_);
     }
-    const bool globeChanged=(!orbital_ && surface->orbital) ||
-        (orbital_ && (!surface->orbital || orbital_->source->dataset!=surface->orbital->dataset));
+    const auto previous=surface_?surface_->orbital:nullptr;
+    const bool globeChanged=bool(previous)!=bool(surface->orbital) ||
+        (previous && surface->orbital && previous->dataset!=surface->orbital->dataset);
     std::unique_ptr<earth::OrbitalGlobe> replacement;
-    if(globeChanged && surface->orbital && ctx_) replacement=std::make_unique<earth::OrbitalGlobe>(surface->orbital,cloudResources_);
+    if(globeChanged && surface->orbital && ctx_ && ctx_->viewer()) replacement=std::make_unique<earth::OrbitalGlobe>(surface->orbital,cloudResources_);
     const bool compiled=prepared && prepared->compilation;
-    if(voxel_node_ && ctx_) {
+    if(voxel_node_ && ctx_ && ctx_->viewer()) {
         // Only submissions referencing the outgoing drawable constrain its lifetime.
         // The transfer/compile queues can keep preparing subsequent regions.
-        waitTerrainDraws(*ctx_->viewer());
+        render::waitForSceneDraws(*ctx_->viewer());
     }
-    if(compiled) vsg::updateViewer(*ctx_->viewer(),prepared->compilation);
+    if(compiled) ctx_->viewer()->publish(prepared->compilation);
     if(globeChanged) orbital_=std::move(replacement);
     if(stream_->observer && (globeChanged || !surface->orbital || intersectWindows(
             surface->declaration.at("tile").get<std::array<int,3>>(),

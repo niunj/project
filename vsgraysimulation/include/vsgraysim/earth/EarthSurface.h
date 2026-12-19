@@ -2,23 +2,21 @@
 #include <vsgraysim/earth/OrbitalSurface.h>
 #include <functional>
 #include <optional>
-#include <simcore/GeoFrame.h>
+#include <vsgraysim/earth/VoxelSpatialMath.h>
 #include <nlohmann/json.hpp>
-#include <vsg/maths/vec3.h>
 #include <cstdint>
 #include <array>
-#include <vsg/maths/vec2.h>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace vsgraysim::earth {
-enum class EarthBackend { Rocky, Voxel };
+enum class EarthBackend { Heightfield, Voxel };
 enum class SurfaceStatus { Ready, Coarse, NoData };
 struct SurfaceSample {
     SurfaceStatus status = SurfaceStatus::NoData;
     double height = 0;
-    vsg::dvec3 normal{0,1,0};
+    glm::dvec3 normal{0,1,0};
     double resolution_m = 0;
     uint64_t revision = 0;
 };
@@ -28,7 +26,7 @@ struct SurfaceSample {
 class EarthSurfaceSnapshot {
 public:
     virtual ~EarthSurfaceSnapshot() = default;
-    virtual EarthBackend backend() const { return EarthBackend::Rocky; }
+    virtual EarthBackend backend() const { return EarthBackend::Heightfield; }
     simcore::geo::GeoAnchor anchor;
     uint64_t revision = 0;
     std::shared_ptr<const OrbitalSurface> orbital;
@@ -38,12 +36,15 @@ public:
     nlohmann::json declaration;
     // North-first diffuse atlas and matching UVs, captured in the same generation.
     std::vector<uint8_t> imagery_rgba;
-    std::vector<vsg::vec2> imagery_uv;
-    std::vector<vsg::vec3> surface_normals;
+    std::vector<glm::vec2> imagery_uv;
+    std::vector<glm::vec3> surface_normals;
+    // Normal RGB and linear dielectric specular strength in A (255 is default).
     std::vector<uint8_t> normal_rgba,mr_rgba,emissive_rgba;
+    bool hdrEmission=false;
     bool hasMaterialBlend=false;
     double dem_spacing_m=0, imagery_spacing_m=0; // worst native north-south spacing in the active set
     uint32_t imagery_width=0, imagery_height=0;
+    uint32_t material_atlas_tile_texels=0;
     std::size_t resident_tiles=0, reused_tiles=0;
     bool has_map_layers = false;
     /// Effective physical parameters, with parser defaults and numeric types
@@ -55,7 +56,7 @@ public:
     double min_height=0,max_height=0;
     uint32_t grid_size=0;
     std::size_t valid_samples=0;
-    const std::vector<vsg::dvec3>& vertices() const { return vertices_; }
+    const std::vector<glm::dvec3>& vertices() const { return vertices_; }
     const std::vector<uint32_t>& indices() const { return indices_; }
     /// Optional canonical triangle ownership in the backing occupied grid.
     const std::vector<uint32_t>& triangleCells()const{return triangle_cells_;}
@@ -66,12 +67,12 @@ public:
     virtual std::optional<bool> occupiedGeodetic(double,double,double) const { return std::nullopt; }
     virtual std::optional<double> columnTopGeodetic(double,double) const { return std::nullopt; }
     bool containsLocal(double x,double z) const { return sampleLocal(x,z).status!=SurfaceStatus::NoData; }
-    bool intersectLocal(const vsg::dvec3& origin,const vsg::dvec3& direction,
-                        double max_distance,vsg::dvec3& hit,vsg::dvec3& normal) const;
+    bool intersectLocal(const glm::dvec3& origin,const glm::dvec3& direction,
+                        double max_distance,glm::dvec3& hit,glm::dvec3& normal,uint32_t* triangle=nullptr) const;
 protected:
     friend class EarthDataService;
     void invalidateRayIndex() noexcept {++rayGeneration_;}
-    std::vector<vsg::dvec3> vertices_;
+    std::vector<glm::dvec3> vertices_;
     std::vector<uint32_t> indices_;
     std::vector<uint32_t> triangle_cells_;
     std::vector<uint8_t> valid_;

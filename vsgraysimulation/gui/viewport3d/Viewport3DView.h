@@ -1,4 +1,5 @@
 #pragma once
+#include <vsgraysim/render/SceneFrameExecutor.h>
 /// @file Viewport3DView.h
 /// @brief 共用 3D 视口控件 (L0 层): 三软件的唯一视口入口。
 ///
@@ -13,6 +14,7 @@
 #include "ViewportConfig.h"
 #include "ViewportContext.h"
 #include "ViewportTypes.h"
+#include <vsgraysim/render/MaterialView.h>
 
 #include <QImage>
 #include <QObject>
@@ -24,17 +26,22 @@
 #include <vsg/maths/vec3.h>
 
 #include <memory>
+#include <functional>
+#include <utility>
 #include <vector>
 
-namespace vsg { class Group; class Options; class Viewer; class Camera; }
+namespace vsg { class Group; class Options;  class Camera; }
 class QDropEvent;
 class QDragEnterEvent;
+class QStackedLayout;
 
 namespace vsgraysim { namespace gui { class VsgQtWidget; } }
+namespace vsgraysim::earth { struct NativeEarthCamera; }
 
 namespace vsgraysim { namespace viewport3d {
 
 class IViewportFeature;
+class Viewport3DOutput;
 
 class Viewport3DView : public QWidget {
     Q_OBJECT
@@ -52,6 +59,7 @@ public:
                     const nlohmann::json& params = nlohmann::json::object());
     void removeFeature(const std::string& id);
     void setFeatureEnabled(const std::string& id, bool on);
+    void updateEnvironment(const nlohmann::json& atmosphere,const nlohmann::json& ocean);
     void configureFeature(const std::string& id, const nlohmann::json& params);
     IViewportFeature* feature(const std::string& id) const;
     template <class T>
@@ -77,13 +85,26 @@ public:
     void setIdleSuspend(bool on, int idle_ms = 3000);
     /// 标记活动 (交互/外部内容更新): 帧循环休眠时唤醒重绘。
     void markActivity();
+    void setOutput(std::unique_ptr<Viewport3DOutput>);
+    bool hasOutput() const {return bool(output_);}
+    void setOutputEnabled(bool);
+    void showOutputWidget(QWidget*);
+    void focusInteraction();
+    void setViewportInputSize(QSize);
+    bool dispatchViewportInput(QEvent&,QWindow&);
+    void cancelViewportInput(bool resetExtent=false);
+    void publishOutputStatus(const QString& backend,const QString& detail={});
+    bool readPresentationCamera(earth::NativeEarthCamera&);
+    void setNavigationShortcut(std::function<bool(int)> handler) { navigation_shortcut_=std::move(handler); }
+    bool handleNavigationShortcut(int key) { return navigation_shortcut_&&navigation_shortcut_(key); }
 
     // ------------------------------------------------------------------
     // 兼容透传 (迁移期窗口直接使用, 语义与 VsgQtWidget 一致)
     // ------------------------------------------------------------------
     bool isReady() const;
+    bool setMaterialView(render::MaterialView mode);
     vsg::ref_ptr<vsg::Options> options() const;
-    vsg::Viewer* viewer() const;
+    vsgraysim::render::SceneFrameExecutor* viewer() const;
     vsg::Camera* camera() const;
     vsg::Group* rootGroup() const;
     void resetCamera();
@@ -103,6 +124,7 @@ signals:
     void frameTick(const vsgraysim::viewport3d::FrameTick& tick);
     /// FPS 统计更新 (约 2 Hz)。
     void fpsUpdated(double fps);
+    void outputStatusChanged(const QString& backend,const QString& detail);
     /// 外来模型资产被拖放至视口: 携带模型路径与视口内本地坐标。
     void modelDrop(const QString& model_path, const QPoint& local_pos);
 
@@ -118,6 +140,12 @@ private:
     QImage renderFrameImpl(bool capture);
 
     gui::VsgQtWidget* widget_ = nullptr;
+    QStackedLayout* output_stack_ = nullptr;
+    std::unique_ptr<Viewport3DOutput> output_;
+    ViewportConfig configuration_;
+    render::MaterialView material_view_=render::MaterialView::Shaded;
+    bool output_enabled_=true;
+    std::function<bool(int)> navigation_shortcut_;
     QTimer            frame_timer_;
     ViewportContext   ctx_;
     std::vector<std::unique_ptr<IViewportFeature>> features_;

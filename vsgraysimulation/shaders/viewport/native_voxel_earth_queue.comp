@@ -1,0 +1,63 @@
+#version 450
+// One persistent work queue per fenced frame slot. Exact input comparison:
+// a residency-only change affects the ranking of its own level, whereas any
+// view change must reclassify every level (including near-horizon parents).
+layout(local_size_x=32) in;
+layout(push_constant) uniform Settings {uvec4 params[5];};
+layout(std430,binding=0) buffer Output {
+    uvec4 pages[16];uint rebuilt[22];uint retained[176];uint interior[176];uint groups[704];uint branches[352];
+    uint updated,classified;
+};
+layout(std430,binding=1) readonly buffer Residency {uint blocked[176]; uvec4 view[8];};
+layout(std430,binding=3) buffer Queue {
+    uvec4 commands[3];uint build[22];uint selectLevel[22];
+    uvec4 oldParams[5];uvec4 oldView[8];uint oldMask[176];
+};
+shared uint changes,buildMask,selectMask;
+shared vec2 previous;
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    bool cold=params[4].z==0u;
+    if(lane==0u) {
+        changes=uint(cold);buildMask=0u;selectMask=0u;
+        previous=cold?vec2(0):uintBitsToFloat(oldParams[0].xy);
+    }
+    barrier();
+    if(lane<5u) {
+        uvec4 v=params[lane];
+        if(lane==4u)v.z=0u; // initialization watermark is not part of the camera
+        if(!cold&&any(notEqual(oldParams[lane],v)))atomicOr(changes,1u);
+        oldParams[lane]=v;
+    }
+    if(lane<8u) {
+        if(!cold&&any(notEqual(oldView[lane],view[lane])))atomicOr(changes,1u);
+        oldView[lane]=view[lane];
+    }
+    barrier();
+    if(lane<params[2].x) {
+        uint bit=1u<<lane;
+        float scale=float(2u<<lane);
+        bool dirty=changes!=0u;
+        for(uint i=lane*8u;i<(lane+1u)*8u;++i) {
+            dirty=dirty||oldMask[i]!=blocked[i];
+            oldMask[i]=blocked[i];
+        }
+        if(dirty)atomicOr(selectMask,bit);
+        // A level not in the preceding active range may be stale even
+        // when the camera is stationary after a max-level switch.
+        if(cold||lane>=params[4].z||any(notEqual(floor(previous*scale),floor(uintBitsToFloat(params[0].xy)*scale))))
+            atomicOr(buildMask,bit);
+        rebuilt[lane]=0u;
+    }
+    barrier();
+    uint bit=1u<<lane;
+    if((buildMask&bit)!=0u)build[bitCount(buildMask&(bit-1u))]=lane;
+    if((selectMask&bit)!=0u)selectLevel[bitCount(selectMask&(bit-1u))]=lane;
+    if(lane==0u) {
+        updated=bitCount(buildMask);
+        classified=bitCount(selectMask);
+        commands[0]=uvec4(updated,1,1,0);
+        commands[1]=uvec4(classified,1,1,0);
+        commands[2]=uvec4(uint(selectMask!=0u),1,1,0);
+    }
+}

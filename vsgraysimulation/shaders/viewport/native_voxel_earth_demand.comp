@@ -1,0 +1,324 @@
+#version 450
+// View-relative quadtree rings. Each invocation owns a unique (level,x,y)
+// except at wrapped low levels. No indirect counter or append overflow.
+layout(local_size_x=128) in;
+layout(push_constant) uniform Settings {
+    vec4 centre;
+    vec4 screen;
+    uvec4 limits;
+    vec4 detail;
+    uvec4 budget;
+};
+layout(std430,binding=0) buffer Requests {
+    uvec4 pages[16]; uint rebuilt[22]; uint retained[176]; uint interior[176]; uint groups[704]; uint branches[352];
+};
+layout(std430,binding=1) readonly buffer Residency { uint blocked[176]; vec4 planes[6]; vec4 eye; vec4 motion; };
+struct Node { uvec4 key; vec4 center; vec4 extent; };
+layout(std430,binding=2) buffer Candidates { uvec4 shortList[352]; Node nodes[]; };
+layout(std430,binding=3) readonly buffer Queue {uvec4 work[3];uint build[22];uint selectLevel[22];};
+shared uint changes,hot[8],insidePlanes[8],survivors[8];
+shared uvec4 batch[512];
+shared uint rejection[8],motionSafe[8],lodStop[8],lodSplit[8];
+
+// Every L1+ tile terminates at or before the equator and cardinal
+// meridians. Four geodetic corners bound the whole ellipsoidal patch.
+vec3 ecef(vec2 angles) {
+    vec2 cs=cos(angles), sn=sin(angles);
+    float radius=6378137.0*inversesqrt(1.0-.00669437999*sn.y*sn.y);
+    return radius*vec3(cs.x*cs.y,sn.x*cs.y,.99330562*sn.y);
+}
+uint nodeAddress(uint layer,ivec2 cell) {
+    return (layer-1u)*256u+uint((cell.y&15)*16+(cell.x&15));
+}
+
+// A one-tile camera motion replaces only the entering row/column.
+// Global low levels use fixed slots, including at the date line.
+void updateNode(uint layer,uint slot) {
+    int n=1<<layer;
+    ivec2 anchor=ivec2(floor(centre.xy*float(n)))-8;
+    ivec2 physical=ivec2(slot&15u,slot>>4u);
+    ivec2 cell=anchor+((physical-anchor)&ivec2(15));
+    cell.x=n<=8?physical.x:(cell.x+2*n)%(2*n);
+    if(n<=16)cell.y=physical.y;
+    uint at=256u*(layer-1u)+slot;
+    if(cell.x>=2*n||cell.y<0||cell.y>=n) {
+        nodes[at].key=uvec4(0);
+        return;
+    }
+    if(layer<=budget.z&&all(equal(nodes[at].key.xyz,uvec3(cell,layer))))return;
+    uint parent=layer==1u?0xffffffffu:nodeAddress(layer-1u,cell/2);
+    float angle=3.141592654/float(n);
+    vec2 origin=vec2(cell.x-n,n/2-cell.y)*angle;
+    vec3 a=ecef(origin),b=ecef(origin+vec2(angle,0));
+    vec3 c=ecef(origin-vec2(0,angle)),d=ecef(origin+vec2(angle,-angle));
+    vec3 low=min(min(a,b),min(c,d)), high=max(max(a,b),max(c,d));
+    nodes[at]=Node(uvec4(cell,layer,parent),vec4((low+high)*.5,0),vec4((high-low)*.5,0));
+    atomicAdd(changes,1u);
+}
+bool outsideView(Node node,int n,uint i) {
+    vec3 center=node.center.xyz;
+    vec3 halfExtent=node.extent.xyz+max(0.0,eye.w)+32.0;
+    // A second mask remains conservative across small movements. Bound
+    // the signed distance change for every point of the enclosing box.
+    vec3 delta=center-eye.xyz;
+    float reach=length(abs(delta)+halfExtent);
+    float nearest=max(1.,length(max(abs(delta)-halfExtent,vec3(0)))-128.);
+    float upperError=(20037509./float(n))*(screen.z/32.)/nearest;
+    if(upperError<.79*screen.w)atomicOr(lodStop[i>>5u],1u<<(i&31u));
+    // The farthest possible point still exceeds the split threshold.
+    // Entries in the uncertainty band defer to the precise source bound.
+    // A source envelope straddling sea level contains the zero-height
+    // corner box. Its distance gives a much tighter upper bound than the
+    // farthest corner, particularly near the camera.
+    float innerDistance=length(max(abs(delta)-node.extent.xyz,vec3(0)));
+    bool enveloped=budget.w==2u;
+    float lowerError=(20037508./float(n))*(screen.z/32.)/(enveloped?innerDistance+192.:reach+128.);
+    if(lowerError>1.01*screen.w)atomicOr(lodSplit[i>>5u],1u<<(i&31u));
+    bool outside=false,inside=true,intersects=enveloped;
+    for(int j=0;j<6;++j) {
+        if(dot(planes[j].xyz,planes[j].xyz)<.5)continue;
+        float extent=dot(abs(planes[j].xyz),halfExtent);
+        float lower=dot(planes[j],vec4(center,1))+dot(abs(planes[j].xyz),node.extent.xyz);
+        if(lower<192.+.04*reach)intersects=false;
+        float d=dot(planes[j],vec4(center,1))+extent;
+        if(d-2.*extent<128.+.04*reach)inside=false;
+        if(d < -128.-.04*reach) {
+            atomicOr(motionSafe[i>>5u],1u<<(i&31u));
+            return true;
+        }
+        outside=outside||d<0.;
+    }
+    if(outside)return true;
+    if(inside)atomicOr(insidePlanes[i>>5u],1u<<(i&31u));
+    vec3 scale=1.0/vec3(6366137.0,6366137.0,6344752.0);
+    float range=length(eye.xyz*scale);
+    // A point inside the tile that remains in front of the tangent
+    // plane certifies horizon visibility. Margin includes motion, axis
+    // rotation and rounded ECEF coordinates. Ambiguous cases stay unset.
+    if((inside||intersects)&&range>1.0&&
+       dot((center-eye.xyz)*scale,-eye.xyz*scale/range)+.00018<range-1./range)
+        atomicOr(survivors[i>>5u],1u<<(i&31u));
+    if(range<=1.0)return false;
+    vec3 axis=-eye.xyz*scale/range;
+    vec3 v=(center-eye.xyz)*scale;
+    float axial=dot(v,axis), radius=length(halfExtent*scale), sine=1.0/range;
+    return axial-radius>range-sine &&
+        length(v-axis*axial)*sqrt(max(0.,1.-sine*sine))-axial*sine < -radius;
+}
+
+uvec4 candidate(uint layer,uint i) {
+    uint side=limits.y;
+    uint bit=(layer-1u)*256u+i;
+    bool present=(blocked[bit/32u]&(1u<<(bit%32u)))!=0u;
+    int n=1<<layer;
+    vec2 uv=centre.xy*float(n);
+    ivec2 offset=ivec2(i%side,(i/side)%side)-int(side/2);
+    ivec2 cell=ivec2(floor(uv))+offset;
+    if(cell.y<0||cell.y>=n||offset.x < -n||offset.x>=n)return uvec4(0);
+    int x=(cell.x+2*n)%(2*n);
+    Node node=nodes[nodeAddress(layer,ivec2(x,cell.y))];
+    bool outside=budget.y!=0u&&outsideView(node,n,i);
+    if(outside)atomicOr(rejection[i>>5u],1u<<(i&31u));
+    if((limits.w&1u)!=0u&&layer>limits.z) {
+        // Conservative neighbour margin identical to the geodetic source's
+        // parent refinement rule. The CPU still checks exact source holes.
+        vec2 parent=layer==1u?vec2(x/2,cell.y/2):vec2(nodes[node.key.w].key.xy);
+        float scale=float(n)*.5;
+        if(any(lessThan(parent+2.0,detail.xy*scale))||
+           any(greaterThan(parent-1.0,detail.zw*scale)))return uvec4(0);
+    }
+    // Follow resident parent links. A certified terminal ancestor cannot
+    // generate a finer streamed leaf, even if a child scores highly in UV.
+    // Sparse catalogs with custom errors leave this optimization disabled.
+    if(budget.w!=0u && layer>3u) {
+        uint parent=node.key.w;
+        for(uint level=layer-1u;level>=3u;--level) {
+            Node coarse=nodes[parent];
+            vec3 distanceMin=max(abs(coarse.center.xyz-eye.xyz)-coarse.extent.xyz-eye.w-32.,vec3(0));
+            float span=20037509./float(1u<<level);
+            if(span*screen.z < .79*32.*screen.w*max(1.,length(distanceMin)-128.))
+                return uvec4(0);
+            parent=coarse.key.w;
+        }
+    }
+    float span=20037508.34/float(n);
+    vec2 delta=(vec2(cell)+.5-uv)*vec2(centre.z,1.0);
+    float nearest=length(vec3(max(abs(delta)-.5,vec2(0))*span,centre.w));
+    float projected=span*screen.z/max(1.0,nearest);
+    // Two rings of siblings remain hot even behind the eye. More distant
+    // pages compete according to projected error and view direction.
+    float radius=length(delta);
+    float facing=dot(delta,screen.xy)/max(.001,radius);
+    // Reserve a small omnidirectional working set. An orbit transition
+    // needs the root levels across the whole globe, whereas a reversal
+    // close to the ground needs siblings on the far side of the viewer.
+    float ring=layer==5u?5.65:layer==4u?4.5:3.85;
+    if(layer>3u&&(projected<16.0*screen.w||radius>ring))return uvec4(0);
+    // A containing root has nearly zero range. Saturate its error so
+    // descendants in other headings are not starved by coarse parents.
+    float urgency=min(projected,screen.z)/(1.0+.18*radius);
+    if(layer<=3u)urgency=screen.z*.38;
+    else if(outside)urgency*=.25; // Retain reverse-turn coverage at lower priority.
+    // Look at most two tiles ahead and only redistribute speculative
+    // priority within the current ring. Cold cuts keep omnidirectional LRU.
+    if(layer>3u&&any(notEqual(motion.xy,vec2(0)))) {
+        vec2 ahead=motion.xy*vec2(centre.z,1.0)*(2.*float(n));
+        ahead*=min(1.,2./max(.001,length(ahead)));
+        urgency*=1.+.16*clamp(radius-length(delta-ahead),0.,2.);
+    }
+    uint score=uint(clamp(urgency*(1.1+.1*facing)*(1.0+.042*float(layer)),1.0,1.e8));
+    return uvec4(layer,uint(x),uint(cell.y),score|(present?0x80000000u:0u));
+}
+
+// Keep ties stable across devices and camera pauses.
+bool before(uvec4 a,uvec4 b) {
+    uint sa=a.w&0x7fffffffu, sb=b.w&0x7fffffffu;
+    if(sa!=sb)return sa>sb;
+    if(a.x!=b.x)return a.x<b.x;
+    return a.y!=b.y?a.y<b.y:a.z<b.z;
+}
+
+// Breadth-first expansion of the two hemispheres. A frontier word has
+// four parents, each with a nibble of live children. Uncertain nodes stay
+// in the frontier for the host's exact test. Only fully certified sibling
+// sets may bypass that test. Every layer reads the previous shared bank.
+shared uint frontier[32];
+void walkTree(uint lane) {
+    for(uint level=0u;level<limits.x;++level) {
+        if(lane<16u) {
+            uint next=0u, result=0u;
+            for(uint j=0u;j<4u;++j) {
+                uint parent=4u*lane+j;
+                uvec2 cell=uvec2(parent&7u,parent>>3u)*2u;
+                Node child=nodes[level*256u+cell.y*16u+cell.x];
+                if(child.key.z!=level+1u)continue;
+                if(level>0u) {
+                    uvec2 xy=child.key.xy>>1u;
+                    uint prev=((xy.y>>1u)&7u)*8u+((xy.x>>1u)&7u);
+                    uint source=frontier[((level-1u)&1u)*16u+prev/4u];
+                    uint bit=4u*(prev&3u)+2u*(xy.y&1u)+(xy.x&1u);
+                    if((source&(1u<<bit))==0u)continue;
+                }
+                uint packet=groups[32u*level+parent/2u]>>(16u*(parent&1u));
+                uint live=0u, split=0u;
+                bool certain=true;
+                for(uint i=0u;i<4u;++i) {
+                    uint code=(packet>>(4u*i))&15u;
+                    uint state=code&3u;
+                    if(state==1u||state==2u)continue;
+                    live|=1u<<i;
+                    if((code&4u)==0u)split|=1u<<i;
+                    certain=certain&&state==3u&&((code&12u)!=0u||level+1u==limits.x);
+                }
+                next|=split<<(4u*j);
+                // Zero means use the individual decisions. An empty, fully
+                // culled group has no split bits, so 0x10 is unambiguous.
+                if(certain)result|=(live!=0u?live|(split<<4u):16u)<<(8u*j);
+            }
+            frontier[(level&1u)*16u+lane]=next;
+            branches[level*16u+lane]=result;
+        }
+        barrier();
+    }
+}
+
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    bool merge=(limits.w&2u)!=0u;
+    if(merge&&budget.w!=0u)walkTree(lane);
+    uint width=merge?512u:256u;
+    uint level=merge?0u:((limits.w&4u)!=0u?build[gl_WorkGroupID.x]:selectLevel[gl_WorkGroupID.x]);
+    if((limits.w&4u)!=0u) {
+        if(lane==0u)changes=0u;
+        barrier();
+        updateNode(level+1u,lane);
+        updateNode(level+1u,lane+128u);
+        barrier();
+        if(lane==0u)rebuilt[level]=changes;
+        return;
+    }
+    if(lane<8u){survivors[lane]=0u;hot[lane]=0u;insidePlanes[lane]=0u;rejection[lane]=0u;motionSafe[lane]=0u;lodStop[lane]=0u;lodSplit[lane]=0u;}
+    barrier();
+    for(uint i=lane;i<width;i+=128u) {
+        if(!merge)batch[i]=candidate(level+1u,i);
+        else batch[i]=i<limits.x*16u?shortList[i]:uvec4(0);
+    }
+    barrier();
+    if(!merge&&lane<8u) {
+        uint index=level*8u+lane;
+        interior[index]=insidePlanes[lane];
+    }
+    // Convert view-relative masks to physical quadtree order. Each word
+    // contains two parents and each nibble a child's visibility and LOD.
+    if(!merge&&lane<32u) {
+        ivec2 origin=ivec2(lane%4u,lane/4u)*ivec2(4,2);
+        int n=1<<int(level+1u);
+        ivec2 anchor=ivec2(floor(centre.xy*float(n)))-8;
+        uint packet=0u;
+        for(uint child=0u;child<8u;++child) {
+            ivec2 cell=origin+ivec2(2u*(child/4u)+(child&1u),(child>>1u)&1u);
+            ivec2 local=(cell-anchor)&ivec2(15);
+            // The coarsest rings wrap at fewer than 16 columns.
+            if(n<8)local.x=((cell.x-anchor.x-8+n)&(2*n-1))+8-n;
+            uint k=uint(local.y*16+local.x),w=k>>5u,b=1u<<(k&31u);
+            uint state=(motionSafe[w]&b)!=0u?2u:(rejection[w]&b)!=0u?1u:(survivors[w]&b)!=0u?3u:0u;
+            uint code=state|4u*uint((lodStop[w]&b)!=0u)|8u*uint((lodSplit[w]&b)!=0u);
+            packet|=code<<(4u*child);
+        }
+        groups[level*32u+lane]=packet;
+    }
+    // A pair is owned by exactly one invocation in each bitonic stage.
+    for(uint k=2u;k<=width;k*=2u)for(uint j=k/2u;j!=0u;j/=2u) {
+        for(uint i=lane;i<width/2u;i+=128u) {
+            uint a=i+(i&~(j-1u)), b=a+j;
+            uvec4 x=batch[a], y=batch[b];
+            bool swap=(a&k)==0u?before(y,x):before(x,y);
+            batch[a]=swap?y:x;
+            batch[b]=swap?x:y;
+        }
+        barrier();
+    }
+    if(merge) {
+        if(lane<16u)pages[lane]=batch[lane];
+        return;
+    }
+    // Include residents in the working set. Removing them before
+    // ranking causes an idle view to chase the next missing page
+    // indefinitely when the rings are larger than the LRU.
+    // The two hemispheres have 8+32+128 children through L3.
+    // Keep these cheap global levels hot on a sufficiently large
+    // source cache. A sudden orbit cut has no camera-local footprint.
+    const uint globe=8u+32u+128u;
+    uint quota=256u;
+    if(budget.x!=0u) {
+        bool orbit=budget.x>=3u*globe && limits.x>3u;
+        uint levels=limits.x-(orbit?3u:0u);
+        uint slots=budget.x-(orbit?globe:0u);
+        if(!orbit||level>=3u)
+            quota=min(256u,slots/levels+uint(level-(orbit?3u:0u)<slots%levels));
+    }
+    // Report the whole bounded working set, even on a frame with no
+    // misses. This also lets the host keep hot ancestors out of the LRU.
+    for(uint i=lane;i<quota;i+=128u) {
+        uvec4 p=batch[i];
+        if(p.w==0u)continue;
+        int n=1<<p.x;
+        ivec2 delta=ivec2(p.yz)-ivec2(floor(centre.xy*float(n)));
+        delta.x=(delta.x+3*n)%(2*n)-n;
+        uint slot=uint((delta.y+8)*16+delta.x+8);
+        atomicOr(hot[slot>>5u],1u<<(slot&31u));
+    }
+    barrier();
+    if(lane<8u)retained[level*8u+lane]=hot[lane];
+    if(lane<16u) {
+        uvec4 selected=uvec4(0);
+        uint rank=0u;
+        for(uint i=0u;i<quota;++i) {
+            uvec4 p=batch[i];
+            if(p.w==0u)break;
+            if((p.w&0x80000000u)!=0u)continue;
+            if(rank++==lane){selected=p;break;}
+        }
+        shortList[level*16u+lane]=selected;
+    }
+}

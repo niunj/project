@@ -1,5 +1,9 @@
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 #include "../../../src/earth/VoxelTerrain.h"
 #include "EarthShader.h"
+#include "VsgGraphicsPipelineBinding.h"
+#include "VsgRenderScope.h"
+#include "VsgVoxelDraw.h"
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -117,7 +121,7 @@ VoxelOceanDisplay::VoxelOceanDisplay(const VoxelSceneSnapshot &scene, const Voxe
         after.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         auto pass = vsg::RenderPass::create(device, attachments, vsg::RenderPass::Subpasses{sub},
                                             vsg::RenderPass::Dependencies{before, after});
-        auto graph = vsg::RenderGraph::create();
+        auto graph = render::VsgRenderScope::create();
         graph->framebuffer = vsg::Framebuffer::create(pass, vsg::ImageViews{view}, 512, 512, 1);
         graph->renderArea = {{0, 0}, {512, 512}};
         graph->viewportState = vsg::ViewportState::create(VkExtent2D{512, 512});
@@ -151,8 +155,10 @@ VoxelOceanDisplay::VoxelOceanDisplay(const VoxelSceneSnapshot &scene, const Voxe
         cfg->init();
         auto group = vsg::StateGroup::create();
         cfg->copyTo(group);
-        group->addChild(vsg::Draw::create(6, VoxelOcean::maximumFoam, 0, 0));
-        graph->addChild(group);
+        render::bindNativeVoxelGraphics(*group);
+        group->addChild(render::VsgVoxelDraw::create(6,VoxelOcean::maximumFoam,0,0));
+        auto foamCamera=vsg::Camera::create(vsg::Perspective::create(),vsg::LookAt::create(),graph->viewportState);
+        graph->addChild(vsg::View::create(foamCamera,group,vsg::ViewFeatures(0)));
         auto commandsGroup = vsg::Group::create();
         commandsGroup->addChild(graph);
         auto marker = FoamRecorded::create();
@@ -203,7 +209,7 @@ VoxelOceanDisplay::VoxelOceanDisplay(const VoxelSceneSnapshot &scene, const Voxe
     }
     auto index = vsg::uintArray::create(indices.size());
     std::copy(indices.begin(), indices.end(), index->begin());
-    auto draw = vsg::VertexIndexDraw::create();
+    auto draw = render::VsgVoxelIndexedDraw::create();
     draw->assignArrays({points, normals, uv});
     draw->assignIndices(index);
     draw->indexCount = indices.size();
@@ -220,7 +226,7 @@ VoxelOceanDisplay::VoxelOceanDisplay(const VoxelSceneSnapshot &scene, const Voxe
     (*ix)[0] = 0;
     (*ix)[1] = 1;
     (*ix)[2] = 2;
-    auto bg = vsg::VertexIndexDraw::create();
+    auto bg = render::VsgVoxelIndexedDraw::create();
     bg->assignArrays({p, n, u});
     bg->assignIndices(ix);
     bg->indexCount = 3;
@@ -242,7 +248,7 @@ VoxelOceanDisplay::VoxelOceanDisplay(const VoxelSceneSnapshot &scene, const Voxe
                 const uint32_t corners[]={base,base+1,base+2,base+2,base+1,base+3};
                 for(size_t i=0;i<6;++i)(*indices)[index*6+i]=corners[i];
             }
-        auto draw=vsg::VertexIndexDraw::create();
+        auto draw=render::VsgVoxelIndexedDraw::create();
         draw->assignArrays({positions,normals,texcoords});
         draw->assignIndices(indices);
         draw->indexCount=indices->size();
@@ -257,9 +263,12 @@ vsg::ref_ptr<vsg::ImageInfo> VoxelOceanDisplay::foamImage() const { return effec
 vsg::ref_ptr<vsg::StateGroup> VoxelOceanDisplay::pipeline(const VoxelSceneObject *object,
                                                           vsg::ref_ptr<vsg::VertexIndexDraw> draw, int mode,
                                                           bool depthOnly) {
-    auto shader = vsg::ShaderSet::create(
-        vsg::ShaderStages{earthShader("voxel_ocean.vert"),
-            earthShader(mode==4?"voxel_ocean_plume.frag":"voxel_ocean.frag")});
+    auto fragment=earthShader(mode==4?"voxel_ocean_plume.frag":"voxel_ocean.frag");
+    if(mode!=4&&std::getenv("VSGRAYSIM_REFERENCE_MARINE_SKY_LOBE"))
+        fragment->specializationConstants[0]=vsg::uintValue::create(1);
+    if(mode!=4&&std::getenv("VSGRAYSIM_REFERENCE_MARINE_RADIANCE"))
+        fragment->specializationConstants[1]=vsg::uintValue::create(1);
+    auto shader=vsg::ShaderSet::create(vsg::ShaderStages{earthShader("voxel_ocean.vert"),fragment});
     const VkShaderStageFlags cameraStages=mode==4?VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT:
         VK_SHADER_STAGE_VERTEX_BIT;
     shader->addPushConstantRange("camera", "", cameraStages, 0, 128);
@@ -282,10 +291,19 @@ vsg::ref_ptr<vsg::StateGroup> VoxelOceanDisplay::pipeline(const VoxelSceneObject
                                  VK_SHADER_STAGE_FRAGMENT_BIT, {});
     shader->addDescriptorBinding("reflectionState", "", 0, 9, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
                                  VK_SHADER_STAGE_FRAGMENT_BIT, {});
+    shader->addDescriptorBinding("skyLighting", "", 0, 10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                 VK_SHADER_STAGE_FRAGMENT_BIT, {});
+    shader->addDescriptorBinding("surfaceCloudShadow", "", 0, 11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                 VK_SHADER_STAGE_FRAGMENT_BIT, {});
+    shader->addDescriptorBinding("surfaceCloudShadowState", "", 0, 12, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+                                 VK_SHADER_STAGE_FRAGMENT_BIT, {});
     auto cfg = vsg::GraphicsPipelineConfigurator::create(shader);
     cfg->assignTexture("weatherReflection", vsg::ImageInfoList{cloud_->reflection});
     cfg->assignTexture("foamMap", vsg::ImageInfoList{effects_->foam});
     cfg->assignDescriptor("reflectionState", cloud_->reflectionState);
+    cfg->assignTexture("skyLighting", vsg::ImageInfoList{cloud_->skyLighting});
+    cfg->assignTexture("surfaceCloudShadow",vsg::ImageInfoList{cloud_->surfaceCloudShadow});
+    cfg->assignDescriptor("surfaceCloudShadowState",cloud_->surfaceCloudShadowState);
     cfg->enableArray("position", VK_VERTEX_INPUT_RATE_VERTEX, 12);
     cfg->enableArray("normal", VK_VERTEX_INPUT_RATE_VERTEX, 12);
     cfg->enableArray("uv", VK_VERTEX_INPUT_RATE_VERTEX, 8);
@@ -363,6 +381,7 @@ vsg::ref_ptr<vsg::StateGroup> VoxelOceanDisplay::pipeline(const VoxelSceneObject
     cfg->init();
     auto group = vsg::StateGroup::create();
     cfg->copyTo(group);
+    render::bindNativeVoxelGraphics(*group);
     group->addChild(draw);
     bindings_.push_back({object ? object->id : std::string{}, params});
     return group;
@@ -384,8 +403,8 @@ void writeVoxelOceanField(vsg::vec4Array &p, const VoxelOcean &water, double sec
     const double base = std::floor(seconds / 256.) * 256.;
     p[0] = vsg::vec4(float(seconds - base), float(water.seaLevel), float(water.bottom),
                      float(water.harmonics.size()));
-    p[6] = vsg::vec4(vsg::vec3(water.absorption), 1.333f);
-    p[7] = vsg::vec4(vsg::vec3(water.scattering), float(water.windSpeed));
+    p[6] = vsg::vec4(vsg::vec3(simcore::toScene(water.absorption)), 1.333f);
+    p[7] = vsg::vec4(vsg::vec3(simcore::toScene(water.scattering)), float(water.windSpeed));
     for (size_t i = 0; i < water.harmonics.size(); ++i) {
         const auto &h = water.harmonics[i];
         p[18 + i] = vsg::vec4(float(h.amplitude), float(h.k), float(h.dx), float(h.dz));
@@ -474,7 +493,7 @@ void VoxelOceanDisplay::update(const VoxelSceneSnapshot &scene, const vsg::dmat4
             const auto pose = o.pose(scene.tick, scene.fixedStep);
             vsg::dvec3 lo(1e30, 1e30, 1e30), hi(-1e30, -1e30, -1e30);
             for (int k = 0; k < 8; ++k) {
-                const auto p = pose * vsg::dvec3(k & 1 ? box.max.x : box.min.x, k & 2 ? box.max.y : box.min.y,
+                const auto p = pose * glm::dvec3(k & 1 ? box.max.x : box.min.x, k & 2 ? box.max.y : box.min.y,
                                                  k & 4 ? box.max.z : box.min.z);
                 for (int a = 0; a < 3; ++a) {
                     lo[a] = std::min(lo[a], p[a]);
@@ -550,8 +569,8 @@ void VoxelOceanDisplay::update(const VoxelSceneSnapshot &scene, const vsg::dmat4
         p[218].y=float(jets.size());
         for(size_t i=0;i<jets.size();++i){
             const auto& jet=jets[i];
-            p[796+3*i]=vsg::vec4(vsg::vec3(jet.hub),float(jet.radius));
-            p[797+3*i]=vsg::vec4(vsg::vec3(jet.plume),float(jet.age));
+            p[796+3*i]=vsg::vec4(vsg::vec3(simcore::toScene(jet.hub)),float(jet.radius));
+            p[797+3*i]=vsg::vec4(vsg::vec3(simcore::toScene(jet.plume)),float(jet.age));
             p[798+3*i]=vsg::vec4(float(jet.spin),float(jet.phase),
                 float(std::clamp(std::abs(jet.spin)*jet.radius/12.,0.,1.)),0);
         }
@@ -583,13 +602,13 @@ void VoxelOceanDisplay::update(const VoxelSceneSnapshot &scene, const vsg::dmat4
             p[166].z,std::min(1.f,float(weather.snow/8.)),float(weather.overcast)):light.horizon_color;
         p[4] = vsg::vec4(fogLight, std::max(.1f, light.extinction_coeff));
         p[5] = vsg::vec4(light.zenith_color, light.is_day);
-        p[6] = vsg::vec4(vsg::vec3(water.absorption), 1.333f);
-        p[7] = vsg::vec4(vsg::vec3(water.scattering), float(windSpeed));
+        p[6] = vsg::vec4(vsg::vec3(simcore::toScene(water.absorption)), 1.333f);
+        p[7] = vsg::vec4(vsg::vec3(simcore::toScene(water.scattering)), float(windSpeed));
         for (int i = 0; i < 4; ++i)
             p[10 + i] = vsg::vec4(vp[i]);
         const auto object = binding.id.empty()
                                 ? vsg::dmat4{}
-                                : scene.objects.at(binding.id).pose(scene.tick, scene.fixedStep);
+                                : simcore::toScene(scene.objects.at(binding.id).pose(scene.tick, scene.fixedStep));
         for (int i = 0; i < 4; ++i)
             p[14 + i] = vsg::vec4(object[i]);
         p[52] = vsg::vec4(light.sun_light * 2.5f, 0);

@@ -1,8 +1,8 @@
 #include "CockpitInterior.h"
-#include <vsg/all.h>
 #include <algorithm>
 #include <cmath>
 #include <vector>
+#include <map>
 
 namespace vsgraysim::viewport3d {
 CockpitInterior cockpitInterior(std::string_view category) {
@@ -20,8 +20,8 @@ CockpitInterior cockpitInterior(std::string_view category) {
 }
 
 namespace {
-using P=vsg::vec3;
-using C=vsg::vec4;
+using P=glm::vec3;
+using C=glm::vec4;
 struct Mesh {
     std::vector<P> points;
     std::vector<C> colors;
@@ -30,14 +30,14 @@ struct Mesh {
     }
     void quad(P a,P b,P c,P d,C shade) { tri(a,b,c,shade); tri(a,c,d,shade); }
     void rail(P a,P b,float radius,C color) {
-        const auto axis=vsg::normalize(b-a);
-        const auto u=vsg::normalize(vsg::cross(axis,std::abs(axis.y)<.85f?P(0,1,0):P(1,0,0)));
-        const auto v=vsg::cross(axis,u);
+        const auto axis=glm::normalize(b-a);
+        const auto u=glm::normalize(glm::cross(axis,std::abs(axis.y)<.85f?P(0,1,0):P(1,0,0)));
+        const auto v=glm::cross(axis,u);
         constexpr int sides=8;
         for(int i=0;i<sides;++i) {
             const auto ring=[&](int k){const float angle=6.28318530718f*k/sides;return (u*std::cos(angle)+v*std::sin(angle))*radius;};
             const auto p=ring(i),q=ring(i+1);
-            const float light=.62f+.38f*std::max(0.f,vsg::normalize(p+q).y);
+            const float light=.62f+.38f*std::max(0.f,glm::normalize(p+q).y);
             const C shaded(color.r*light,color.g*light,color.b*light,1);
             quad(a+p,a+q,b+q,b+p,shaded);
             tri(a,a+p,a+q,shaded); tri(b,b+q,b+p,shaded);
@@ -53,36 +53,11 @@ struct Mesh {
     void plate(P center,float hx,float hy,C color) {
         quad(center+P(-hx,-hy,0),center+P(hx,-hy,0),center+P(hx,hy,0),center+P(-hx,hy,0),color);
     }
-    vsg::ref_ptr<vsg::Node> node() const {
-        if(points.empty())return {};
-        auto shader=vsg::createFlatShadedShaderSet();
-        auto pipeline=vsg::GraphicsPipelineConfigurator::create(shader);
-        auto raster=vsg::RasterizationState::create(); raster->cullMode=VK_CULL_MODE_NONE;
-        pipeline->pipelineStates.push_back(raster);
-        if(const auto& material=shader->getDescriptorBinding("material"))
-            pipeline->assignDescriptor("material",material.data?material.data:vsg::ref_ptr<vsg::Data>(vsg::PhongMaterialValue::create()));
-        auto vertex=vsg::vec3Array::create(points.size());
-        auto normal=vsg::vec3Array::create(points.size(),P(0,1,0));
-        auto uv=vsg::vec2Array::create(points.size(),vsg::vec2(0,0));
-        auto color=vsg::vec4Array::create(points.size());
-        std::copy(points.begin(),points.end(),vertex->begin());
-        std::copy(colors.begin(),colors.end(),color->begin());
-        vsg::DataList arrays;
-        pipeline->assignArray(arrays,"vsg_Vertex",VK_VERTEX_INPUT_RATE_VERTEX,vertex);
-        pipeline->assignArray(arrays,"vsg_Normal",VK_VERTEX_INPUT_RATE_VERTEX,normal);
-        pipeline->assignArray(arrays,"vsg_TexCoord0",VK_VERTEX_INPUT_RATE_VERTEX,uv);
-        pipeline->assignArray(arrays,"vsg_Color",VK_VERTEX_INPUT_RATE_VERTEX,color);
-        pipeline->init();
-        auto state=vsg::StateGroup::create(); pipeline->copyTo(state);
-        auto geometry=vsg::Geometry::create(); geometry->assignArrays(arrays);
-        geometry->commands.push_back(vsg::Draw::create(uint32_t(points.size()),1,0,0));
-        state->addChild(geometry);
-        return state;
-    }
 };
 }
 
-vsg::ref_ptr<vsg::Node> makeCockpitInterior(const CockpitInterior& s) {
+namespace {
+Mesh cockpitMesh(const CockpitInterior& s) {
     if(!s.interior)return {};
     Mesh m;
     const float w=s.halfWidth,y=s.brow,z=-s.windscreenDepth;
@@ -159,6 +134,43 @@ vsg::ref_ptr<vsg::Node> makeCockpitInterior(const CockpitInterior& s) {
     }
     m.plate({0,level+.062f,-.952f},.092f,.046f,rubber);
     for(int i=-2;i<=2;++i)m.plate({i*.029f,level+.062f,-.947f},.006f,.008f,i==0?glassRim:button);
-    return m.node();
+    return m;
+}
+}
+
+
+NativeCabinInterior makeNativeCockpitInterior(const CockpitInterior& spec) {
+    const auto mesh=cockpitMesh(spec);
+    if(mesh.points.empty())return {};
+    auto page=std::make_shared<render::NativeGeometryPage>();
+    auto palette=std::make_shared<render::NativeTexturePage>();
+    std::map<std::array<uint8_t,4>,uint32_t> colours;
+    const auto pack=[](C c) {
+        const auto byte=[](float x){return uint8_t(std::lround(255.f*std::clamp(x,0.f,1.f)));};
+        const auto srgb=[](float x){return x<=.0031308f?12.92f*x:1.055f*std::pow(x,1.f/2.4f)-.055f;};
+        return std::array<uint8_t,4>{byte(srgb(c.r)),byte(srgb(c.g)),byte(srgb(c.b)),byte(c.a)};
+    };
+    for(const auto colour:mesh.colors) {
+        const auto rgba=pack(colour);
+        const auto [it,inserted]=colours.try_emplace(rgba,uint32_t(colours.size()));
+        if(inserted)palette->rgba.insert(palette->rgba.end(),it->first.begin(),it->first.end());
+    }
+    palette->width=uint32_t(colours.size());
+    palette->height=1;
+    palette->maximumMipLevels=1;
+    page->vertices.reserve(mesh.points.size());
+    page->indices.reserve(mesh.points.size());
+    for(size_t first=0;first<mesh.points.size();first+=3) {
+        const auto n=glm::cross(mesh.points[first+1]-mesh.points[first],mesh.points[first+2]-mesh.points[first]);
+        const auto normal=glm::length(n)>1.e-10f?glm::normalize(n):P(0,1,0);
+        for(size_t i=first;i<first+3;++i) {
+            const auto& p=mesh.points[i];
+            const auto uv=(float(colours.at(pack(mesh.colors[i])))+.5f)/float(palette->width);
+            page->indices.push_back(uint32_t(page->vertices.size()));
+            page->vertices.push_back({{p.x,p.y,p.z},{normal.x,normal.y,normal.z},{uv,.5f}});
+        }
+    }
+    page->sphere=render::nativePageSphere(*page);
+    return {std::move(page),std::move(palette)};
 }
 }

@@ -1,4 +1,6 @@
+#include <vsgraysim/earth/VoxelSceneDisplay.h>
 #include <vsgraysim/earth/VoxelScene.h>
+#include <vsgraysim/earth/VoxelExhaust.h>
 #include <vsgraysim/earth/VoxelSceneSensors.h>
 #include "../src/earth/VoxelTerrain.h"
 #include <vsg/all.h>
@@ -25,6 +27,16 @@ json definition(){auto moving=box("moving",20);moving["velocity_mps"]={2,0,0};re
 void authoringAndQueries(){
     auto scene=VoxelScene::load(definition());auto original=scene->snapshot();
     check(original->objects.at("block").volume==original->objects.at("moving").volume,"instances did not share immutable baked geometry");
+    auto worker=scene->checkpointForWorker();
+    check(worker.at("objects").at(1).at("shared_volume_of")=="block",
+        "worker checkpoint repeated a shared voxel volume");
+    auto restored=VoxelScene::load(worker);
+    check(restored->checkpoint()==scene->checkpoint(),"worker sharing changed persisted state");
+    const auto restoredSnapshot=restored->snapshot();
+    check(restoredSnapshot->objects.at("block").volume==restoredSnapshot->objects.at("moving").volume,
+        "worker checkpoint did not restore shared storage");
+    worker["objects"][1]["shared_volume_of"]="missing";
+    rejects([&]{VoxelScene::load(worker);},"worker accepted a missing volume owner");
     auto hit=scene->raycast({4,20,4},{0,-2,0},30);check(hit&&hit->object=="block"&&std::abs(hit->position.y-8)<1e-8,"world ray does not hit the correct object");
     auto change=json::array({{{"kind","place"},{"object","moving"},{"position_m",{30,0,0}},{"rotation_deg",{0,90,0}}},
                              {{"kind","remove"},{"object","missing"}}});
@@ -68,12 +80,40 @@ void steppingAndCheckpoint(){
     auto decoded=VoxelScene::load(erased->checkpoint());check(decoded->snapshot()->objects.at("tiny").massKg()==0,"empty destroyed object cannot round-trip");
     check(!decoded->raycast({4,20,4},{0,-1,0},30),"destroyed object retained collision geometry");
 }
+void structuralEditing(){
+    auto scene=VoxelScene::load(definition());
+    const auto original=scene->snapshot();
+    const json cut={{"kind","voxel_boolean"},{"object","block"},{"operation","subtract"},
+        {"shape",{{"type","box"},{"center_m",{4,4,4}},{"half_extent_m",{2,2,2}}}}};
+    scene->edit(json::array({cut}),original->revision);
+    const auto carved=scene->snapshot();
+    check(carved->objects.at("block").volume->occupiedCount()==448,"authored enclosed cavity lost occupancy");
+    check(carved->objects.at("block").volume->resolution_m==1. &&
+          original->objects.at("block").volume->occupiedCount()==512,"Boolean changed precision or retained world");
+    const json paint={{"kind","visual_paint"},{"object","block"},{"min_m",{0,0,0}},{"max_m",{2,2,2}},
+        {"color_srgb",{.5,.1,.7}},{"roughness",.65},{"metalness",.4}};
+    scene->edit(json::array({paint}),carved->revision);
+    const auto painted=scene->snapshot();
+    const auto& object=painted->objects.at("block");
+    check(object.volume==carved->objects.at("block").volume &&
+          object.sensorMaterials==carved->objects.at("block").sensorMaterials,"visual paint replaced physical material");
+    auto reopened=VoxelScene::load(scene->checkpoint());
+    check(reopened->snapshot()->objects.at("block").provenance.at("visual_paint").size()==1 &&
+          reopened->snapshot()->objects.at("block").volume->occupiedCount()==448,"checkpoint lost structural edits");
+    auto refill=cut;
+    refill["operation"]="union";
+    scene->edit(json::array({refill}),painted->revision);
+    check(scene->snapshot()->objects.at("block").volume->occupiedCount()==512,"union did not restore cavity");
+    scene->restoreAuthored(original,scene->snapshot()->revision);
+    check(!scene->snapshot()->objects.at("block").provenance.contains("visual_paint"),"undo retained painted regions");
+}
 void rotorSpinUpCheckpoint(){
     auto carrier=box("carrier");
     auto rotor=box("rotor");
     rotor["physics"]={{"motion","prescribed"}};
     rotor["rotor_drive"]={{"carrier","carrier"},{"pivot_m",{0,12,0}},{"axis",{0,1,0}},
-        {"rpm",-60.},{"phase_deg",30.},{"start_seconds",.4},{"spin_up_seconds",.8}};
+        {"rpm",-60.},{"phase_deg",30.},{"start_seconds",.4},{"spin_up_seconds",.8},
+        {"stop_seconds",2.},{"spin_down_seconds",1.}};
     auto scene=VoxelScene::load({{"format","voxel-scene-v1"},{"fixed_step_seconds",.02},
         {"objects",json::array({carrier,rotor})}});
     const auto drive=*scene->snapshot()->objects.at("rotor").rotor;
@@ -83,6 +123,10 @@ void rotorSpinUpCheckpoint(){
         "rotor speed or integrated phase was wrong halfway through spin-up");
     check(drive.rpmAt(1.4)==-60.&&std::abs(drive.angleAt(1.4)-(vsg::PI/6.-1.2*vsg::PI))<1e-12,
         "rotor phase was discontinuous after spin-up");
+    check(std::abs(drive.rpmAt(2.5)+30.)<1e-12&&drive.rpmAt(3.)==0.&&
+        std::abs(drive.angleAt(3.)-drive.angleAt(7.))<1e-12,"rotor shutdown continued to rotate");
+    const double rate=(drive.angleAt(2.500001)-drive.angleAt(2.499999))/.000002;
+    check(std::abs(rate-drive.rpmAt(2.5)*vsg::PI/30.)<1e-6,"rotor shutdown phase does not integrate speed");
     scene->setPaused(false);
     scene->advanceTo(.8);
     auto restored=VoxelScene::load(scene->checkpoint());
@@ -90,6 +134,26 @@ void rotorSpinUpCheckpoint(){
     scene->advanceTo(1.4);
     restored->advanceTo(1.4);
     check(scene->checkpoint()==restored->checkpoint(),"rotor spin-up did not resume deterministically");
+}
+void timedMediaAndAttachmentFracture(){
+    auto carrier=box("carrier");carrier["physics"]={{"motion","prescribed"},{"fracture",true},{"support","none"}};
+    carrier["optical_emitters"]=json::array({{{"nozzle_local_m",{0,0,0}},{"axis_local",{0,1,0}},{"radius_m",1.},
+        {"length_m",4.},{"temperature_k",600.},{"speed_mps",5.},{"extinction_per_m",{.5,.4,.3,.2}},
+        {"kind","smoke"},{"start_seconds",1.},{"end_seconds",4.},{"cooling_seconds",2.},{"drift_mps",{1,0,0}}}});
+    auto rotor=box("rotor");rotor["physics"]={{"motion","prescribed"}};
+    rotor["rotor_drive"]={{"carrier","carrier"},{"pivot_m",{4,10,7}},{"axis",{0,1,0}},{"rpm",60.}};
+    auto scene=VoxelScene::load({{"format","voxel-scene-v1"},{"objects",json::array({carrier,rotor})}});
+    check(sampleVoxelExhaust(*scene->snapshot()).empty(),"medium emitted before its start");
+    auto sampled=*scene->snapshot();sampled.tick=100;
+    const auto media=sampleVoxelExhaust(sampled);
+    check(media.size()==1&&media[0][11]<0&&std::abs(media[0][0]-1)<1e-6&&media[0][8]<600,"medium clock, drift or cooling failed");
+    sampled.tick=200;check(sampleVoxelExhaust(sampled).empty(),"medium emitted after its end");
+    check(VoxelScene::load(scene->checkpoint())->checkpoint()==scene->checkpoint(),"optical metadata did not round trip");
+    scene->schedule({{"kind","fracture"},{"object","carrier"},{"tick",1},{"space","object"},
+        {"point_m",{4,4,4}},{"normal",{0,0,1}},{"radius_m",20.},{"energy_j",1000000.}});
+    scene->setPaused(false);scene->advanceTo(.04,2);
+    const auto& part=scene->snapshot()->objects.at("rotor");
+    check(part.rotor->carrier!="carrier"&&scene->snapshot()->objects.count(part.rotor->carrier),"rotor mount was not rebound to the separated part");
 }
 void environmentalMotionCheckpoint(){
     auto hull=box("hull");
@@ -154,8 +218,8 @@ void publicationAndAdapters(){
     check(sensor.snapshot==current&&display.contentRevision==current->contentRevision,"display and sensor did not pin the same snapshot");
     check(sensor.instances.size()==current->objects.size(),"sensor adapter lost voxel instances");
     for(const auto& instance:sensor.instances){const auto& object=current->objects.at(instance.id);
-        check(instance.geometry->indexCount==object.volume->indices().size(),"sensor geometry differs from display topology");
-        const auto* properties=instance.geometry->arrays[1]->data->cast<vsg::vec2Array>();check(properties&&properties->at(0).x==320,"sensor lost object temperature");}
+        check(instance.geometry->indices.size()==object.volume->indices().size(),"sensor geometry differs from display topology");
+        check(instance.geometry->thermal.at(0).x==320,"sensor lost object temperature");}
     scene->advanceTo(.06);display.sync(*scene->snapshot());
     std::atomic<bool> denied{false};std::thread other([&]{check(bool(scene->snapshot()),"cross-thread snapshot read failed");try{scene->setPaused(true);}catch(const std::logic_error&){denied=true;}});other.join();check(denied,"cross-thread scene mutation was allowed");
 }
@@ -210,5 +274,5 @@ void taskAndProcessIsolation(){
     std::cout<<"PASS: bounded category tasks, normal exception recovery, subprocess crash/timeout isolation and real asset compilation\n";
 }
 #include "scene_weather_checks.h"
-int main()try{sceneWeatherChecks();taskAndProcessIsolation();authoringAndQueries();steppingAndCheckpoint();rotorSpinUpCheckpoint();environmentalMotionCheckpoint();publicationAndAdapters();meshImportPersistence();codecAndPersistence();std::cout<<"PASS: atomic voxel authoring, deterministic events/motion, immutable publication, sensor/display topology and checkpoints\n";return 0;}
+int main()try{sceneWeatherChecks();taskAndProcessIsolation();authoringAndQueries();structuralEditing();steppingAndCheckpoint();rotorSpinUpCheckpoint();timedMediaAndAttachmentFracture();environmentalMotionCheckpoint();publicationAndAdapters();meshImportPersistence();codecAndPersistence();std::cout<<"PASS: atomic voxel authoring, deterministic events/motion, immutable publication, sensor/display topology and checkpoints\n";return 0;}
 catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}

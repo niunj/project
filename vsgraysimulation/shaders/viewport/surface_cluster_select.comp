@@ -1,10 +1,11 @@
 #version 450
 
-layout(local_size_x=64) in;
+layout(local_size_x_id=0) in;
 
 struct Cluster {
     vec4 sphere;
     uvec4 ranges;
+    uvec4 distant;
     vec4 errors;
 };
 struct IndexedDraw {
@@ -18,42 +19,61 @@ layout(std430,set=0,binding=0) readonly buffer Clusters { Cluster clusters[]; };
 layout(std430,set=0,binding=1) buffer Draws { IndexedDraw combined; IndexedDraw clustersDraws[]; };
 layout(std430,set=0,binding=2) readonly buffer SourceIndices { uint sourceIndices[]; };
 layout(std430,set=0,binding=3) writeonly buffer SelectedIndices { uint selectedIndices[]; };
+layout(std430,set=0,binding=4) readonly buffer Parents { Cluster parents[]; };
 layout(push_constant) uniform View {
     vec4 planes[6];
     vec4 eyeAndScale;
     vec4 forwardAndError;
 } view;
 
-IndexedDraw selectCluster(uint index) {
-    Cluster cluster=clusters[index];
-    bool visible=true;
-    for(int i=0;i<6;++i) {
-        float distance=dot(view.planes[i].xyz,cluster.sphere.xyz)+view.planes[i].w;
-        if(distance< -cluster.sphere.w)visible=false;
+bool inFrustum(vec4 sphere) {
+    for(int i=0;i<6;++i)
+        if(dot(view.planes[i].xyz,sphere.xyz)+view.planes[i].w < -sphere.w) return false;
+    return true;
+}
+
+IndexedDraw selectCluster(Cluster cluster) {
+    if(cluster.ranges.y==0u || !inFrustum(cluster.sphere)) return IndexedDraw(0u,1u,0u,0,0u);
+    if(cluster.errors.z>0.0) {
+        bool coarse=(uint(view.forwardAndError.w)&uint(cluster.errors.w))!=0u;
+        if(coarse!=(cluster.errors.z>1.5)) return IndexedDraw(0u,1u,0u,0,0u);
+        return IndexedDraw(cluster.ranges.y,1u,cluster.ranges.x,0,0u);
     }
     float nearestDepth=dot(cluster.sphere.xyz-view.eyeAndScale.xyz,view.forwardAndError.xyz)-cluster.sphere.w;
+    if(cluster.distant.y>0u && nearestDepth>0. &&
+       cluster.errors.y*view.eyeAndScale.w<view.forwardAndError.w*nearestDepth)
+        return IndexedDraw(cluster.distant.y,1u,cluster.distant.x,0,0u);
     bool coarse=cluster.ranges.w>0u && nearestDepth>0.0 &&
         cluster.errors.x*view.eyeAndScale.w<view.forwardAndError.w*nearestDepth;
     uint first=coarse?cluster.ranges.z:cluster.ranges.x;
     uint count=coarse?cluster.ranges.w:cluster.ranges.y;
-    return IndexedDraw(visible?count:0u,1u,first,0,0u);
+    return IndexedDraw(count,1u,first,0,0u);
 }
 
-shared uint firstIndex;
-shared uint indexCount;
-shared uint outputOffset;
+const uint childrenPerGroup=4u;
+const uint threadsPerChild=gl_WorkGroupSize.x/childrenPerGroup;
+shared bool visibleParent;
+shared uint firstIndex[childrenPerGroup];
+shared uint indexCount[childrenPerGroup];
+shared uint outputOffset[childrenPerGroup];
 
 void main() {
-    uint index=gl_WorkGroupID.x;
+    Cluster parent=parents[gl_WorkGroupID.x];
     uint lane=gl_LocalInvocationID.x;
-    if(lane==0u) {
-        IndexedDraw draw=selectCluster(index);
+    if(lane==0u) visibleParent=inFrustum(parent.sphere);
+    barrier();
+    if(lane<parent.ranges.y) {
+        uint index=parent.ranges.x+lane;
+        IndexedDraw draw=IndexedDraw(0u,1u,0u,0,0u);
+        if(visibleParent) draw=selectCluster(clusters[index]);
         clustersDraws[index]=draw;
-        firstIndex=draw.firstIndex;
-        indexCount=draw.indexCount;
-        if(indexCount>0u)outputOffset=atomicAdd(combined.indexCount,indexCount);
+        firstIndex[lane]=draw.firstIndex;
+        indexCount[lane]=draw.indexCount;
+        if(draw.indexCount>0u)outputOffset[lane]=atomicAdd(combined.indexCount,draw.indexCount);
     }
     barrier();
-    for(uint i=lane;i<indexCount;i+=gl_WorkGroupSize.x)
-        selectedIndices[outputOffset+i]=sourceIndices[firstIndex+i];
+    uint child=lane/threadsPerChild;
+    if(child<parent.ranges.y)
+        for(uint i=lane%threadsPerChild;i<indexCount[child];i+=threadsPerChild)
+            selectedIndices[outputOffset[child]+i]=sourceIndices[firstIndex[child]+i];
 }

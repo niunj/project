@@ -57,6 +57,35 @@ class SourceFixture(unittest.TestCase):
         self.assertEqual(self.run_tool(), 1)
         self.assertEqual(self.run_tool("--allow-local-changes"), 1)
 
+    def test_native_profile_omits_only_archived_graphics(self):
+        entry = dict(self.lock["dependencies"][0], name="vsg",
+                     source_directory="legacy_graphics/sources/vsg",
+                     source_manifest="third_party/manifests/vsg.json")
+        self.lock["dependencies"].append(entry)
+        sources.atomic_json(self.lock_path, self.lock)
+        self.assertNotEqual(self.run_tool(), 0)
+        self.assertEqual(self.run_tool("--without-vsg"), 0)
+        (self.source / "LICENSE").unlink()
+        self.assertNotEqual(self.run_tool("--without-vsg"), 0)
+
+    def test_only_named_vsg_can_use_the_isolated_archive(self):
+        archived = self.repo / "legacy_graphics/sources/vsg"
+        archived.parent.mkdir(parents=True)
+        shutil.move(self.source, archived)
+        entry = self.lock["dependencies"][0]
+        entry["source_directory"] = "legacy_graphics/sources/vsg"
+        sources.atomic_json(self.lock_path, self.lock)
+        with self.assertRaises(sources.SourceError):
+            sources.load_lock(self.repo, self.lock_path)
+        entry["name"] = "vsg"
+        sources.atomic_json(self.lock_path, self.lock)
+        self.assertEqual(sources.load_lock(self.repo, self.lock_path)["dependencies"][0]["name"], "vsg")
+        elsewhere = archived.with_name("renamed-vsg")
+        archived.rename(elsewhere)
+        archived.symlink_to(elsewhere, target_is_directory=True)
+        with self.assertRaises(sources.SourceError):
+            sources.load_lock(self.repo, self.lock_path)
+
     def test_deliberate_refresh_retains_import_provenance_and_records_reason(self):
         old_tree = sources.read_json(self.manifest)["tree_sha256"]
         (self.source / "core.cpp").write_text("int engine_version() { return 7; }\n")
@@ -143,6 +172,38 @@ class LinkProvenance(unittest.TestCase):
         self.library.parent.mkdir()
         self.library.write_bytes(b"local artifact")
         self.artifacts = {self.library.resolve()}
+
+    def test_current_executable_inventory_includes_service_and_excludes_archives(self):
+        service = self.build / "service/vsgraysim_sim_service"
+        archive = self.build / "gui/sim_earth_gui_flight_baseline"
+        for file in (service, archive):
+            file.parent.mkdir()
+            file.write_bytes(b"\x7fELF")
+        inventory = self.build / "product-executables.txt"
+        inventory.write_text(str(service) + "\n")
+        self.assertEqual(build_audit.elf_candidates(self.build, []), [service])
+        inventory.write_text(str(self.root / "other"))
+        with self.assertRaises(build_audit.AuditError):
+            build_audit.elf_candidates(self.build, [])
+
+    def test_independent_build_has_own_link_provenance(self):
+        other = self.build / "render-only"
+        for root in (self.build, other):
+            root.mkdir(exist_ok=True)
+            (root / "CMakeCache.txt").write_text(
+                f"CMAKE_HOME_DIRECTORY:INTERNAL={self.root}\nCMAKE_CACHEFILE_DIR:INTERNAL={root}\n")
+        (other / "link.txt").write_text("-lvsg")
+        active = self.build / "link.txt"
+        active.write_text(str(self.library))
+        deps = [{"artifact": str(self.library)}]
+        self.assertEqual(build_audit.link_commands(self.build, deps), (1, 1))
+        active.write_text(str(other / "libvsg.so"))
+        with self.assertRaises(build_audit.AuditError):
+            build_audit.link_commands(self.build, deps)
+        active.write_text(str(self.library))
+        (other / "CMakeCache.txt").unlink()
+        with self.assertRaises(build_audit.AuditError):
+            build_audit.link_commands(self.build, deps)
 
     def test_absolute_and_relative_link_inputs_resolve_to_declared_artifact(self):
         link = self.library.parent / "libvsg.so"

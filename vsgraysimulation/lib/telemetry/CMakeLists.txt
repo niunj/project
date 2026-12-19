@@ -18,6 +18,5 @@ target_include_directories(vsgraysim_telemetry PUBLIC
 
 target_link_libraries(vsgraysim_telemetry PUBLIC
     vsgraysim_ipc
-    vsgraysim_common
     Threads::Threads
 )

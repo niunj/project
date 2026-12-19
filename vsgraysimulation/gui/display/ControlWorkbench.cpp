@@ -1,3 +1,4 @@
+#include <vsgraysim/engine/Equipment.h>
 #include "ControlWorkbench.h"
 #include "EquipmentViewProcesses.h"
 #include "ScrollableImageView.h"
@@ -30,7 +31,7 @@
 #include <QTreeWidget>
 #include <QVBoxLayout>
 #include <QUuid>
-#include <QProcess>
+#include "base/DesktopApplication.h"
 #include <QSignalBlocker>
 #include <QCoreApplication>
 #include <algorithm>
@@ -156,7 +157,7 @@ void ControlWorkbench::buildAssembleUi() {
     state_=new QLabel(tr("等待仿真连接"),this);statusBar()->addPermanentWidget(state_,1);
     auto* consoles=menuBar()->addMenu(tr("显控台"));
     for(const auto& id:WorkspaceProfile::presetIds())consoles->addAction(WorkspaceProfile::preset(id).title,this,[this,id]{selectConsole(id);});
-    consoles->addSeparator();consoles->addAction(tr("打开体素场景联调…"),this,[this]{const auto path=QFileDialog::getOpenFileName(this,tr("选择体素装备场景"),"config/equipment",tr("装备场景 (*.vequipment.json *.json)"));if(path.isEmpty())return;const auto executable=QCoreApplication::applicationDirPath()+"/vsgraysim_control";if(!QProcess::startDetached(executable,{"--voxel-equipment="+path}))QMessageBox::warning(this,tr("无法打开场景"),tr("无法启动大显控，请检查程序部署目录。"));});
+    consoles->addSeparator();consoles->addAction(tr("打开体素场景联调…"),this,[this]{const auto path=QFileDialog::getOpenFileName(this,tr("选择体素装备场景"),"config/equipment",tr("装备场景 (*.vequipment.json *.json)"));if(path.isEmpty())return;const auto executable=QCoreApplication::applicationDirPath()+"/vsgraysim_control";if(!::vsgraysim::ui::openDesktopApplication(executable,{"--voxel-equipment="+path}))QMessageBox::warning(this,tr("无法打开场景"),tr("无法启动大显控，请检查程序部署目录。"));});
     auto* service=menuBar()->addMenu(tr("数据连接"));
     service->addAction(dock->toggleViewAction());
     service->addAction(tr("发现在线装备"),this,&ControlWorkbench::buildSelectTree);
@@ -257,7 +258,7 @@ void ControlWorkbench::buildSelectTree() {
     std::set<uint32_t> checked;
     for(int t=0;t<tree_select_->topLevelItemCount();++t)for(int i=0;i<tree_select_->topLevelItem(t)->childCount();++i){auto* row=tree_select_->topLevelItem(t)->child(i);if(row->checkState(0)==Qt::Checked)checked.insert(row->data(0,Qt::UserRole).toUInt());}
     bool online=connect_remote_ ? BrokerNet::instance().simOnline() : SimDataBroker::instance().isServerOnline();
-    online_equip_=SimDataBroker::instance().scanOnlineEquipment();tree_select_->clear();std::map<uint32_t,QTreeWidgetItem*> platforms;
+    online_equip_=engine::equipment().discover();tree_select_->clear();std::map<uint32_t,QTreeWidgetItem*> platforms;
     for(const auto& e:online_equip_) {
         auto*& top=platforms[e.platform_id];if(!top){top=new QTreeWidgetItem(tree_select_);top->setText(0,QString::fromStdString(e.platform_name.empty()?"未挂载平台":e.platform_name));top->setData(0,Qt::UserRole,e.platform_id);}
         auto* item=new QTreeWidgetItem(top);item->setText(0,QString("%1 · %2 · #%3").arg(QString::fromStdString(e.name),QString::fromUtf8(sensorTypeName(e.type))).arg(e.equipment_id));item->setData(0,Qt::UserRole,e.equipment_id);

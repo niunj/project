@@ -1,3 +1,6 @@
+#include "SensorBindings.h"
+#include "SensorComputeCommand.h"
+#include <rocky_env/SensorRecorderBridge.h>
 #include "SensorShaderCache.h"
 /// @file BandRT.cpp —— B2/P1.1: 波段辐亮度 P0 模块实现 (per-波段 compute 着色)。
 ///
@@ -126,20 +129,11 @@ BandRT::Result BandRT::build(vsg::Device& deviceArg,
     shared_ = shared;
 
     // ---- P0 storage image (STORAGE|SAMPLED, GENERAL 全程; 下游 optics 采样) ----
-    auto p0Img = vsg::Image::create();
-    p0Img->imageType = VK_IMAGE_TYPE_2D;
-    p0Img->format = VK_FORMAT_R32G32B32A32_SFLOAT;
-    p0Img->extent = VkExtent3D{w, h, 1};
-    p0Img->mipLevels = 1;
-    p0Img->arrayLayers = 1;
-    p0Img->samples = VK_SAMPLE_COUNT_1_BIT;
-    p0Img->tiling = VK_IMAGE_TILING_OPTIMAL;
-    p0Img->usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    p0Img->initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    p0 = vsg::createImageView(device, p0Img, VK_IMAGE_ASPECT_COLOR_BIT);
+    p0=sensorTarget(device,w,h,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    auto p0Img=p0->image;
 
     // ---- Per-band/per-sensor environment UBO: spectral answers must not alias. ----
-    // 布局 (与池 setEnv 同构): [σ, sky, Esun, 0, sunDir.x, sunDir.y, sunDir.z, 0]
+    // 布局 (与池 setEnv 同构): [σ, sky, Esun, skyMapValid, sunDir.x, sunDir.y, sunDir.z, 0]
     vsg::ref_ptr<vsg::BufferInfo> envInfo;
     SharedSceneResources* pool = shared_;
     {
@@ -171,8 +165,19 @@ BandRT::Result BandRT::build(vsg::Device& deviceArg,
     // 夜间 is_day=0 → kSun=0 恒等退化。基准 N·L=0.35 (城市平均朝向吸热)
     // #5 体积云: band2.zw + band3/band4 由 setCloudVolume 每帧注入 (数值去重)
     // #4 海面波场: oceanWave/oceanOpt 由 setOceanWave 每帧注入 (数值去重)
-    bandData_ = vsg::floatArray::create(96);
+    bandData_ = vsg::floatArray::create(3984); // 15936 bytes, below Vulkan's 16 KiB minimum UBO limit
+    for(auto& value:*bandData_)value=0;
     bandData_->properties.dataVariance = vsg::DYNAMIC_DATA;
+    double responseSum=0;
+    for(int i=0;i<6;++i) {
+        const double wavelength=(profile.band.lambda_min+(i+.5)*(profile.band.lambda_max-profile.band.lambda_min)/6.)*1e6;
+        (*bandData_)[3708+i]=float(irSpectralOn()?sensorResponse(profile.band.type,wavelength):1.);
+        responseSum+=(*bandData_)[3708+i];
+    }
+    for(int i=0;i<6;++i)(*bandData_)[3708+i]*=float(6/std::max(responseSum,1e-12));
+
+    (*bandData_)[1141]=float(profile.band.lambda_min*1e6);
+    (*bandData_)[1142]=float(profile.band.lambda_max*1e6);
     (*bandData_)[0] = lut.tMin();
     (*bandData_)[1] = lut.tMax();
     (*bandData_)[2] = float((profile.band.lambda_min + profile.band.lambda_max) * 0.5 * 1e6);
@@ -203,21 +208,6 @@ BandRT::Result BandRT::build(vsg::Device& deviceArg,
     // ---- 描述符: b0 G0 / 1 P0 / 2 env / 3 band / 4 LUT / 5 谱材质 / 6 camPos / 7 G1 / 8 G2
     //              / 9 sky / 10 G3 / 11 albedo 数组 / 12 贴图槽表 (TV 彩色)
     //              (#5: 旧 b13 云覆盖图已删除 —— 云体由 3D 密度场 ray march 实时渲染) ----
-    auto dsl = vsg::DescriptorSetLayout::create();
-    dsl->addBinding(0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    dsl->addBinding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    dsl->addBinding(2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    dsl->addBinding(3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    dsl->addBinding(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    dsl->addBinding(5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    dsl->addBinding(6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    dsl->addBinding(7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    dsl->addBinding(8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    dsl->addBinding(9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    dsl->addBinding(10, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    dsl->addBinding(11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    dsl->addBinding(12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-
     auto g0Info = vsg::ImageInfo::create(vsg::ref_ptr<vsg::Sampler>{}, gbuffer->g0,
                                          VK_IMAGE_LAYOUT_GENERAL);
     auto p0Info = vsg::ImageInfo::create(vsg::ref_ptr<vsg::Sampler>{}, p0, VK_IMAGE_LAYOUT_GENERAL);
@@ -290,7 +280,7 @@ BandRT::Result BandRT::build(vsg::Device& deviceArg,
     auto albedoInfo = vsg::ImageInfo::create(sampler, albedoView,
                                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-    auto descSet = vsg::DescriptorSet::create(dsl, vsg::Descriptors{
+    auto inputs = vsg::Descriptors{
         vsg::DescriptorImage::create(g0Info, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
         vsg::DescriptorImage::create(p0Info, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{envInfo}, 2),
@@ -310,7 +300,7 @@ BandRT::Result BandRT::build(vsg::Device& deviceArg,
         vsg::DescriptorImage::create(albedoInfo, 11),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{texSlotInfo}, 12, 0,
                                       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-    });
+    };
 
     // ---- compute shader (源码树优先) ----
     vsg::ref_ptr<vsg::ShaderStage> sh;
@@ -329,19 +319,7 @@ BandRT::Result BandRT::build(vsg::Device& deviceArg,
         result.error = "compute shader 编译失败 (glslang)";
         return result;
     }
-    vsg::DescriptorSetLayouts layouts{dsl};
-    if(cloud){layouts.push_back(vsg::DescriptorSetLayout::create());layouts.push_back(cloud->layout);}
-    auto layout = vsg::PipelineLayout::create(layouts,
-                                              vsg::PushConstantRanges{});
-    auto cp = vsg::ComputePipeline::create(layout, sh);
-
-    // ---- 每帧命令: [P0→GENERAL] → dispatch → [compute写→FS读] ----
     commands = vsg::Commands::create();
-    commands->addChild(vsg::BindComputePipeline::create(cp));
-    commands->addChild(vsg::BindDescriptorSets::create(
-        VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, vsg::DescriptorSets{descSet}));
-    if(cloud)commands->addChild(vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_COMPUTE,layout,2,cloud->descriptors));
-
     auto preBarrier = vsg::PipelineBarrier::create(
         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
         vsg::ImageMemoryBarrier::create(
@@ -352,7 +330,8 @@ BandRT::Result BandRT::build(vsg::Device& deviceArg,
     commands->addChild(preBarrier);
 
     const uint32_t gx = (w + 7) / 8, gy = (h + 7) / 8;
-    commands->addChild(vsg::Dispatch::create(gx, gy, 1));
+    commands->addChild(SensorComputeCommand::create(sh,std::move(inputs),VkExtent3D{gx,gy,1},
+        vsg::ref_ptr<vsg::Data>{},cloud?cloud->descriptors->descriptors:vsg::Descriptors{}));
 
     auto postBarrier = vsg::PipelineBarrier::create(
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
@@ -370,6 +349,29 @@ BandRT::Result BandRT::build(vsg::Device& deviceArg,
 // ===========================================================================
 // 每帧更新
 // ===========================================================================
+void BandRT::setOceanFoam(const float* deposits,uint32_t count,float seconds,float currentX,float currentZ) {
+    if(count>192||(!deposits&&count))throw std::invalid_argument("invalid ocean foam table");
+    (*bandData_)[1400]=float(count);(*bandData_)[1401]=seconds;
+    (*bandData_)[1402]=currentX;(*bandData_)[1403]=currentZ;
+    if(count)std::copy_n(deposits,count*12,bandData_->data()+1404);
+    bandData_->dirty();
+}
+
+void BandRT::setExhaustMedia(const float* media,uint32_t count) {
+    if(count>16||(!media&&count))throw std::invalid_argument("invalid exhaust medium table");
+    (*bandData_)[1140]=float(count);
+    if(count)std::copy_n(media,count*16,bandData_->data()+1144);
+    bandData_->dirty();
+}
+
+void BandRT::setNativeCloudField(const float* transform,const float* objects,uint32_t count) {
+    if(count>64)throw std::invalid_argument("too many native cloud objects");
+    std::copy_n(transform,16,bandData_->data()+96);
+    (*bandData_)[112]=float(count);(*bandData_)[115]=1;
+    if(count)std::copy_n(objects,count*16,bandData_->data()+116);
+    bandData_->dirty();
+}
+
 void BandRT::setEnv(const EnvAnswer& env) {
     // #6 热演化弛豫因子 (工程式单盒模型, 太阳几何解析日进度):
     //   日晒 dayRelax = 1-exp(-t_day/τ_heat)  —— 日出 (az≈90°) 起向日晒平衡渐进,
@@ -413,10 +415,16 @@ void BandRT::setEnv(const EnvAnswer& env) {
 // 通道数 skyCh_ 由 build 按波段定 (TV=4, 其它=1), 与烘焙方约定一致。
 // ===========================================================================
 void BandRT::updateSkyMap(const float* data, uint32_t w, uint32_t h) {
-    if (!skyData_ || w != skyW_ || h != skyH_) {
+    if (!data || !skyData_ || w != skyW_ || h != skyH_) {
         std::fprintf(stderr, "[BandRT] updateSkyMap: 尺寸不符 (%ux%u vs %ux%u), 忽略\n",
                      w, h, skyW_, skyH_);
         return;
+    }
+    // An explicitly published zero-radiance sky is valid. A device-only
+    // session with no map uses its supplied scalar EnvAnswer instead.
+    if((*envData_)[3]==0.f) {
+        (*envData_)[3]=1.f;
+        envData_->dirty();
     }
     const size_t n = size_t(w) * h * skyCh_;
     if (skyCache_.size() == n && std::memcmp(skyCache_.data(), data, n * sizeof(float)) == 0) {
@@ -462,6 +470,39 @@ void BandRT::setCloudVolume(float baseM, float topM, float coverage, float densi
 //   [80]     = Gerstner Q   [81] = waveCount   [82] = 像素角 rad/px  [83] = pad
 // Q<=0 / waveCount<=0 → shader 波累加早退, 海面细节恒等禁用。
 // ===========================================================================
+void BandRT::setSceneOceanSpectrum(const float* harmonics,uint32_t count,float seconds,float windSpeed) {
+    if(count>16 || (count&&!harmonics))throw std::invalid_argument("invalid scene ocean spectrum");
+    if(!bandData_)return;
+    for(uint32_t i=0;i<16;++i) {
+        const float* h=i<count?harmonics+6*i:nullptr;
+        for(int j=0;j<4;++j)(*bandData_)[16+4*i+j]=h?h[j]:0;
+        (*bandData_)[3716+4*i]=h?h[4]:0;
+        (*bandData_)[3717+4*i]=h?h[5]:0;
+    }
+    (*bandData_)[3780]=float(count);(*bandData_)[3781]=seconds;
+    (*bandData_)[3782]=std::max(0.f,windSpeed);(*bandData_)[3783]=1;
+    (*bandData_)[82]=pxAngRad_;bandData_->dirty();
+}
+void BandRT::setSceneOceanWakes(const float* packets,uint32_t count) {
+    if(count>24 || (count&&!packets))throw std::invalid_argument("invalid scene ocean wakes");
+    if(!bandData_)return;
+    (*bandData_)[3718]=float(count);
+    if(count)std::memcpy(&(*bandData_)[3792],packets,count*8*sizeof(float));
+    bandData_->dirty();
+}
+void BandRT::setSpectralCloudReference(bool enabled) {
+    if(bandData_){(*bandData_)[3790]=enabled?1.f:0.f;bandData_->dirty();}
+}
+void BandRT::setSpectralEnvironment(float airK,float lapseKPerM,float extinctionPerM,float scaleHeightM,float albedo) {
+    if(!std::isfinite(airK)||airK<210||airK>330||!std::isfinite(lapseKPerM)||lapseKPerM<0||lapseKPerM>.02||
+       !std::isfinite(extinctionPerM)||extinctionPerM<0||!std::isfinite(scaleHeightM)||scaleHeightM<=0||
+       !std::isfinite(albedo)||albedo<0||albedo>1)throw std::invalid_argument("invalid spectral environment");
+    if(!bandData_)return;
+    const float values[8]={airK,lapseKPerM,extinctionPerM,scaleHeightM,1,albedo,(*bandData_)[3790],0};
+    if(std::memcmp(&(*bandData_)[3784],values,sizeof(values))==0)return;
+    std::memcpy(&(*bandData_)[3784],values,sizeof(values));bandData_->dirty();
+}
+
 void BandRT::setOceanWave(const float* wave64, int waveCount, float q) {
     if (!bandData_ || !wave64) return;
     const int n = std::clamp(waveCount, 0, 16);
@@ -489,62 +530,13 @@ bool BandRT::dumpP0(vsg::Window& window, const char* path) {
     const VkExtent3D ext = p0->image->extent;
     const VkDeviceSize bytes = VkDeviceSize(ext.width) * ext.height * 4 * sizeof(float);
 
-    auto device = window.getOrCreateDevice();
-    const int gfxFamily = device->getPhysicalDevice()->getQueueFamily(VK_QUEUE_GRAPHICS_BIT);
-    auto queue = device->getQueue(uint32_t(gfxFamily));
-
-    // host visible 接收缓冲 (compile 创建 VkBuffer → DeviceMemory → bind)
-    auto buf = vsg::Buffer::create(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE);
-    buf->compile(device.get());
-    auto mem = vsg::DeviceMemory::create(device.get(), buf->getMemoryRequirements(device->deviceID),
-                                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    buf->bind(mem, 0);
-
-    // 一次性 command buffer: compute写→传输读 barrier + copyImageToBuffer
-    auto pool = vsg::CommandPool::create(device, uint32_t(gfxFamily));
-    auto cb = pool->allocate(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cb->vk(), &bi);
-
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(cb->vk(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-
-    VkBufferImageCopy region{};
-    region.imageSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = ext;
-    vkCmdCopyImageToBuffer(cb->vk(), p0->image->vk(device->deviceID), VK_IMAGE_LAYOUT_GENERAL,
-                           buf->vk(device->deviceID), 1, &region);
-    vkEndCommandBuffer(cb->vk());
-
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = 1;
-    VkCommandBuffer vkCb = cb->vk();
-    si.pCommandBuffers = &vkCb;
-    auto fence = vsg::Fence::create(device);
-    if (queue->submit(si, fence.get()) != VK_SUCCESS || fence->wait(UINT64_MAX) != VK_SUCCESS) {
-        std::fprintf(stderr, "[BandRT] dumpP0: 提交失败\n");
-        return false;
-    }
-
-    void* mapped = nullptr;
-    if (mem->map(0, bytes, 0, &mapped) != VK_SUCCESS || !mapped) {
-        std::fprintf(stderr, "[BandRT] dumpP0: map 失败\n");
-        return false;
-    }
-    FILE* f = std::fopen(path, "wb");
-    if (!f) {
-        std::fprintf(stderr, "[BandRT] dumpP0: 无法打开 %s\n", path);
-        mem->unmap();
-        return false;
-    }
-    std::fwrite(mapped, 1, size_t(bytes), f);
-    std::fclose(f);
-    mem->unmap();
+    auto device=window.getOrCreateDevice();
+    std::vector<float> data(bytes/sizeof(float));
+    if(!diagnosticRead(*device,{{p0.get(),nullptr,VK_IMAGE_LAYOUT_GENERAL,bytes,data.data()}}))return false;
+    FILE* f=std::fopen(path,"wb");
+    if(!f)return false;
+    const auto written=std::fwrite(data.data(),1,size_t(bytes),f);
+    if(std::fclose(f)!=0||written!=bytes)return false;
     std::printf("[BandRT] P0 回读: %s (%ux%u RGBA32F)\n", path, ext.width, ext.height);
     return true;
 }

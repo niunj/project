@@ -17,7 +17,7 @@
 #ifndef ROCKY_ENV_SENSOR_SCHEDULER_H
 #define ROCKY_ENV_SENSOR_SCHEDULER_H
 
-#include "rocky_env/SceneSource.h"
+#include "rocky_env/SensorDesc.h"
 #include <simcore/SensorRuntime.h>
 
 #include <cstdint>

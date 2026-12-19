@@ -21,7 +21,7 @@
 #ifndef ROCKY_ENV_GIMBAL_MODEL_H
 #define ROCKY_ENV_GIMBAL_MODEL_H
 
-#include "rocky_env/SceneSource.h"
+#include "rocky_env/SensorDesc.h"
 
 #include <cstdint>
 #include <string>
@@ -73,8 +73,8 @@ public:
 
     // ---- az/el ↔ 世界方向 (ENU Y-up 球坐标约定, sensor_viewer 消费) ----
     // az: 水平面内从 +X (东) 绕 +Y 向 +Z (北); el: 相对水平面仰角。
-    static vsg::dvec3 azElToDir(double az_deg, double el_deg);
-    static void dirToAzEl(const vsg::dvec3& d, double& az_deg, double& el_deg);
+    static glm::dvec3 azElToDir(double az_deg, double el_deg);
+    static void dirToAzEl(const glm::dvec3& d, double& az_deg, double& el_deg);
 
 private:
     GimbalLos scanLos(double t) const;   // SEARCH 态扫描模式时间函数

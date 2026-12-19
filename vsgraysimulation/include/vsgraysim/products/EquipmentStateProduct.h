@@ -19,9 +19,8 @@
 #ifndef VSGRAYSIM_PRODUCTS_EQUIPMENT_STATE_PRODUCT_H
 #define VSGRAYSIM_PRODUCTS_EQUIPMENT_STATE_PRODUCT_H
 
-#include <vsg/maths/vec3.h>
-#include <vsg/maths/quat.h>
-#include <vsg/maths/mat4.h>
+#include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 #include <string>
 #include <vector>
@@ -38,16 +37,20 @@ namespace vsgraysim {
 
 /// Kinematic state (world frame)
 struct KinematicState {
-    vsg::dvec3 position = {0, 0, 0};       // World position (m, ECEF or local tangent)
-    vsg::dvec3 velocity = {0, 0, 0};       // Linear velocity (m/s)
-    vsg::dvec3 acceleration = {0, 0, 0};   // Linear acceleration (m/s²)
-    vsg::dquat orientation = {0, 0, 0, 1}; // Quaternion (world from body)
-    vsg::dvec3 angular_velocity = {0, 0, 0};   // Angular velocity (rad/s, body frame)
-    vsg::dvec3 angular_acceleration = {0, 0, 0}; // Angular acceleration (rad/s², body frame)
+    glm::dvec3 position = {0, 0, 0};       // World position (m, ECEF or local tangent)
+    glm::dvec3 velocity = {0, 0, 0};       // Linear velocity (m/s)
+    glm::dvec3 acceleration = {0, 0, 0};   // Linear acceleration (m/s²)
+    glm::dquat orientation = {1, 0, 0, 0}; // Quaternion (world from body)
+    glm::dvec3 angular_velocity = {0, 0, 0};   // Angular velocity (rad/s, body frame)
+    glm::dvec3 angular_acceleration = {0, 0, 0}; // Angular acceleration (rad/s², body frame)
 
     // Derived
-    vsg::dmat4 world_from_body() const;
-    vsg::dmat4 body_from_world() const;
+    glm::dmat4 world_from_body() const {
+        auto transform = glm::mat4_cast(orientation);
+        transform[3] = glm::dvec4(position, 1.0);
+        return transform;
+    }
+    glm::dmat4 body_from_world() const { return glm::inverse(world_from_body()); }
 };
 
 /// Sensor state (per sensor on equipment)
@@ -57,10 +60,10 @@ struct SensorState {
     std::string mode;                   // Current mode: "SEARCH", "TRACK", "STARE", "SLAM", etc.
 
     // Beam / FOV
-    vsg::dvec3 boresight_body = {0, 0, -1};  // Body-frame boresight
+    glm::dvec3 boresight_body = {0, 0, -1};  // Body-frame boresight
     double fov_azimuth = 1.0;                // Horizontal FOV (rad)
     double fov_elevation = 1.0;              // Vertical FOV (rad)
-    vsg::dvec3 beam_direction_world;         // Computed world direction
+    glm::dvec3 beam_direction_world{0.0};         // Computed world direction
 
     // Parameters (mode-dependent)
     std::unordered_map<std::string, std::any> parameters;  // e.g., "frequency", "bandwidth", "prf", "gain"
@@ -76,8 +79,8 @@ struct EmitterState {
     std::string emitter_id;
     std::string emitter_type;           // "RADAR_TX", "JAMMER", "LASER", "COMM_TX", "IFF"
 
-    vsg::dvec3 position_body = {0, 0, 0};
-    vsg::dvec3 direction_body = {0, 0, -1};
+    glm::dvec3 position_body = {0, 0, 0};
+    glm::dvec3 direction_body = {0, 0, -1};
 
     // Waveform / signal parameters
     std::unordered_map<std::string, std::any> waveform;  // "frequency", "pulse_width", "prf", "power", "modulation"
@@ -167,7 +170,7 @@ inline void from_json(const nlohmann::json& j, KinematicState& k) {
     if (j.contains("position")) { auto& v = j["position"]; k.position = {v[0], v[1], v[2]}; }
     if (j.contains("velocity")) { auto& v = j["velocity"]; k.velocity = {v[0], v[1], v[2]}; }
     if (j.contains("acceleration")) { auto& v = j["acceleration"]; k.acceleration = {v[0], v[1], v[2]}; }
-    if (j.contains("orientation")) { auto& v = j["orientation"]; k.orientation = {v[0], v[1], v[2], v[3]}; }
+    if (j.contains("orientation")) { auto& v = j["orientation"]; k.orientation = {v[3], v[0], v[1], v[2]}; }
     if (j.contains("angular_velocity")) { auto& v = j["angular_velocity"]; k.angular_velocity = {v[0], v[1], v[2]}; }
     if (j.contains("angular_acceleration")) { auto& v = j["angular_acceleration"]; k.angular_acceleration = {v[0], v[1], v[2]}; }
 }

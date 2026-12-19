@@ -9,6 +9,7 @@ using rockyenv::planetCloudTexture;
 using rockyenv::planetCloudDetailTexture;
 using rockyenv::planetCloudVoxelLayout;
 using rockyenv::planetSparseCloudPageTable;
+using rockyenv::planetSparseCloudPageSampler;
 using rockyenv::planetSparseCloudAtlas;
 using rockyenv::planetSparseCloudParameters;
 using rockyenv::planetAdvection;

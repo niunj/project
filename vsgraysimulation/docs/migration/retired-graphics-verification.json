@@ -1,0 +1,27 @@
+{
+  "checked_at_utc": "2026-12-17T14:23:36.033160+00:00",
+  "archive_directory": "/home/mte/FOLD/LegacyGraphicsArchive/vsgraysimulation-20261217-221838/legacy_graphics",
+  "archive_artifact_changes": {
+    "missing": [],
+    "added": [],
+    "modified": []
+  },
+  "configuration": {
+    "build": 0,
+    "build/no-vsg-product": 0
+  },
+  "active_source_lock_verification": 0,
+  "five_product_build_exit_code": 1,
+  "first_compile_error": "/home/mte/FOLD/GitProject/vsgraysimulation/gui/viewport3d/CockpitPhotoPanel.cpp:117:1: error: ‘CockpitPhotoPanel’ does not name a type",
+  "failed_units": [
+    "gui/CMakeFiles/vsgraysim_viewport3d.dir/viewport3d/CockpitPhotoPanel.cpp.o "
+  ],
+  "service_web_build_exit_code": 0,
+  "service_web_native_symbols_exit_codes": [
+    0,
+    0
+  ],
+  "strict_audit_exit_code": 1,
+  "source_sdk_paths_remaining": [],
+  "scope": "Incremental current product build. Not a clean build or visual/physics regression; old excluded and conditional consumers remain."
+}

@@ -1,0 +1,153 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_voxel.glsl"
+#include "native_voxel_cloud_column.glsl"
+
+#define NATIVE_SHADOW_BINDING 5
+#include "native_voxel_shadow_pages.glsl"
+
+layout(set=0,binding=3) uniform sampler3D previousFog;
+layout(rgba16f,set=0,binding=4) uniform writeonly image3D nextFog;
+layout(push_constant) uniform FogHistory {
+    mat4 clip;
+    vec4 eyeRange,windWeight;
+} history;
+
+// RGB is the local scattering source, A is extinction per km. Slice i
+// represents the midpoint of quadratic boundaries (i-1)^2 and i^2.
+vec4 temporalSource(vec3 pos,vec4 value,ivec3 size) {
+    if(history.windWeight.z<=0.)return value;
+    vec3 previous=pos-vec3(history.windWeight.x,0.,history.windWeight.y);
+    vec4 clip=history.clip*vec4(previous,1.);
+    if(clip.w<=0.)return value;
+    vec2 uv=.5+.5*clip.xy/clip.w;
+    float radius=length(previous-history.eyeRange.xyz)/max(1.,history.eyeRange.w);
+    float slice=.5+sqrt(max(0.,radius*float((size.z-1)*(size.z-1))-.25));
+    if(slice<1.||slice>size.z-1||any(greaterThan(abs(uv-.5),.5-.5/vec2(size.xy))))return value;
+    vec4 old=textureLod(previousFog,vec3(uv,(slice+.5)/float(size.z)),0.);
+    vec4 relative=abs(old-value)/max(max(old,value),vec4(1.e-7,1.e-7,1.e-7,.001));
+    float mismatch=max(max(relative.x,relative.y),max(relative.z,relative.w));
+    return mix(value,old,history.windWeight.z*(1.-smoothstep(.08,.48,mismatch)));
+}
+
+layout(local_size_x=8,local_size_y=8) in;
+layout(rgba16f,set=0,binding=1) uniform writeonly image3D airVolume;
+
+float mistHash(vec3 p) {
+    p=fract(p*vec3(.1031,.1030,.0973));
+    p+=dot(p,p.yzx+33.33);
+    return fract((p.x+p.y)*p.z);
+}
+float mistNoise(vec3 p) {
+    vec3 i=floor(p),f=fract(p);
+    f=f*f*(3.-2.*f);
+    vec4 a=vec4(mistHash(i),mistHash(i+vec3(1,0,0)),mistHash(i+vec3(0,1,0)),mistHash(i+vec3(1,1,0)));
+    i.z+=1.;
+    vec4 b=vec4(mistHash(i),mistHash(i+vec3(1,0,0)),mistHash(i+vec3(0,1,0)),mistHash(i+vec3(1,1,0)));
+    vec4 q=mix(a,b,f.z);
+    return mix(mix(q.x,q.y,f.x),mix(q.z,q.w,f.x),f.y);
+}
+float mistPhase(float cosine,float g) {
+    float d=max(.01,1.+g*g-2.*g*clamp(cosine,-1.,1.));
+    return (1.-g*g)/((4.*3.14159265)*d*sqrt(d));
+}
+float phase(float cosine) {return mistPhase(cosine,.57);}
+float shaftVisibility(vec3 position) {
+    vec2 sampleT=nativeRegionalCloudColumn(position);
+    return mix(voxelFrame.stellarY.w,sampleT.x,sampleT.y);
+}
+void main() {
+    ivec2 pix=ivec2(gl_GlobalInvocationID.xy);
+    ivec3 size=imageSize(airVolume);
+    if(any(greaterThanEqual(pix,size.xy)))return;
+    vec2 clip=2.*(vec2(pix)+.5)/vec2(size.xy)-1.;
+    vec4 p=voxelFrame.inverseClip*vec4(clip,1,1);
+    vec3 eye=voxelFrame.eye.xyz,ray=normalize(p.xyz-p.w*eye);
+    vec4 medium=voxelFrame.mediumProfile;
+    float extinction=max(0.,voxelFrame.atmosphere.x-dot(voxelFrame.precipitationOptics.xy,vec2(1)))*medium.x;
+    float mu=dot(ray,voxelFrame.sunDirection.xyz);
+    // Broad haze and the narrow forward lobe of suspended droplets.
+    float cover=voxelFrame.regionalDeck.z;
+    float broken=4.*cover*(1.-cover)*(1.-voxelFrame.precipitation.w);
+    float shafts=broken*smoothstep(.04,.20,voxelFrame.sunDirection.y);
+    float droplets=.32*medium.w;
+    // Narrow droplet lobe and a broader haze shoulder. Both integrate
+    // to unit energy over the sphere. Avoid a hotspot facing the disk.
+    float shoulder=mix(phase(mu),mistPhase(mu,.42),.51*shafts);
+    vec3 direct=voxelFrame.cloudSun.rgb*mix(shoulder,mistPhase(mu,.78),droplets);
+    vec2 solarAxis=voxelFrame.sunDirection.xz;
+    vec2 lateral=vec2(-solarAxis.y,solarAxis.x)/max(.01,length(solarAxis));
+    vec3 lunar=voxelFrame.moonRadiance.rgb*phase(dot(ray,voxelFrame.moonDirection.xyz));
+    vec3 radial=eye-voxelFrame.planetCentre.xyz;
+    float axis=dot(radial,voxelFrame.planetAxis.xyz);
+    float height=sqrt(dot(radial,radial)+.006739497*axis*axis)-6378137.;
+    vec3 up=normalize(radial+.006739497*axis*voxelFrame.planetAxis.xyz);
+    float last=0.,T=1.;
+    vec3 L=vec3(0);
+    imageStore(airVolume,ivec3(pix,0),vec4(L,T));
+    imageStore(nextFog,ivec3(pix,0),vec4(0));
+    bool moon=voxelFrame.sunDirection.w>.5;
+    vec3 light=moon?voxelFrame.moonDirection.xyz:voxelFrame.sunDirection.xyz;
+    for(int i=1;i<size.z;++i) {
+        float z=float(i)/float(size.z-1);
+        float end=medium.y*z*z,t=.5*(last+end);
+        vec3 pos=eye+t*ray;
+        float h=max(0.,height+t*(dot(ray,up)+t/12742000.));
+        vec3 cell=vec3((pos.xz-voxelFrame.precipitationTravel.xy*.32)/360.,h/64.);
+        float n=mistNoise(cell)-.5;
+        n+=.46*(mistNoise(cell*2.8+n)-.5)*(1.-smoothstep(65.,210.,end-last));
+        float sigma=extinction*exp(-h/medium.z)*max(.05,1.+1.85*medium.w*n);
+        // Integrate along the ray in the shadow chart. At low sun
+        // one distant froxel can span several lit and occluded texels.
+        vec3 solar=voxelFrame.sunDirection.xyz;
+        float projected=(end-last)*length(ray.xz-ray.y*solar.xz/max(.04,solar.y));
+        float sun;
+        vec2 footprint=pos.xz-(pos.y-voxelFrame.cloudShadowWindow.w)*solar.xz/max(.04,solar.y);
+        if(voxelFrame.cloudShadowWindow.z>0.&&solar.y>.04&&projected>nativeCloudShadowTexel(footprint)) {
+            vec3 offset=ray*((end-last)*.28867513);
+            sun=.5*(shaftVisibility(pos-offset)+shaftVisibility(pos+offset));
+        } else sun=shaftVisibility(pos);
+        float visible=1.;
+        if(t<voxelFrame.shadowEnds.w&&h<550.&&light.y>0.) {
+            float extent=min(.24*(end-last),4.);
+            visible=.5*(nativePagedSunVisibility(pos-ray*extent,light)+
+                        nativePagedSunVisibility(pos+ray*extent,light));
+        }
+        // Do not shadow all sky directions with the direct beam.
+        // A broad lateral cone estimates how much adjacent clear sky
+        // feeds a shadowed parcel. Direct light still uses the actual
+        // solar column. This also works with the sun outside the frame.
+        float open=sun;
+        if(shafts>.01&&voxelFrame.cloudShadowWindow.z>0.&&h<voxelFrame.cloudUp.w) {
+            vec2 d=lateral*clamp(.37*(voxelFrame.cloudSun.w-h),160.,1050.);
+            vec3 offset=vec3(d.x,0.,d.y);
+            open=.5*sun+.25*(shaftVisibility(pos-offset)+shaftVisibility(pos+offset));
+        }
+        float skyFill=1.+.22*(open-voxelFrame.stellarY.w)*smoothstep(.04,.20,solar.y);
+        skyFill*=1.-shafts*(.34*(1.-open)+.16*(1.-sun));
+        // The solar source is specified at the observer. A scattering
+        // parcel higher in the haze sees a shorter solar extinction path.
+        // Restore only that difference, bounded near the geometric horizon.
+        float removed=extinction*medium.z*(exp(-max(0.,height)/medium.z)-exp(-h/medium.z));
+        float incident=exp(clamp(removed/max(.14,solar.y),-.9,.9)*shafts);
+        float albedo=mix(.65+.18*medium.w,.97,shafts);
+        vec3 source=voxelFrame.fog.rgb*(.54+.14*visible)*skyFill+lunar*(moon?visible:1.)+
+                    albedo*incident*direct*sun*(moon?1.:visible);
+        for(uint k=0u;k<min(8u,voxelFrame.pointLightInfo.x);++k) {
+            NativeSurfacePointLight light=voxelFrame.pointLights[k];
+            vec3 d=light.positionRadius.xyz-pos;
+            float d2=dot(d,d),range=light.intensityRange.w;
+            if(d2>=range*range)continue;
+            source+=light.intensityRange.rgb*(phase(dot(ray,d)*inversesqrt(max(.001,d2)))*
+                (1.-smoothstep(.64,1.,d2/(range*range)))/max(max(.04,d2),light.positionRadius.w*light.positionRadius.w));
+        }
+        vec4 local=temporalSource(pos,clamp(vec4(source,1000.*sigma),0.,65000.),size);
+        imageStore(nextFog,ivec3(pix,i),local);
+        source=local.rgb;
+        float tr=exp(-local.a*.001*(end-last));
+        L+=T*(1.-tr)*source;
+        T*=tr;
+        imageStore(airVolume,ivec3(pix,i),vec4(min(vec3(65000),L),T));
+        last=end;
+    }
+}

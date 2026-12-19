@@ -1,33 +1,46 @@
-#include <vsgraysim/broker/VoxelEquipmentSource.h>
+#include <vsgraysim/engine/VideoInterop.h>
+#include <vsgraysim/render/ExternalDisplayBuffer.h>
+#include <vsgraysim/engine/GpuViewGroup.h>
+#include <vsgraysim/process/Mailbox.h>
+#include <vsgraysim/engine/Project.h>
+#include <vsgraysim/engine/SceneReadView.h>
 #include <vsgraysim/earth/EarthDataService.h>
-#include <vsgraysim/earth/OrbitalGlobe.h>
+#include <vsgraysim/engine/OffscreenQueue.h>
+#include <vsgraysim/engine/VideoEncoder.h>
+#include <QFileSystemWatcher>
+#include <cstdio>
+#include <vsgraysim/render/NativeVoxelRenderer.h>
+#include <vsgraysim/render/PublishedCloudVolume.h>
 #include <VoxelDeploymentAdapter.h>
-#include "viewport3d/EarthViewFeature.h"
-#include "viewport3d/AircraftExterior.h"
-#include <simcore/Orientation.h>
-#include "viewport3d/PlatformMotionFeature.h"
-#include "viewport3d/Viewport3DView.h"
-#include "viewport3d/VoxelSceneFeature.h"
-#include "viewport3d/VsgQtWidget.h"
-#include <simcore/GeoNavigation.h>
+#include "viewport3d/ViewportConfig.h"
+#include "viewport3d/NativeViewEnvironment.h"
+#include <simcore/NativeNavigation.h>
+#include "ModelSensorPreview.h"
+#include "ModelObservation.h"
+#include "NativeModelStudio.h"
 
 #include <QApplication>
 #include <QBuffer>
 #include <QElapsedTimer>
 #include <QFile>
-#include <QSaveFile>
 #include <QSocketNotifier>
 #include <QTimer>
-#include <vsg/all.h>
+#include <QImage>
 #include <algorithm>
+#include <bit>
+#include <chrono>
 #include <cmath>
+#include <deque>
+#include <filesystem>
 #include <future>
+#include <functional>
 #include <iostream>
+#include <optional>
 #include <unistd.h>
 
 namespace {
 using Json = nlohmann::json;
-using Vec = vsg::dvec3;
+using Vec = glm::dvec3;
 using namespace vsgraysim;
 using namespace vsgraysim::viewport3d;
 
@@ -42,385 +55,678 @@ Vec vector(const Json& a) {
     return {a.at(0).get<double>(), a.at(1).get<double>(), a.at(2).get<double>()};
 }
 
-void positionCamera(Viewport3DView& view, simcore::geo::GeoAnchor anchor,
-                    const Json& control, const Json& sceneCamera) {
-    if (!view.camera()) return;
-    auto look = view.camera()->viewMatrix.cast<vsg::LookAt>();
-    if (!look) return;
+simcore::geo::nativegeo::CameraPose earthCameraPose(simcore::geo::GeoAnchor anchor,const Json& control,const Json& sceneCamera) {
     const auto mode = control.at("preset").get<std::string>();
-    const simcore::geo::EarthNavigation input{control.at("yaw_deg").get<double>(), control.at("pitch_deg").get<double>(),
+    const simcore::geo::nativegeo::EarthNavigation input{control.at("yaw_deg").get<double>(), control.at("pitch_deg").get<double>(),
         control.at("zoom").get<double>(), control.value("pan_x",0.), control.value("pan_y",0.)};
-    Vec aim{0.,500.,0.}, offset{8400.,7900.,-10300.};
+    const Vec defaultOffset{8400.,7900.,-10300.};
+    Vec aim{0.,500.,0.}, offset=defaultOffset;
     if (mode != "globe" && sceneCamera.is_object()) {
         aim = vector(sceneCamera.at("target_m"));
         offset = vector(sceneCamera.at("eye_m")) - aim;
     }
     if (control.contains("focus_m")) aim = vector(control.at("focus_m"));
-    auto pose = simcore::geo::workspaceEarthCamera(anchor, mode == "globe", input, aim, offset);
-    if (mode == "workspace") {
-        auto orbital = input;
-        orbital.zoom = (simcore::geo::GeoAnchor::kEarthA + vsg::length(offset) * input.zoom) / 17.8e6;
-        const double transition = std::clamp(std::log(input.zoom / 20.) / std::log(12.5), 0., 1.);
-        const double blend = transition * transition * (3. - 2. * transition);
-        const auto globe = simcore::geo::workspaceEarthCamera(anchor, true, orbital);
-        pose.eye = pose.eye * (1. - blend) + globe.eye * blend;
-        pose.center = pose.center * (1. - blend) + globe.center * blend;
-        pose.up = vsg::normalize(pose.up * (1. - blend) + globe.up * blend);
-    }
-    look->eye = pose.eye;
-    look->center = pose.center;
-    look->up = pose.up;
-    if (auto perspective = view.camera()->projectionMatrix.cast<vsg::Perspective>()) {
-        const auto clip = simcore::geo::cameraClip(pose);
-        perspective->nearDistance = clip.first;
-        perspective->farDistance = clip.second;
-    }
+    return simcore::geo::nativegeo::navigateEarth(anchor,input,aim,offset,mode=="globe",mode=="workspace");
 }
 
-class Capture {
-public:
-    explicit Capture(QString directory) : directory_(std::move(directory)) {
-        view_.setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::X11BypassWindowManagerHint);
-        view_.setAttribute(Qt::WA_ShowWithoutActivating);
-        view_.resize(1440, 900);
-        view_.move(-10000, -10000);
-    }
+constexpr VkExtent2D nativeFrameExtent{engine::stream::groupWidth,engine::stream::groupHeight};
+constexpr float earthFov=1.0471975511965977f;
 
-    void update() {
-        const auto request = read(directory_ + "/request.json");
-        if (!request.is_object()) return;
-        const bool globe = request.at("camera").at("preset") == "globe";
-        if (viewId_.empty()) load(request, globe);
-        else if (request.at("epoch") != epoch_) { QCoreApplication::quit(); return; }
-        frameIntervalMs_ = request.value("frame_interval_ms",33);
-        if (!view_.isReady()) return;
-        if (request.at("model").is_object()) {
-            if (!studio_) mountModel(request.at("model"));
-            const auto revision = request.at("camera_revision").get<int64_t>();
-            if (revision != cameraRevision_) {
-                positionModel(request.at("camera"));
-                cameraRevision_ = revision;
-                cameraInputRevision_ = request.at("camera").value("input_revision",int64_t(-1));
-                pendingFrames_ = 2;
+earth::NativeEarthCamera nativeCamera(const simcore::geo::nativegeo::CameraPose& pose) {
+    const auto components=[](const Vec& p){return render::NativeEarthVector{p.x,p.y,p.z};};
+    const auto clip=simcore::geo::nativegeo::cameraClip(pose);
+    return {components(pose.eye),components(pose.center),components(pose.up),earthFov,
+        clip.first,clip.second,nativeFrameExtent.width,nativeFrameExtent.height};
+}
+
+struct NativeWebCapture {
+    VoxelSceneProject project;
+    NativeViewEnvironment environment;
+    ViewportConfig config;
+    bool globeConfig=false;
+    simcore::geo::GeoAnchor projectAnchor;
+    std::unique_ptr<engine::IViewService> session=engine::createView();
+
+    earth::VoxelSceneSnapshotPtr snapshot;
+    earth::VoxelSceneSnapshotPtr displayedSnapshot;
+    Json sectionPick;
+    std::optional<bool> showingGlobe;
+    bool retryTiles=false;
+    bool refiningLight=false;
+    bool streamingGeometry=false;
+};
+
+struct SceneInput {
+    std::unique_ptr<engine::IWorldSession> world=engine::createWorld();
+    std::unique_ptr<AsyncVoxelSceneReadView> remote;
+    earth::VoxelSceneSnapshotPtr authored,deployed;
+    Json appliedDeployment;
+    int64_t layoutRevision=-1;
+    bool layoutApplied=false,overlaysApplied=false;
+};
+
+// A group is scoped to one scene publication or one live simulation run.
+// The renderer owns all GPU page maps. Each view keeps its own pick history.
+struct SceneOwner {
+    engine::OffscreenQueue queue{nativeFrameExtent};
+    std::shared_ptr<SceneInput> source=std::make_shared<SceneInput>();
+    bool sampled=false;
+    uint64_t submissions=0;
+    unsigned active=0;
+    bool matching=false;
+    uint64_t lastSerial=0;
+};
+struct FrameCodec {
+    std::unique_ptr<engine::IVideoEncoder> encoder_;
+    bool videoFailed_=false,avc=false;
+    QByteArray encode(const QImage& image,bool video,foundation::DeviceId adapter){
+        QByteArray payload;
+        if(video&&!videoFailed_) {
+            try {
+                if(!encoder_)encoder_=engine::createNvencAvc(adapter,image.width(),image.height());
+                const auto bytes=encoder_->encodeRgba({image.constBits(),size_t(image.sizeInBytes())},image.bytesPerLine());
+                payload=QByteArray(reinterpret_cast<const char*>(bytes.data()),qsizetype(bytes.size()));
+            } catch(const std::exception& e) {
+                std::cerr<<"NVENC unavailable: "<<e.what()<<'\n';
+                videoFailed_=true;
+                encoder_.reset();
             }
-            if (pendingFrames_ > 0) capture(0);
+        }
+        avc=!payload.isEmpty();
+        if(!avc) {
+            QBuffer buffer(&payload);
+            if(!buffer.open(QIODevice::WriteOnly)||!image.save(&buffer,"JPEG",86))throw std::runtime_error("JPEG conversion failed");
+        }
+        return payload;
+    }
+};
+
+#include "ExternalVideo.inc"
+
+class Capture {
+    ExternalVideo external_;
+    int videoSocket() const {return 5+4*engine::stream::groupSlots+slot_;}
+public:
+    Capture(QString directory,process::Mailbox* output,SceneOwner* group=nullptr,unsigned slot=0)
+        : directory_(std::move(directory)),output_(output),group_(group),slot_(slot) {}
+
+    bool awaitingReturn()const{return !external_.outstanding.empty();}
+    void update(const Json& request) {
+        if (!request.is_object()) return;
+        parked_=request.value("parked",false);
+        if(parked_)return;
+        const bool globe = request.at("camera").at("preset") == "globe";
+        const auto& input=request.at("camera");
+        const bool visible=input.value("lighting_visible",true);
+        if(viewId_.empty()) {
+            if(!visible)return;
+            load(request,globe);
+        } else if(request.at("epoch")!=epoch_) {
+            if(!visible)return;
+            // A new lease always drops camera, picks, pending frames and temporal
+            // history. Only the service can authorize reuse of an identical scene.
+            if(!native_ || request.at("model").is_object()) {QCoreApplication::quit();return;}
+            if(request.value("resume_from",std::string{})==epoch_) {
+                external_=ExternalVideo{};
+                viewId_=request.at("id").get<std::string>();
+                epoch_=request.at("epoch").get<std::string>();
+                native_->sectionPick=nullptr;
+                native_->session->retain(0,{},{}); // invalidate retained picks
+                native_->showingGlobe.reset();
+                native_->displayedSnapshot.reset();
+                cameraRevision_=-1;
+                pendingFrames_=4;
+                captureClock_.invalidate();
+            } else {
+                // Renderer stays on its owner thread while the world is replaced.
+                auto gpu=std::move(renderer_);
+                auto encoder=std::move(codec_);
+                *this=Capture(directory_,output_,group_,slot_);
+                renderer_=std::move(gpu);
+                codec_=std::move(encoder);
+                load(request,globe);
+            }
+        }
+        video_=request.value("video",false);
+        if(group_&&!external_.outstanding.empty()){
+            if(!external_.available(videoSocket()))return;
+            if(external_.disabled){cameraRevision_=-1;pendingFrames_=4;}
+        }
+        frameIntervalMs_=request.value("frame_interval_ms",33);
+        if(!visible)return;
+        if (native_) {
+            updateNative(request,globe);
             return;
         }
-        auto* voxel = view_.featureAs<VoxelSceneFeature>("voxel_scene");
-        auto* earth = view_.featureAs<EarthViewFeature>(EarthView::kId);
-        if (!earth || (!voxel && !orbital_)) return;
-        auto wasChanged = pendingFrames_ > 0;
-        if (remote_ && voxel) {
-            const auto status = read(statusPath_);
-            if (status.contains("earth") && status.at("earth").contains("voxel_scene"))
-                remote_->submit(status.at("earth").at("voxel_scene"));
-            Json presentation, visuals;
-            if (auto state = remote_->take(&presentation, &visuals)) {
-                voxel->bindSnapshot(state, std::move(presentation), std::move(visuals));
-                wasChanged = true;
+        if (nativeModel_) {
+            updateNativeModel(request);
+            return;
+        }
+        if (sensorPreview_) {
+            const auto revision=request.at("camera_revision").get<int64_t>();
+            if (revision==cameraRevision_) return;
+            if (captureClock_.isValid() && captureClock_.elapsed()<50) return;
+            QElapsedTimer clock;
+            clock.start();
+            const auto image=sensorPreview_->render(request.at("camera"));
+            cameraRevision_=revision;
+            cameraInputRevision_=request.at("camera").value("input_revision",int64_t(-1));
+            writeFrame(image,0,0,clock.nsecsElapsed()/1e6);
+            captureClock_.start();
+            return;
+        }
+    }
+
+    int pollInterval() const { return parked_?500:12; }
+private:
+    bool parked_=false;
+    void updateNativeScene(const Json& request,bool needsLocal) {
+        auto& native=*native_;
+        auto& world=*source_->world;
+        if (source_->remote) {
+            // All cameras in the batch observe the very same immutable tick.
+            if(!group_||!group_->sampled){
+                const auto status=read(statusPath_);
+                if (status.contains("earth")&&status.at("earth").contains("voxel_scene"))
+                    source_->remote->submit(status.at("earth").at("voxel_scene"));
+                if (auto snapshot=source_->remote->take())world.bind(std::move(snapshot));
+                if(group_)group_->sampled=true;
             }
-        } else if (voxel && voxel->runtime() && sharedEarth_) {
-            if (applySharedLayout(*voxel->runtime(),request)) {
-                wasChanged = true;
-                pendingFrames_ = 4;
-            }
-        } else if (voxel && !layoutApplied_ && voxel->runtime()) {
-            const auto deployment = request.value("deployment",Json(nullptr));
+            native.snapshot=world.snapshot();
+            return;
+        }
+        if (!world.localScene()) {
+            if (!needsLocal) return;
+            // This is already a dedicated, disposable process. Avoid launching
+            // a second scene worker and serializing then rebuilding the world.
+            if (native.project.document.contains("checkpoint"))
+                world.open({{"checkpoint",native.project.document.at("checkpoint")},{"source_path",native.project.path}});
+            else world.open({{"scene_json",native.project.scenePath}});
+        }
+        auto& runtime=*world.localScene();
+        if (sharedEarth_) {
+            applySharedLayout(runtime,request);
+        } else if (!source_->layoutApplied) {
+            const auto deployment=request.value("deployment",Json(nullptr));
             if (deployment.is_object()) {
                 earth::deployment::Adapter adapter(deployment.at("catalog").get<std::string>());
-                adapter.applyInWorker(*voxel->runtime(),projectDocument_,deployment.at("plan"),
-                    request.at("topic").get<std::string>());
+                adapter.applyInWorker(runtime,projectDocument_,deployment.at("plan"),native.project.path);
             }
-            applyVoxelInitialPositions(*voxel->runtime(), request.at("positions"));
-            applyVoxelModelMaterials(*voxel->runtime(), request.value("model_bindings",Json::object()));
-            layoutApplied_ = true;
-            wasChanged = true;
+            engine::projects().applyLayout(runtime,request.at("positions"),request.value("model_bindings",Json::object()));
+            source_->layoutApplied=true;
         }
-        const auto scene = voxel ? voxel->snapshot() : nullptr;
-        const auto ground = earth->surfaceSnapshot();
-        if ((orbital_ && !ground) || (!orbital_ && (!scene || (!remote_ && !layoutApplied_)))) {
-            view_.renderFrame(); // Pump the existing asynchronous terrain and model loaders.
-            return;
-        }
-        if (sharedEarth_ && !updateBackdrop(*earth,*voxel,scene->anchor,request.at("camera"))) {
-            view_.renderFrame();
-            return;
-        }
-        const auto groundRevision = ground ? ground->revision : 0;
-        auto revision = request.at("camera_revision").get<int64_t>();
-        if (revision != cameraRevision_ || groundRevision != groundRevision_) {
-            positionCamera(view_, scene ? scene->anchor : ground->anchor, request.at("camera"), (remote_ || request.at("camera").at("preset")=="scene") ? camera_ : Json(nullptr));
-            cameraRevision_ = revision;
-            cameraInputRevision_ = request.at("camera").value("input_revision",int64_t(-1));
-            cameraZoom_ = request.at("camera").at("zoom").get<double>();
-            groundRevision_ = groundRevision;
-            pendingFrames_ = 4;
-            wasChanged = true;
-        }
-        if (orbital_) {
-            earth->setCloudPresentationEnabled(false);
-            if (auto* ocean = earth->environmentRoot(EarthViewFeature::EnvironmentLayer::GlobalSea))
-                ocean->children.clear();
-        }
-        view_.context().setSimulationTime(scene ? scene->timeSeconds() : 0.);
-        if (wasChanged) {
-            pendingFrames_ = std::max(1,pendingFrames_);
-            capture(scene ? scene->tick : 0);
-        } else if (view_.widget()->property("earthLoading").toBool()) view_.renderFrame();
+        native.snapshot=world.snapshot();
     }
 
-private:
-    void capture(uint64_t tick) {
-        if (frameIntervalMs_ > 33 && captureClock_.isValid() && captureClock_.elapsed() < frameIntervalMs_) return;
+    void updateNative(const Json& request,bool globe) {
+        auto& native=*native_;
+        const auto& camera=request.at("camera");
+        const double zoom=camera.at("zoom").get<double>();
+        const bool orbital=globe||(sharedEarth_&&zoom>=52.);
+        QElapsedTimer stage;
+        stage.start();
+        if(native.globeConfig!=globe) {
+            native.environment.apply(*native.session,native.config,globe);
+            native.globeConfig=globe;
+        }
+        updateNativeScene(request,!orbital);
+        if(first_) loadMs_+=stage.nsecsElapsed()/1e6;
+        if (!orbital&&!native.snapshot) return;
+        const auto revision=request.at("camera_revision").get<int64_t>();
+        const bool projectionChanged=native.showingGlobe!=orbital;
+        const bool changed=projectionChanged||revision!=cameraRevision_||native.snapshot!=native.displayedSnapshot;
+        // Finish the camera requested by the user before refining an older
+        // pose. Start the grace period at delivery, not GPU submission.
+        if(!changed&&settleClock_.isValid()&&settleClock_.elapsed()<(group_&&group_->active>1?200:75))return;
+        if (changed) pendingFrames_=4;
+        if (!pendingFrames_&&!native.retryTiles&&!native.refiningLight&&!native.streamingGeometry) return;
+        if (captureClock_.isValid()) {
+            const auto minimum=(native.retryTiles||native.refiningLight||native.streamingGeometry)&&!changed?
+                std::max(frameIntervalMs_,100):frameIntervalMs_;
+            if (captureClock_.elapsed()<minimum) return;
+        }
         captureClock_.start();
+
         QElapsedTimer time;
         time.start();
-        const auto image = view_.renderAndGrabFrame();
-        const double ms = time.nsecsElapsed() / 1e6;
-        if (image.isNull()) return;
+        const auto anchor=native.snapshot?native.snapshot->anchor:native.projectAnchor;
+        const bool authoredHome=sharedEarth_||source_->remote||camera.at("preset")=="scene";
+        const auto pose=earthCameraPose(anchor,camera,authoredHome?camera_:Json(nullptr));
+        const auto cameraInput=nativeCamera(pose);
+        earth::NativeEarthViewRequest viewRequest{native.snapshot,anchor,cameraInput,globe};
+        if(const auto flags=camera.find("scene_overlays");flags!=camera.end()) {
+            viewRequest.overlays.referenceGrid=flags->value("reference_grid",false);
+            viewRequest.overlays.poseTracks=flags->value("pose_tracks",false);
+            viewRequest.overlays.observedTracks=flags->value("observed_tracks",false);
+        }
+        if(!orbital&&camera.contains("section")) {
+            const auto& section=camera.at("section");
+            viewRequest.section=render::NativeVoxelSection{section.at("object").get<std::string>(),
+                section.at("axis").get<uint32_t>(),section.at("position").get<float>(),section.at("reverse").get<bool>()};
+        }
+        if(camera.contains("section_pick")) {
+            const auto& input=camera.at("section_pick");
+            const auto sequence=input.at("seq");
+            if(!native.sectionPick.is_object()||native.sectionPick.at("seq")!=sequence) {
+                const auto serial=input.at("frame_serial").get<uint64_t>();
+                native.sectionPick={{"seq",sequence},{"frame_serial",serial},{"status","expired"}};
+                const auto pick=native.session->pickDisplayed(serial,{input.at("x").get<double>(),input.at("y").get<double>()});
+                if(pick.status!=engine::PickResult::Status::Expired) {
+                    native.sectionPick["status"]="miss";
+                    native.sectionPick["snapshot_revision"]=std::to_string(pick.revision);
+                    if(pick.status==engine::PickResult::Status::Hit)
+                        native.sectionPick.update({{"status","hit"},{"object",pick.object},{"cell",pick.cell},
+                                                   {"cap",pick.cap},{"rgba",pick.rgba}});
+                }
+            }
+        }
+        auto delivery=[&] {
+            QElapsedTimer renderReadback;
+            renderReadback.start();
+            return [this,cameraInput,orbital,revision,zoom,changed,
+                      input=camera.value("input_revision",int64_t(-1)),time,renderReadback]
+                     (earth::NativeEarthViewFrame& prepared,render::NativeVoxelFrame&& frame) {
+                auto& native=*native_;
+                const double renderReadbackMs=renderReadback.nsecsElapsed()/1.e6;
+                native.retryTiles=prepared.pendingTiles;
+                native.refiningLight=frame.pendingLightingProbes!=0&&frame.refreshedLightingProbes!=0;
+                native.streamingGeometry=frame.pendingGeometryPromotions!=0&&
+                    (frame.uploadedGeometryPages!=0||frame.retiredGeometryPages!=0||frame.retiredTexturePages!=0);
+                const QImage image=frame.externalDisplay?QImage{}:QImage(frame.mappedDisplay?frame.mappedDisplay.get():frame.displayRgba.data(),int(frame.extent.width),int(frame.extent.height),
+                    qsizetype(4)*frame.extent.width,QImage::Format_RGBA8888);
+                if (!frame.externalDisplay&&image.isNull()) return;
 
-        QByteArray jpeg;
-        QBuffer buffer(&jpeg);
-        time.restart();
-        if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "JPEG", 86)) return;
-        Json stamp = {{"view_id",viewId_},{"epoch",epoch_},{"sequence",std::to_string(++sequence_)},
-                      {"tick",std::to_string(tick)},{"render_ms",ms},{"encode_ms",time.nsecsElapsed()/1e6}};
-        if (cameraInputRevision_ >= 0) stamp["camera_input_revision"] = cameraInputRevision_;
-        if (groundRevision_) stamp["ground_revision"] = groundRevision_;
-        if (sharedEarth_) stamp["layout_revision"] = layoutRevision_;
-        if (sharedEarth_) stamp["camera_zoom"] = cameraZoom_;
-        QSaveFile output(directory_ + "/latest.frame");
-        const auto header = QByteArray::fromStdString(stamp.dump() + "\n");
-        if (output.open(QIODevice::WriteOnly) && output.write(header) == header.size() &&
-            output.write(jpeg) == jpeg.size() && output.commit() && pendingFrames_ > 0) --pendingFrames_;
+                native.showingGlobe=orbital;
+                native.displayedSnapshot=native.snapshot;
+                groundRevision_=prepared.groundRevision;
+                cameraRevision_=revision;
+                cameraInputRevision_=input;
+                cameraZoom_=zoom;
+                prepared.solidFallbackObjects=frame.solidFallbackObjects;
+                if(!writeFrame(image,frame.tick,frame.contentRevision,time.nsecsElapsed()/1e6,&frame,&prepared,renderReadbackMs))return;
+                if(changed)settleClock_.start();
+                native.session->retain(frame.serial,cameraInput,std::move(prepared));
+            };
+        };
+        const auto arm=[this]{external_.submitted(videoSocket(),epoch_,sequence_+1,group_->queue.deviceId());};
+        if(group_&&video_)external_.prepare(group_->queue);
+        // Observation trails accumulate independently in each session.
+        const bool match=group_&&group_->matching&&video_&&external_.surface&&native.snapshot&&
+                         !orbital&&!viewRequest.section&&!viewRequest.overlays.observedTracks;
+        if(match&&group_->queue.join(slot_,viewRequest,delivery(),external_.surface,arm))return;
+        stage.restart();
+        auto prepared=group_?group_->queue.prepare(*native.session,viewRequest):native.session->prepare(viewRequest);
+        if(first_) prepareMs_+=stage.nsecsElapsed()/1e6;
+        native.retryTiles=prepared.pendingTiles;
+        if(!prepared.drawable) {
+            if(!prepared.terrainError.empty())throw std::runtime_error(prepared.terrainError);
+            return;
+        }
+        if(!group_&&!renderer_){
+            stage.restart();
+            renderer_=std::make_unique<render::NativeVoxelRenderer>(nativeFrameExtent);
+            deviceMs_=stage.nsecsElapsed()/1e6;
+        }
+        auto deliver=delivery();
+        if(group_){
+            if(match){
+                group_->queue.stage(slot_,std::move(prepared),projectionChanged,std::move(deliver),
+                                    external_.surface,viewRequest,arm);
+            } else {
+                group_->queue.submit(slot_,std::move(prepared),projectionChanged,std::move(deliver),
+                                     video_?external_.surface:nullptr);
+                if(video_&&external_.surface)arm();
+            }
+        }
+        else {
+            if(projectionChanged)renderer_->resetHistory();
+            deliver(prepared,native.session->capture(*renderer_,prepared));
+        }
     }
 
-    bool updateBackdrop(EarthViewFeature& map,VoxelSceneFeature& voxel,const simcore::geo::GeoAnchor& anchor,
-                        const Json& camera) {
-        const bool orbitalDistance = camera.at("zoom").get<double>() >= 52.;
-        if (!orbitalGlobe_ && !orbitalPreparation_.valid())
-            orbitalPreparation_ = std::async(std::launch::async,[anchor] {
-                return earth::EarthDataService::loadMap("config/earth/global-voxel.map.json",anchor,{{"orbital_preview",true}});
-            });
-        if (!orbitalGlobe_ && orbitalPreparation_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
-            const auto backdrop = orbitalPreparation_.get();
-            if (!backdrop->orbital) throw std::runtime_error("global voxel Earth preview is unavailable");
-            orbitalGlobe_ = std::make_unique<earth::OrbitalGlobe>(backdrop->orbital,map.cloudResources());
-            orbitalLayer_ = vsg::Switch::create();
-            orbitalLayer_->addChild(orbitalDistance,orbitalGlobe_->node);
-            view_.context().worldRoot()->addChild(orbitalLayer_);
+    void updateNativeModel(const Json& request) {
+        const auto& camera=request.at("camera");
+        const auto revision=request.at("camera_revision").get<int64_t>();
+        const bool changed=revision!=cameraRevision_;
+        const bool animating=gui::NativeModelStudio::animates(camera);
+        if(!changed&&!pendingFrames_&&!animating&&!streamingModelPages_)return;
+        if(captureClock_.isValid()&&captureClock_.elapsed()<frameIntervalMs_)return;
+        QElapsedTimer clock;
+        clock.start();
+        auto frame=nativeModel_->render(camera,laboratoryClock_.nsecsElapsed()/1.e9);
+        if(!frame||frame->displayRgba.empty())return;
+        captureClock_.start();
+        cameraRevision_=revision;
+        cameraInputRevision_=camera.value("input_revision",int64_t(-1));
+        if(changed)pendingFrames_=2;
+        streamingModelPages_=frame->pendingGeometryPromotions!=0&&
+            (frame->uploadedGeometryPages||frame->retiredGeometryPages||frame->retiredTexturePages);
+        pickedCell_=nativeModel_->pick();
+        const QImage image(frame->displayRgba.data(),int(frame->extent.width),int(frame->extent.height),
+            qsizetype(4)*frame->extent.width,QImage::Format_RGBA8888);
+        writeFrame(image,frame->tick,frame->contentRevision,clock.nsecsElapsed()/1e6,&*frame);
+    }
+
+    bool writeFrame(const QImage& image,uint64_t tick,uint64_t contentRevision,double ms,
+                    const render::NativeVoxelFrame* native=nullptr,
+                    const earth::NativeEarthViewFrame* world=nullptr,double renderReadbackMs=0.) {
+        QElapsedTimer time;
+        time.start();
+        QByteArray payload;
+        if(!group_)payload=codec_.encode(image,video_&&world,renderer_?renderer_->deviceId():foundation::DeviceId{});
+        Json stamp = {{"view_id",viewId_},{"epoch",epoch_},{"sequence",std::to_string(++sequence_)},
+                      {"tick",std::to_string(tick)},{"render_ms",ms},{"encode_ms",time.nsecsElapsed()/1e6}};
+        stamp["codec"]=codec_.avc?"h264":"jpeg";
+        stamp["first_stage_ms"]={{"load",loadMs_},{"prepare",prepareMs_},{"device",deviceMs_}};
+        first_=false;
+        if (native) {
+            stamp["frame_output"]="vulkan_offscreen";
+            stamp["render_backend"]="native_voxel";
+            stamp["frame_serial"]=std::to_string(native->serial);
+            if(native->gpuMs>0.)stamp["gpu_ms"]=native->gpuMs;
+            for(const auto& pass:native->gpuPassTimings) {
+                if(pass.name.find("cloud")!=std::string::npos)
+                    stamp["cloud_pass_ms"][pass.name]=pass.gpuMs;
+                if(native->cpuTiming)stamp["gpu_stages"][pass.name]=pass.gpuMs;
+            }
+            if(renderReadbackMs>0.)stamp["render_readback_ms"]=renderReadbackMs;
+            stamp["snapshot_revision"]=std::to_string(native->revision);
+            if(world&&world->view.publishedCloud) {
+                const auto& field=*world->view.publishedCloud;
+                stamp["cloud_field"]={{"generation",field.generation},{"revision",std::to_string(field.revision)},
+                    {"field_tick",std::to_string(field.fieldTick)},{"sha256",field.sha256}};
+            }
+            if(world) {
+                auto solids=Json::array();
+                if(native_&&native_->snapshot)for(const bool terrain:{false,true})
+                    for(const auto& [id,object]:native_->snapshot->objects)
+                        if((object.role=="terrain")==terrain&&object.volume&&solids.size()<24)solids.push_back(id);
+                stamp["section_objects"]=std::move(solids);
+                if(world->view.section)
+                    if(const auto* selected=render::nativeSectionTarget(world->scene,*world->view.section))
+                        stamp["section_target"]=selected->object;
+            }
+            if(native_&&native_->sectionPick.is_object())stamp["section_pick"]=native_->sectionPick;
+            stamp["native_voxel"]={{"draws",native->draws},{"reserved_bytes",native->gpuReservedBytes},
+                {"terrain_texture_reused",native->terrainTextureReused},{"terrain_texture_uploads",native->terrainTextureUploads},{"gpu_ms",native->gpuMs},{"opaque_temporal",native->temporalResolved},
+                {"host_readback_bytes",native->hostReadbackBytes},{"gpu_display_conversion",native->gpuDisplayConversion},
+                {"solid_instances",native->solidInstances},{"solid_pages_uploaded",native->solidPagesUploaded},
+                {"solid_pages_reused",native->solidPagesReused},{"solid_upload_bytes",native->solidUploadBytes},
+                {"solid_fallback_objects",native->solidFallbackObjects},{"solid_pool_bytes",native->solidPoolBytes},
+                {"solid_pool_peak_bytes",native->solidPoolPeakBytes},{"solid_page_budget_bytes",native->solidPageBudgetBytes},
+                {"solid_working_set_bytes",native->solidWorkingSetBytes},{"solid_pages_resident",native->solidPagesResident},
+                {"solid_pages_evicted",native->solidPagesEvicted},{"solid_pool_copy_bytes",native->solidPoolCopyBytes},
+                {"solid_hit_buffer_bytes",native->solidHitBufferBytes},
+                {"cloud_temporal",native->cloudTemporalResolved},{"cloud_history_reused",native->cloudHistoryReused},
+                {"cloud_checkerboard",native->cloudCheckerboard},
+                {"hybrid_lighting",native->hybridLighting},{"gpu_cluster_candidates",native->gpuClusterCandidates},
+                {"gpu_indirect_slots",native->gpuIndirectSlots},{"planned_geometry_upload_bytes",native->plannedGeometryUploadBytes},
+                {"geometry_budget_overflow",native->geometryBudgetOverflow},
+                {"pending_geometry_promotions",native->pendingGeometryPromotions},
+                {"uploaded_geometry_pages",native->uploadedGeometryPages},{"uploaded_texture_pages",native->uploadedTexturePages},
+                {"retired_geometry_pages",native->retiredGeometryPages},{"retired_texture_pages",native->retiredTexturePages},
+                {"geometry_upload_bytes",native->geometryUploadBytes},{"texture_upload_bytes",native->textureUploadBytes},
+                {"graph_hit",native->graphCacheHit},{"async_earth",native->asyncEarth},{"earth_graph_hit",native->earthGraphCacheHit},
+                {"compute_family",native->computeFamily},{"shared_probes",native->sharedLightingProbes},
+                {"cloud_shadow_reused",native->cloudShadowReused},{"sky_radiance_reused",native->skyRadianceReused},
+                {"pending_lighting_probes",native->pendingLightingProbes},{"refreshed_lighting_probes",native->refreshedLightingProbes}};
+            stamp["native_shadow_pages"]={{"requested",native->shadowPagesRequested},{"redrawn",native->shadowPagesRedrawn},
+                {"reused",native->shadowPagesReused},{"lit",native->shadowPagesLit},
+                {"missing",native->shadowPagesMissing},{"evicted",native->shadowPagesEvicted}};
+            if(world&&world->tiles) {
+                const auto& tiles=*world->tiles;
+                stamp["native_voxel"]["shared_meshes"]=tiles.sharedMeshes;
+                stamp["native_voxel"]["shared_working_set"]=tiles.sharedWorkingSet;
+                stamp["native_voxel"]["merged_requests"]=tiles.mergedRequests;
+                stamp["native_earth"]={{"tiles",tiles.tiles},{"triangles",tiles.triangles},
+                    {"requests",tiles.requests},{"resident_fallbacks",tiles.residentFallbacks},
+                    {"budget_fallbacks",tiles.budgetFallbacks},{"seam_fallbacks",tiles.seamFallbacks}};
+            }
+            if(world&&world->publication) {
+                const auto& pages=*world->publication;
+                stamp["world_publication"]={{"geometry_built",pages.geometryPagesBuilt},{"geometry_reused",pages.geometryPagesReused},
+                    {"textures_built",pages.texturePagesBuilt},{"textures_reused",pages.texturePagesReused},
+                    {"solid_pages_built",pages.solidPagesBuilt},{"solid_pages_reused",pages.solidPagesReused},
+                    {"terrain_blocks_rebuilt",pages.terrainBlocksRebuilt},{"terrain_blocks_reused",pages.terrainBlocksReused}};
+            }
         }
-        if (orbitalDistance && !orbitalGlobe_) return false;
-        if (orbitalDistance != showingOrbital_) {
-            showingOrbital_ = orbitalDistance;
-            orbitalLayer_->setAllChildren(showingOrbital_);
-            voxel.setEnabled(!showingOrbital_);
-            view_.context().requestCompile();
+        if(contentRevision)stamp["content_revision"]=std::to_string(contentRevision);
+        if (cameraInputRevision_ >= 0) stamp["camera_input_revision"] = cameraInputRevision_;
+        if (groundRevision_) stamp["ground_revision"] = groundRevision_;
+        if (sharedEarth_) stamp["layout_revision"] = source_->layoutRevision;
+        if (sharedEarth_) stamp["camera_zoom"] = cameraZoom_;
+        if (pickedCell_.is_object()) stamp["cell_pick"]=pickedCell_;
+        if (world&&source_->remote&&world->radioValidation.is_object())
+            stamp["radio_validation"]=world->radioValidation;
+        if(group_){
+            stamp["gpu_owner"]=getpid();
+            if(group_->lastSerial!=native->serial)++group_->submissions;
+            group_->lastSerial=native->serial;
+            stamp["gpu_submission"]=group_->submissions;
+            stamp["shared_scene_output"]=native->sharedSceneOutput;
+            stamp["gpu_slot"]=slot_;
+            if(native->cpuTiming) {
+                const auto& timing=*native->cpuTiming;
+                stamp["cpu_stages"]={{"prepare_ms",timing.prepareMs},{"solid_demand_ms",timing.solidDemandMs},
+                    {"solid_trace_ms",timing.solidTraceMs},{"lighting_ms",timing.lightingMs},
+                    {"geometry_plan_ms",timing.geometryPlanMs},{"shadow_plan_ms",timing.shadowPlanMs},
+                    {"schedule_ms",timing.scheduleMs},{"record_ms",timing.recordMs},{"submit_ms",timing.submitMs},
+                    {"fence_wait_ms",timing.fenceWaitMs},{"readback_ms",timing.readbackMs}};
+            }
+            stamp["in_flight"]=native->framesInFlight;
+            stamp["adapter"]=group_->queue.deviceId().uuid;
+            stamp["video"]=video_;
+            if(native->externalDisplay){
+                if(!external_.publish(videoSocket(),stamp)){
+                    cameraRevision_=-1;
+                    pendingFrames_=4;
+                    return false;
+                }
+                if(pendingFrames_>0)--pendingFrames_;
+                return true;
+            }
+            stamp["video_path"]="host";
+            if(image.sizeInBytes()!=engine::stream::rgbaBytes)throw std::runtime_error("invalid group frame");
+            try {
+                output_->publish(stamp.dump(),{reinterpret_cast<const char*>(image.constBits()),size_t(image.sizeInBytes())});
+            } catch(const std::system_error& error) {
+                // A suspended encoder may hold its own slot. Drop the preview
+                // instead of terminating the owner and all other cameras.
+                if(error.code().value()!=ETIMEDOUT)throw;
+                return false;
+            }
+            if(pendingFrames_>0)--pendingFrames_;
+            return true;
         }
-        if (orbitalGlobe_ && orbitalDistance) if (const auto* weather = map.weather()) {
-            orbitalGlobe_->setSun(weather->sun);
-            orbitalGlobe_->setLighting(weather->moon,weather->moonPhase,weather->exposure,weather->turbidity);
-            orbitalGlobe_->setWeather(*weather);
+        // Volatile, single-writer mailbox. Replace atomically without a durable
+        // checkpoint fsync on each frame. Readers keep their previous open fd.
+        QFile output(directory_ + "/next.frame");
+        const auto header = QByteArray::fromStdString(stamp.dump() + "\n");
+        if(!engine::stream::validRecord(header.size(),payload.size()))
+            throw std::runtime_error("viewport packet exceeds protocol limits");
+        if(output_){
+            output_->publish({header.constData(),size_t(header.size())},{payload.constData(),size_t(payload.size())});
+            if(pendingFrames_>0)--pendingFrames_;
+            return true;
         }
+        if (!output.open(QIODevice::WriteOnly) || output.write(header) != header.size() ||
+            output.write(payload) != payload.size() || !output.flush())return false;
+        output.close();
+        if(std::rename(QFile::encodeName(output.fileName()).constData(),
+                       QFile::encodeName(directory_+"/latest.frame").constData()))return false;
+        if(pendingFrames_>0)--pendingFrames_;
         return true;
     }
 
     bool applySharedLayout(earth::VoxelScene& runtime,const Json& request) {
         const auto revision = request.at("layout_revision").get<int64_t>();
-        if (layoutApplied_ && revision == layoutRevision_) return false;
-        if (!authored_) {
+        if (source_->layoutApplied && revision == source_->layoutRevision) return false;
+        if (!source_->authored) {
             auto terrain = Json::array();
             for (const auto& [id,object] : runtime.snapshot()->objects)
-                if (object.earth && object.terrainMode != "voxel")
+                if (object.earth && object.terrainMode != "voxel" &&
+                    !object.provenance.value("native_voxel_surface",false))
                     terrain.push_back({{"kind","terrain_mode"},{"object",id},{"mode","voxel"}});
             if (!terrain.empty()) runtime.edit(terrain,runtime.snapshot()->revision);
-            authored_ = runtime.snapshot();
+            source_->authored = runtime.snapshot();
         }
-        if (overlaysApplied_) runtime.restoreAuthored(authored_,runtime.snapshot()->revision);
         const auto deployment = request.value("deployment",Json(nullptr));
-        if (deployment.is_object()) {
-            auto plan = deployment.at("plan");
-            auto& actions = plan.at("actions");
-            const auto current = runtime.snapshot();
-            actions.erase(std::remove_if(actions.begin(),actions.end(),[&](const auto& action) {
-                return current->objects.count(action.at("id").template get<std::string>()) != 0;
-            }),actions.end());
-            if (!actions.empty()) {
+        if (deployment != source_->appliedDeployment) {
+            // Rebuild changed definitions from the original authored scene.
+            // Retaining a snapshot with old additions would defeat a restore.
+            if (runtime.snapshot()!=source_->authored) runtime.restoreAuthored(source_->authored,runtime.snapshot()->revision);
+            if (deployment.is_object()) {
+                auto document=projectDocument_;
                 earth::deployment::Adapter adapter(deployment.at("catalog").get<std::string>());
-                adapter.applyInWorker(runtime,projectDocument_,plan,request.at("topic").get<std::string>());
-                authored_ = runtime.snapshot();
+                adapter.applyInWorker(runtime,document,deployment.at("plan"),request.at("topic").get<std::string>());
             }
+            source_->deployed=runtime.snapshot();
+            source_->appliedDeployment=deployment;
+        } else if (source_->overlaysApplied) {
+            runtime.restoreAuthored(source_->deployed?source_->deployed:source_->authored,runtime.snapshot()->revision);
         }
         const auto& positions = request.at("positions");
         const auto& materials = request.at("model_bindings");
-        applyVoxelInitialPositions(runtime,positions);
-        applyVoxelModelMaterials(runtime,materials);
-        overlaysApplied_ = !positions.empty() || !materials.empty();
-        layoutApplied_ = true;
-        layoutRevision_ = revision;
+        engine::projects().applyLayout(runtime,positions,materials);
+        source_->overlaysApplied = !positions.empty() || !materials.empty();
+        source_->layoutApplied = true;
+        source_->layoutRevision = revision;
         return true;
     }
 
-    void mountModel(const Json& specification) {
-        vsg::ref_ptr<vsg::Node> model;
-        if (specification.at("representation") == "original") {
-            bool substitute = false;
-            auto options = vsg::Options::create(*view_.options());
-            options->sceneCoordinateConvention = vsg::CoordinateConvention::Y_UP;
-            model = loadAircraftExterior(specification.at("path").get<std::string>(),
-                specification.at("up_axis").get<std::string>(), {}, 8., options, substitute, 0.);
-            if (substitute) throw std::runtime_error("模型原件无法读取");
-        } else {
-            auto preparation = earth::VoxelScene::prepareImportAsync(specification.at("definition"));
-            const auto snapshot = preparation.snapshot.get();
-            const auto display = earth::makeVoxelSceneDisplay(*snapshot);
-            model = display.node;
-        }
-        if (!model) throw std::runtime_error("模型没有可渲染表面");
-        vsg::ComputeBounds measured;
-        model->accept(measured);
-        if (!measured.bounds.valid()) throw std::runtime_error("模型边界无效");
-        const auto center = (measured.bounds.max + measured.bounds.min) * .5;
-        const auto range = measured.bounds.max - measured.bounds.min;
-        const auto span = std::max({range.x, range.y, range.z});
-        if (!std::isfinite(span) || span < 1.e-8) throw std::runtime_error("模型尺寸无效");
-        const auto angle = vector(specification.at("rotation_deg"));
-        studio_ = vsg::MatrixTransform::create();
-        studio_->matrix = vsg::rotate(simcore::headingRotation(angle.y,angle.x,angle.z)) *
-            vsg::scale(8./span,8./span,8./span) * vsg::translate(-center);
-        studio_->addChild(model);
-        view_.context().worldRoot()->addChild(studio_);
-
-        vsg::ComputeBounds framed;
-        studio_->accept(framed);
-        auto builder = vsg::Builder::create();
-        builder->options = view_.options();
-        vsg::GeometryInfo stand;
-        stand.position = {0, float(framed.bounds.min.y - .2), 0};
-        stand.dx = {10.4f,0,0}; stand.dy = {0,0,-10.4f}; stand.dz = {0,.24f,0};
-        stand.color = vsg::vec4(.045f,.075f,.09f,1.f);
-        vsg::StateInfo finish;
-        finish.lighting = true;
-        finish.two_sided = true;
-        view_.context().worldRoot()->addChild(builder->createCylinder(stand, finish));
-        for (const auto& task : view_.viewer()->recordAndSubmitTasks)
-            for (const auto& graph : task->commandGraphs)
-                for (const auto& child : graph->children)
-                    if (auto render = child.cast<vsg::RenderGraph>())
-                        render->setClearValues({{.025f,.038f,.052f,1.f}});
-        view_.context().requestCompile();
-    }
-
-    void positionModel(const Json& camera) {
-        auto* handle = view_.camera();
-        auto look = handle ? handle->viewMatrix.cast<vsg::LookAt>() : nullptr;
-        if (!look) return;
-        const double yaw = vsg::radians(31. + camera.at("yaw_deg").get<double>());
-        const double altitude = vsg::radians(std::clamp(23. + camera.at("pitch_deg").get<double>(), -22., 78.));
-        const double radius = std::clamp(14. * camera.at("zoom").get<double>(),6.,32.);
-        look->eye = {radius*std::cos(altitude)*std::sin(yaw),radius*std::sin(altitude),
-                     radius*std::cos(altitude)*std::cos(yaw)};
-        look->center = {0.,-.12,0.};
-        look->up = {0.,1.,0.};
-        if (auto p = handle->projectionMatrix.cast<vsg::Perspective>()) {
-            p->fieldOfViewY=36.;
-            p->nearDistance=.08;
-            p->farDistance=150.;
-        }
-    }
-
-    void load(const Json& request, bool globe) {
+    void load(const Json& request,bool globe) {
         viewId_ = request.at("id").get<std::string>();
         epoch_ = request.at("epoch").get<std::string>();
         if (request.at("model").is_object()) {
-            auto config = ViewportConfig::fromPreset("model_studio");
-            config.remove("camera_guard");
-            view_.applyConfig(config);
-            view_.show();
+            if (request.at("model").contains("sensor_preview")) {
+                sensorPreview_=std::make_unique<gui::ModelSensorPreview>(request.at("model"));
+                return;
+            }
+            nativeModel_=std::make_unique<gui::NativeModelStudio>(request.at("model"));
+            laboratoryClock_.start();
+            pendingFrames_=2;
             return;
         }
+        if(group_)group_->queue.warmup();
         const auto topic = request.at("topic").get<std::string>();
         auto config = ViewportConfig::fromTopicFile(topic, "earth_display");
-        const auto project = VoxelSceneProject::open(topic);
+        const auto project = engine::projects().open(topic);
         sharedEarth_ = request.value("shared_earth",false);
         projectDocument_ = project.document;
         camera_ = project.document.value("camera", Json(nullptr));
         statusPath_ = QString::fromStdString(request.at("status_path").get<std::string>());
-        remote_.reset();
-        if (globe) {
-            config.useWorkspaceGlobe();
-        } else if (!statusPath_.isEmpty()) {
-            remote_ = std::make_unique<AsyncVoxelSceneReadView>();
-            config.remove("voxel_scene");
-            config.add("voxel_scene", {{"external_only",true},
-                                      {"terrain_display_paging",project.packageManifest.contains("terrain_pages")}});
-            config.add(ScenePlatformMotion::kId);
-        } else {
-            const auto root = project.document.contains("checkpoint") ? project.document.at("checkpoint") : Json(nullptr);
-            Json params = {{"scene_json",project.scenePath},{"paused",true},{"background_loading",true},{"frame_scene",false}};
-            if (root.is_object()) params["checkpoint"] = root;
-            config.add("voxel_scene", params);
+        source_=group_?group_->source:std::make_shared<SceneInput>();
+        {
+            native_=std::make_unique<NativeWebCapture>();
+            native_->project=project;
+            auto& anchor=native_->projectAnchor;
+            native_->config=std::move(config);
+            native_->environment.apply(*native_->session,native_->config,globe);
+            native_->globeConfig=globe;
+            const auto& local=native_->environment.localSources();
+            anchor.lat_deg=local.value("lat",anchor.lat_deg);
+            anchor.lon_deg=local.value("lon",anchor.lon_deg);
+            anchor.alt_m=local.value("alt",anchor.alt_m);
+            anchor.heading_deg=local.value("heading_deg",anchor.heading_deg);
+            earth::EarthDataService::configureLocalSources(local);
+            if (!statusPath_.isEmpty()&&!source_->remote) {
+                source_->world->follow();
+                source_->remote=std::make_unique<AsyncVoxelSceneReadView>();
+            }
+            pendingFrames_=4;
+            return;
         }
-        Json world = Json::object();
-        for (const auto& entry : config.entries())
-            if (entry.id == EarthView::kId) world = entry.params;
-        world.update({{"scene_context",true},{"background_loading",true}});
-        config.add(EarthView::kId, world);
-        config.remove("scene_audio");
-        orbital_ = globe;
-        layoutApplied_ = false;
-        cameraRevision_ = -1;
-        groundRevision_ = 0;
-        pendingFrames_ = 4;
-        view_.applyConfig(config);
-        if (!view_.isVisible()) view_.show();
     }
 
+    std::unique_ptr<render::NativeVoxelRenderer> renderer_;
+    FrameCodec codec_;
+    bool video_=false,first_=true;
+    double loadMs_=0,prepareMs_=0,deviceMs_=0;
     QString directory_, statusPath_;
-    Viewport3DView view_;
-    vsg::ref_ptr<vsg::MatrixTransform> studio_;
-    std::unique_ptr<AsyncVoxelSceneReadView> remote_;
+    vsgraysim::process::Mailbox* output_;
+    SceneOwner* group_;
+    unsigned slot_;
+    std::unique_ptr<NativeWebCapture> native_;
+    std::unique_ptr<gui::NativeModelStudio> nativeModel_;
+    std::unique_ptr<gui::ModelSensorPreview> sensorPreview_;
+    QElapsedTimer laboratoryClock_;
+    bool streamingModelPages_=false;
+    Json pickedCell_;
+    std::shared_ptr<SceneInput> source_;
     std::string viewId_, epoch_;
     Json camera_, projectDocument_;
-    earth::VoxelSceneSnapshotPtr authored_;
-    std::future<earth::EarthSurfaceSnapshotPtr> orbitalPreparation_;
-    std::unique_ptr<earth::OrbitalGlobe> orbitalGlobe_;
-    vsg::ref_ptr<vsg::Switch> orbitalLayer_;
-    uint64_t sequence_ = 0, groundRevision_ = 0;
+    uint64_t sequence_=0,groundRevision_=0;
     int64_t cameraRevision_ = -1;
     int64_t cameraInputRevision_ = -1;
-    int64_t layoutRevision_ = -1;
     double cameraZoom_ = 1.;
-    QElapsedTimer captureClock_;
+    QElapsedTimer captureClock_,settleClock_;
     int frameIntervalMs_ = 33;
     int pendingFrames_ = 0;
-    bool layoutApplied_ = false;
-    bool orbital_ = false;
-    bool sharedEarth_ = false, overlaysApplied_ = false;
-    bool showingOrbital_ = false;
+    bool sharedEarth_ = false;
 };
+
+#include "GpuViewHost.inc"
 }
 
 int main(int argc, char** argv) {
 #ifdef QT6_PLUGIN_PATH
     qputenv("QT_PLUGIN_PATH", QT6_PLUGIN_PATH);
 #endif
-    qputenv("QT_QPA_PLATFORM", "xcb");
+    qputenv("QT_QPA_PLATFORM", "offscreen");
     QApplication app(argc, argv);
-    if (argc != 2) return 64;
-    Capture capture(QString::fromUtf8(argv[1]));
+    std::unique_ptr<vsgraysim::process::Mailbox> channel,requests;
+    if(argc==3&&std::string_view(argv[2])=="--gpu-owner")return runGpuOwner(app);
+    if(argc==3&&std::string_view(argv[2])=="--encode-ipc")return runEncoder(app);
+    if(argc==3&&std::string_view(argv[2])=="--frame-ipc"){
+        using namespace vsgraysim::engine::stream;
+        channel=std::make_unique<vsgraysim::process::Mailbox>(3,4,maxPayload+maxMetadata);
+        requests=std::make_unique<vsgraysim::process::Mailbox>(5,6,maxViewRequest);
+    } else if(argc!=2)return 64;
+    Capture capture(QString::fromUtf8(argv[1]),channel.get());
+    QTimer heartbeat;
+    if(channel) {
+        QObject::connect(&heartbeat,&QTimer::timeout,&app,[&]{
+            const uint64_t one=1;
+            while(::write(channel->notification(),&one,sizeof(one))<0&&errno==EINTR){}
+        });
+        heartbeat.start(2000);
+    }
     QSocketNotifier parent(STDIN_FILENO, QSocketNotifier::Read);
     QObject::connect(&parent, &QSocketNotifier::activated, &app, &QCoreApplication::quit);
+    const QString path=QString::fromUtf8(argv[1])+"/request.json";
+    vsgraysim::process::Mailbox::Record latest;
+    Json request;
     QTimer timer;
     QObject::connect(&timer, &QTimer::timeout, &app, [&] {
         try {
-            capture.update();
+            if(!requests)request=read(path);
+            else if(requests->read(latest)){
+                if(latest.header!="view-v1")throw std::runtime_error("unknown view request");
+                request=Json::parse(latest.payload);
+            }
+            capture.update(request);
         } catch (const std::exception& error) {
             std::cerr << "web viewport: " << error.what() << '\n';
             app.exit(2);
         }
     });
     timer.setTimerType(Qt::PreciseTimer);
-    timer.start(33);
+    std::unique_ptr<QSocketNotifier> incoming;
+    QFileSystemWatcher files;
+    if(requests){
+        incoming=std::make_unique<QSocketNotifier>(requests->notification(),QSocketNotifier::Read);
+        QObject::connect(incoming.get(),&QSocketNotifier::activated,&app,[&]{
+            requests->acknowledge();
+            if(timer.remainingTime()!=0)timer.start(1);
+        });
+    }else{
+        files.addPath(path);
+        QObject::connect(&files,&QFileSystemWatcher::fileChanged,&app,[&] {timer.start(1);});
+    }
+    QObject::connect(&timer,&QTimer::timeout,&app,[&] {
+        if(!requests&&!files.files().contains(path))files.addPath(path);
+        if(timer.interval()!=capture.pollInterval())timer.start(capture.pollInterval());
+    });
+    timer.start(1);
     return app.exec();
 }

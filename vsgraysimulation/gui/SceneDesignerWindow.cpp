@@ -1,15 +1,10 @@
+#include <vsgraysim/engine/Project.h>
+#include "native_earth/ProductViewport.h"
 #include "voxel/ModelLibraryDialog.h"
-#include <vsg/app/Camera.h>
-#include <simcore/GeoFrame.h>
-#include <vsg/maths/transform.h>
-#include <vsgraysim/broker/VoxelEquipmentSource.h>
-#include "viewport3d/VoxelSceneFeature.h"
-#include "viewport3d/EarthViewFeature.h"
-#include "viewport3d/TerrainLayerFeature.h"
+#include <vsgraysim/earth/VoxelEquipmentRuntime.h>
 /// @file SceneDesignerWindow.cpp
 /// @brief Scene designer implementation (7 个分类 Dock).
 #include "SceneDesignerWindow.h"
-#include "viewport3d/VsgQtWidget.h"
 #include <vsgraysim/earth/VoxelUsdEdits.h>
 #include <vsgraysim/earth/VoxelScenePackage.h>
 #include "voxel/SceneAuthoringPanel.h"
@@ -54,7 +49,7 @@
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
-#include <QProcess>
+#include "base/DesktopApplication.h"
 #include <QRadioButton>
 #include <QSaveFile>
 #include <QScopedValueRollback>
@@ -86,29 +81,17 @@
 
 #include <spdlog/spdlog.h>
 
-#include <vsg/core/Version.h>
-#include <vsg/maths/transform.h>
-#include <vsg/maths/vec3.h>
 
 #include "vsgraysim/core/SensorTypes.h"
 #include "PreviewRenderer.h"
 #include "AssetBrowserWidget.h"
 #include "SceneValidator.h"
 
-#include "viewport3d/Viewport3DView.h"
-#include "viewport3d/ViewportConfig.h"
-#include "viewport3d/SceneDesignFacade.h"
-#include "viewport3d/SceneEntities.h"
-#include "viewport3d/TerrainEditFacade.h"
-#include "viewport3d/EarthView.h"
 #include <vsgraysim/earth/EarthDataService.h>
-#include "viewport3d/EnvFeatures.h"   // W2: SkyFeature/CloudFeature/OceanFeature setAtmosphereParams
 
 #include "base/PropertySchema.h"
 #include "base/PropertyTreeWidget.h"
 #include "display/RelationshipGraphView.h"
-#include "viewport3d/RelationshipVisualFeature.h"
-#include "viewport3d/DetectionEffectFeature.h"
 
 namespace vsgraysim { namespace gui {
 
@@ -277,7 +260,7 @@ SceneDesignerWindow::SceneDesignerWindow(const QString& terrain_template,
     : ui::BaseWindow(tr("场景设计器"), parent)
 {
     topic_path_=topic;
-    if(!topic.isEmpty()){topic_document_=VoxelSceneProject::open(topic.toStdString()).document;topic_baseline_pending_=true;}
+    if(!topic.isEmpty()){topic_document_=engine::projects().open(topic.toStdString()).document;topic_baseline_pending_=true;}
     terrain_template_ = terrain_template.toStdString();
     open_scenario_on_start_ = open_scenario;
 
@@ -288,7 +271,7 @@ SceneDesignerWindow::SceneDesignerWindow(const QString& terrain_template,
     buildProductDocks();
 
     auto* voxelDock=new QDockWidget(tr("体素地形与多波段属性"),this);voxelDock->setObjectName("voxelAuthoringDock");
-    voxelDock->setWidget(new ui::SceneAuthoringPanel([this]()->earth::VoxelScene*{auto* f=viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene");return f?f->runtime():nullptr;},[this]{viewport_->markActivity();refreshSceneTree();},voxelDock));addDockWidget(Qt::RightDockWidgetArea,voxelDock);
+    voxelDock->setWidget(new ui::SceneAuthoringPanel([this]()->engine::IWorldEditor*{auto* f=viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene");return f?f->editor():nullptr;},[this]{viewport_->markActivity();refreshSceneTree();},voxelDock));addDockWidget(Qt::RightDockWidgetArea,voxelDock);
 
     // 3. 公共菜单栏/工具栏/状态栏
     buildBaseStatusBar();
@@ -315,7 +298,7 @@ SceneDesignerWindow::SceneDesignerWindow(const QString& terrain_template,
     if (!open_scenario_on_start_.isEmpty()) {
         const QString p = open_scenario_on_start_;
         open_scenario_on_start_.clear();
-        connect(viewport_, &viewport3d::Viewport3DView::vsgReady, this,
+        connect(viewport_, &viewport3d::Viewport3DView::viewportReady, this,
                 [this, p]() { saved_document_ = sceneDocument().dump(); loadScenarioFromFile(p); });
     }
     if(!topic_path_.isEmpty()) {
@@ -323,9 +306,9 @@ SceneDesignerWindow::SceneDesignerWindow(const QString& terrain_template,
     }
     connect(viewport_,&viewport3d::Viewport3DView::frameTick,this,[this](const auto&){
             auto* feature=viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene");
-            if(topic_baseline_pending_&&feature&&feature->runtime()){
-                feature->runtime()->setPaused(true);saved_document_=sceneDocument().dump();topic_baseline_pending_=false;voxelTopicUi(*this,true);if(terrain_facade_){terrain_facade_->setBrush(0,25,25,0);terrain_facade_->setAnalysisMode(0);}if(facade_)facade_->setPlacementEnabled(false);updateUndoActions();viewport_->setIdleSuspend(true,3000);refreshSceneTree();
-                sb_objects_->setText(tr("体素对象 %1").arg(feature->runtime()->snapshot()->objects.size()));
+            if(topic_baseline_pending_&&feature&&feature->editor()){
+                feature->editor()->setPaused(true);saved_document_=sceneDocument().dump();topic_baseline_pending_=false;voxelTopicUi(*this,true);if(terrain_facade_){terrain_facade_->setBrush(0,25,25,0);terrain_facade_->setAnalysisMode(0);}if(facade_)facade_->setPlacementEnabled(false);updateUndoActions();viewport_->setIdleSuspend(true,3000);refreshSceneTree();
+                sb_objects_->setText(tr("体素对象 %1").arg(feature->editor()->snapshot()->objects.size()));
                 sb_sensors_->setText(tr("装备 %1").arg(topic_document_.contains("equipment")?topic_document_["equipment"]["equipment"].size():0));
                 statusBar()->showMessage(tr("体素专题已就绪，可保存完整状态并交付正式仿真"),5000);
             }
@@ -375,7 +358,7 @@ void SceneDesignerWindow::buildCentralWidget()
     viewport_->applyConfig(config);
     if(!topic_path_.isEmpty())viewport_->configureFeature("voxel_scene",{{"paused",true}});
     connect(viewport_,&viewport3d::Viewport3DView::beforeFrameTick,this,[this]{
-        if(!topic_path_.isEmpty()){auto* feature=viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene");viewport_->context().setSimulationTime(feature&&feature->runtime()?feature->runtime()->snapshot()->timeSeconds():0.);}
+        if(!topic_path_.isEmpty()){auto* feature=viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene");viewport_->context().setSimulationTime(feature&&feature->editor()?feature->editor()->snapshot()->timeSeconds():0.);}
     });
     viewport_->setAutoFrame(true, /*target_fps=*/60);
     viewport_->setIdleSuspend(topic_path_.isEmpty(), /*idle_ms=*/3000);   // 编辑器按需渲染: 空闲停帧
@@ -389,7 +372,9 @@ void SceneDesignerWindow::buildCentralWidget()
         "QTabBar::tab:selected { background:#1d4f8a; color:#eaf2fc; }"
         "QTabBar::tab:hover { background:#222b3c; }");
     auto* globe = new viewport3d::Viewport3DView(central_tabs);
+    globe->setObjectName(QStringLiteral("designerGlobeViewport"));
     globe->widget()->setImGuiEnabled(false);
+    viewport3d::installNativeVoxelOutput(*globe,true);
     connect(globe,&viewport3d::Viewport3DView::frameTick,this,[globe,surface=earth::EarthSurfaceSnapshotPtr{}](const auto&) mutable {
         auto* feature = globe->featureAs<viewport3d::EarthViewFeature>("rocky_map");
         auto ready = feature ? feature->surfaceSnapshot() : nullptr;
@@ -418,13 +403,18 @@ void SceneDesignerWindow::buildCentralWidget()
             if (tab == globeTab || tab == terrainTab) {
                 auto* current = tab == globeTab ? globe : viewport_;
                 current->markActivity();
-                current->widget()->setFocus();
+                current->focusInteraction();
             }
         });
     for (auto* view : {globe,viewport_}) {
+        view->setNavigationShortcut([central_tabs,globeTab,terrainTab](int key) {
+            if(key!=Qt::Key_Home&&key!=Qt::Key_End)return false;
+            central_tabs->setCurrentIndex(key==Qt::Key_Home?globeTab:terrainTab);
+            return true;
+        });
         for (const auto& [key,tab] : {std::pair{Qt::Key_Home,globeTab},std::pair{Qt::Key_End,terrainTab}}) {
-            auto* shortcut = new QShortcut(QKeySequence(key),view->widget());
-            shortcut->setContext(Qt::WidgetShortcut);
+            auto* shortcut = new QShortcut(QKeySequence(key),view);
+            shortcut->setContext(Qt::WidgetWithChildrenShortcut);
             connect(shortcut,&QShortcut::activated,central_tabs,[central_tabs,tab] { central_tabs->setCurrentIndex(tab); });
         }
     }
@@ -450,10 +440,10 @@ void SceneDesignerWindow::buildCentralWidget()
     layout->setSpacing(4);
     layout->addWidget(central_tabs,1);
     SmartDeploymentPanel::Host host{
-        [this]()->earth::VoxelScene*{
+        [this]()->engine::IWorldEditor*{
             if(topic_baseline_pending_||publishing_scene_)return nullptr;
             auto* feature=viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene");
-            return feature?feature->runtime():nullptr;
+            return feature?feature->editor():nullptr;
         },
         [this]()->nlohmann::json&{return topic_document_;},
         [this]{return topic_path_;},
@@ -475,14 +465,25 @@ void SceneDesignerWindow::buildCentralWidget()
         deployment->setVisible(tab == globeTab || tab == terrainTab);
     });
     setCentralWidget(central);
+    viewport3d::installNativeVoxelOutput(*viewport_);
+    for(auto* view:{globe,viewport_})connect(view,&viewport3d::Viewport3DView::outputStatusChanged,this,
+        [this](const QString& backend,const QString& detail) {
+            if(backend==QStringLiteral("spectral_vulkan"))
+                statusBar()->showMessage(tr("场景传感器 · %1").arg(detail),5000);
+            else if(backend==QStringLiteral("spectral_error"))
+                statusBar()->showMessage(tr("场景传感器预览失败 · %1").arg(detail),5000);
+            else if(!detail.isEmpty())statusBar()->showMessage(
+                backend==QStringLiteral("native_vulkan")?tr("全球瓦片加载异常 · %1").arg(detail):
+                    tr("已切换兼容视口 · %1").arg(detail),5000);
+        });
 
     facade_ = new viewport3d::SceneDesignFacade(viewport_, this);
     // 地形编辑门面 (程序化生成/笔刷/水面/分析/工程存取): 依赖 scene_designer
     // preset 中的 terrain_layer / brush_edit / analysis_overlay 特性。
     terrain_facade_ = new viewport3d::TerrainEditFacade(viewport_, this);
 
-    connect(viewport_, &viewport3d::Viewport3DView::vsgReady, this, [this]() {
-        statusBar()->showMessage(tr("VSG 窗口就绪"), 3000);
+    connect(viewport_, &viewport3d::Viewport3DView::viewportReady, this, [this]() {
+        statusBar()->showMessage(tr("三维场景与操作工具就绪"),3000);
         if(topic_path_.isEmpty())viewport_->resetCamera();
         viewport_->markActivity();
         refreshSceneTree();
@@ -526,7 +527,7 @@ void SceneDesignerWindow::buildCentralWidget()
                 if (lbl_analysis_result_) lbl_analysis_result_->setText(text);
                 if (kind == "los")
                     statusBar()->showMessage(
-                        text.startsWith(QLatin1Char(0x2713))
+                        text.startsWith(QChar(0x2713))
                             ? tr("通视分析: 可见")
                             : tr("通视分析: 被遮挡"), 4000);
                 else if (kind == "profile")
@@ -603,18 +604,20 @@ void SceneDesignerWindow::buildSceneTreeDock()
                 if(oid.isEmpty())return;
                 if(!topic_path_.isEmpty()){
                     auto* feature=viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene");
-                    if(!feature||!feature->runtime()||!viewport_->context().camera())return;
-                    const auto scene=feature->runtime()->snapshot();
+                    if(!feature||!feature->editor()||!viewport_->context().camera())return;
+                    const auto scene=feature->editor()->snapshot();
                     const auto object=scene->objects.find(oid.toStdString());
-                    auto look=viewport_->context().camera()->viewMatrix.cast<vsg::LookAt>();
+
+                    auto look=viewport_->context().camera();
                     if(object==scene->objects.end()||!look)return;
                     const auto bounds=object->second.localBounds();
                     if(!bounds.valid())return;
-                    const auto centre=object->second.pose(scene->tick,scene->fixedStep)*((bounds.min+bounds.max)*.5);
+                    const auto centre=earth::operator*(object->second.pose(scene->tick,scene->fixedStep),(bounds.min+bounds.max)*.5);
                     const auto axis=look->eye-look->center;
-                    if(vsg::length(axis)<1e-6)return;
-                    look->center=simcore::geo::localToECEF(scene->anchor,centre);
-                    look->eye=look->center+vsg::normalize(axis)*std::max(2.5,2.8*vsg::length(bounds.max-bounds.min));
+                    if(glm::length(axis)<1e-6)return;
+
+                    look->center=simcore::geo::nativegeo::localToECEF(scene->anchor,centre);
+                    look->eye=look->center+glm::normalize(axis)*std::max(2.5,2.8*glm::length(bounds.max-bounds.min));
                     viewport_->markActivity();
                     return;
                 }
@@ -1296,7 +1299,7 @@ void SceneDesignerWindow::refreshBindingsPanel()
             for (const auto& o : objects_) {
                 viewport3d::RelationshipVisualFeature::Marker m;
                 m.id = o.id.toStdString();
-                m.pos = vsg::vec3(float(o.pos[0]), float(o.pos[1]), float(o.pos[2]));
+                m.pos = glm::vec3(float(o.pos[0]), float(o.pos[1]), float(o.pos[2]));
                 m.faction = (o.faction == Faction::Red) ? 2
                            : (o.faction == Faction::Blue) ? 1 : 0;
                 m.label = (facText(o.faction) + catText(o.platform_cat)).toStdString();
@@ -1305,7 +1308,7 @@ void SceneDesignerWindow::refreshBindingsPanel()
             rv->setGraph(markers);
 
             // 绑定/导引关系 → 3D 链路拱线 (制导橙/通信青, 端点锚平台顶部)。
-            std::map<QString, vsg::vec3> pos_by_id;
+            std::map<QString, glm::vec3> pos_by_id;
             for (const auto& m : markers) pos_by_id[QString::fromStdString(m.id)] = m.pos;
             std::vector<viewport3d::RelationshipVisualFeature::Link> links;
             links.reserve(binding_links_.size());
@@ -1315,8 +1318,8 @@ void SceneDesignerWindow::refreshBindingsPanel()
                 if (itf == pos_by_id.end() || itt == pos_by_id.end()) continue;
                 viewport3d::RelationshipVisualFeature::Link lk;
                 lk.relation = b.relation.toStdString();
-                lk.from = itf->second + vsg::vec3(0.0f, 4.0f, 0.0f);
-                lk.to   = itt->second + vsg::vec3(0.0f, 4.0f, 0.0f);
+                lk.from = itf->second + glm::vec3(0.0f, 4.0f, 0.0f);
+                lk.to   = itt->second + glm::vec3(0.0f, 4.0f, 0.0f);
                 links.push_back(std::move(lk));
             }
             rv->setLinks(links);
@@ -1334,7 +1337,7 @@ void SceneDesignerWindow::refreshBindingsPanel()
                     const auto& s = o.sensors[size_t(i)];
                     e.entity_id = o.id.toStdString();
                     e.sensor_idx = i;
-                    e.pos = vsg::dvec3(o.pos[0], o.pos[1], o.pos[2]);
+                    e.pos = glm::dvec3(o.pos[0], o.pos[1], o.pos[2]);
                     e.yaw = o.yaw_deg;
                     e.az  = s.az_deg;
                     e.el  = s.el_deg;
@@ -1512,7 +1515,7 @@ void SceneDesignerWindow::buildProductMenuItems(QMenuBar* mb)
     connect(act_redo_, &QAction::triggered, this, &SceneDesignerWindow::onRedo);
     updateUndoActions();
 
-    auto* topicMenu=mb->addMenu(tr("场景专题"));topicMenu->addAction(tr("打开地球联合场景专题…"),this,[this]{const auto path=QFileDialog::getOpenFileName(this,tr("打开场景专题"),"config/topics",tr("体素场景包 / 专题 (*.vsimscene *.vtopic.json)"));if(path.isEmpty())return;if(!QProcess::startDetached(QCoreApplication::applicationFilePath(),{"--scene-topic",QFileInfo(path).absoluteFilePath()}))QMessageBox::warning(this,tr("场景专题"),tr("无法打开专题窗口"));});
+    auto* topicMenu=mb->addMenu(tr("场景专题"));topicMenu->addAction(tr("打开地球联合场景专题…"),this,[this]{const auto path=QFileDialog::getOpenFileName(this,tr("打开场景专题"),"config/topics",tr("体素场景包 / 专题 (*.vsimscene *.vtopic.json)"));if(path.isEmpty())return;if(!::vsgraysim::ui::openDesktopApplication(QCoreApplication::applicationFilePath(),{"--scene-topic",QFileInfo(path).absoluteFilePath()}))QMessageBox::warning(this,tr("场景专题"),tr("无法打开专题窗口"));});
     auto* audio=topicMenu->addAction(tr("场景音效"));
     audio->setCheckable(true);
     connect(audio,&QAction::toggled,this,[this](bool on){
@@ -1520,7 +1523,7 @@ void SceneDesignerWindow::buildProductMenuItems(QMenuBar* mb)
     });
     topicMenu->addAction(tr("从台北体素与装备模板开始…"),this,[this]{
         const auto source=QFileInfo("config/topics/taipei-equipment.vtopic.json").absoluteFilePath();
-        if(!QProcess::startDetached(QCoreApplication::applicationFilePath(),{"--scene-topic",source}))QMessageBox::warning(this,tr("场景专题"),tr("无法打开台北体素模板"));
+        if(!::vsgraysim::ui::openDesktopApplication(QCoreApplication::applicationFilePath(),{"--scene-topic",source}))QMessageBox::warning(this,tr("场景专题"),tr("无法打开台北体素模板"));
     });
     const auto publishVoxelScene = [this](bool terrainPages) {
         if (topic_path_.isEmpty()) {
@@ -1565,6 +1568,71 @@ void SceneDesignerWindow::buildProductMenuItems(QMenuBar* mb)
         catch(const std::exception& error){QMessageBox::warning(this,tr("装备配置无效"),QString::fromUtf8(error.what()));}
     });
     auto* mTools = mb->addMenu(tr("&工具"));
+    if(auto* globe=findChild<viewport3d::Viewport3DView*>(QStringLiteral("designerGlobeViewport"));
+       viewport_->hasOutput()|| (globe&&globe->hasOutput())) {
+        auto* native=mTools->addAction(tr("原生 Vulkan 体素视口"));
+        native->setCheckable(true);
+        native->setChecked(true);
+        native->setStatusTip(tr("关闭时使用兼容视口查看现有的专用图层和材质诊断"));
+        connect(native,&QAction::toggled,this,[this,globe](bool enabled) {
+            viewport_->setOutputEnabled(enabled);
+            if(globe)globe->setOutputEnabled(enabled);
+        });
+    }
+    auto* spectralViews=mTools->addMenu(tr("场景传感器波段"));
+    auto* spectralGroup=new QActionGroup(spectralViews);
+    spectralGroup->setExclusive(true);
+    for(const auto& band:{"RGB","TV","SWIR","MWIR","LWIR"}) {
+        const QString code=QString::fromLatin1(band);
+        auto* action=spectralViews->addAction(code=="RGB"?tr("可见光场景"):code=="TV"?tr("TV 灰度"):code);
+        action->setCheckable(true);action->setChecked(code=="RGB");spectralGroup->addAction(action);
+        connect(action,&QAction::triggered,this,[this,code] {
+            if(!viewport_)return;
+            if(auto* tabs=findChild<QTabWidget*>("CentralTabs"))tabs->setCurrentWidget(viewport_);
+            if(code=="RGB")viewport3d::installNativeVoxelOutput(*viewport_);
+            else viewport3d::installSceneSpectralOutput(*viewport_,code.toStdString());
+        });
+    }
+    auto* materialViews=mTools->addMenu(tr("三维目标材质视图"));
+    auto* materialViewGroup=new QActionGroup(materialViews);
+    using MaterialView=render::MaterialView;
+    const std::array materialChannels{
+        std::pair{MaterialView::Shaded,tr("完整光照")},
+        std::pair{MaterialView::BaseColor,tr("基础色")},
+        std::pair{MaterialView::Normal,tr("着色法线")},
+        std::pair{MaterialView::Tangent,tr("切线")},
+        std::pair{MaterialView::Roughness,tr("粗糙度")},
+        std::pair{MaterialView::Metalness,tr("金属度")},
+        std::pair{MaterialView::Emission,tr("自发光")},
+        std::pair{MaterialView::GeometricNormal,tr("几何法线")},
+        std::pair{MaterialView::Occlusion,tr("环境遮蔽")},
+        std::pair{MaterialView::SunDiffuse,tr("太阳漫反射诊断")},
+        std::pair{MaterialView::SunDirect,tr("太阳直射")},
+        std::pair{MaterialView::SunVisibility,tr("太阳阴影可见率")},
+        std::pair{MaterialView::SkyDiffuse,tr("天空漫射")},
+        std::pair{MaterialView::LocalDiffuse,tr("局部间接漫射")},
+        std::pair{MaterialView::EnvironmentSpecular,tr("环境镜面反射")},
+        std::pair{MaterialView::OtherLights,tr("其他灯光")},
+        std::pair{MaterialView::LightingTotal,tr("线性合成光照")},
+        std::pair{MaterialView::OpenSkyDiffuse,tr("无遮挡天空漫射")},
+        std::pair{MaterialView::GlassReflection,tr("玻璃反射")},
+        std::pair{MaterialView::GlassTransmission,tr("玻璃透射")},
+        std::pair{MaterialView::GlassAbsorption,tr("玻璃吸收比例")},
+        std::pair{MaterialView::GlassBackground,tr("玻璃采样背景")}
+    };
+    for (const auto& [mode,label]:materialChannels) {
+        auto* action=materialViews->addAction(label);
+        action->setCheckable(true);
+        action->setChecked(mode==MaterialView::Shaded);
+        materialViewGroup->addAction(action);
+        connect(action,&QAction::triggered,this,[this,mode] {
+            if(viewport_)viewport_->setMaterialView(mode);
+        });
+    }
+    connect(materialViews,&QMenu::aboutToShow,this,[this,materialViewGroup] {
+        const int channel=viewport_?static_cast<int>(viewport_->materialView()):0;
+        materialViewGroup->actions().at(channel)->setChecked(true);
+    });
     mTools->addAction(tr("模型工作台…"),this,[this] {
         auto* library=new ModelLibraryDialog(this);
         library->setAttribute(Qt::WA_DeleteOnClose);
@@ -1573,7 +1641,7 @@ void SceneDesignerWindow::buildProductMenuItems(QMenuBar* mb)
     mTools->addAction(tr("验证场景"), this, &SceneDesignerWindow::onValidateScene);
     mTools->addAction(tr("体素场景工坊…"), this, [this] {
         const auto executable = QCoreApplication::applicationDirPath() + "/vsgraysim_voxel_workshop";
-        if (!QProcess::startDetached(executable, QStringList{}))
+        if (!::vsgraysim::ui::openDesktopApplication(executable, QStringList{}))
             QMessageBox::warning(this, tr("体素场景工坊"), tr("无法启动 %1，请先构建 vsgraysim_voxel_workshop。").arg(executable));
     });
     mTools->addAction(tr("导出 rocky 地形包..."), this,
@@ -1720,7 +1788,7 @@ void SceneDesignerWindow::refreshSceneTree()
             platformNames.emplace(id,QString::fromStdString(platform.at("name").get<std::string>()));
         }
         auto* feature=viewport_?viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene"):nullptr;
-        if(feature&&feature->runtime())for(const auto& [id,object]:feature->runtime()->snapshot()->objects){
+        if(feature&&feature->editor())for(const auto& [id,object]:feature->editor()->snapshot()->objects){
             const auto objectId=QString::fromStdString(id);
             const auto type=object.earth?tr("新数据地形"):tr("体素目标");
             const auto name=platformNames.count(id)?platformNames.at(id)+QString(" [%1]").arg(objectId):objectId;
@@ -1865,7 +1933,7 @@ void SceneDesignerWindow::updateStatusCounts()
 }
 
 // W2: 把细粒度大气参数打包成 JSON, 实时下发到视口 rocky_env Control 接口。
-// 视口未就绪 (vsgReady 前) 时静默跳过; 各 Feature 未挂载时其 setAtmosphereParams 为空操作。
+// 视口未就绪 (viewportReady 前) 时静默跳过; 各 Feature 未挂载时其 setAtmosphereParams 为空操作。
 void SceneDesignerWindow::pushAtmosphereToViewport()
 {
     if (!viewport_ || !topic_path_.isEmpty()) return;
@@ -1884,15 +1952,7 @@ void SceneDesignerWindow::pushAtmosphereToViewport()
     p["sun_az"]      = env_sun_az_;
     p["wave_height"] = env_wave_height_;
     p["cover"]       = env_cloud_cover_;       // EnvFeatureBase 共用成员
-    if (auto* sky = viewport_->featureAs<viewport3d::SkyFeature>(viewport3d::SkyFeature::kId))
-        sky->setAtmosphereParams(p);
-    if (auto* cloud = viewport_->featureAs<viewport3d::CloudFeature>(viewport3d::CloudFeature::kId))
-        cloud->setAtmosphereParams(p);
-    if (auto* ocean = viewport_->featureAs<viewport3d::OceanFeature>(viewport3d::OceanFeature::kId))
-    {
-        auto sea=p;sea.update(ocean_config_);
-        ocean->setAtmosphereParams(sea);
-    }
+    viewport_->updateEnvironment(p,ocean_config_);
 }
 
 void SceneDesignerWindow::syncEditorsFromSelection()
@@ -2801,7 +2861,7 @@ void SceneDesignerWindow::onModelDropped(const QString& path, const QPoint& loca
     // 在拖放点地面 (y=0) 位置创建实体。
     double pos[3] = {0.0, 0.0, 0.0};
     if (viewport_) {
-        vsg::dvec3 origin, dir;
+        glm::dvec3 origin, dir;
         if (viewport_->mouseRay(local_pos, origin, dir)) {
             if (std::fabs(dir.y) > 1e-6) {
                 const double t = -origin.y / dir.y;
@@ -3301,7 +3361,7 @@ void SceneDesignerWindow::onValidateScene()
 {
     if(!topic_path_.isEmpty()){
         try{
-            auto* feature=viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene");if(!feature||!feature->runtime())throw std::runtime_error("体素专题尚未就绪");const auto state=feature->runtime()->snapshot();
+            auto* feature=viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene");if(!feature||!feature->editor())throw std::runtime_error("体素专题尚未就绪");const auto state=feature->editor()->snapshot();
             size_t equipmentCount=0;if(topic_document_.contains("equipment")){const auto config=earth::VoxelEquipmentConfig::parse(topic_document_.at("equipment"));equipmentCount=config.equipment.size();
                 for(const auto& p:config.platforms)if(!state->objects.count(p.object))throw std::runtime_error("平台绑定的体素对象不存在："+p.object);
                 for(const auto& e:config.equipment)if(!e.mountObject.empty()&&!state->objects.count(e.mountObject))throw std::runtime_error("装备安装对象不存在："+e.mountObject);
@@ -3382,11 +3442,15 @@ nlohmann::json SceneDesignerWindow::sceneDocument() const
 {
     if(!topic_path_.isEmpty()) {
         auto document=topic_document_;document["name"]=edt_scenario_name_?edt_scenario_name_->text().toStdString():document.value("name",std::string("体素专题"));document["paused"]=true;
-        if(viewport_)if(auto* feature=viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene"))if(feature->runtime()){
-            const auto state=feature->runtime()->snapshot();document["checkpoint"]=feature->runtime()->checkpoint();
-            if(auto* camera=viewport_->context().camera())if(auto look=camera->viewMatrix.cast<vsg::LookAt>()){
-                const auto inverse=vsg::inverse(simcore::geo::makeEnuToWorldMatrix(state->anchor));const auto eye=inverse*look->eye,target=inverse*look->center;const auto up=inverse*vsg::dvec4(look->up,0.);
-                document["camera"]={{"eye_m",{eye.x,eye.y,eye.z}},{"target_m",{target.x,target.y,target.z}},{"up",{up.x,up.y,up.z}}};
+        if(viewport_)if(auto* feature=viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene"))if(feature->editor()){
+            const auto state=feature->editor()->snapshot();document["checkpoint"]=feature->editor()->checkpoint();
+
+            if(auto* look=viewport_->context().camera()){
+                const auto eye=simcore::geo::nativegeo::ecefToLocal(state->anchor,look->eye),target=simcore::geo::nativegeo::ecefToLocal(state->anchor,look->center);
+                const auto up=glm::inverse(simcore::geo::nativegeo::makeEnuToWorldMatrix(state->anchor))*glm::dvec4(look->up,0.);
+                auto& savedCamera=document["camera"];
+                if(!savedCamera.is_object())savedCamera=nlohmann::json::object();
+                savedCamera.update({{"eye_m",{eye.x,eye.y,eye.z}},{"target_m",{target.x,target.y,target.z}},{"up",{up.x,up.y,up.z}}});
             }
         }
         return document;
@@ -3552,8 +3616,8 @@ nlohmann::json SceneDesignerWindow::sceneDocument() const
             js["platform_object"] = (s.platform.isEmpty() ? o.id : s.platform).toStdString();
             js["tx_params"] = {{"power", s.power}, {"beam_width", s.beam_width},
                 {"wavelength", s.wavelength}, {"pulse_rate", s.pulse_rate}, {"duty_cycle", s.duty_cycle}};
-            const double azr = vsg::radians(s.az_deg);
-            const double elr = vsg::radians(s.el_deg);
+            const double azr = glm::radians(s.az_deg);
+            const double elr = glm::radians(s.el_deg);
             js["aperture"] = {{"position_offset", {0.0, s.offset_y, 0.0}},
                 {"direction", {std::sin(azr) * std::cos(elr), std::sin(elr), -std::cos(azr) * std::cos(elr)}},
                 {"fov_horizontal", s.fov_h}, {"fov_vertical", s.fov_v},
@@ -3656,9 +3720,9 @@ nlohmann::json SceneDesignerWindow::sceneDocument() const
 bool SceneDesignerWindow::saveUsdTargetEdits(const QString& path) try
 {
     auto* feature = viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene");
-    if (topic_path_.isEmpty() || topic_baseline_pending_ || publishing_scene_ || !feature || !feature->runtime())
+    if (topic_path_.isEmpty() || topic_baseline_pending_ || publishing_scene_ || !feature || !feature->editor())
         throw std::runtime_error("请先打开并等待地球体素场景专题就绪");
-    earth::saveVoxelUsdEdits(path.toStdString(), *feature->runtime()->snapshot());
+    feature->editor()->saveUsd(path.toStdString());
     statusBar()->showMessage(tr("已保存 USD 目标编辑层"), 4000);
     return true;
 }
@@ -3671,9 +3735,9 @@ catch (const std::exception& error) {
 bool SceneDesignerWindow::applyUsdTargetEdits(const QString& path) try
 {
     auto* feature = viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene");
-    if (topic_path_.isEmpty() || topic_baseline_pending_ || publishing_scene_ || !feature || !feature->runtime())
+    if (topic_path_.isEmpty() || topic_baseline_pending_ || publishing_scene_ || !feature || !feature->editor())
         throw std::runtime_error("请先打开并等待地球体素场景专题就绪");
-    earth::applyVoxelUsdEdits(path.toStdString(), *feature->runtime());
+    feature->editor()->applyUsd(path.toStdString());
     viewport_->markActivity();
     refreshSceneTree();
     statusBar()->showMessage(tr("已应用 USD 目标编辑层，可以发布体素场景包"), 5000);
@@ -3719,7 +3783,7 @@ bool SceneDesignerWindow::saveScenarioToPath(const QString& path, bool terrainPa
         QScopedValueRollback<bool> busy(publishing_scene_, true);
         statusBar()->showMessage(tr("正在后台发布体素场景包…"));
         auto task = std::async(std::launch::async, [file = path.toStdString(), &j] {
-            earth::VoxelScenePackage::save(file, j, j.at("checkpoint"));
+            engine::projects().publish(file,j);
         });
         QEventLoop loop;
         QTimer poll;
@@ -3774,7 +3838,7 @@ void SceneDesignerWindow::loadScenarioFromFile(const QString& path)
     }
     if(j.value("format",std::string())=="earth-scene-topic-v1"||j.value("format",std::string())==earth::VoxelScenePackage::format) {
         try {
-            const auto project=VoxelSceneProject::open(path.toStdString());
+            const auto project=engine::projects().open(path.toStdString());
             auto config=viewport3d::ViewportConfig::fromTopicFile(project.path,"scene_designer");config.add("voxel_scene",{{"paused",true}});
             config.useWorkspaceTerrain();
             if(!confirmUnsavedChanges())return;
@@ -3977,7 +4041,7 @@ void SceneDesignerWindow::loadScenarioFromFile(const QString& path)
         if (ap.contains("direction") && ap["direction"].is_array() && ap["direction"].size() == 3) {
             const double dx = ap["direction"][0].get<double>(), dy = ap["direction"][1].get<double>(), dz = ap["direction"][2].get<double>();
             const double len = std::sqrt(dx*dx+dy*dy+dz*dz);
-            if (len > 1e-9) { s.az_deg = vsg::degrees(std::atan2(dx, -dz)); s.el_deg = vsg::degrees(std::asin(std::max(-1.0, std::min(1.0, dy/len)))); }
+            if (len > 1e-9) { s.az_deg = glm::degrees(std::atan2(dx, -dz)); s.el_deg = glm::degrees(std::asin(std::max(-1.0, std::min(1.0, dy/len)))); }
         }
         // ---- §14.3 新 schema 读取 (缺失时按旧字段推导, 保证旧场景无损打开) ----
         const auto jfr = js.value("frame", nlohmann::json::object());
@@ -4057,8 +4121,8 @@ void SceneDesignerWindow::loadScenarioFromFile(const QString& path)
     env_sun_el_       = atm.value("sun_el",       62.0);
     env_sun_az_       = atm.value("sun_az",       175.0);
     env_wave_height_  = atm.value("wave_height",  0.0);
-    // 视口就绪后立即下发 (vsgReady 前 pushAtmosphereToViewport 静默跳过);
-    // 此处 vsgReady 已触发 (loadScenarioFromFile 由 vsgReady 槽调用), 故立即可下发。
+    // 视口就绪后立即下发 (viewportReady 前 pushAtmosphereToViewport 静默跳过);
+    // 此处 viewportReady 已触发 (loadScenarioFromFile 由 viewportReady 槽调用), 故立即可下发。
     pushAtmosphereToViewport();
     // 同步场景树「环境」节点标签
     if (auto* root = tree_scene_ && tree_scene_->topLevelItemCount() > 0
@@ -4138,20 +4202,20 @@ void SceneDesignerWindow::onResetCamera()
 void SceneDesignerWindow::onAbout()
 {
     QMessageBox::information(this, tr("关于"),
-        tr("VSG 场景设计器\n\n中央: VSG 3D 场景 (地面网格 + 实体模型)\n"
+        tr("场景设计器\n\n中央: 体素三维场景 (地面网格 + 实体模型)\n"
            "左侧: 场景树 / 地形生成 / 地形笔刷 / 水面系统\n"
            "右侧: 模型库 / 属性 (变换/传感器/电磁光学/航迹/绑定) / 地形分析 / 地形文件操作\n\n"
            "操作: 左键旋转相机 | 中键平移 | 右键/滚轮缩放\n"
            "点击放置模式: 左键在地面放置所选实体\n"
            "笔刷模式开启时: 左键拖拽编辑地形 (与放置模式互斥)\n\n"
-           "VSG %1  Qt %2")
-            .arg(QString::fromLatin1(VSG_VERSION_STRING), QString::fromUtf8(qVersion())));
+           "%1  Qt %2")
+            .arg(QStringLiteral("Vulkan + Voxel"), QString::fromUtf8(qVersion())));
 }
 
 // ===========================================================================
 // 地形编辑能力 (自原独立地形编辑软件 MainWindow 迁入)
 //   Dock: 地形生成 / 地形笔刷 / 水面系统 / 地形分析 / 地形文件操作
-//   全部经 terrain_facade_ (TerrainEditFacade) 下发, vsgReady 前自动排队。
+//   全部经 terrain_facade_ (TerrainEditFacade) 下发, viewportReady 前自动排队。
 // ===========================================================================
 
 // ---------------------------------------------------------------------------

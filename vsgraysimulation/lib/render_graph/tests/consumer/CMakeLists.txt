@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(RenderGraphConsumer LANGUAGES CXX)
+find_package(VoxelRenderGraph CONFIG REQUIRED)
+include(CTest)
+add_executable(graph_consumer ../contracts.cpp)
+target_link_libraries(graph_consumer PRIVATE vsgraysim::render_graph)
+add_test(NAME consume_render_graph COMMAND graph_consumer)

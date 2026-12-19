@@ -3,7 +3,7 @@
 // Exercise the production blend state on Vulkan, including an HDR constant
 // radiance edge that must stay constant as cloud opacity changes.
 inline void checkCloudEdges(rockyenv::sensor::GpuContext &context) {
-    auto *device = context.device();
+    auto *device = recordingDevice(context);
     double error = 0;
     for (bool reflection : {true, false}) {
         auto image = vsg::Image::create();

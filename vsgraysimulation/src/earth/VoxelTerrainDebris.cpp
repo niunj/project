@@ -41,7 +41,7 @@ std::size_t VoxelTerrainDebris::spawn(const std::vector<VoxelTerrainPhysics::Clu
         initial.position.y += fragment.halfExtents.y * 0.5 + 0.1;
         initial.velocity = {0, 0, 0};
         initial.angular_velocity = {0, 0, 0};
-        initial.orientation = {0, 0, 0, 1};
+        initial.orientation = {1, 0, 0, 0};
 
         if (!physics_.createBoxBody(fragment.id, fragment.halfExtents, initial, mass)) {
             // A duplicate id means a previous damage event already spawned this
@@ -56,8 +56,8 @@ std::size_t VoxelTerrainDebris::spawn(const std::vector<VoxelTerrainPhysics::Clu
     return spawned;
 }
 
-std::vector<vsg::dmat4> VoxelTerrainDebris::transforms() const {
-    std::vector<vsg::dmat4> result;
+std::vector<glm::dmat4> VoxelTerrainDebris::transforms() const {
+    std::vector<glm::dmat4> result;
     result.reserve(fragments_.size());
     for (const auto& fragment : fragments_)
         result.push_back(physics_.transform(fragment.id));

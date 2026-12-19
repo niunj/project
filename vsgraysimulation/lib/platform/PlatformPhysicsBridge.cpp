@@ -1,6 +1,6 @@
 /// Platform control acts on the scene's existing collider and model transform.
 #include "PlatformPhysicsBridge.h"
-#include <simcore/Orientation.h>
+
 #include <btBulletDynamicsCommon.h>
 #include <spdlog/spdlog.h>
 
@@ -15,13 +15,13 @@ PlatformPhysicsBridge::PlatformPhysicsBridge(PhysicsEngine* physics) : physics_(
 PlatformPhysicsBridge::~PlatformPhysicsBridge() { removeAllBodies(); }
 
 bool PlatformPhysicsBridge::createBody(uint32_t pid,const std::string& name,PlatformCategory category,
-    const vsg::dvec3& pos,const vsg::dvec3& angles,const vsg::dvec3& half_extents) {
+    const glm::dvec3& pos,const glm::dvec3& angles,const glm::dvec3& half_extents) {
     if (!physics_ || records_.count(pid)) return false;
     auto record=std::make_unique<BodyRecord>();
     record->object_id=name;
     if (!physics_->bodyExists(name)) {
         simcore::RigidState initial;
-        initial.position=pos; initial.orientation=simcore::headingRotation(angles.x,angles.y,angles.z);
+        initial.position=pos; initial.orientation=simcore::bodyHeading(angles.x,angles.y,angles.z);
         if (!physics_->createBoxBody(name,half_extents,initial,defaultMass(category))) return false;
         record->created=true;
     }
@@ -57,7 +57,7 @@ void PlatformPhysicsBridge::setAuthority(uint32_t pid,bool kinematic) {
         it->second->kinematic=kinematic;
     }
 }
-void PlatformPhysicsBridge::applyMotionCommand(uint32_t pid,const MotionState& desired,
+void PlatformPhysicsBridge::applyMotionCommand(uint32_t pid,const simcore::RigidState& desired,
     double end_time,double dt,bool kinematic) {
     auto it=records_.find(pid); if (it==records_.end()) return;
     const auto& id=it->second->object_id;
@@ -65,51 +65,49 @@ void PlatformPhysicsBridge::applyMotionCommand(uint32_t pid,const MotionState& d
     if (kinematic) {
         simcore::RigidState target;
         target.time=simcore::fromSeconds(end_time);
-        target.position=desired.position; target.orientation=desired.rotation;
+        target.position=desired.position; target.orientation=desired.orientation;
         target.velocity=desired.velocity;
         physics_->setKinematicTarget(id,target);
     } else {
-        const auto omega=simcore::angularVelocityBetween(physics_->rotation(id),desired.rotation,dt);
+        const auto omega=simcore::bodyAngularVelocity(physics_->rotation(id),desired.orientation,dt);
         physics_->setAngularVelocity(id,omega);
         physics_->setVelocity(id,desired.velocity);
     }
 }
-void PlatformPhysicsBridge::applyVelocity(uint32_t pid,const vsg::dvec3& velocity) {
+void PlatformPhysicsBridge::applyVelocity(uint32_t pid,const glm::dvec3& velocity) {
     auto it=records_.find(pid); if (it!=records_.end()) physics_->setVelocity(it->second->object_id,velocity);
 }
-void PlatformPhysicsBridge::applyCentralForce(uint32_t pid,const vsg::dvec3& force) {
+void PlatformPhysicsBridge::applyCentralForce(uint32_t pid,const glm::dvec3& force) {
     auto it=records_.find(pid); if (it!=records_.end()) physics_->applyCentralForce(it->second->object_id,force);
 }
-bool PlatformPhysicsBridge::readMotionState(uint32_t pid,MotionState& state) const {
+bool PlatformPhysicsBridge::readMotionState(uint32_t pid,simcore::RigidState& state) const {
     auto it=records_.find(pid);
     if (it==records_.end() || !physics_->bodyExists(it->second->object_id)) return false;
     const auto& id=it->second->object_id;
-    state.position=physics_->position(id); state.rotation=physics_->rotation(id); state.velocity=physics_->velocity(id);
-    const auto angles=simcore::headingAngles(state.rotation);
-    state.yaw=angles.x; state.pitch=angles.y; state.roll=angles.z;
-    const auto omega=physics_->angularVelocity(id);
-    // Rate components are world-frame for legacy equipment diagnostics.
-    constexpr double deg=180/3.14159265358979323846;
-    state.yaw_rate=-omega.y*deg; state.pitch_rate=omega.x*deg; state.roll_rate=-omega.z*deg;
+    state.time=physics_->snapshot()->time;
+    state.position=physics_->position(id);
+    state.orientation=physics_->rotation(id);
+    state.velocity=physics_->velocity(id);
+    state.angular_velocity=physics_->angularVelocity(id);
     return true;
 }
 bool PlatformPhysicsBridge::bodyExists(uint32_t pid) const {
     auto it=records_.find(pid); return it!=records_.end() && physics_->bodyExists(it->second->object_id);
 }
-vsg::dvec3 PlatformPhysicsBridge::getPosition(uint32_t pid) const {
-    auto it=records_.find(pid); return it==records_.end() ? vsg::dvec3{} : physics_->position(it->second->object_id);
+glm::dvec3 PlatformPhysicsBridge::getPosition(uint32_t pid) const {
+    auto it=records_.find(pid); return it==records_.end() ? glm::dvec3{} : physics_->position(it->second->object_id);
 }
-vsg::dvec3 PlatformPhysicsBridge::getVelocity(uint32_t pid) const {
-    auto it=records_.find(pid); return it==records_.end() ? vsg::dvec3{} : physics_->velocity(it->second->object_id);
+glm::dvec3 PlatformPhysicsBridge::getVelocity(uint32_t pid) const {
+    auto it=records_.find(pid); return it==records_.end() ? glm::dvec3{} : physics_->velocity(it->second->object_id);
 }
-vsg::dquat PlatformPhysicsBridge::getRotation(uint32_t pid) const {
-    auto it=records_.find(pid); return it==records_.end() ? vsg::dquat{} : physics_->rotation(it->second->object_id);
+glm::dquat PlatformPhysicsBridge::getRotation(uint32_t pid) const {
+    auto it=records_.find(pid); return it==records_.end() ? glm::dquat{1.,0.,0.,0.} : physics_->rotation(it->second->object_id);
 }
 
 // =============================================================================
 // 默认参数
 // =============================================================================
-vsg::dvec3 PlatformPhysicsBridge::defaultExtents(PlatformCategory cat) {
+glm::dvec3 PlatformPhysicsBridge::defaultExtents(PlatformCategory cat) {
     switch (cat) {
         case PlatformCategory::GROUND_VEHICLE: return {2.0, 1.5, 4.0};  // 坦克: 宽4m, 高1.5m, 长8m → half
         case PlatformCategory::AIRCRAFT:       return {8.0, 2.0, 8.0};  // 飞机

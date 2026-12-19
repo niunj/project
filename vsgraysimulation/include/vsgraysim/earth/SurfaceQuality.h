@@ -35,13 +35,13 @@ inline SurfaceQuality surfaceQuality(const EarthSurfaceSnapshot& surface) {
     SurfaceQuality q;q.revision=surface.revision;q.demSpacingMetres=surface.dem_spacing_m;q.imagerySpacingMetres=surface.imagery_spacing_m;q.provenanceAssumed=surface.provenance_assumed;
     q.heightMin=q.edgeMinMetres=std::numeric_limits<double>::infinity();q.heightMax=-q.heightMin;
     const auto& vertices=surface.vertices();const auto& indices=surface.indices();
-    const auto finite=[](const vsg::dvec3& p){return std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z);};
+    const auto finite=[](const glm::dvec3& p){return std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z);};
     for(std::size_t i=0;i+2<indices.size();i+=3) {
         const auto ia=indices[i],ib=indices[i+1],ic=indices[i+2];if(ia>=vertices.size()||ib>=vertices.size()||ic>=vertices.size())continue;
         const auto& a=vertices[ia];const auto& b=vertices[ib];const auto& c=vertices[ic];if(!finite(a)||!finite(b)||!finite(c))continue;
-        const auto area=vsg::cross(b-a,c-a);const double norm=vsg::length(area);if(!std::isfinite(norm)||norm<1e-12)continue;
+        const auto area=glm::cross(b-a,c-a);const double norm=glm::length(area);if(!std::isfinite(norm)||norm<1e-12)continue;
         ++q.validTriangles;
-        for(const double length:{vsg::length(b-a),vsg::length(c-b),vsg::length(a-c)}) {q.edgeMinMetres=std::min(q.edgeMinMetres,length);q.edgeMaxMetres=std::max(q.edgeMaxMetres,length);q.edgeMeanMetres+=length;}
+        for(const double length:{glm::length(b-a),glm::length(c-b),glm::length(a-c)}) {q.edgeMinMetres=std::min(q.edgeMinMetres,length);q.edgeMaxMetres=std::max(q.edgeMaxMetres,length);q.edgeMeanMetres+=length;}
         // Upward-facing terrain excludes stored geology bottoms and vertical
         // voxel walls from the reported surface relief and slope.
         if(area.y>1e-8*norm) {

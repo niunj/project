@@ -1,4 +1,4 @@
-#include <vsgraysim/earth/SurfaceMesh.h>
+#include <simcore/NativeGeodesy.h>
 /**
  * Simulation.cpp
  *
@@ -7,6 +7,7 @@
  */
 
 #include "vsgraysim/Simulation.h"
+#include <vsgraysim/layer5_vis/SimulationViewport.h>
 #include "vsgraysim/layer2_rt/SimulationGpuAdapter.h"
 
 #include <algorithm>
@@ -22,7 +23,6 @@
 #include <spdlog/spdlog.h>
 #include <nlohmann/json.hpp>
 #include "vsgraysim/core/ScenarioClockConfig.h"
-#include <vsg/nodes/VertexIndexDraw.h>
 
 namespace vsgraysim {
 
@@ -34,15 +34,26 @@ void groundFootprint(const earth::EarthSurfaceSnapshot& surface,const Simulation
         throw std::invalid_argument("invalid Earth measurement footprint");
     visit(pose.position);
     const double minimum=surface.min_height,maximum=surface.max_height;
-    const auto forward=vsg::normalize(pose.direction),right=vsg::normalize(vsg::cross(forward,pose.up)),up=vsg::normalize(vsg::cross(right,forward));
+    const auto forward=glm::normalize(pose.direction),right=glm::normalize(glm::cross(forward,pose.up)),up=glm::normalize(glm::cross(right,forward));
     const double tx=std::tan(fov_x*3.14159265358979323846/360),ty=std::tan(fov_y*3.14159265358979323846/360);
     for(int x:{-1,0,1})for(int y:{-1,0,1}) {
-        const auto ray=vsg::normalize(forward+right*(x*tx)+up*(y*ty));
+        const auto ray=glm::normalize(forward+right*(x*tx)+up*(y*ty));
         if(ray.y>=0 && pose.position.y>maximum)continue;
         const double distance=ray.y<0 && pose.position.y>minimum ? std::min(range,(pose.position.y-minimum)/-ray.y):range;
         const auto end=pose.position+ray*distance;
         visit(end);
     }
+}
+}
+
+namespace {
+// Match the historical float input to Bullet exactly, without constructing
+// a drawable or passing scene nodes through the worker thread.
+PhysicsEngine::CollisionMesh terrainCollision(const earth::EarthSurfaceSnapshot& surface) {
+    std::vector<glm::vec3> positions;
+    positions.reserve(surface.vertices().size());
+    for(const auto& p:surface.vertices())positions.emplace_back(p.x,p.y,p.z);
+    return PhysicsEngine::indexedMesh(positions,surface.indices());
 }
 }
 
@@ -53,7 +64,7 @@ struct Simulation::PreparedRegion {
         RigidBodyDef ground;
         ground.object_id="__earth_surface"; ground.mass=0; ground.use_trimesh_shape=true;
         ground.earth_surface_revision=surface->revision;
-        collision=PhysicsEngine::prepareMesh(earth::makeSurfaceDraw(*surface,false),ground);
+        collision=PhysicsEngine::prepareMesh(terrainCollision(*surface),ground);
         if(!collision) throw std::runtime_error("terrain collision preparation failed");
     }
     SimulationGpuAdapter::PreparedTerrain gpu;
@@ -79,11 +90,17 @@ void Simulation::setEarthSurfaceOverride(earth::EarthSurfaceSnapshotPtr snapshot
     earth_surface_override_=std::move(snapshot);
 }
 
-bool Simulation::init(const SimulationConfig& cfg) try {
+bool Simulation::initHeadless(SimulationConfig cfg) {
+    cfg.headless=true;
+    return initConfigured(cfg,{});
+}
+
+bool Simulation::initConfigured(const SimulationConfig& cfg,std::shared_ptr<SimulationViewport> viewport) try {
     auto earth_override=std::move(earth_surface_override_);earth_surface_override_.reset();
     cfg_ = cfg;
 
     resetLayer0();
+    vis_=std::move(viewport);
     earth_surface_=std::move(earth_override);
 
     phys_->loadObjectConfig(cfg_.object_config_path);
@@ -111,6 +128,12 @@ bool Simulation::init(const SimulationConfig& cfg) try {
 void Simulation::resetLayer0() {
     terrain_stream_.reset(); // Join the worker before destroying its device and simulation.
     gpu_sensor_.reset();
+    if(vis_) {
+        rt_.reset();
+        if(sensor_device_==vis_->sensorDevice())sensor_device_=nullptr;
+        vis_->close();
+        vis_.reset();
+    }
     earth_surface_.reset();
     earth_valid_from_=0.;
     scenario_config_=nlohmann::json::object();
@@ -267,16 +290,16 @@ bool Simulation::initFromScenario(const std::string& scenario_path) try {
         const auto xyz=ap.value("position_offset",nlohmann::json::array({0,2,0}));
         const auto dir=ap.value("direction",nlohmann::json::array({0,0,-1}));
         if (xyz.size()!=3 || dir.size()!=3) throw std::invalid_argument("invalid sensor mounting vector");
-        const vsg::dvec3 offset(xyz[0].get<double>(),xyz[1].get<double>(),xyz[2].get<double>());
-        const vsg::dvec3 direction(dir[0].get<double>(),dir[1].get<double>(),dir[2].get<double>());
-        if (!simcore::finite(offset) || !simcore::finite(direction) || vsg::length(direction)<1e-12)
+        const glm::dvec3 offset(xyz[0].get<double>(),xyz[1].get<double>(),xyz[2].get<double>());
+        const glm::dvec3 direction(dir[0].get<double>(),dir[1].get<double>(),dir[2].get<double>());
+        if (!simcore::finiteBodyVector(offset) || !simcore::finiteBodyVector(direction) || glm::length(direction)<1e-12)
             throw std::invalid_argument("invalid sensor mounting pose");
         const auto platform=js.value("platform_object",js.value("platform",std::string()));
         if (!platform.empty()) {
             if (!physics_->bodyExists(platform)) throw std::invalid_argument("sensor platform has no scene body: "+platform);
             mountSensorOnObject(id,platform,offset,direction);
         } else for (auto& aperture:scene_->apertures()) if (aperture.sensor_id==id) {
-            aperture.position=offset; aperture.direction=direction/vsg::length(direction);
+            aperture.position=offset; aperture.direction=direction/glm::length(direction);
         }
     }
     return initGpuSensors();
@@ -288,7 +311,7 @@ bool Simulation::initGpuSensors() {
     if(cfg_.sensor_backend!="auto" && cfg_.sensor_backend!="cpu" && cfg_.sensor_backend!="gpu")
         throw std::invalid_argument("sensor_backend must be auto, cpu or gpu");
     if(cfg_.sensor_backend=="cpu" || (cfg_.sensor_backend=="auto" && !cfg_.use_gpu_rt)) return true;
-    if(!sensor_device_ && vis_) sensor_device_=vis_->device();
+    if(!sensor_device_ && vis_) sensor_device_=vis_->sensorDevice();
     try { gpu_sensor_=std::make_unique<SimulationGpuAdapter>(*this,phys_,scenario_config_); }
     catch(const std::exception& error) {
         if(cfg_.sensor_backend=="gpu") throw;
@@ -297,7 +320,7 @@ bool Simulation::initGpuSensors() {
     return true;
 }
 
-void Simulation::setSensorDevice(vsg::Device* device) {
+void Simulation::setSensorDevice(rockyenv::sensor::SensorDevicePtr device) {
     if(gpu_sensor_) throw std::logic_error("stop GPU sensors before replacing their device");
     sensor_device_=device;
 }
@@ -311,11 +334,11 @@ bool Simulation::initRemainingLayers() {
     // ----- Physics engine (Layer 0: Bullet3 + vsgBullet) -----
     physics_ = std::make_shared<PhysicsEngine>();
     physics_->configureTimeline(cfg_.physics_step,cfg_.history_seconds,cfg_.epoch_utc);
-    physics_->setGravity(vsg::dvec3(0.0, -9.81, 0.0));
+    physics_->setGravity(glm::dvec3(0.0, -9.81, 0.0));
     if(earth_surface_) {
         physics_->setGeoAnchor(earth_surface_->anchor);
         const auto& vertices=earth_surface_->vertices();const auto& indices=earth_surface_->indices();
-        auto mesh=earth::makeSurfaceDraw(*earth_surface_, false);
+        auto mesh=terrainCollision(*earth_surface_);
         RigidBodyDef ground;ground.earth_surface_revision=earth_surface_->revision;ground.object_id="__earth_surface";ground.mass=0;ground.use_trimesh_shape=true;
         if(!physics_->createRigidBodyFromMesh(mesh,ground))throw std::runtime_error("failed to install authoritative Earth collision surface");
         spdlog::info("Earth surface pinned revision={} vertices={} triangles={} resolution={}m provenance_assumed={}",earth_surface_->revision,vertices.size(),indices.size()/3,earth_surface_->resolution_m,earth_surface_->provenance_assumed);
@@ -330,7 +353,7 @@ bool Simulation::initRemainingLayers() {
     for (const auto& s : rules_->sensors()) {
         SensorAperture a{};
         a.sensor_id    = s.sensor_id;
-        a.direction    = vsg::dvec3(0.0, 0.0, -1.0);
+        a.direction    = glm::dvec3(0.0, 0.0, -1.0);
         a.half_angle   = 0.1;
         a.aperture_area = 0.05;
         // Sensor positions cover the 10-sensor rich config as well as the
@@ -338,20 +361,20 @@ bool Simulation::initRemainingLayers() {
         // origin so each sensor has a clear line of sight to the target.
         switch (s.sensor_id) {
             // Radar cluster (long range, low elevation)
-            case 1:  a.position = vsg::dvec3(  0,  3,  55); break; // Radar X
-            case 2:  a.position = vsg::dvec3( 12,  3,  60); break; // Radar C
-            case 3:  a.position = vsg::dvec3(-12,  3,  60); break; // Radar Ku
+            case 1:  a.position = glm::dvec3(  0,  3,  55); break; // Radar X
+            case 2:  a.position = glm::dvec3( 12,  3,  60); break; // Radar C
+            case 3:  a.position = glm::dvec3(-12,  3,  60); break; // Radar Ku
             // IR cluster (mid range, high elevation)
-            case 4:  a.position = vsg::dvec3(-30,  8,  30); break; // IR SWIR
-            case 5:  a.position = vsg::dvec3(  0,  8,  25); break; // IR MWIR
-            case 6:  a.position = vsg::dvec3( 30,  8,  30); break; // IR LWIR
+            case 4:  a.position = glm::dvec3(-30,  8,  30); break; // IR SWIR
+            case 5:  a.position = glm::dvec3(  0,  8,  25); break; // IR MWIR
+            case 6:  a.position = glm::dvec3( 30,  8,  30); break; // IR LWIR
             // Laser cluster (short range, low elevation)
-            case 7:  a.position = vsg::dvec3(  0,  3,  35); break; // Laser 1064
-            case 8:  a.position = vsg::dvec3(  6,  3,  35); break; // Laser 1550
+            case 7:  a.position = glm::dvec3(  0,  3,  35); break; // Laser 1064
+            case 8:  a.position = glm::dvec3(  6,  3,  35); break; // Laser 1550
             // Passive optical
-            case 9:  a.position = vsg::dvec3( 25,  8,  30); break; // VIS
-            case 10: a.position = vsg::dvec3(-15, 12,  45); break; // SAR
-            default: a.position = vsg::dvec3(  0,  5,  30); break;
+            case 9:  a.position = glm::dvec3( 25,  8,  30); break; // VIS
+            case 10: a.position = glm::dvec3(-15, 12,  45); break; // SAR
+            default: a.position = glm::dvec3(  0,  5,  30); break;
         }
         scene_->addSensorAperture(a);
     }
@@ -360,12 +383,11 @@ bool Simulation::initRemainingLayers() {
 
     // ----- Layer 5: Visualizer (must be initialised before RT so VkDevice is available) -----
     if (!cfg_.headless) {
-        vis_ = std::make_shared<Visualizer>();
-        vis_->init(cfg_.window_width, cfg_.window_height);
-        vis_->setScene(scene_->build());
+        if(!vis_||!vis_->init(cfg_.window_width,cfg_.window_height))return false;
+        vis_->bindScene(*scene_);
         vis_->updateAtmosphereOverlay(*atm_);
     } else {
-        spdlog::info("Layer5: headless mode - VSG viewer skipped");
+        spdlog::info("Layer5: headless mode - presentation skipped");
     }
 
     // ----- Layer 2: Vulkan RT pipeline (GPU) -----
@@ -375,26 +397,9 @@ bool Simulation::initRemainingLayers() {
         rt_desc.width       = static_cast<uint32_t>(cfg_.window_width);
         rt_desc.height      = static_cast<uint32_t>(cfg_.window_height);
         rt_desc.shader_dir  = cfg_.shader_dir;
-        rt_desc.scene_node  = nullptr;
-        // VkDevice handles are wired through the VSG viewer if available
-        if (vis_ && rt_->supportsMeasurementSnapshots()) {
-            auto vsg_dev = vis_->device();
-            if (vsg_dev) {
-                rt_desc.vsg_device      = vsg_dev;
-                rt_desc.device          = vsg_dev->vk();
-                rt_desc.physical_device = vsg_dev->getPhysicalDevice()->vk();
-                rt_desc.queue_family    = static_cast<uint32_t>(
-                    vsg_dev->getPhysicalDevice()->getQueueFamily(VK_QUEUE_GRAPHICS_BIT));
-                vkGetDeviceQueue(rt_desc.device, rt_desc.queue_family, 0, &rt_desc.queue);
-                // Create a dedicated command pool for RT dispatch
-                VkCommandPoolCreateInfo cpci{};
-                cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-                cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-                cpci.queueFamilyIndex = rt_desc.queue_family;
-                vkCreateCommandPool(rt_desc.device, &cpci, nullptr, &rt_desc.command_pool);
-            }
-        }
-        rt_->initialise(rt_desc, scene_->build());
+        // This legacy cross-induction path has no historical scene snapshot.
+        // Authoritative measurements run in GpuSensorRuntime with its own TLAS.
+        if(!rt_->initialise(rt_desc))return false;
         rt_->uploadGeoPhys(phys_->geoUnitArray());
         rt_->uploadAtmosphere(atm_->layers());
         rt_->uploadBandMap(phys_->bandParamMap());
@@ -538,7 +543,11 @@ void Simulation::stop() {
     gpu_sensor_.reset();
     // Destroy RT pipeline before Visualizer since it references vis_'s VkDevice
     rt_.reset();
-    if (vis_) vis_->close();
+    if(vis_) {
+        if(sensor_device_==vis_->sensorDevice())sensor_device_=nullptr;
+        vis_->close();
+        vis_.reset();
+    }
 }
 
 void Simulation::setSensorGate(bool enabled, std::set<uint32_t> sids) {
@@ -967,11 +976,11 @@ void Simulation::followEarthRegion(double dt) {
     if(follow.empty()) return;
     auto it=world->bodies.find(follow);
     if(it==world->bodies.end()) throw std::runtime_error("unknown Earth follow_body: "+follow);
-    const auto p=simcore::geo::localToECEF(earth_surface_->anchor,it->second.position);
-    const auto geo=simcore::geo::ecefToGeodetic(p.x,p.y,p.z);
+    const auto p=simcore::geo::nativegeo::localToECEF(earth_surface_->anchor,(it->second.position));
+    const auto geo=simcore::geo::nativegeo::ecefToGeodetic(p.x,p.y,p.z);
     double width=1000.;
     for(const auto& [id,state]:world->bodies) if(id!="__earth_surface")
-        width=std::max(width,2.*(vsg::length(state.position-it->second.position)+vsg::length(state.velocity)*dt));
+        width=std::max(width,2.*(glm::length(state.position-it->second.position)+glm::length(state.velocity)*dt));
     for(const auto& ap:scene_->apertures()) {
         SensorPose pose;
         if(!sampleSensorPose(ap.sensor_id,sim_time_,pose)) throw std::runtime_error("sensor terrain focus unavailable");
@@ -981,15 +990,15 @@ void Simulation::followEarthRegion(double dt) {
         });
     }
     const auto levelAt=[&](const auto& focus) {
-        const double scale=std::max(.001,std::cos(simcore::geo::deg2rad(focus.x)));
+        const double scale=std::max(.001,std::cos(simcore::geo::nativegeo::deg2rad(focus.x)));
         const double extent=std::max(width,2.*std::abs(focus.z));
         return std::clamp(int(std::floor(std::log2(20037508.*scale/extent))),
                           config.at("min_lod").get<int>(),config.at("max_lod").get<int>());
     };
     const auto key=earth::EarthDataService::tileKey(geo.x,geo.y,levelAt(geo));
     const auto lead=it->second.position+it->second.velocity*std::max(dt,config.value("prefetch_seconds",0.25));
-    const auto ecef=simcore::geo::localToECEF(earth_surface_->anchor,lead);
-    const auto predicted=simcore::geo::ecefToGeodetic(ecef.x,ecef.y,ecef.z);
+    const auto ecef=simcore::geo::nativegeo::localToECEF(earth_surface_->anchor,(lead));
+    const auto predicted=simcore::geo::nativegeo::ecefToGeodetic(ecef.x,ecef.y,ecef.z);
     updateEarthStream(key,earth::EarthDataService::tileKey(predicted.x,predicted.y,levelAt(predicted)));
 }
 
@@ -1030,6 +1039,7 @@ bool Simulation::step(double dt, std::optional<double> authoritative_time) try {
     // the body transforms into the scene-graph MatrixTransform nodes.
     if (physics_) {
         physics_->step(dt, sim_time_);
+        scene_->updatePhysicsTransforms();
         if(earth_surface_ && earth_surface_->strict) {
             const auto world=physics_->snapshot();
             for(const auto& [id,state]:world->bodies) if(id!="__earth_surface" &&
@@ -1138,7 +1148,7 @@ bool Simulation::step(double dt, std::optional<double> authoritative_time) try {
 
             // 脉冲级时序: 发射时刻插值孔径位 + 脉冲序号/慢时间 (写入散射点)
             const auto& pose = measurement_poses[si];
-            const vsg::dvec3 o = pose.position;
+            const glm::dvec3 o = pose.position;
             push.origin[0] = float(o.x);
             push.origin[1] = float(o.y);
             push.origin[2] = float(o.z);
@@ -1404,7 +1414,7 @@ bool Simulation::step(double dt, std::optional<double> authoritative_time) try {
             for (const auto& a : scene_->apertures()) {
                 if (a.sensor_id == b.rx_sensor_id) p.rx_pos = a.position;
             }
-            p.tx_pos = vsg::dvec3(0.0, 1.5, 1000.0);
+            p.tx_pos = glm::dvec3(0.0, 1.5, 1000.0);
             p.power = b.points.empty() ? 0.0f : b.points.front().cross_power;
             paths.push_back(p);
         }
@@ -1789,7 +1799,7 @@ std::size_t Simulation::validateSensors() {
     // Aperture sanity
     spdlog::info("[validate] checking {} apertures...", scene_->apertures().size());
     for (const auto& a : scene_->apertures()) {
-        const double dnorm = vsg::length(a.direction);
+        const double dnorm = glm::length(a.direction);
         if (std::abs(dnorm - 1.0) > 1e-3) {
             warn("aperture sensor_id=" + std::to_string(a.sensor_id) +
                  " direction not unit (|" + std::to_string(dnorm) + "|)");
@@ -1953,8 +1963,8 @@ const SignalFrame* Simulation::lastFrame(uint32_t sensor_id) const {
 }
 
 void Simulation::mountSensorOnObject(uint32_t sensor_id,                                     const std::string& object_id,
-                                     const vsg::dvec3& local_offset,
-                                     const vsg::dvec3& local_direction) {
+                                     const glm::dvec3& local_offset,
+                                     const glm::dvec3& local_direction) {
     if (!physics_ || !physics_->bodyExists(object_id)) {
         spdlog::warn("Physics: cannot mount sensor {} on unknown body '{}'",
                      sensor_id, object_id);
@@ -1966,11 +1976,11 @@ void Simulation::mountSensorOnObject(uint32_t sensor_id,                        
     auto& apertures = scene_->apertures();
     for (auto& a : apertures) {
         if (a.sensor_id == sensor_id) {
-            const auto m = vsg::dmat4(physics_->transform(object_id));
-            const vsg::dvec4 off = m * vsg::dvec4(local_offset, 1.0);
-            a.position = vsg::dvec3(off.x, off.y, off.z);
-            const vsg::dvec4 dir = m * vsg::dvec4(local_direction, 0.0);
-            const vsg::dvec3 d(dir.x, dir.y, dir.z);
+            const auto m = (physics_->transform(object_id));
+            const glm::dvec4 off = m * glm::dvec4(local_offset, 1.0);
+            a.position = glm::dvec3(off.x, off.y, off.z);
+            const glm::dvec4 dir = m * glm::dvec4(local_direction, 0.0);
+            const glm::dvec3 d(dir.x, dir.y, dir.z);
             const double len = std::sqrt(d.x*d.x + d.y*d.y + d.z*d.z);
             if (len > 1e-12) a.direction = d / len;
             spdlog::info("Physics: sensor {} mounted on '{}' offset=({:.2f},{:.2f},{:.2f})",
@@ -2175,13 +2185,13 @@ void Simulation::syncMountedSensors() {
     auto& apertures = scene_->apertures();
     for (auto& [sid, m] : sensor_mounts_) {
         if (!physics_->bodyExists(m.object_id)) continue;
-        const vsg::dmat4 body(physics_->transform(m.object_id));
+        const auto body=(physics_->transform(m.object_id));
         for (auto& a : apertures) {
             if (a.sensor_id != sid) continue;
-            const vsg::dvec4 off = body * vsg::dvec4(m.local_offset, 1.0);
-            a.position = vsg::dvec3(off.x, off.y, off.z);
-            const vsg::dvec4 dir = body * vsg::dvec4(m.local_direction, 0.0);
-            const vsg::dvec3 d(dir.x, dir.y, dir.z);
+            const glm::dvec4 off = body * glm::dvec4(m.local_offset, 1.0);
+            a.position = glm::dvec3(off.x, off.y, off.z);
+            const glm::dvec4 dir = body * glm::dvec4(m.local_direction, 0.0);
+            const glm::dvec3 d(dir.x, dir.y, dir.z);
             const double len = std::sqrt(d.x*d.x + d.y*d.y + d.z*d.z);
             if (len > 1e-12) a.direction = d / len;
         }
@@ -2197,10 +2207,10 @@ bool Simulation::sampleSensorPose(uint32_t id,double time,SensorPose& out) const
         if (!physics_ || !physics_->sampleBody(mount->second.object_id,time,state)) return false;
         pose.position=state.point(mount->second.local_offset);
         pose.direction=state.orientation*mount->second.local_direction;
-        const auto localDirection=vsg::normalize(mount->second.local_direction);
-        const vsg::dvec3 reference=std::abs(localDirection.y)<.99 ? vsg::dvec3(0,1,0) : vsg::dvec3(0,0,1);
-        const auto localRight=vsg::normalize(vsg::cross(localDirection,reference));
-        pose.up=state.orientation*vsg::cross(localRight,localDirection);
+        const auto localDirection=glm::normalize(mount->second.local_direction);
+        const glm::dvec3 reference=std::abs(localDirection.y)<.99 ? glm::dvec3(0,1,0) : glm::dvec3(0,0,1);
+        const auto localRight=glm::normalize(glm::cross(localDirection,reference));
+        pose.up=state.orientation*glm::cross(localRight,localDirection);
         pose.velocity=state.pointVelocity(mount->second.local_offset);
         pose.angular_velocity=state.angular_velocity;
     } else {
@@ -2209,10 +2219,10 @@ bool Simulation::sampleSensorPose(uint32_t id,double time,SensorPose& out) const
         if (it==apertures.end()) return false;
         pose.position=it->position; pose.direction=it->direction;
     }
-    const double length=vsg::length(pose.direction);
-    if (!simcore::finite(pose.position) || !std::isfinite(length) || length<1e-12) return false;
+    const double length=glm::length(pose.direction);
+    if (!simcore::finiteBodyVector(pose.position) || !std::isfinite(length) || length<1e-12) return false;
     pose.direction=pose.direction/length;
-    if(vsg::length(vsg::cross(pose.direction,pose.up))<1e-9) pose.up={0,0,1};
+    if(glm::length(glm::cross(pose.direction,pose.up))<1e-9) pose.up={0,0,1};
     if(earth_surface_ && earth_surface_->strict && !earth_surface_->containsLocal(pose.position.x,pose.position.z))
         throw std::runtime_error("sensor aperture outside pinned Earth coverage: "+std::to_string(id));
     out=pose;

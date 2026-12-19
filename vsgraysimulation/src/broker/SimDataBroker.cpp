@@ -127,6 +127,24 @@ SimDataBroker::EquipmentChannel& SimDataBroker::getChannel(uint32_t equipment_id
 
 void SimDataBroker::enableHostFrameCache(bool enabled){std::lock_guard lock(mtx_);host_cache_=enabled;if(!enabled)for(auto& [id,c]:channels_){c.radar_host.reset();c.sar_host.reset();c.ir_host.reset();c.vis_host.reset();}}
 std::shared_ptr<const RadarFrame> SimDataBroker::radarSnapshot(uint32_t id) const {std::lock_guard lock(mtx_);auto it=channels_.find(id);return it==channels_.end()?nullptr:it->second.radar_host;}
+std::optional<SimDataBroker::RadarGroundObservation> SimDataBroker::strongestRadarGroundSample(
+    uint32_t id, uint64_t contentRevision, double earliestSeconds, double latestSeconds) const
+{
+    std::lock_guard lock(mtx_);
+    const auto channel=channels_.find(id);
+    if (!server_online_ || channel==channels_.end() || !channel->second.stats.powered) return {};
+    const auto& frame=channel->second.radar_meta;
+    if (!frame.receiver || !frame.ground || frame.surface_revision!=contentRevision ||
+        !(frame.sim_time>=earliestSeconds && frame.sim_time<=latestSeconds)) return {};
+    const RadarFrame::GroundSample* strongest=nullptr;
+    for (const auto& sample:*frame.ground) {
+        if (!sample.valid() || sample.slant_range_m<frame.range_min || sample.slant_range_m>frame.range_max) continue;
+        if (!strongest || sample.power_relative>strongest->power_relative) strongest=&sample;
+    }
+    if (!strongest) return {};
+    return RadarGroundObservation{*strongest,frame.frame_id,
+        .5*(frame.receiver->first_transmit_s+frame.sim_time),frame.sim_time};
+}
 std::shared_ptr<const SarFrame> SimDataBroker::sarSnapshot(uint32_t id) const {std::lock_guard lock(mtx_);auto it=channels_.find(id);return it==channels_.end()?nullptr:it->second.sar_host;}
 std::shared_ptr<const IrFrame> SimDataBroker::irSnapshot(uint32_t id) const {std::lock_guard lock(mtx_);auto it=channels_.find(id);return it==channels_.end()?nullptr:it->second.ir_host;}
 std::shared_ptr<const VisFrame> SimDataBroker::visSnapshot(uint32_t id) const {std::lock_guard lock(mtx_);auto it=channels_.find(id);return it==channels_.end()?nullptr:it->second.vis_host;}
@@ -268,6 +286,9 @@ bool SimDataBroker::publishIr(const IrFrame& frame)
 bool SimDataBroker::publishVis(const VisFrame& frame)
 {
     if (frame.empty() || frame.intensity.size() != size_t(frame.width) * frame.height) return false;
+    if (!frame.linear_rgb.empty() && !frame.hasLinearRgb()) return false;
+    if (frame.camera && !frame.camera->valid(frame.stage, frame.intensity.size(), frame.timestamp_ns))
+        return false;
 
     std::function<void(const VisFrame&)> tap;
     {
@@ -380,7 +401,7 @@ void SimDataBroker::publishIrDevice(const IrFrame& meta,
 void SimDataBroker::publishVisDevice(const VisFrame& meta,
                                      const void* dev_ptr, std::size_t bytes)
 {
-    if (meta.empty() || !dev_ptr || bytes == 0) return;
+    if (meta.empty() || !meta.linear_rgb.empty() || meta.camera || !dev_ptr || bytes == 0) return;
 
     std::lock_guard<std::mutex> lock(mtx_);
     if (!server_online_) return;
@@ -551,7 +572,7 @@ bool SimDataBroker::latestVis(uint32_t equipment_id, VisFrame* out)
     if (meta.empty()) return false;
 
     VisFrame res = meta;
-    res.resize(meta.width, meta.height);
+    res.intensity.resize(size_t(meta.width) * meta.height);
     const size_t bytes = res.intensity.size() * sizeof(res.intensity[0]);
     if (!ch.gpu.download(res.intensity.data(), bytes)) return false;
 

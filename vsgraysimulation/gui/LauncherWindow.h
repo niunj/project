@@ -1,6 +1,6 @@
 #pragma once
 /// @file LauncherWindow.h
-/// @brief 进程管理器导航页 — 通过 QProcess 启动各子进程。
+/// @brief 进程管理器导航页 — 通过 ProcessRuntime 启动各子进程。
 ///
 /// 导航页常驻, 卡片徽标实时显示进程运行状态 (运行中/未运行/已崩溃)。
 /// 子进程退出后自动更新状态, 支持手动重启。
@@ -9,7 +9,8 @@
 #include <QColor>
 #include <QFrame>
 #include <QMap>
-#include <QProcess>
+#include <memory>
+namespace vsgraysim::process { class Child; }
 #include <QString>
 #include <QWidget>
 
@@ -98,7 +99,7 @@ private:
 
     // 进程管理
     QString process_dir_;  ///< 可执行文件目录
-    QMap<QString, QProcess*> processes_;  ///< process_name -> QProcess*
+    QMap<QString, std::shared_ptr<process::Child>> processes_;
 
     // 卡片
     ModuleCard* card_scene_   = nullptr;

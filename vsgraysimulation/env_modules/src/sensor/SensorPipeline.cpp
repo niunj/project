@@ -1,3 +1,6 @@
+#include "SensorBindings.h"
+#include "SensorComputeCommand.h"
+#include <rocky_env/SensorRecorderBridge.h>
 #include "SensorShaderCache.h"
 /// @file SensorPipeline.cpp —— GPU RTT 级联编排: 蓝方物理辐射 → 红方信号级 → 显示。
 ///
@@ -7,15 +10,8 @@
 ///   P2 optics → P3 detector(raw) → P4 electronics(image), 均传感器分辨率
 ///   display: 左观察口/右传感器口 → swapchain
 ///
-/// VSG 实现要点 (全部踩过坑):
-///   - 离屏 Image 必须显式 usage=COLOR_ATTACHMENT|SAMPLED, 经
-///     createImageView(device,...) 分配显存; RenderPass finalLayout=
-///     SHADER_READ_ONLY_OPTIMAL 供下级采样。
-///   - 管线不写 ViewportState → RenderGraph(DYNAMIC_VIEWPORTSTATE) 按
-///     renderArea 同步动态视口 (与 env 模块/window 管线同一机制)。
-///   - 视图参数 112B (mat4+3×vec4) 使用独立 set1 UBO；避免 VSG 自动矩阵 push 覆盖。
-///   - LUT 纹理 usage 必须含 TRANSFER_DST, 否则 VSG 上传跳过 → 采样恒 0
-///     (与 AtmosphereLUT 同一坑)。
+/// The host supplies attachment scopes and scene buffers. SensorDispatch
+/// owns immutable Vulkan pipelines, layouts and all bound descriptor sets.
 #include "EnvCommon.h"          // resolveEnvShader (src/ 私有)
 #include "rocky_env/SensorPipeline.h"
 #include "rocky_env/BandRT.h"
@@ -107,7 +103,29 @@ vsg::ref_ptr<vsg::Node> createThermalScene() {
 // ===========================================================================
 namespace {
 
-constexpr uint32_t kUboFloats = 56;      // 224 B, trailing thermal state used by raster IR
+constexpr uint32_t kLegacyUboFloats = 56;
+constexpr uint32_t kVisibleCameraUboFloats = 100;
+
+void writeVisibleCameraUniform(vsg::floatArray& ubo, const SensorProfile& profile) {
+    const auto& camera = *profile.visibleCamera;
+    const auto& lens = camera.lens;
+    const auto& readout = camera.readout;
+    const auto& isp = camera.isp;
+    const std::array<double,40> values{
+        lens.principalOffsetPx[0], lens.principalOffsetPx[1], lens.edgePsfSigmaPx,
+        VisibleCameraModel::focalLengthMm(profile.width, profile.detector.pixel_pitch_um, profile.fov_deg),
+        lens.distortion[0], lens.distortion[1], lens.distortion[2], lens.distortion[3],
+        lens.focusDistanceM, double(lens.thinLensDefocus), 1.0/camera.exposureSamples, double(camera.monochrome),
+        readout.analogGain, double(readout.blackLevelDn), readout.darkElectronsPerSecond, double(readout.fixedPatternSeed),
+        readout.photoResponseStdDev, readout.darkOffsetStdDevElectrons, readout.defectivePixelFraction, isp.displayGain,
+        readout.quantumEfficiency[0], readout.quantumEfficiency[1], readout.quantumEfficiency[2], isp.dualExposureRatio,
+        isp.whiteBalance[0], isp.whiteBalance[1], isp.whiteBalance[2], isp.windowLow,
+        isp.colorMatrix[0], isp.colorMatrix[1], isp.colorMatrix[2], isp.windowHigh,
+        isp.colorMatrix[3], isp.colorMatrix[4], isp.colorMatrix[5], isp.logStrength,
+        isp.colorMatrix[6], isp.colorMatrix[7], isp.colorMatrix[8], isp.gpuPercentileWindow?1.+isp.histogramContrast:0.,
+    };
+    std::copy(values.begin(), values.end(), ubo.data()+kLegacyUboFloats);
+}
 
 bool loadStages(const char* vertName, const char* fragName,
                 vsg::ref_ptr<vsg::ShaderStage>& vs, vsg::ref_ptr<vsg::ShaderStage>& fs,
@@ -139,26 +157,48 @@ vsg::ref_ptr<vsg::Sampler> makeSampler() {
     return s;
 }
 
+// Three bounded GPU passes. No full-frame host readback, sorting or second
+// submission. 4 histogram shards limit contention in near-isothermal scenes.
+vsg::ref_ptr<vsg::Commands> cameraHistogram(vsg::ref_ptr<vsg::floatArray> parameters,
+        vsg::ref_ptr<vsg::Sampler> sampler,vsg::ref_ptr<vsg::ImageView> raw,vsg::ref_ptr<vsg::ImageView> longRaw,
+        vsg::ref_ptr<vsg::ImageView> bounds,vsg::ref_ptr<vsg::ImageView> curve,uint32_t width,uint32_t height) {
+    auto bins=vsg::uintArray::create(65536*4);
+    auto inputs=vsg::Descriptors{
+        vsg::DescriptorBuffer::create(parameters,0),
+        vsg::DescriptorImage::create(vsg::ImageInfo::create(sampler,raw,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),1),
+        vsg::DescriptorBuffer::create(bins,2,0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+        vsg::DescriptorImage::create(vsg::ImageInfo::create(nullptr,bounds,VK_IMAGE_LAYOUT_GENERAL),3,0,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        vsg::DescriptorImage::create(vsg::ImageInfo::create(sampler,longRaw,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),4),
+        vsg::DescriptorImage::create(vsg::ImageInfo::create(nullptr,curve,VK_IMAGE_LAYOUT_GENERAL),5,0,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)};
+    auto commands=vsg::Commands::create();
+    commands->addChild(vsg::PipelineBarrier::create(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,
+        vsg::MemoryBarrier::create(VK_ACCESS_MEMORY_WRITE_BIT|VK_ACCESS_MEMORY_READ_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT),
+        vsg::ImageMemoryBarrier::create(0,VK_ACCESS_SHADER_WRITE_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,
+            VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,bounds->image,VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}),
+        vsg::ImageMemoryBarrier::create(0,VK_ACCESS_SHADER_WRITE_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,
+            VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,curve->image,VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1})));
+    for(unsigned pass=0;pass<3;++pass) {
+        auto shader=vsg::ShaderStage::read(VK_SHADER_STAGE_COMPUTE_BIT,"main",resolveEnvShader("visible_camera_histogram.comp"),vsg::Options::create());
+        if(!shader)throw std::runtime_error("missing camera histogram shader");
+        shader->module->source.insert(shader->module->source.find('\n')+1,"#define HISTOGRAM_PASS "+std::to_string(pass)+"\n");
+        vsg::ShaderStages stages{shader};if(!compileSensorStages(stages))throw std::runtime_error("camera histogram compilation failed");
+        const auto groups=pass==0?1024u:pass==1?((width*height+3)/4+255)/256:1u;
+        commands->addChild(SensorComputeCommand::create(shader,inputs,VkExtent3D{groups,1,1}));
+        commands->addChild(vsg::PipelineBarrier::create(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            pass==2?VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT:VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,
+            vsg::MemoryBarrier::create(VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT)));
+    }
+    return commands;
+}
+
 /// 离屏颜色目标: RGBA32F color attachment + sampled
-vsg::ref_ptr<vsg::ImageView> makeColorTarget(vsg::Device* device, uint32_t w, uint32_t h) {
-    auto img = vsg::Image::create();
-    img->imageType = VK_IMAGE_TYPE_2D;
-    img->format = VK_FORMAT_R32G32B32A32_SFLOAT;
-    img->extent = VkExtent3D{w, h, 1};
-    img->mipLevels = 1;
-    img->arrayLayers = 1;
-    img->samples = VK_SAMPLE_COUNT_1_BIT;
-    img->tiling = VK_IMAGE_TILING_OPTIMAL;
-    img->usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    img->initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    return vsg::createImageView(device, img, VK_IMAGE_ASPECT_COLOR_BIT);
+vsg::ref_ptr<vsg::ImageView> makeColorTarget(vsg::Device* device, uint32_t w, uint32_t h, bool storage=false) {
+    return sensorTarget(device,w,h,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT|(storage?VK_IMAGE_USAGE_STORAGE_BIT:0));
 }
 vsg::ref_ptr<vsg::ImageView> makeDepthTarget(vsg::Device* device,uint32_t width,uint32_t height) {
-    auto image=vsg::Image::create();image->imageType=VK_IMAGE_TYPE_2D;image->format=VK_FORMAT_D32_SFLOAT;
-    image->extent={width,height,1};image->mipLevels=1;image->arrayLayers=1;image->samples=VK_SAMPLE_COUNT_1_BIT;
-    image->tiling=VK_IMAGE_TILING_OPTIMAL;image->usage=VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    image->initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;
-    return vsg::createImageView(device,image,VK_IMAGE_ASPECT_DEPTH_BIT);
+    return sensorTarget(device,width,height,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                        VK_FORMAT_D32_SFLOAT,VK_IMAGE_ASPECT_DEPTH_BIT);
 }
 
 vsg::AttachmentDescription colorAttachment(VkFormat fmt) {
@@ -193,108 +233,19 @@ vsg::SubpassDependency feedForwardDependency() {
     return d;
 }
 
-/// 场景管线 (rad/vis 共用顶点输入; frag 不同)
-vsg::ref_ptr<vsg::StateGroup> buildScenePipeline(
-        const char* fragName, vsg::PipelineLayout* layout,
-        vsg::ref_ptr<vsg::BindDescriptorSet> bindDesc,
-        vsg::ref_ptr<SensorPushValue> pushValue,
-        vsg::ref_ptr<vsg::ViewportState> viewport,const std::string& defines = {}) {
-    vsg::ref_ptr<vsg::ShaderStage> vs, fs;
-    if (!loadStages("sensor_rad.vert", fragName, vs, fs,defines)) return {};
-
-    auto vis = vsg::VertexInputState::create();
-    // 顶点契约 (与 SceneSource/createThermalScene 5 数组一致):
-    //   binding0=pos(vec3) 1=props(vec2) 2=mat_idx(uint, 管线不读) 3=uv(vec2) 4=slot(uint)
-    vis->vertexBindingDescriptions.resize(5);
-    vis->vertexBindingDescriptions[0].binding = 0;
-    vis->vertexBindingDescriptions[0].stride = sizeof(vsg::vec3);
-    vis->vertexBindingDescriptions[0].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    vis->vertexBindingDescriptions[1].binding = 1;
-    vis->vertexBindingDescriptions[1].stride = sizeof(vsg::vec2);
-    vis->vertexBindingDescriptions[1].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    vis->vertexBindingDescriptions[2].binding = 2;
-    vis->vertexBindingDescriptions[2].stride = sizeof(uint32_t);
-    vis->vertexBindingDescriptions[2].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    vis->vertexBindingDescriptions[3].binding = 3;
-    vis->vertexBindingDescriptions[3].stride = sizeof(vsg::vec2);
-    vis->vertexBindingDescriptions[3].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    vis->vertexBindingDescriptions[4].binding = 4;
-    vis->vertexBindingDescriptions[4].stride = sizeof(uint32_t);
-    vis->vertexBindingDescriptions[4].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    vis->vertexAttributeDescriptions.resize(5);
-    vis->vertexAttributeDescriptions[0].location = 0;
-    vis->vertexAttributeDescriptions[0].binding = 0;
-    vis->vertexAttributeDescriptions[0].format = VK_FORMAT_R32G32B32_SFLOAT;
-    vis->vertexAttributeDescriptions[0].offset = 0;
-    vis->vertexAttributeDescriptions[1].location = 3;
-    vis->vertexAttributeDescriptions[1].binding = 1;
-    vis->vertexAttributeDescriptions[1].format = VK_FORMAT_R32G32_SFLOAT;
-    vis->vertexAttributeDescriptions[1].offset = 0;
-    // #2: loc4=uv / loc5=slot (sensor_rad.vert 输出, sensor_vis.frag 消费)
-    vis->vertexAttributeDescriptions[2].location = 4;
-    vis->vertexAttributeDescriptions[2].binding = 3;
-    vis->vertexAttributeDescriptions[2].format = VK_FORMAT_R32G32_SFLOAT;
-    vis->vertexAttributeDescriptions[2].offset = 0;
-    vis->vertexAttributeDescriptions[3].location = 5;
-    vis->vertexAttributeDescriptions[3].binding = 4;
-    vis->vertexAttributeDescriptions[3].format = VK_FORMAT_R32_UINT;
-    vis->vertexAttributeDescriptions[3].offset = 0;
-    vis->vertexAttributeDescriptions[4] = {6,2,VK_FORMAT_R32_UINT,0};
-
-    auto ias = vsg::InputAssemblyState::create();
-    ias->topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    auto rs = vsg::RasterizationState::create();
-    rs->cullMode = VK_CULL_MODE_NONE;
-    auto bs = vsg::ColorBlendState::create();
-    bs->attachments.resize(1);
-    bs->attachments[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    auto ds = vsg::DepthStencilState::create();
-    ds->depthTestEnable = VK_TRUE;
-    ds->depthWriteEnable = VK_TRUE;
-    ds->depthCompareOp = VK_COMPARE_OP_GREATER; // VSG perspective is reverse-Z: near=1, far=0.
-
-    vsg::GraphicsPipelineStates gp_states{vis, ias, rs, bs, ds};
-    if (viewport) gp_states.push_back(viewport);
-    auto gp = vsg::GraphicsPipeline::create(layout, vsg::ShaderStages{vs, fs}, gp_states);
-    auto sg = vsg::StateGroup::create();
-    sg->add(vsg::BindGraphicsPipeline::create(gp));
-    if (bindDesc) sg->add(bindDesc);
-    if (pushValue)
-        sg->add(vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS,layout,1,
-            vsg::Descriptors{vsg::DescriptorBuffer::create(pushValue,0)}));
-    return sg;
-}
-
-/// 全屏链管线 (chain/display): 无顶点输入, 3 顶点大三角
-vsg::ref_ptr<vsg::StateGroup> buildChainPipeline(
-        const char* vertName, const char* fragName, vsg::PipelineLayout* layout,
-        vsg::ref_ptr<vsg::BindDescriptorSet> bindDesc,
-        vsg::ref_ptr<vsg::ViewportState> viewport,const std::string& defines = {}) {
-    vsg::ref_ptr<vsg::ShaderStage> vs, fs;
-    if (!loadStages(vertName, fragName, vs, fs,defines)) return {};
-
-    auto vis = vsg::VertexInputState::create();   // 无绑定
-    auto ias = vsg::InputAssemblyState::create();
-    ias->topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    auto rs = vsg::RasterizationState::create();
-    rs->cullMode = VK_CULL_MODE_NONE;
-    auto bs = vsg::ColorBlendState::create();
-    bs->attachments.resize(1);
-    bs->attachments[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    auto ds = vsg::DepthStencilState::create();
-    ds->depthTestEnable = VK_FALSE;
-    ds->depthWriteEnable = VK_FALSE;
-
-    vsg::GraphicsPipelineStates gp_states{vis, ias, rs, bs, ds};
-    if (viewport) gp_states.push_back(viewport);
-    auto gp = vsg::GraphicsPipeline::create(layout, vsg::ShaderStages{vs, fs}, gp_states);
-    auto sg = vsg::StateGroup::create();
-    sg->add(vsg::BindGraphicsPipeline::create(gp));
-    if (bindDesc) sg->add(bindDesc);
-    sg->addChild(vsg::Draw::create(3, 1, 0, 0));
-    return sg;
+vsg::ref_ptr<vsg::StateGroup> graphicsPass(const char* fragment,const vsg::Descriptors& inputs,
+        VkExtent2D extent,bool scene=false,const std::string& defines={},bool additive=false,
+        vsg::ref_ptr<SensorPushValue> view={},vsg::Descriptors clouds={}) {
+    vsg::ref_ptr<vsg::ShaderStage> vs,fs;
+    if(!loadStages(scene?"sensor_rad.vert":"sensor_chain.vert",fragment,vs,fs,defines))return {};
+    vsg::Descriptors viewSet;
+    if(view)viewSet.push_back(vsg::DescriptorBuffer::create(view,0));
+    auto group=vsg::StateGroup::create();
+    auto commands=SensorGraphicsCommand::create(vsg::ShaderStages{vs,fs},extent,scene,additive,
+                                                 inputs,std::move(viewSet),std::move(clouds));
+    if(scene)group->add(commands);
+    else group->addChild(commands);
+    return group;
 }
 
 vsg::ref_ptr<vsg::DescriptorImage> makeSampledImage(vsg::ref_ptr<vsg::Sampler> sampler,
@@ -456,8 +407,26 @@ SensorPipeline::BuildResult SensorPipeline::buildImpl(vsg::ref_ptr<vsg::Device> 
         }
     }
 
-    // ---- UBO (56 floats, legacy fields keep their offsets) ----
-    ubo = vsg::floatArray::create(kUboFloats);
+    // Only the opt-in camera declares the camera-specific UBO suffix.
+    const bool camera = profile.visibleCamera.has_value();
+    const bool gpuAgc=camera && profile.visibleCamera->isp.gpuPercentileWindow;
+    const bool dual=camera && profile.visibleCamera->isp.dualExposureRatio>1.;
+    displayWindow_={};longRaw_={};timings_={};
+    if(camera && (!std::isfinite(profile.visibleCamera->isp.dualExposureRatio)||profile.visibleCamera->isp.dualExposureRatio<1||
+        profile.visibleCamera->isp.dualExposureRatio>4096||!std::isfinite(profile.visibleCamera->isp.histogramContrast)||
+        profile.visibleCamera->isp.histogramContrast<0||profile.visibleCamera->isp.histogramContrast>1||((gpuAgc||dual)&&!profile.visibleCamera->monochrome))) {
+        result.error="camera percentile/HDR preview requires monochrome and a finite exposure ratio in [1,4096]";return result;
+    }
+    const bool integrate = camera && profile.visibleCamera->exposureSamples > 1;
+    if (integrate && window) {result.error = "multi-sample exposure requires offscreen camera execution";return result;}
+    if (integrate) {
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(*device->getPhysicalDevice(), colorFmt, &properties);
+        if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)) {
+            result.error = "GPU cannot blend the float focal-plane exposure target";return result;
+        }
+    }
+    ubo = vsg::floatArray::create(camera ? kVisibleCameraUboFloats : kLegacyUboFloats);
     ubo->properties.dataVariance = vsg::DYNAMIC_DATA;
     for (auto& f : *ubo) f = 0.0f;
     (*ubo)[16] = 0.5f;                                        // cam.near
@@ -503,6 +472,15 @@ SensorPipeline::BuildResult SensorPipeline::buildImpl(vsg::ref_ptr<vsg::Device> 
     (*ubo)[41] = float(profile.electronics.gamma);
     (*ubo)[42] = float(sensorW_);
     (*ubo)[43] = float(sensorH_);
+    if (camera) {
+        writeVisibleCameraUniform(*ubo, profile);
+        const auto& lens = profile.visibleCamera->lens;
+        (*ubo)[96] = lens.emissivity * lut.exitance(float(lens.temperatureK)) / M_PI;
+        // Gaussian fit to the Airy central lobe, sigma = 1.028 lambda F# / 2.355.
+        (*ubo)[97] = lens.diffraction ? .4365 * (*ubo)[26] * profile.optics.f_number / profile.detector.pixel_pitch_um : 0;
+        (*ubo)[98] = (lut.exitance(301.f)-lut.exitance(299.f)) / (2*M_PI) * (*ubo)[34];
+        (*ubo)[99] = profile.band.type == BandType::TV ? 0.f : 1.f;
+    }
 
     // ---- LUT 纹理 (512×1 R32_SFLOAT, TRANSFER_DST 上传) ----
     auto lutImg = vsg::Image::create();
@@ -522,25 +500,6 @@ SensorPipeline::BuildResult SensorPipeline::buildImpl(vsg::ref_ptr<vsg::Device> 
     auto lutView = vsg::ImageView::create(lutImg);
     lutView->viewType = VK_IMAGE_VIEW_TYPE_2D;
     auto sampler = makeSampler();
-
-    // ---- 描述符布局 ----
-    auto dslScene = vsg::DescriptorSetLayout::create();   // rad: UBO + LUT
-    dslScene->addBinding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
-    dslScene->addBinding(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
-    dslScene->addBinding(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
-    auto dslChain = vsg::DescriptorSetLayout::create();   // optics/elec: UBO + in
-    dslChain->addBinding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
-    dslChain->addBinding(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
-    auto dslDet = vsg::DescriptorSetLayout::create();     // det: UBO + in + LUT
-    dslDet->addBinding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
-    dslDet->addBinding(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
-    dslDet->addBinding(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
-    auto dslDisp = vsg::DescriptorSetLayout::create();    // display: vis + sensor
-    dslDisp->addBinding(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
-    dslDisp->addBinding(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
-
-    auto dslView=vsg::DescriptorSetLayout::create();
-    dslView->addBinding(0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT);
 
     // ---- Per-view dynamic UBO values (legacy member names retained) ----
     sensorPush_ = SensorPushValue::create();
@@ -573,7 +532,11 @@ SensorPipeline::BuildResult SensorPipeline::buildImpl(vsg::ref_ptr<vsg::Device> 
     auto opticsColor = makeColorTarget(device, sensorW_, sensorH_);
     auto detColor = makeColorTarget(device, sensorW_, sensorH_);
     auto elecColor = makeColorTarget(device, sensorW_, sensorH_);
-    auto agcBounds = makeColorTarget(device, 1, 1);
+    auto agcBounds = makeColorTarget(device, 1, 1,gpuAgc);
+    if(gpuAgc)displayWindow_=agcBounds;
+    auto agcCurve=gpuAgc?makeColorTarget(device,256,256,true):(camera?detColor:agcBounds);
+    auto longColor=dual?makeColorTarget(device,sensorW_,sensorH_):detColor;
+    if(dual)longRaw_=longColor;
     // B5 产品级回读: 保留级目标引用 (P0 光栅回退 / P2 / P3 / P4)
     radColor_ = radColor;
     opticsColor_ = opticsColor;
@@ -595,40 +558,22 @@ SensorPipeline::BuildResult SensorPipeline::buildImpl(vsg::ref_ptr<vsg::Device> 
     auto p0ImageInfo = useRT
         ? vsg::ImageInfo::create(sampler, bandRT_->p0, VK_IMAGE_LAYOUT_GENERAL)
         : vsg::ImageInfo::create(sampler, radColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    auto opticsSet = vsg::DescriptorSet::create(dslChain, vsg::Descriptors{
-        uboDesc, vsg::DescriptorImage::create(p0ImageInfo, 1)});
-    auto detSet = vsg::DescriptorSet::create(dslDet, vsg::Descriptors{uboDesc, makeSampledImage(sampler, opticsColor, 1), makeSampledImage(sampler, lutView, 2)});
-    auto agcSet = vsg::DescriptorSet::create(dslChain, vsg::Descriptors{uboDesc, makeSampledImage(sampler, detColor, 1)});
-    auto elecSet = vsg::DescriptorSet::create(dslDet, vsg::Descriptors{
-        uboDesc, makeSampledImage(sampler, detColor, 1), makeSampledImage(sampler, agcBounds, 2)});
-    auto dispSet = vsg::DescriptorSet::create(dslDisp, vsg::Descriptors{
-        makeSampledImage(sampler, visColor, 1), makeSampledImage(sampler, elecColor, 2)});
+    vsg::Descriptors opticsSet{
+        uboDesc, vsg::DescriptorImage::create(p0ImageInfo, 1)};
+    vsg::Descriptors detSet{uboDesc, makeSampledImage(sampler, opticsColor, 1), makeSampledImage(sampler, lutView, 2)};
+    vsg::Descriptors agcSet{uboDesc, makeSampledImage(sampler, detColor, 1)};
+    vsg::Descriptors elecSet{
+        uboDesc, makeSampledImage(sampler, detColor, 1),
+        vsg::DescriptorImage::create(vsg::ImageInfo::create(sampler,camera&&!gpuAgc?detColor:agcBounds,gpuAgc?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),2),
+        makeSampledImage(sampler,longColor,3),
+        vsg::DescriptorImage::create(vsg::ImageInfo::create(sampler,agcCurve,gpuAgc?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),4)};
+    vsg::Descriptors dispSet{
+        makeSampledImage(sampler, visColor, 1), makeSampledImage(sampler, elecColor, 2)};
 
-    auto layoutRad = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{dslScene,dslView}, vsg::PushConstantRanges{});
-    // #2 观察口: albedo 数组 + 贴图槽表 + RGB 天空图 (#1) + 体积云 UBO (#5)
-    auto dslVis = vsg::DescriptorSetLayout::create();
-    dslVis->addBinding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
-    dslVis->addBinding(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
-    dslVis->addBinding(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
-    // #5: 旧 b3 云覆盖图删除 → b4 体积云 UBO (3 vec4, 与 band_shade BandUbo 云段同约定)
-    dslVis->addBinding(4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
-    dslVis->addBinding(5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
-    dslVis->addBinding(6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
     auto cloud=shared ? shared->voxelCloud : nullptr;
     if(cloud && cloud->resources->ownerDevice && cloud->resources->ownerDevice!=device.get()) {
         result.error="voxel cloud belongs to a different Vulkan device";return result;
     }
-    vsg::DescriptorSetLayouts visLayouts{dslVis,dslView};
-    if(cloud)visLayouts.push_back(cloud->layout);
-    auto layoutVis = vsg::PipelineLayout::create(visLayouts, vsg::PushConstantRanges{});
-    auto layoutOptics = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{dslChain,dslView}, vsg::PushConstantRanges{});
-    auto layoutDet = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{dslDet,dslView}, vsg::PushConstantRanges{});
-    auto layoutAgc = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{dslChain,dslView}, vsg::PushConstantRanges{});
-    auto layoutElec = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{dslDet,dslView}, vsg::PushConstantRanges{});
-    // All custom graphics stages use UBOs. No push range means VSG must not
-    // inject its unrelated projection/modelview matrices into sensor parameters.
-    auto layoutDisp = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{dslDisp,dslView}, vsg::PushConstantRanges{});
-
     // #2/#3 观察口描述符: albedo/槽表取场景资源池, 天空图/云图取 BandRT (共享
     // 同一 GPU 纹理, 与 RT TV 链同源); RT 模块不存在 (光栅回退) 时绑 1×1 占位。
     vsg::ref_ptr<vsg::ImageView> visAlbedo;
@@ -669,70 +614,42 @@ SensorPipeline::BuildResult SensorPipeline::buildImpl(vsg::ref_ptr<vsg::Device> 
         }
         spectral=vsg::BufferInfo::create(data);
     }
-    auto radSet = vsg::DescriptorSet::create(dslScene, vsg::Descriptors{uboDesc, lutDesc,
-        vsg::DescriptorBuffer::create(vsg::BufferInfoList{spectral},2,0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)});
-    auto bindRad = vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS,layoutRad,0,radSet);
+    vsg::Descriptors radSet{uboDesc, lutDesc,
+        vsg::DescriptorBuffer::create(vsg::BufferInfoList{spectral},2,0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)};
     // #5 体积云 UBO (12 float = 3 vec4; setCloudVolume 每帧数值去重注入)
     uboVolume_ = vsg::floatArray::create(12);
     uboVolume_->properties.dataVariance = vsg::DYNAMIC_DATA;
     for (auto& f : *uboVolume_) f = 0.0f;
-    auto visSet = vsg::DescriptorSet::create(dslVis, vsg::Descriptors{
+    vsg::Descriptors visSet{
         makeSampledImage(sampler, visAlbedo, 0),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{visSlotInfo}, 1, 0,
                                       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         makeSampledImage(visSkySampler, visSkyView, 2),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{vsg::BufferInfo::create(uboVolume_)}, 4),
         vsg::DescriptorBuffer::create(ubo,5),
-        vsg::DescriptorBuffer::create(vsg::BufferInfoList{spectral},6,0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)});
-    auto bindVis = vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS, layoutVis, 0, visSet);
-    auto bindOptics = vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS, layoutOptics, 0, opticsSet);
-    auto bindDet = vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS, layoutDet, 0, detSet);
-    auto bindAgc = vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS, layoutAgc, 0, agcSet);
-    auto bindElec = vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS, layoutElec, 0, elecSet);
-    auto bindDisp = vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS, layoutDisp, 0, dispSet);
-
-    // ---- 管线 / RenderGraph ----
-    // 静态 ViewportState: 本 VSG 版本下 RenderGraph.viewportState 的 DYNAMIC 视口
-    // 推送不生效 (管线无 ViewportState → vkCreateGraphicsPipelines 视口为空 →
-    // 不绘制/全黑, xwd 已证实)。故管线内直接烘焙与 FBO 同尺寸的静态视口。
-    const VkExtent2D senExt{sensorW_, sensorH_};
+        vsg::DescriptorBuffer::create(vsg::BufferInfoList{spectral},6,0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)};
+    const VkExtent2D senExt{sensorW_,sensorH_};
     const bool rasterTV=tvBand_&&!useRT;
     const std::string cloudDefines=cloud?"#define USE_VOXEL_CLOUD_FIELD 1\n":"";
-    auto sgRad = rasterTV
-        ? buildScenePipeline("sensor_vis.frag",layoutVis,bindVis,sensorPush_,vsg::ViewportState::create(senExt),cloudDefines+"#define SENSOR_RADIANCE_OUTPUT 1\n")
-        : buildScenePipeline("sensor_rad.frag", layoutRad, bindRad, sensorPush_,vsg::ViewportState::create(senExt));
-    auto sgSky=rasterTV?buildChainPipeline("sensor_chain.vert","sensor_vis.frag",layoutVis,bindVis,vsg::ViewportState::create(senExt),cloudDefines+"#define SENSOR_RADIANCE_OUTPUT 1\n#define SENSOR_SKY_BACKGROUND 1\n"):vsg::ref_ptr<vsg::StateGroup>{};
-    if(sgSky)sgSky->add(vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS,layoutVis,1,vsg::Descriptors{vsg::DescriptorBuffer::create(sensorPush_,0)}));
-    auto sgVis = buildScenePipeline("sensor_vis.frag", layoutVis, bindVis, observerPush_,
-                                    vsg::ViewportState::create(winExt),cloudDefines);
-    auto sgOptics = buildChainPipeline("sensor_chain.vert", "sensor_optics.frag", layoutOptics, bindOptics,
-                                       vsg::ViewportState::create(senExt));
-    auto sgDet = buildChainPipeline("sensor_chain.vert", "sensor_detector.frag", layoutDet, bindDet,
-                                    vsg::ViewportState::create(senExt));
-    // Detector noise reads the exact measurement seed through the same view UBO.
-    if (sgDet)
-        sgDet->add(vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS,layoutDet,1,
-            vsg::Descriptors{vsg::DescriptorBuffer::create(sensorPush_,0)}));
-    // Compute the shared percentile bounds once per exposure at full float precision.
-    auto sgAgc = buildChainPipeline("sensor_chain.vert", "sensor_electronics.frag", layoutAgc, bindAgc,
-                                    vsg::ViewportState::create(VkExtent2D{1,1}), "#define SENSOR_AGC_STATS 1\n");
-    auto sgElec = buildChainPipeline("sensor_chain.vert", "sensor_electronics.frag", layoutElec, bindElec,
-                                     vsg::ViewportState::create(senExt), "#define SENSOR_SHARED_AGC 1\n");
-    auto sgDisp = buildChainPipeline("sensor_chain.vert", "sensor_display.frag", layoutDisp, bindDisp,
-                                     vsg::ViewportState::create(winExt));
-    if (!sgRad || (rasterTV&&!sgSky) || !sgVis || !sgOptics || !sgDet || !sgAgc || !sgElec || !sgDisp) {
+    const auto cloudSet=cloud?cloud->descriptors->descriptors:vsg::Descriptors{};
+    const auto tvDefines=cloudDefines+"#define SENSOR_RADIANCE_OUTPUT 1\n";
+    auto sgRad=rasterTV?graphicsPass("sensor_vis.frag",visSet,senExt,true,tvDefines,false,sensorPush_,cloudSet)
+                       :graphicsPass("sensor_rad.frag",radSet,senExt,true,{},false,sensorPush_);
+    auto sgSky=rasterTV?graphicsPass("sensor_vis.frag",visSet,senExt,false,
+        tvDefines+"#define SENSOR_SKY_BACKGROUND 1\n",false,sensorPush_,cloudSet):vsg::ref_ptr<vsg::StateGroup>{};
+    auto sgVis=graphicsPass("sensor_vis.frag",visSet,winExt,true,cloudDefines,false,observerPush_,cloudSet);
+    auto sgOptics=graphicsPass(camera?"visible_camera_lens.frag":"sensor_optics.frag",opticsSet,senExt,false,{},integrate);
+    auto sgDet=graphicsPass(camera?"visible_camera_detector.frag":"sensor_detector.frag",detSet,senExt,false,{},false,sensorPush_);
+    auto sgAgc=camera?vsg::ref_ptr<vsg::StateGroup>{}:
+        graphicsPass("sensor_electronics.frag",agcSet,{1,1},false,"#define SENSOR_AGC_STATS 1\n");
+    auto sgElec=graphicsPass(camera?"visible_camera_isp.frag":"sensor_electronics.frag",elecSet,senExt,false,
+                             camera?"":"#define SENSOR_SHARED_AGC 1\n");
+    auto sgDisp=graphicsPass("sensor_display.frag",dispSet,winExt);
+    if (!sgRad || (rasterTV&&!sgSky) || !sgVis || !sgOptics || !sgDet || (!camera&&!sgAgc) || !sgElec || !sgDisp) {
         result.error = "pipeline build failed";
         return result;
     }
-    if(cloud)for(const auto& group:{sgVis,sgSky,rasterTV?sgRad:vsg::ref_ptr<vsg::StateGroup>{}})
-        if(group)group->add(vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS,layoutVis,2,cloud->descriptors));
-
-    // ★ 根因修复: 场景几何必须挂在 StateGroup 内部 (push 与 draw 之间)。
-    //   VSG 的 StateGroup::apply 是 push→traverse→pop 配对; 若 scene 与 sg 并列
-    //   挂在 RG 上, pop 先于 scene 遍历发生, draw 时状态栈为空 → 管线/描述符
-    //   不绑定 → GPU 沿用上一 pass (暖身 RG) 的 optics 管线 (readback 实锤:
-    //   rad/vis 执行 optics 行为自反馈)。chain 管线 (det/elec/disp) 因 draw
-    //   在 SG 内部而幸免。
+    // Keep the authoritative geometry inside its sensor state scope.
     auto rgRad = makeOffscreenRG(fboRad);
     if(sgSky)rgRad->addChild(sgSky);
     sgRad->addChild(scene);
@@ -750,12 +667,24 @@ SensorPipeline::BuildResult SensorPipeline::buildImpl(vsg::ref_ptr<vsg::Device> 
     rgVis_ = rgVis;
     auto rgOptics = makeOffscreenRG(fboOptics);
     rgOptics->addChild(sgOptics);
+    rgOptics->setClearValues(VkClearColorValue{{0.f,0.f,0.f,0.f}});
     auto rgDet = makeOffscreenRG(fboDet);
     rgDet->addChild(sgDet);
+    auto detectorStage=vsg::Group::create();detectorStage->addChild(rgDet);
+    if(dual) {
+        auto longDetector=graphicsPass("visible_camera_detector.frag",detSet,senExt,false,
+            "#define CAMERA_LONG_EXPOSURE 1\n",false,sensorPush_);
+        if(!longDetector){result.error="long exposure detector build failed";return result;}
+        auto longRender=makeOffscreenRG(vsg::Framebuffer::create(rpOff,vsg::ImageViews{longColor},sensorW_,sensorH_,1u));
+        longRender->addChild(longDetector);detectorStage->addChild(longRender);
+    }
     auto rgAgc = makeOffscreenRG(fboAgc);
-    rgAgc->addChild(sgAgc);
+    if (sgAgc) rgAgc->addChild(sgAgc);
     auto rgElec = makeOffscreenRG(fboElec);
     rgElec->addChild(sgElec);
+    auto imageStage=vsg::Group::create();
+    if(gpuAgc)imageStage->addChild(cameraHistogram(ubo,sampler,detColor,longColor,agcBounds,agcCurve,sensorW_,sensorH_));
+    imageStage->addChild(rgElec);
 
     // 显示 pass: camera 带 ViewportState + view 挂入 RG (左观察口/右传感器口)
     auto dispProj = vsg::Perspective::create(30.0, 1.0, 0.1, 10.0);
@@ -780,12 +709,11 @@ SensorPipeline::BuildResult SensorPipeline::buildImpl(vsg::ref_ptr<vsg::Device> 
     auto dummyColor = makeColorTarget(device.get(), 4, 4);
     auto fboDummy = vsg::Framebuffer::create(rpOff, vsg::ImageViews{dummyColor}, 4, 4, 1u);
     auto rgWarmup = makeOffscreenRG(fboDummy);
-    auto warmLayout=vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{},vsg::PushConstantRanges{});
-    auto warmState=buildChainPipeline("sensor_chain.vert","sensor_warmup.frag",warmLayout,{},vsg::ViewportState::create(VkExtent2D{4,4}));
+    auto warmState=graphicsPass("sensor_warmup.frag",{},{4,4});
     if(!warmState){result.error="warmup pipeline build failed";return result;}
     rgWarmup->addChild(warmState);
 
-    commandGraph = window ? vsg::CommandGraph::create(window) : vsg::CommandGraph::create(device,device->getPhysicalDevice()->getQueueFamily(VK_QUEUE_GRAPHICS_BIT));
+    commandGraph = window ? vsg::CommandGraph::create(window) : vsg::CommandGraph::create(device,rockyenv::sensor::SensorRecorderBridge::queueFamily(*device));
     if(window) commandGraph->addChild(rgWarmup);
     // P0 光源 (P1.1): G-buffer 唯一 TraceRays → band_shade compute 着色;
     // 或光栅回退 (G-buffer 池缺失/构建失败)
@@ -796,11 +724,24 @@ SensorPipeline::BuildResult SensorPipeline::buildImpl(vsg::ref_ptr<vsg::Device> 
         commandGraph->addChild(rgRad);
     if(window) commandGraph->addChild(rgVis);
     commandGraph->addChild(rgOptics);
-    commandGraph->addChild(rgDet);
-    commandGraph->addChild(rgAgc);
-    commandGraph->addChild(rgElec);
+    commandGraph->addChild(detectorStage);
+    if (sgAgc) commandGraph->addChild(rgAgc);
+    commandGraph->addChild(imageStage);
     if(rgDisp) commandGraph->addChild(rgDisp);
 
+    if (integrate) {
+        auto load = offColorAtt;
+        load.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        load.initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        auto pass = vsg::RenderPass::create(device, vsg::RenderPass::Attachments{load}, offSubs, offDeps);
+        auto fbo = vsg::Framebuffer::create(pass, vsg::ImageViews{opticsColor}, sensorW_, sensorH_, 1u);
+        auto accumulate = makeOffscreenRG(fbo);
+        accumulate->addChild(sgOptics);
+        exposureAccumulate_ = vsg::CommandGraph::create(device, commandGraph->queueFamily);
+        const size_t upstream = p0FromRT_ ? 2 : 1;
+        for(size_t i = 0; i < upstream; ++i) exposureAccumulate_->addChild(commandGraph->children[i]);
+        exposureAccumulate_->addChild(accumulate);
+    }
     result.ok = true;
     return result;
 }
@@ -876,6 +817,48 @@ bool SensorPipeline::hasStage(ProductStage stage) const {
     return false;
 }
 
+void SensorPipeline::enableGpuTiming() {
+    if(!commandGraph||commandGraph->window||timings_)return;
+    const auto device=commandGraph->device;
+    uint32_t count=0;vkGetPhysicalDeviceQueueFamilyProperties(*device->getPhysicalDevice(),&count,nullptr);
+    std::vector<VkQueueFamilyProperties> families(count);
+    vkGetPhysicalDeviceQueueFamilyProperties(*device->getPhysicalDevice(),&count,families.data());
+    if(families.at(commandGraph->queueFamily).timestampValidBits!=64)return;
+    VkPhysicalDeviceProperties properties{};vkGetPhysicalDeviceProperties(*device->getPhysicalDevice(),&properties);
+    timestampPeriod_=properties.limits.timestampPeriod;
+    timings_=vsg::QueryPool::create(device,0,VK_QUERY_TYPE_TIMESTAMP,uint32_t(commandGraph->children.size()*2),0);
+    for(uint32_t i=0;i<commandGraph->children.size();++i) {
+        auto group=vsg::Group::create();
+        auto reset=vsg::ResetQueryPool::create(timings_);reset->firstQuery=i*2;reset->queryCount=2;group->addChild(reset);
+        group->addChild(vsg::WriteTimestamp::create(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,timings_,i*2));
+        group->addChild(commandGraph->children[i]);
+        group->addChild(vsg::WriteTimestamp::create(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,timings_,i*2+1));
+        commandGraph->children[i]=group;
+    }
+}
+std::vector<double> SensorPipeline::gpuStageMilliseconds()const {
+    if(!timings_)return {};
+    std::vector<uint64_t> ticks(timings_->queryCount);
+    if(timings_->getResults(ticks,0,VK_QUERY_RESULT_64_BIT)!=VK_SUCCESS)return {};
+    std::vector<double> ms(ticks.size()/2);
+    for(size_t i=0;i<ms.size();++i)ms[i]=(ticks[2*i+1]-ticks[2*i])*timestampPeriod_*1e-6;
+    return ms;
+}
+
+void SensorPipeline::setDisplayWindow(double low,double high) {
+    if(!ubo||ubo->size()!=kVisibleCameraUboFloats||!std::isfinite(low)||!std::isfinite(high)||low<0||high<=low||high>1)
+        throw std::invalid_argument("invalid camera display window");
+    (*ubo)[kLegacyUboFloats+27]=float(low);(*ubo)[kLegacyUboFloats+31]=float(high);
+    // A percentile window is already a range adaptation. Combining it with
+    // the fixed hot-scene logarithmic curve washes the entire image white.
+    (*ubo)[kLegacyUboFloats+35]=0;(*ubo)[kLegacyUboFloats+39]=0;ubo->dirty();
+}
+vsg::ref_ptr<vsg::CommandGraph> SensorPipeline::displayOnlyGraph()const {
+    if(!commandGraph||commandGraph->window||!ubo||ubo->size()!=kVisibleCameraUboFloats)
+        throw std::invalid_argument("display-only graph requires an offscreen camera");
+    auto graph=vsg::CommandGraph::create(commandGraph->device,commandGraph->queueFamily);
+    graph->addChild(commandGraph->children.at((p0FromRT_?2:1)+2));return graph;
+}
 vsg::ref_ptr<vsg::CommandGraph> SensorPipeline::offscreenStageGraph(ProductStage stage)const {
     if(!commandGraph||commandGraph->window||!hasStage(stage))throw std::invalid_argument("offscreen product graph requires an available stage and no window");
     if(stage==ProductStage::Image)return commandGraph;
@@ -885,6 +868,16 @@ vsg::ref_ptr<vsg::CommandGraph> SensorPipeline::offscreenStageGraph(ProductStage
     if(count>commandGraph->children.size())throw std::logic_error("offscreen product stages are incomplete");
     auto graph=vsg::CommandGraph::create(commandGraph->device,commandGraph->queueFamily);
     for(size_t i=0;i<count;++i)graph->addChild(commandGraph->children[i]);
+    return graph;
+}
+
+vsg::ref_ptr<vsg::CommandGraph> SensorPipeline::exposureReadoutGraph(ProductStage stage) const {
+    if (!exposureAccumulate_ || (stage != ProductStage::Raw && stage != ProductStage::Image))
+        throw std::invalid_argument("integrated exposure readout requires P3 or P4");
+    auto graph = vsg::CommandGraph::create(commandGraph->device, commandGraph->queueFamily);
+    const size_t detector = (p0FromRT_ ? 2 : 1) + 1;
+    graph->addChild(commandGraph->children.at(detector));
+    if (stage == ProductStage::Image) graph->addChild(commandGraph->children.at(detector+1));
     return graph;
 }
 
@@ -923,74 +916,8 @@ bool SensorPipeline::readbackStage(vsg::Device& deviceArg, ProductStage stage,
     const VkExtent3D ext = view->image->extent;
     const VkDeviceSize bytes = VkDeviceSize(ext.width) * ext.height * 4 * sizeof(float);
 
-    auto device = vsg::ref_ptr<vsg::Device>(&deviceArg);
-    const int gfxFamily = device->getPhysicalDevice()->getQueueFamily(VK_QUEUE_GRAPHICS_BIT);
-    auto queue = device->getQueue(uint32_t(gfxFamily));
-
-    // host visible 接收缓冲 (与 BandRT::dumpP0 同模式)
-    auto buf = vsg::Buffer::create(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE);
-    buf->compile(device.get());
-    auto mem = vsg::DeviceMemory::create(device.get(), buf->getMemoryRequirements(device->deviceID),
-                                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    buf->bind(mem, 0);
-
-    auto pool = vsg::CommandPool::create(device, uint32_t(gfxFamily));
-    auto cb = pool->allocate(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cb->vk(), &bi);
-
-    // 布局往返: 当前布局 → TRANSFER_SRC → 拷贝 → 还原 (离屏级 finalLayout=
-    // SHADER_READ_ONLY, 非法拷贝源; RT P0 为 GENERAL 同样需转 TRANSFER_SRC)
-    VkImageMemoryBarrier toSrc{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    toSrc.oldLayout = curLayout;
-    toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    toSrc.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toSrc.image = view->image->vk(device->deviceID);
-    toSrc.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    toSrc.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
-    toSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(cb->vk(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                         0, nullptr, 0, nullptr, 1, &toSrc);
-
-    VkBufferImageCopy region{};
-    region.imageSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = ext;
-    vkCmdCopyImageToBuffer(cb->vk(), view->image->vk(device->deviceID),
-                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf->vk(device->deviceID), 1, &region);
-
-    VkImageMemoryBarrier toBack = toSrc;
-    toBack.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    toBack.newLayout = curLayout;
-    toBack.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    toBack.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    vkCmdPipelineBarrier(cb->vk(), VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-                         0, nullptr, 0, nullptr, 1, &toBack);
-    vkEndCommandBuffer(cb->vk());
-
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = 1;
-    VkCommandBuffer vkCb = cb->vk();
-    si.pCommandBuffers = &vkCb;
-    auto fence = vsg::Fence::create(device);
-    if (queue->submit(si, fence.get()) != VK_SUCCESS || fence->wait(UINT64_MAX) != VK_SUCCESS) {
-        std::fprintf(stderr, "[SensorPipeline] readbackStage: 提交失败\n");
-        return false;
-    }
-
-    void* mapped = nullptr;
-    if (mem->map(0, bytes, 0, &mapped) != VK_SUCCESS || !mapped) {
-        std::fprintf(stderr, "[SensorPipeline] readbackStage: map 失败\n");
-        return false;
-    }
-    out.resize(size_t(ext.width) * ext.height * 4);
-    std::memcpy(out.data(), mapped, size_t(bytes));
-    mem->unmap();
-    return true;
+    out.resize(size_t(ext.width)*ext.height*4);
+    return diagnosticRead(deviceArg,{{view.get(),nullptr,curLayout,bytes,out.data()}});
 }
 
 } // namespace sensor

@@ -1,3 +1,5 @@
+#include <vsg/nodes/StateGroup.h>
+#include <vsgraysim/scene_adapter/SceneMathBridge.h>
 /// @file BrushEditFeature.cpp
 /// @brief 地形笔刷编辑特性实现 (见 BrushEditFeature.h)。
 #include "BrushEditFeature.h"
@@ -104,7 +106,7 @@ void BrushEditFeature::applyRay(const vsg::dvec3& origin, const vsg::dvec3& dir)
     const double off = layer->offset();
     const vsg::dvec3 local_origin(origin.x + off, origin.y, origin.z + off);
     double wx = 0.0, wz = 0.0;
-    if (!terrain->pick(local_origin, dir, wx, wz)) return;
+    if (!terrain->pick(simcore::toBody(local_origin), simcore::toBody(dir), wx, wz)) return;
 
     terrain->applyBrush(wx, wz, BrushMode(mode_), radius_,
                         strength_pct_ / 100.0, flatten_target_);
@@ -190,7 +192,7 @@ void BrushEditFeature::updateCursor()
     const double off = layer->offset();
     const vsg::dvec3 local_origin(o.x + off, o.y, o.z + off);
     double wx = 0.0, wz = 0.0;
-    if (!terrain->pick(local_origin, d, wx, wz)) { hide(); return; }
+    if (!terrain->pick(simcore::toBody(local_origin), simcore::toBody(d), wx, wz)) { hide(); return; }
 
     const double h = terrain->heightAtWorld(wx, wz);
     // 光标环在世界空间 (地形居中于 0,0)。

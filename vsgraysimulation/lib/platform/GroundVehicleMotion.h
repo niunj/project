@@ -60,7 +60,7 @@ private:
     MotionState initial_state_;
 
     // 限制爬坡
-    double clampSpeedOnSlope(double speed, const vsg::dvec3& terrain_normal) const;
+    double clampSpeedOnSlope(double speed, const glm::dvec3& terrain_normal) const;
 
     // 履带式转向 (差速转向)
     double trackedTurnRate(double cmd_yaw_rate, double speed) const;

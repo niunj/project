@@ -1,0 +1,31 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_voxel.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=1,r32ui) uniform readonly uimage3D mass;
+layout(set=0,binding=2,rgba16f) uniform writeonly image2D roller;
+float rho(ivec3 p) {
+    if(any(lessThan(p,ivec3(0)))||any(greaterThanEqual(p,imageSize(mass))))return 0.;
+    return float(imageLoad(mass,p).x)/4096.;
+}
+void main() {
+    ivec3 p=ivec3(gl_GlobalInvocationID);
+    ivec3 X=ivec3(1,0,0),Z=ivec3(0,1,0),Y=ivec3(0,0,1);
+    float raw=rho(p);
+    float sides=rho(p-X)+rho(p+X)+rho(p-Z)+rho(p+Z);
+    float above=rho(p+Y),below=rho(p-Y);
+    float surface=.4*raw+.075*sides+.15*(above+below);
+    float cloud=.13*sides+.22*raw+.26*below+.15*rho(p-2*Y);
+    // Four light-space samples approximate optical thickness across the
+    // aerated lip. Skylight is attenuated by the overlying column separately.
+    float solar=0.,sky=0.;
+    if(surface+cloud>.0001) {
+        vec3 delta=voxelFrame.sunDirection.xzy*vec3(.5,.5,1.25);
+        for(int i=1;i<=4;i++) {
+            solar+=rho(p+ivec3(round(float(i)*delta)));
+            sky+=rho(p+i*Y);
+        }
+    }
+    ivec2 tile=ivec2(p.z%5,p.z/5);
+    imageStore(roller,p.xy+320*tile,vec4(surface,cloud,exp(-1.35*solar),exp(-.82*sky)));
+}

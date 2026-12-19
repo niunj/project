@@ -1,4 +1,5 @@
 #include "VoxelDynamics.h"
+#include <vsgraysim/earth/NativeSnapshotMath.h>
 #include "VoxelTerrain.h"
 #include "VoxelTerrainCollision.h"
 #include "VoxelBuoyancy.h"
@@ -7,7 +8,7 @@
 #include <BulletCollision/Gimpact/btGImpactShape.h>
 #include <BulletCollision/Gimpact/btGImpactCollisionAlgorithm.h>
 #include <BulletCollision/NarrowPhaseCollision/btRaycastCallback.h>
-#include <simcore/Orientation.h>
+#include <vsgraysim/earth/VoxelSpatialMath.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -20,15 +21,15 @@
 
 namespace vsgraysim::earth {
 namespace {
-btVector3 bt(const vsg::dvec3& p){return {btScalar(p.x),btScalar(p.y),btScalar(p.z)};}
-vsg::dvec3 vec(const btVector3& p){return {p.x(),p.y(),p.z()};}
-btTransform bt(const vsg::dmat4& m) {
-    vsg::dvec3 p,s;vsg::dquat q;
-    if(!vsg::decompose(m,p,q,s))throw std::invalid_argument("invalid rigid voxel transform");
-    q=simcore::normalized(q);return btTransform(btQuaternion(btScalar(q.x),btScalar(q.y),btScalar(q.z),btScalar(q.w)),bt(p));
+btVector3 bt(const glm::dvec3& p){return {btScalar(p.x),btScalar(p.y),btScalar(p.z)};}
+glm::dvec3 vec(const btVector3& p){return {p.x(),p.y(),p.z()};}
+btTransform bt(const glm::dmat4& m) {
+    glm::dvec3 p,s;glm::dquat q;
+    if(!spatial::decompose(m,p,q,s))throw std::invalid_argument("invalid rigid voxel transform");
+    q=simcore::unitBodyQuat(q);return btTransform(btQuaternion(btScalar(q.x),btScalar(q.y),btScalar(q.z),btScalar(q.w)),bt(p));
 }
-vsg::dmat4 matrix(const btTransform& t) {
-    const auto q=t.getRotation();return vsg::translate(vec(t.getOrigin()))*vsg::rotate(simcore::normalized(vsg::dquat(q.x(),q.y(),q.z(),q.w())));
+glm::dmat4 matrix(const btTransform& t) {
+    const auto q=t.getRotation();return spatial::translation(vec(t.getOrigin()))*spatial::rotation(simcore::unitBodyQuat(glm::dquat(q.w(),q.x(),q.y(),q.z())));
 }
 struct TerrainMeshBlock {
     std::vector<btVector3> vertices;
@@ -82,7 +83,7 @@ public:
         const auto xBin=[&](double x){return bin(x,surface.min_x,surface.max_x);};
         const auto zBin=[&](double z){return bin(z,surface.min_z,surface.max_z);};
         std::array<bool,divisions*divisions> dirty{};
-        if(old&&previous&&visitVoxelEarthChangedColumns(*previous,object,[&](const vsg::dbox& bounds) {
+        if(old&&previous&&visitVoxelEarthChangedColumns(*previous,object,[&](const VoxelBounds& bounds) {
             for(int z=zBin(bounds.min.z);z<=zBin(bounds.max.z);++z)
                 for(int x=xBin(bounds.min.x);x<=xBin(bounds.max.x);++x)dirty[z*divisions+x]=true;
         })) {
@@ -154,7 +155,7 @@ struct Shape {
     std::weak_ptr<const EarthSurfaceSnapshot> source;
     std::vector<std::unique_ptr<btBoxShape>> boxes;
     std::vector<std::unique_ptr<btConvexHullShape>> hulls;bool reconstructed=false;
-    struct CellHull {vsg::dvec3 low,high;std::vector<vsg::dvec4> planes;};std::vector<CellHull> hullCells;
+    struct CellHull {glm::dvec3 low,high;std::vector<glm::dvec4> planes;};std::vector<CellHull> hullCells;
     btTransform gridToBody;
     std::unique_ptr<btCompoundShape> compound;
     std::unique_ptr<btTriangleMesh> triangles;
@@ -173,35 +174,35 @@ struct Shape {
 };
 // Recenter the same collision geometry around the combined material/ballast
 // mass tensor. No shape, margin, occupied cell or contact precision changes.
-void addBallast(vsg::dvec3& centre,double tensor[3][3],const VoxelTerrain& volume,double equivalentVolume,const vsg::dvec3& position){
+void addBallast(glm::dvec3& centre,double tensor[3][3],const VoxelTerrain& volume,double equivalentVolume,const glm::dvec3& position){
     if(equivalentVolume<=0)return;const double cell=volume.resolution_m,V=volume.occupiedCount()*cell*cell*cell;const auto point=position-volume.gridOrigin();const auto combined=(centre*V+point*equivalentVolume)/(V+equivalentVolume);const auto a=centre-combined,b=point-combined;
-    for(int i=0;i<3;++i)for(int j=0;j<3;++j)tensor[i][j]+=V*(i==j?vsg::dot(a,a)-a[i]*a[i]:-a[i]*a[j])+equivalentVolume*(i==j?vsg::dot(b,b)-b[i]*b[i]:-b[i]*b[j]);centre=combined;
+    for(int i=0;i<3;++i)for(int j=0;j<3;++j)tensor[i][j]+=V*(i==j?glm::dot(a,a)-a[i]*a[i]:-a[i]*a[j])+equivalentVolume*(i==j?glm::dot(b,b)-b[i]*b[i]:-b[i]*b[j]);centre=combined;
 }
 // Projected voxel corner quads can be non-planar or locally concave.
 // A convex hull of eight such corners changes the canonical visible surface.
 // GImpact consumes exactly the published triangulation, while mass/inertia
 // remain the occupied voxel material, not an AABB or triangle-shell estimate.
-std::shared_ptr<Shape> makeReconstructedShape(const std::shared_ptr<const VoxelTerrain>& volume,double ballast,const vsg::dvec3& ballastPosition){
-    auto shape=std::make_shared<Shape>();shape->source=volume;shape->reconstructed=true;const auto size=volume->dimensions();const double cell=volume->resolution_m,mass=cell*cell*cell;auto centre=volume->centreOfMass()-volume->gridOrigin();double tensor[3][3]{};const auto& occupied=volume->occupancy();
-    for(int z=0;z<size[2];++z)for(int y=0;y<size[1];++y)for(int x=0;x<size[0];++x)if(occupied[(size_t(z)*size[1]+y)*size[0]+x]){const auto r=vsg::dvec3(x+.5,y+.5,z+.5)*cell-centre;for(int a=0;a<3;++a)for(int b=0;b<3;++b)tensor[a][b]+=mass*(a==b?(cell*cell/6.+vsg::dot(r,r)-r[a]*r[a]):-r[a]*r[b]);}
+std::shared_ptr<Shape> makeReconstructedShape(const std::shared_ptr<const VoxelTerrain>& volume,double ballast,const glm::dvec3& ballastPosition){
+    auto shape=std::make_shared<Shape>();shape->source=volume;shape->reconstructed=true;const auto size=volume->dimensions();const double cell=volume->resolution_m,mass=cell*cell*cell;auto centre=volume->centreOfMass()-volume->gridOrigin();double tensor[3][3]{};const auto& occupied=volume->cells();
+    for(int z=0;z<size[2];++z)for(int y=0;y<size[1];++y)for(int x=0;x<size[0];++x)if(occupied[(size_t(z)*size[1]+y)*size[0]+x]){const auto r=glm::dvec3(x+.5,y+.5,z+.5)*cell-centre;for(int a=0;a<3;++a)for(int b=0;b<3;++b)tensor[a][b]+=mass*(a==b?(cell*cell/6.+glm::dot(r,r)-r[a]*r[a]):-r[a]*r[b]);}
     addBallast(centre,tensor,*volume,ballast,ballastPosition);
     btMatrix3x3 inertia{btScalar(tensor[0][0]),btScalar(tensor[0][1]),btScalar(tensor[0][2]),btScalar(tensor[1][0]),btScalar(tensor[1][1]),btScalar(tensor[1][2]),btScalar(tensor[2][0]),btScalar(tensor[2][1]),btScalar(tensor[2][2])};btTransform principal;principal.setIdentity();principal.setOrigin(bt(centre));inertia.diagonalize(principal.getBasis(),btScalar(.00001),32);shape->inertiaPerDensity={inertia[0][0],inertia[1][1],inertia[2][2]};shape->gridToBody=principal.inverse();btTransform origin;origin.setIdentity();origin.setOrigin(bt(volume->gridOrigin()));shape->bodyToModel=origin*principal;
     shape->triangles=std::make_unique<btTriangleMesh>();const auto& points=volume->vertices();const auto& indices=volume->indices();size_t triangles=0;
-    for(size_t i=0;i+2<indices.size();i+=3){const auto a=points[indices[i]],b=points[indices[i+1]],c=points[indices[i+2]];if(vsg::length(vsg::cross(b-a,c-a))<1e-12)continue;shape->triangles->addTriangle(shape->gridToBody*bt(a-volume->gridOrigin()),shape->gridToBody*bt(b-volume->gridOrigin()),shape->gridToBody*bt(c-volume->gridOrigin()),false);++triangles;}
+    for(size_t i=0;i+2<indices.size();i+=3){const auto a=points[indices[i]],b=points[indices[i+1]],c=points[indices[i+2]];if(glm::length(glm::cross(b-a,c-a))<1e-12)continue;shape->triangles->addTriangle(shape->gridToBody*bt(a-volume->gridOrigin()),shape->gridToBody*bt(b-volume->gridOrigin()),shape->gridToBody*bt(c-volume->gridOrigin()),false);++triangles;}
     if(!triangles)throw std::invalid_argument("reconstructed voxel surface has no finite contact triangles");shape->contactMesh=std::make_unique<btGImpactMeshShape>(shape->triangles.get());shape->contactMesh->setMargin(btScalar(.00025));shape->contactMesh->updateBound();return shape;
 }
-std::shared_ptr<Shape> makeShape(const std::shared_ptr<const VoxelTerrain>& volume,double ballast,const vsg::dvec3& ballastPosition) {
+std::shared_ptr<Shape> makeShape(const std::shared_ptr<const VoxelTerrain>& volume,double ballast,const glm::dvec3& ballastPosition) {
     if(volume->appearance()&&volume->appearance()->reconstructed()&&!std::getenv("VSGRAYSIM_REFERENCE_CONVEX_SKIN"))return makeReconstructedShape(volume,ballast,ballastPosition);
     auto shape=std::make_shared<Shape>();shape->source=volume;shape->compound=std::make_unique<btCompoundShape>();
     shape->compound->setMargin(0);
-    const auto n=volume->dimensions();const auto& occupied=volume->occupancy();std::vector<bool> used(occupied.size(),false);
+    const auto n=volume->dimensions();const auto& occupied=volume->cells();std::vector<bool> used(occupied.size(),false);
     auto at=[&](int x,int y,int z){return (size_t(z)*n[1]+y)*n[0]+x;};
     const auto appearance=volume->appearance();shape->reconstructed=appearance&&!appearance->corners.empty();
-    auto deformed=[&](int x,int y,int z){if(!shape->reconstructed)return false;for(int dz=0;dz<2;++dz)for(int dy=0;dy<2;++dy)for(int dx=0;dx<2;++dx){const auto point=volume->gridOrigin()+vsg::dvec3(x+dx,y+dy,z+dz)*volume->resolution_m;if(const auto* c=appearance->corner(point);c&&vsg::length(c->position-point)>1e-9)return true;}return false;};
+    auto deformed=[&](int x,int y,int z){if(!shape->reconstructed)return false;for(int dz=0;dz<2;++dz)for(int dy=0;dy<2;++dy)for(int dx=0;dx<2;++dx){const auto point=volume->gridOrigin()+glm::dvec3(x+dx,y+dy,z+dz)*volume->resolution_m;if(const auto* c=appearance->corner({point.x,point.y,point.z});c&&glm::length(c->position-glm::dvec3(point.x,point.y,point.z))>1e-9)return true;}return false;};
     std::vector<bool> skin(occupied.size(),false);if(shape->reconstructed)for(int z=0;z<n[2];++z)for(int y=0;y<n[1];++y)for(int x=0;x<n[0];++x)if(occupied[at(x,y,z)])skin[at(x,y,z)]=deformed(x,y,z);
     auto available=[&](int x,int y,int z){return occupied[at(x,y,z)]&&!used[at(x,y,z)]&&!skin[at(x,y,z)];};
     const double cell=volume->resolution_m;
-    struct MassBox {vsg::dvec3 centre,size;double mass;};std::vector<MassBox> massBoxes;
+    struct MassBox {glm::dvec3 centre,size;double mass;};std::vector<MassBox> massBoxes;
     // Interior cells use disjoint cuboids; boundary cells use the same eight
     // reconstructed corners as the skin. Never hull the entire concave target.
     for(int z=0;z<n[2];++z)for(int y=0;y<n[1];++y)for(int x=0;x<n[0];++x)if(occupied[at(x,y,z)]&&!used[at(x,y,z)]) {
@@ -215,15 +216,15 @@ std::shared_ptr<Shape> makeShape(const std::shared_ptr<const VoxelTerrain>& volu
             // Grow along each axis independently. A flat span can merge even
             // when the chord or nose is curved. Every occupied grid point must
             // fit the same trilinear corner field to 0.25 mm; never cross a hole.
-            auto point=[&](int i,int j,int k){auto p=volume->gridOrigin()+vsg::dvec3(i,j,k)*cell;if(const auto* source=appearance->corner(p))p=source->position;return p;};
+            auto point=[&](int i,int j,int k){auto p=volume->gridOrigin()+glm::dvec3(i,j,k)*cell;if(const auto* source=appearance->corner({p.x,p.y,p.z}))p={source->position.x,source->position.y,source->position.z};return p;};
             auto acceptable=[&](const std::array<int,3>& end) {
                 for(int k=z;k<end[2];++k)for(int j=y;j<end[1];++j)for(int i=x;i<end[0];++i)if(!occupied[at(i,j,k)]||used[at(i,j,k)])return false;
-                std::array<vsg::dvec3,8> corner;
+                std::array<glm::dvec3,8> corner;
                 for(int dz=0;dz<2;++dz)for(int dy=0;dy<2;++dy)for(int dx=0;dx<2;++dx)corner[(dz*2+dy)*2+dx]=point(dx?end[0]:x,dy?end[1]:y,dz?end[2]:z);
                 for(int k=z;k<=end[2];++k)for(int j=y;j<=end[1];++j)for(int i=x;i<=end[0];++i) {
-                    const double u=double(i-x)/(end[0]-x),v=double(j-y)/(end[1]-y),w=double(k-z)/(end[2]-z);vsg::dvec3 interpolated{};
+                    const double u=double(i-x)/(end[0]-x),v=double(j-y)/(end[1]-y),w=double(k-z)/(end[2]-z);glm::dvec3 interpolated{};
                     for(int dz=0;dz<2;++dz)for(int dy=0;dy<2;++dy)for(int dx=0;dx<2;++dx)interpolated+=corner[(dz*2+dy)*2+dx]*((dx?u:1-u)*(dy?v:1-v)*(dz?w:1-w));
-                    if(vsg::length(interpolated-point(i,j,k))>.00025)return false;
+                    if(glm::length(interpolated-point(i,j,k))>.00025)return false;
                 }
                 return true;
             };
@@ -233,21 +234,21 @@ std::shared_ptr<Shape> makeShape(const std::shared_ptr<const VoxelTerrain>& volu
         }
         if(shape->boxes.size()+shape->hulls.size()>=65536)throw std::runtime_error("voxel body exceeds 65536 exact collision cuboids");
         if(skin[at(x,y,z)]) {
-            auto hull=std::make_unique<btConvexHullShape>();std::vector<vsg::dvec3> points;
-            const auto centre=vsg::dvec3(x+endX,y+endY,z+endZ)*(cell*.5);
+            auto hull=std::make_unique<btConvexHullShape>();std::vector<glm::dvec3> points;
+            const auto centre=glm::dvec3(x+endX,y+endY,z+endZ)*(cell*.5);
             for(int dz=0;dz<2;++dz)for(int dy=0;dy<2;++dy)for(int dx=0;dx<2;++dx) {
-                auto point=volume->gridOrigin()+vsg::dvec3(dx?endX:x,dy?endY:y,dz?endZ:z)*cell;
-                if(const auto* source=appearance->corner(point))point=source->position;
+                auto point=volume->gridOrigin()+glm::dvec3(dx?endX:x,dy?endY:y,dz?endZ:z)*cell;
+                if(const auto* source=appearance->corner({point.x,point.y,point.z}))point={source->position.x,source->position.y,source->position.z};
                 const auto p=point-volume->gridOrigin();hull->addPoint(bt(p-centre),false);points.push_back(vec(bt(p)));
             }
             Shape::CellHull cell;cell.low=cell.high=points.front();
             for(const auto& p:points)for(int a=0;a<3;++a){cell.low[a]=std::min(cell.low[a],p[a]);cell.high[a]=std::max(cell.high[a],p[a]);}
             for(size_t a=0;a<points.size();++a)for(size_t b=a+1;b<points.size();++b)for(size_t c=b+1;c<points.size();++c) {
-                auto n=vsg::cross(points[b]-points[a],points[c]-points[a]);if(vsg::length(n)<1e-12)continue;n=vsg::normalize(n);double d=vsg::dot(n,points[a]),lo=0,hi=0;
-                for(const auto& p:points){const auto side=vsg::dot(n,p)-d;lo=std::min(lo,side);hi=std::max(hi,side);}
+                auto n=glm::cross(points[b]-points[a],points[c]-points[a]);if(glm::length(n)<1e-12)continue;n=glm::normalize(n);double d=glm::dot(n,points[a]),lo=0,hi=0;
+                for(const auto& p:points){const auto side=glm::dot(n,p)-d;lo=std::min(lo,side);hi=std::max(hi,side);}
                 if(lo< -1e-7&&hi>1e-7)continue;
                 if(hi>1e-7){n=-n;d=-d;}
-                bool duplicate=false;for(const auto& plane:cell.planes)if(vsg::length(vsg::dvec3(plane.x,plane.y,plane.z)-n)<1e-5&&std::abs(plane.w-d)<1e-6){duplicate=true;break;}
+                bool duplicate=false;for(const auto& plane:cell.planes)if(glm::length(glm::dvec3(plane.x,plane.y,plane.z)-n)<1e-5&&std::abs(plane.w-d)<1e-6){duplicate=true;break;}
                 if(!duplicate)cell.planes.emplace_back(n,d);
                 if(lo>=-1e-7&&hi<=1e-7)cell.planes.emplace_back(-n,-d);
             }
@@ -259,12 +260,12 @@ std::shared_ptr<Shape> makeShape(const std::shared_ptr<const VoxelTerrain>& volu
             hull->setMargin(0);hull->recalcLocalAabb();btTransform local;local.setIdentity();local.setOrigin(bt(centre));
             shape->compound->addChildShape(local,hull.get());shape->hulls.push_back(std::move(hull));
         } else {
-            const auto half=vsg::dvec3(endX-x,endY-y,endZ-z)*(cell*.5);
+            const auto half=glm::dvec3(endX-x,endY-y,endZ-z)*(cell*.5);
             auto box=std::make_unique<btBoxShape>(bt(half));box->setMargin(btScalar(std::min(cell*.01,.002)));
-            btTransform local;local.setIdentity();local.setOrigin(bt(vsg::dvec3(x+endX,y+endY,z+endZ)*(cell*.5)));
+            btTransform local;local.setIdentity();local.setOrigin(bt(glm::dvec3(x+endX,y+endY,z+endZ)*(cell*.5)));
             shape->compound->addChildShape(local,box.get());shape->boxes.push_back(std::move(box));
         }
-        massBoxes.push_back({vsg::dvec3(x+endX,y+endY,z+endZ)*(cell*.5),vsg::dvec3(endX-x,endY-y,endZ-z)*cell,
+        massBoxes.push_back({glm::dvec3(x+endX,y+endY,z+endZ)*(cell*.5),glm::dvec3(endX-x,endY-y,endZ-z)*cell,
                             (endX-x)*double(endY-y)*(endZ-z)*cell*cell*cell});
         for(int k=z;k<endZ;++k)for(int j=y;j<endY;++j)for(int i=x;i<endX;++i)used[at(i,j,k)]=true;
     }
@@ -277,7 +278,7 @@ std::shared_ptr<Shape> makeShape(const std::shared_ptr<const VoxelTerrain>& volu
     for(const auto& box:massBoxes) {
         const auto r=box.centre-centre;
         for(int a=0;a<3;++a)for(int b=0;b<3;++b)
-            tensor[a][b]+=box.mass*(a==b?((box.size[(a+1)%3]*box.size[(a+1)%3]+box.size[(a+2)%3]*box.size[(a+2)%3])/12+vsg::dot(r,r)-r[a]*r[a]):-r[a]*r[b]);
+            tensor[a][b]+=box.mass*(a==b?((box.size[(a+1)%3]*box.size[(a+1)%3]+box.size[(a+2)%3]*box.size[(a+2)%3])/12+glm::dot(r,r)-r[a]*r[a]):-r[a]*r[b]);
     }
     addBallast(centre,tensor,*volume,ballast,ballastPosition);
     btMatrix3x3 inertia{btScalar(tensor[0][0]),btScalar(tensor[0][1]),btScalar(tensor[0][2]),
@@ -385,7 +386,7 @@ struct World {
     ImpactSolver solver;
     ContactWorld world{&dispatcher,&broadphase,&solver,&configuration};
     std::vector<Body> bodies;
-    vsg::dvec3 origin{};
+    glm::dvec3 origin{};
     explicit World(bool indexedTerrain){
         btGImpactCollisionAlgorithm::registerAlgorithm(&dispatcher);
         if(indexedTerrain)for(int type:{TRIANGLE_MESH_SHAPE_PROXYTYPE,FAST_CONCAVE_MESH_PROXYTYPE}) {
@@ -408,8 +409,8 @@ struct World {
             for(int p=0;p<manifold->getNumContacts();++p) {
                 const auto& c=manifold->getContactPoint(p);if(c.getDistance()>maximumDistance)continue;
                 if(candidate.contacts.size()>=65536)throw std::runtime_error("voxel contact budget exceeded");
-                candidate.contacts.push_back({a->id,b->id,vec(c.getPositionWorldOnA())+origin,
-                    vec(c.getPositionWorldOnB())+origin,vec(c.m_normalWorldOnB),double(c.getAppliedImpulse()),std::max(0.,-double(c.getDistance()))});
+                candidate.contacts.push_back({a->id,b->id,detail::snapshotVector(vec(c.getPositionWorldOnA())+origin),
+                    detail::snapshotVector(vec(c.getPositionWorldOnB())+origin),detail::snapshotVector(vec(c.m_normalWorldOnB)),double(c.getAppliedImpulse()),std::max(0.,-double(c.getDistance()))});
             }
         }
     }
@@ -421,8 +422,8 @@ struct World {
             if(!a||!b||(!impacts.count(a->id)&&!impacts.count(b->id)))continue;
             const auto& priorA=before.objects.at(a->id);
             const auto& priorB=before.objects.at(b->id);
-            const auto velocityAt=[&](const auto& object,const vsg::dvec3& point){
-                return object.velocity+vsg::cross(object.angularVelocity,point-object.pose(before.tick,before.fixedStep)*vsg::dvec3{});
+            const auto velocityAt=[&](const auto& object,const glm::dvec3& point){
+                return object.velocity+glm::cross(object.angularVelocity,point-object.pose(before.tick,before.fixedStep)*glm::dvec3{});
             };
             for(int p=0;p<manifold->getNumContacts();++p){
                 const auto& c=manifold->getContactPoint(p);
@@ -430,8 +431,8 @@ struct World {
                 if(c.getDistance()>.001||impulse<=0.)continue;
                 const auto pa=vec(c.getPositionWorldOnA())+origin,pb=vec(c.getPositionWorldOnB())+origin;
                 const auto direction=vec(c.m_normalWorldOnB);
-                const double closing=vsg::dot(velocityAt(priorB,pb)-velocityAt(priorA,pa),direction);
-                const auto record=[&](const auto& object,const vsg::dvec3& point,const vsg::dvec3& normal){
+                const double closing=glm::dot(velocityAt(priorB,pb)-velocityAt(priorA,pa),direction);
+                const auto record=[&](const auto& object,const glm::dvec3& point,const glm::dvec3& normal){
                     auto out=impacts.find(object.id);
                     if(out!=impacts.end()&&closing>object.body.crushYieldSpeed&&impulse>out->second.impulse)
                         out->second={point,normal,closing,impulse};
@@ -482,13 +483,13 @@ struct VoxelDynamics::Impl {
         const bool hd=o.earth&&o.body.motion=="static";
         const std::shared_ptr<const EarthSurfaceSnapshot> source=hd?o.geometry:o.volume;
         const double ballast=hd?0:o.body.ballastMassKg/o.material.at("density_kg_m3").get<double>();
-        const auto p=hd?vsg::dvec3{}:o.body.ballastPosition;const ShapeKey key{source.get(),ballast,p.x,p.y,p.z};
+        const auto p=hd?glm::dvec3{}:o.body.ballastPosition;const ShapeKey key{source.get(),ballast,p.x,p.y,p.z};
         auto found=shapes.find(key);if(found!=shapes.end()&&found->second->source.lock()==source)return found->second;
         for(auto it=shapes.begin();it!=shapes.end();)if(it->second->source.expired())it=shapes.erase(it);else ++it;
         auto result=hd?terrainShape(o,previous):makeShape(o.volume,ballast,p);shapes[key]=result;return result;
     }
     std::unique_ptr<World> build(const VoxelSceneSnapshot& state,const VoxelSceneSnapshot* previous=nullptr) {
-        auto result=std::make_unique<World>(indexedTerrain);result->world.setGravity(bt(state.gravity));
+        auto result=std::make_unique<World>(indexedTerrain);result->world.setGravity(bt(glm::dvec3(state.gravity.x,state.gravity.y,state.gravity.z)));
         for(const auto& [id,o]:state.objects)if(o.body.motion=="dynamic"&&o.volume->occupiedCount()) {
             const auto p=o.pose(state.tick,state.fixedStep)*o.localCentreOfMass();
             result->origin={std::round(p.x/1024)*1024,std::round(p.y/1024)*1024,std::round(p.z/1024)*1024};break;
@@ -504,7 +505,7 @@ struct VoxelDynamics::Impl {
             Body body;body.id=id;body.ordinal=uint32_t(result->bodies.size());body.shape=shape(o,previousObject);boxes+=body.shape->boxes.size()+body.shape->hulls.size();
             if(boxes>131072)throw std::runtime_error("voxel scene exceeds 131072 exact collision cuboids");
             const auto placement=result->placement(o,state.tick,state.fixedStep);
-            if(vsg::length(vec(placement.getOrigin()))>1e6)throw std::runtime_error("voxel collision world exceeds local precision range; partition the scene");
+            if(glm::length(vec(placement.getOrigin()))>1e6)throw std::runtime_error("voxel collision world exceeds local precision range; partition the scene");
             const auto transform=placement*body.shape->bodyToModel;
             body.motion=std::make_unique<btDefaultMotionState>(transform);
             const double density=o.material.at("density_kg_m3").get<double>();const bool dynamic=o.body.motion=="dynamic";
@@ -513,11 +514,22 @@ struct VoxelDynamics::Impl {
             ci.m_linearDamping=btScalar(o.body.linearDamping);ci.m_angularDamping=btScalar(o.body.angularDamping);
             body.rigid=std::make_unique<btRigidBody>(ci);
             const auto offset=vec(placement.getBasis()*body.shape->bodyToModel.getOrigin());
-            body.rigid->setLinearVelocity(bt(o.velocity+vsg::cross(o.angularVelocity,offset)));
+            body.rigid->setLinearVelocity(bt(o.velocity+glm::cross(o.angularVelocity,offset)));
             body.rigid->setAngularVelocity(bt(o.angularVelocity));body.rigid->setActivationState(DISABLE_DEACTIVATION);
             if(o.body.motion=="prescribed")body.rigid->setCollisionFlags(body.rigid->getCollisionFlags()|btCollisionObject::CF_KINEMATIC_OBJECT);
             result->bodies.push_back(std::move(body));auto& stored=result->bodies.back();
             stored.rigid->setUserPointer(&stored);result->world.addRigidBody(stored.rigid.get());
+        }
+        // A driven rotor is a mounted component, not an independent body
+        // colliding with its own carrier. Keep all external collisions exact.
+        for(auto& part:result->bodies) {
+            const auto& object=state.objects.at(part.id);
+            if(!object.rotor)continue;
+            const auto carrier=std::find_if(result->bodies.begin(),result->bodies.end(),[&](const auto& body){return body.id==object.rotor->carrier;});
+            if(carrier!=result->bodies.end()) {
+                part.rigid->setIgnoreCollisionCheck(carrier->rigid.get(),true);
+                carrier->rigid->setIgnoreCollisionCheck(part.rigid.get(),true);
+            }
         }
         return result;
     }
@@ -532,7 +544,7 @@ void VoxelDynamics::step(const VoxelSceneSnapshot& previous,VoxelSceneSnapshot& 
         if(o.body.motion=="dynamic"&&o.body.crushRadius>0.&&!o.crushedAtTick&&o.volume->occupiedCount())
             impacts.emplace(id,VoxelImpact{});
     for(auto& [id,o]:next.objects)if(o.body.motion=="dynamic"&&!o.volume->occupiedCount()) {
-        o.basePose=previous.objects.at(id).pose(previous.tick,previous.fixedStep);o.motionOriginTick=next.tick;o.velocity=vsg::dvec3{};o.angularVelocity=vsg::dvec3{};
+        o.basePose=previous.objects.at(id).pose(previous.tick,previous.fixedStep);o.motionOriginTick=next.tick;o.velocity=glm::dvec3{};o.angularVelocity=glm::dvec3{};
     }
     const bool dynamic=std::any_of(previous.objects.begin(),previous.objects.end(),[](const auto& entry){return entry.second.body.motion=="dynamic"&&entry.second.volume->occupiedCount();});
     if(!dynamic){next.contacts.clear();VoxelOcean::advanceWakes(next,&previous);return;}
@@ -546,7 +558,7 @@ void VoxelDynamics::step(const VoxelSceneSnapshot& previous,VoxelSceneSnapshot& 
         const double radius=std::max(double(low.length()),double(high.length()));
         speed=std::max(speed,double(body.rigid->getLinearVelocity().length())+double(body.rigid->getAngularVelocity().length())*radius);
     }
-    speed+=vsg::length(previous.gravity)*previous.fixedStep;
+    speed+=glm::length(previous.gravity)*previous.fixedStep;
     const double required=std::ceil(previous.fixedStep/std::min(1./120.,minimumCell*.25/std::max(speed,.001)));
     if(staged->world.trace)std::fprintf(stderr,"CONTACT begin tick=%llu speed=%.8g cell=%.8g steps=%.0f\n",(unsigned long long)next.tick,speed,minimumCell,required);
     if(required>256)throw std::runtime_error("voxel motion exceeds the 256 collision substep budget; reduce fixed_step_seconds");
@@ -560,13 +572,22 @@ void VoxelDynamics::step(const VoxelSceneSnapshot& previous,VoxelSceneSnapshot& 
                 const double span=2.;
                 if(!body.shape->hydro||body.shape->hydroSpan!=span){body.shape->hydro=makeHydroBoxes(*o.volume,span);body.shape->hydroSpan=span;body.shape->hydroTree=makeHydroTree(*body.shape->hydro);body.shape->pressureColumns=makeHydroBoxes(*o.volume,span,true);body.shape->pressureTree=makeHydroTree(*body.shape->pressureColumns);}
                 auto pose=matrix(body.rigid->getWorldTransform()*body.shape->bodyToModel.inverse());for(int a=0;a<3;++a)pose[3][a]+=staged->origin[a];
-                const auto timing=applyVoxelWater(*body.rigid,*body.shape->hydro,pose,staged->origin,*previous.ocean,previous.timeSeconds()+s*dt,dt,previous.gravity,(std::getenv("VSGRAYSIM_OCEAN_REFERENCE_HYDRO")?nullptr:body.shape->hydroTree.get()),std::getenv("VSGRAYSIM_OCEAN_REFERENCE_HYDRO")?nullptr:body.shape->pressureColumns.get(),std::getenv("VSGRAYSIM_OCEAN_REFERENCE_HYDRO")?nullptr:body.shape->pressureTree.get());buoyancyMs+=timing.pressureMs;waterDragMs+=timing.dragMs;waterMs+=timing.totalMs;
+                const auto timing=applyVoxelWater(*body.rigid,*body.shape->hydro,pose,staged->origin,*previous.ocean,previous.timeSeconds()+s*dt,dt,{previous.gravity.x,previous.gravity.y,previous.gravity.z},(std::getenv("VSGRAYSIM_OCEAN_REFERENCE_HYDRO")?nullptr:body.shape->hydroTree.get()),std::getenv("VSGRAYSIM_OCEAN_REFERENCE_HYDRO")?nullptr:body.shape->pressureColumns.get(),std::getenv("VSGRAYSIM_OCEAN_REFERENCE_HYDRO")?nullptr:body.shape->pressureTree.get());buoyancyMs+=timing.pressureMs;waterDragMs+=timing.dragMs;waterMs+=timing.totalMs;
             }
             if(o.body.motion!="prescribed")continue;
             const auto lead=(s+1)*dt;
             auto placement=o.rotor?drivenVoxelRotorPose(previous,o,lead):
                 o.poseTrack?voxelTrackPose(previous,o,previous.timeSeconds()+lead):o.pose(previous.tick,previous.fixedStep);
-            const auto delta=o.rotor||o.poseTrack?vsg::dvec3{}:o.velocity*lead;
+            if(o.rotor&&previous.objects.at(o.rotor->carrier).body.motion=="dynamic") {
+                const auto carrier=std::find_if(staged->bodies.begin(),staged->bodies.end(),[&](const auto& candidate){return candidate.id==o.rotor->carrier;});
+                if(carrier!=staged->bodies.end()) {
+                    auto carrierPose=matrix(carrier->rigid->getWorldTransform()*carrier->shape->bodyToModel.inverse());
+                    for(int a=0;a<3;++a)carrierPose[3][a]+=staged->origin[a];
+                    placement=carrierPose*spatial::translation(o.rotor->pivot)*
+                        spatial::rotation(o.rotor->angleAt(previous.timeSeconds()+lead),o.rotor->axis);
+                }
+            }
+            const auto delta=o.rotor||o.poseTrack?glm::dvec3{}:o.velocity*lead;
             for(int a=0;a<3;++a)placement[3][a]+=delta[a]-staged->origin[a];
             const auto transform=bt(placement)*body.shape->bodyToModel;
             body.motion->setWorldTransform(transform);body.rigid->setWorldTransform(transform);
@@ -580,7 +601,7 @@ void VoxelDynamics::step(const VoxelSceneSnapshot& previous,VoxelSceneSnapshot& 
         for(int a=0;a<3;++a)model[3][a]+=staged->origin[a];
         o.basePose=model;o.motionOriginTick=next.tick;o.angularVelocity=vec(body.rigid->getAngularVelocity());
         const auto offset=vec(body.rigid->getWorldTransform().getBasis()*body.shape->bodyToModel.inverse().getOrigin());
-        o.velocity=vec(body.rigid->getLinearVelocity())+vsg::cross(o.angularVelocity,offset);
+        o.velocity=vec(body.rigid->getLinearVelocity())+glm::cross(o.angularVelocity,offset);
     }
     VoxelOcean::advanceWakes(next,&previous);
     staged->contacts(next);
@@ -605,23 +626,23 @@ TerrainCollisionUpdate VoxelDynamics::detect(VoxelSceneSnapshot& next,double max
     auto staged=impl_->build(next,previous);staged->world.performDiscreteCollisionDetection();staged->contacts(next,maximumContactDistance);
     return impl_->terrainUpdate;
 }
-void VoxelDynamics::impulse(VoxelSceneObject& object,uint64_t tick,double step,const vsg::dvec3& point,const vsg::dvec3& impulse) {
+void VoxelDynamics::impulse(VoxelSceneObject& object,uint64_t tick,double step,const glm::dvec3& point,const glm::dvec3& impulse) {
     if(object.body.motion!="dynamic")throw std::invalid_argument("impulse requires a dynamic voxel body");
     if(!object.volume->occupiedCount())return;
     auto s=impl_->shape(object);const auto placement=bt(object.pose(tick,step));const auto transform=placement*s->bodyToModel;
     const auto offset=vec(placement.getBasis()*s->bodyToModel.getOrigin());
     btRigidBody::btRigidBodyConstructionInfo ci(btScalar(object.massKg()),nullptr,s->collision(),s->inertiaPerDensity*btScalar(object.material.at("density_kg_m3").get<double>()));
     btRigidBody body(ci);body.setWorldTransform(transform);body.updateInertiaTensor();
-    body.setLinearVelocity(bt(object.velocity+vsg::cross(object.angularVelocity,offset)));body.setAngularVelocity(bt(object.angularVelocity));
+    body.setLinearVelocity(bt(object.velocity+glm::cross(object.angularVelocity,offset)));body.setAngularVelocity(bt(object.angularVelocity));
     // Subtract in the canonical double-precision model chart. Subtracting two
     // large float world positions gives a centre impulse a spurious lever,
     // particularly for thin, light fragments high above the chart origin.
     const auto model=object.pose(tick,step);
-    const auto lever=model*vsg::dvec4(vsg::inverse(model)*point-object.localCentreOfMass(),0.);
+    const auto lever=model*glm::dvec4(glm::inverse(model)*point-object.localCentreOfMass(),0.);
     body.applyImpulse(bt(impulse),bt({lever.x,lever.y,lever.z}));
-    object.angularVelocity=vec(body.getAngularVelocity());object.velocity=vec(body.getLinearVelocity())-vsg::cross(object.angularVelocity,offset);
+    object.angularVelocity=vec(body.getAngularVelocity());object.velocity=vec(body.getLinearVelocity())-glm::cross(object.angularVelocity,offset);
 }
-std::optional<VoxelSceneHit> VoxelDynamics::raycast(const VoxelSceneSnapshot& snapshot,const vsg::dvec3& origin,const vsg::dvec3& direction,double distance) {
+std::optional<VoxelSceneHit> VoxelDynamics::raycast(const VoxelSceneSnapshot& snapshot,const glm::dvec3& origin,const glm::dvec3& direction,double distance) {
     impl_->terrainUpdate={};
     auto staged=impl_->build(snapshot);const auto from=bt(origin-staged->origin),to=bt(origin+direction*distance-staged->origin);
     struct TerrainRay : btCollisionWorld::ClosestRayResultCallback {
@@ -647,38 +668,38 @@ std::optional<VoxelSceneHit> VoxelDynamics::raycast(const VoxelSceneSnapshot& sn
         if (!body.shape->contactMesh) continue;
         const auto& object = snapshot.objects.at(body.id);
         const auto pose = object.pose(snapshot.tick, snapshot.fixedStep);
-        const auto inverse = vsg::inverse(pose);
-        const auto d = inverse * vsg::dvec4(direction, 0.);
-        vsg::dvec3 localPoint, localNormal;
+        const auto inverse = glm::inverse(pose);
+        const auto d = inverse * glm::dvec4(direction, 0.);
+        glm::dvec3 localPoint, localNormal;
         if (!object.surface().intersectLocal(inverse * origin, {d.x, d.y, d.z}, distance,
                                              localPoint, localNormal)) continue;
         const auto point = pose * localPoint;
-        const auto along = vsg::dot(point - origin, direction);
+        const auto along = glm::dot(point - origin, direction);
         if (result && along >= result->distance) continue;
-        const auto normal = pose * vsg::dvec4(localNormal, 0.);
+        const auto normal = pose * glm::dvec4(localNormal, 0.);
         result = VoxelSceneHit{body.id, along, point, {normal.x, normal.y, normal.z}};
     }
     // Use the supporting planes of the same Bullet cell hulls. A GJK ray cast
     // can miss thin boundary cells because its cast tolerance is too coarse.
     for(const auto& body:staged->bodies)if(body.shape->reconstructed) {
-        const auto transform=matrix(body.rigid->getWorldTransform()*body.shape->gridToBody),inverse=vsg::inverse(transform);
-        const auto p=inverse*(origin-staged->origin);const auto d4=inverse*vsg::dvec4(direction,0.);const vsg::dvec3 d(d4.x,d4.y,d4.z);
+        const auto transform=matrix(body.rigid->getWorldTransform()*body.shape->gridToBody),inverse=glm::inverse(transform);
+        const auto p=inverse*(origin-staged->origin);const auto d4=inverse*glm::dvec4(direction,0.);const glm::dvec3 d(d4.x,d4.y,d4.z);
         for(const auto& cell:body.shape->hullCells) {
-            double entry=0,exit=result?result->distance:distance;bool hit=true;vsg::dvec3 normal{};
+            double entry=0,exit=result?result->distance:distance;bool hit=true;glm::dvec3 normal{};
             for(int a=0;a<3;++a) {
                 if(std::abs(d[a])<1e-14){if(p[a]<cell.low[a]-1e-7||p[a]>cell.high[a]+1e-7){hit=false;break;}continue;}
                 double near=(cell.low[a]-p[a])/d[a],far=(cell.high[a]-p[a])/d[a];if(near>far)std::swap(near,far);entry=std::max(entry,near);exit=std::min(exit,far);if(entry>exit+1e-7){hit=false;break;}
             }
             if(!hit)continue;
             for(const auto& plane:cell.planes) {
-                const vsg::dvec3 n(plane.x,plane.y,plane.z);const double speed=vsg::dot(n,d),signedDistance=plane.w-vsg::dot(n,p);
+                const glm::dvec3 n(plane.x,plane.y,plane.z);const double speed=glm::dot(n,d),signedDistance=plane.w-glm::dot(n,p);
                 if(std::abs(speed)<1e-14){if(signedDistance< -1e-7){hit=false;break;}continue;}
                 const double crossing=signedDistance/speed;
                 if(speed<0){if(crossing>=entry-1e-7){entry=std::max(entry,crossing);normal=n;}}else exit=std::min(exit,crossing);
                 if(entry>exit+1e-7){hit=false;break;}
             }
             if(!hit||entry<0||entry>distance||(result&&entry>=result->distance))continue;
-            const auto n=transform*vsg::dvec4(normal,0.);result=VoxelSceneHit{body.id,entry,origin+direction*entry,{n.x,n.y,n.z}};
+            const auto n=transform*glm::dvec4(normal,0.);result=VoxelSceneHit{body.id,entry,origin+direction*entry,{n.x,n.y,n.z}};
         }
     }
     // Raycast the actual Bullet cuboids analytically. GJK convex casts can skip
@@ -687,9 +708,9 @@ std::optional<VoxelSceneHit> VoxelDynamics::raycast(const VoxelSceneSnapshot& sn
         for(int i=0;i<body.shape->compound->getNumChildShapes();++i) {
             const auto* box=dynamic_cast<const btBoxShape*>(body.shape->compound->getChildShape(i));if(!box)continue;
             const auto transform=body.rigid->getWorldTransform()*body.shape->compound->getChildTransform(i);
-            const auto inverse=vsg::inverse(matrix(transform));
-            const auto p=inverse*(origin-staged->origin);const auto d4=inverse*vsg::dvec4(direction,0.);
-            const vsg::dvec3 d(d4.x,d4.y,d4.z);
+            const auto inverse=glm::inverse(matrix(transform));
+            const auto p=inverse*(origin-staged->origin);const auto d4=inverse*glm::dvec4(direction,0.);
+            const glm::dvec3 d(d4.x,d4.y,d4.z);
             const auto half=vec(box->getHalfExtentsWithMargin());
             double entry=0,exit=result?result->distance:distance;int axis=-1;double sign=0;
             bool hit=true;
@@ -700,8 +721,8 @@ std::optional<VoxelSceneHit> VoxelDynamics::raycast(const VoxelSceneSnapshot& sn
                 if(entry>exit){hit=false;break;}
             }
             if(!hit||entry<0||entry>distance||(result&&entry>=result->distance))continue;
-            vsg::dvec3 normal{};if(axis>=0)normal[axis]=sign;
-            const auto n=matrix(transform)*vsg::dvec4(normal,0.);
+            glm::dvec3 normal{};if(axis>=0)normal[axis]=sign;
+            const auto n=matrix(transform)*glm::dvec4(normal,0.);
             result=VoxelSceneHit{body.id,entry,origin+direction*entry,{n.x,n.y,n.z}};
         }
     }

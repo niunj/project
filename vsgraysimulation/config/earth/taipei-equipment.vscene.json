@@ -41,6 +41,7 @@
     {
       "id": "aircraft",
       "role": "target",
+      "visual_voxel_subdivision": 8,
       "position_m": [
         0,
         1800,
@@ -51,7 +52,13 @@
         "path": "../../models/F-16/F-16.obj",
         "max_dimension": 128,
         "fill_interior": true,
-        "surface_detail": "source_clipped"
+        "surface_detail": "source_clipped",
+        "display_glass_map": {
+          "path": "../../models/F-16/F-16.mcm",
+          "material_id": 2069,
+          "transmission": 0.88,
+          "roughness": 0.16
+        }
       },
       "physics": {
         "motion": "prescribed",

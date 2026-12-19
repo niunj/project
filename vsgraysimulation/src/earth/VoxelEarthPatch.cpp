@@ -15,19 +15,19 @@ namespace {
 using json=nlohmann::json;
 // Clipping a triangle by two parallel cell planes produces at most five points.
 struct Polygon {
-    std::array<vsg::dvec3,6> points;
+    std::array<glm::dvec3,6> points;
     size_t count=0;
     Polygon()=default;
-    Polygon(std::initializer_list<vsg::dvec3> vertices) {
+    Polygon(std::initializer_list<glm::dvec3> vertices) {
         for(const auto& vertex:vertices) push(vertex);
     }
-    void push(const vsg::dvec3& point) {
+    void push(const glm::dvec3& point) {
         if(count==points.size())throw std::logic_error("Earth cell clip exceeded polygon capacity");
         points[count++]=point;
     }
-    const vsg::dvec3* begin()const{return points.data();}
-    const vsg::dvec3* end()const{return begin()+count;}
-    const vsg::dvec3& operator[](size_t i)const{return points[i];}
+    const glm::dvec3* begin()const{return points.data();}
+    const glm::dvec3* end()const{return begin()+count;}
+    const glm::dvec3& operator[](size_t i)const{return points[i];}
 };
 int integer(const json& value,int low,int high,const char* name) {
     if(!value.is_number_integer()||value.get<double>()<low||value.get<double>()>high)
@@ -41,10 +41,10 @@ double number(const json& value,double low,double high,const char* name) {
 }
 struct PatchMesh final : EarthSurfaceSnapshot {
     struct Tile {
-        std::vector<vsg::dvec3> vertices;
+        std::vector<glm::dvec3> vertices;
         std::vector<uint32_t> indices,owners,rowEnds;
         std::vector<uint8_t> roles,seam,stitchNormal;
-        std::vector<vsg::vec3> normals;
+        std::vector<glm::vec3> normals;
     };
     std::shared_ptr<const VoxelTerrain> occupancy;
     const VoxelEarthPatch* patch=nullptr;
@@ -64,15 +64,15 @@ struct PatchMesh final : EarthSurfaceSnapshot {
             size_t h=unsigned(k.face);for(auto v:k.p)h^=std::hash<int64_t>{}(v)+0x9e3779b9+(h<<6)+(h>>2);return h;
         }
     };
-    static VertexKey vertexKey(const vsg::dvec3& p,int face) {
+    static VertexKey vertexKey(const glm::dvec3& p,int face) {
         return {{std::llround(p.x*1e7),std::llround(p.y*1e7),std::llround(p.z*1e7)},face};
     }
     std::unordered_map<VertexKey,uint32_t,VertexHash> sharedVertices;
-    EarthBackend backend()const override{return mode=="voxel"?EarthBackend::Voxel:EarthBackend::Rocky;}
-    void triangle(vsg::dvec3 a,vsg::dvec3 b,vsg::dvec3 c,const vsg::dvec3& outward,bool smooth=false) {
-        const auto normal=vsg::cross(b-a,c-a);
-        if(vsg::length(normal)<1e-12)return;
-        if(vsg::dot(normal,outward)<0)std::swap(b,c);
+    EarthBackend backend()const override{return mode=="voxel"?EarthBackend::Voxel:EarthBackend::Heightfield;}
+    void triangle(glm::dvec3 a,glm::dvec3 b,glm::dvec3 c,const glm::dvec3& outward,bool smooth=false) {
+        const auto normal=glm::cross(b-a,c-a);
+        if(glm::length(normal)<1e-12)return;
+        if(glm::dot(normal,outward)<0)std::swap(b,c);
         if(indices_.size()+3>12'000'000)throw std::runtime_error("Earth patch exceeds 4M canonical triangles; reduce working set or HD subdivisions");
         // Share only vertices with the same surface role. A DEM cap must not
         // share normals with an excavation wall or its newly exposed floor.
@@ -96,7 +96,7 @@ struct PatchMesh final : EarthSurfaceSnapshot {
         tile->owners=std::move(triangle_cells_);tile->roles=std::move(vertexRoles);tile->rowEnds=std::move(rows);
         tile->seam.reserve(tile->vertices.size());
         tile->stitchNormal.reserve(tile->vertices.size());
-        tile->normals.resize(tile->vertices.size(),vsg::vec3(0,0,0));
+        tile->normals.resize(tile->vertices.size(),glm::vec3(0,0,0));
         constexpr double margin=2e-7; // include the original 1e-7 weld tolerance
         for(const auto& p:tile->vertices) {
             const auto onEdge=[&](double tolerance){return p.x<=x0+tolerance||p.x>=x1-tolerance||p.z<=z0+tolerance||p.z>=z1-tolerance;};
@@ -108,9 +108,9 @@ struct PatchMesh final : EarthSurfaceSnapshot {
         for(size_t i=0;i<tile->indices.size();i+=3) {
             const auto a=tile->indices[i],b=tile->indices[i+1],c=tile->indices[i+2];
             if(tile->stitchNormal[a]&&tile->stitchNormal[b]&&tile->stitchNormal[c])continue;
-            const auto area=vsg::cross(tile->vertices[b]-tile->vertices[a],tile->vertices[c]-tile->vertices[a]);
-            if(vsg::dot(area,area)<1e-24)continue;
-            for(auto index:{a,b,c})if(!tile->stitchNormal[index])tile->normals[index]+=vsg::vec3(area);
+            const auto area=glm::cross(tile->vertices[b]-tile->vertices[a],tile->vertices[c]-tile->vertices[a]);
+            if(glm::dot(area,area)<1e-24)continue;
+            for(auto index:{a,b,c})if(!tile->stitchNormal[index])tile->normals[index]+=glm::vec3(area);
         }
         for(size_t i=0;i<tile->vertices.size();++i)if(!tile->stitchNormal[i])
             smooth(tile->vertices[i],tile->roles[i],tile->normals[i]);
@@ -159,20 +159,20 @@ struct PatchMesh final : EarthSurfaceSnapshot {
     void finishNormals(const Smooth& smooth) {
         if(vertexRoles.empty())return;
         const bool stitched=!stitchNormal.empty();
-        if(!stitched)surface_normals.resize(vertices_.size(),vsg::vec3(0,0,0));
+        if(!stitched)surface_normals.resize(vertices_.size(),glm::vec3(0,0,0));
         const auto needsNormal=[&](uint32_t i){return !stitched||stitchNormal[i];};
         for(size_t i=0;i<indices_.size();i+=3) {
             const auto a=indices_[i],b=indices_[i+1],c=indices_[i+2];
             if(!needsNormal(a)&&!needsNormal(b)&&!needsNormal(c))continue;
-            const auto area=vsg::cross(vertices_[b]-vertices_[a],vertices_[c]-vertices_[a]);
-            if(vsg::dot(area,area)<1e-24)continue;
-            for(auto index:{a,b,c})if(needsNormal(index))surface_normals[index]+=vsg::vec3(area);
+            const auto area=glm::cross(vertices_[b]-vertices_[a],vertices_[c]-vertices_[a]);
+            if(glm::dot(area,area)<1e-24)continue;
+            for(auto index:{a,b,c})if(needsNormal(index))surface_normals[index]+=glm::vec3(area);
         }
         for(uint32_t i=0;i<vertices_.size();++i)if(needsNormal(i))smooth(vertices_[i],vertexRoles[i],surface_normals[i]);
         stitchNormal.clear();stitchNormal.shrink_to_fit();
     }
-    void polygon(const Polygon& polygon,const vsg::dvec3& outward,double flat=std::numeric_limits<double>::quiet_NaN()) {
-        auto point=[&](vsg::dvec3 p){if(std::isfinite(flat))p.y=flat;return p;};
+    void polygon(const Polygon& polygon,const glm::dvec3& outward,double flat=std::numeric_limits<double>::quiet_NaN()) {
+        auto point=[&](glm::dvec3 p){if(std::isfinite(flat))p.y=flat;return p;};
         for(size_t i=1;i+1<polygon.count;++i)triangle(point(polygon[0]),point(polygon[i]),point(polygon[i+1]),outward,!std::isfinite(flat)&&outward.y>.5);
     }
     void copy(const VoxelTerrain& v){vertices_=v.vertices();indices_=v.indices();triangle_cells_=v.triangleCells();}
@@ -189,36 +189,26 @@ struct PatchMesh final : EarthSurfaceSnapshot {
     }
     SurfaceSample sampleLocal(double x,double z)const override {
         SurfaceSample result;result.resolution_m=resolution_m;result.revision=revision;
-        vsg::dvec3 hit,normal;
+        glm::dvec3 hit,normal;
         if(intersectLocal({x,max_height+1,z},{0,-1,0},max_height-min_height+2,hit,normal)) {
             result.height=hit.y;result.normal=normal;result.status=provenance_assumed?SurfaceStatus::Coarse:SurfaceStatus::Ready;
         }
         return result;
     }
 };
-bool visitChangedVoxelColumns(const VoxelTerrain& a,const VoxelTerrain& b,const std::function<void(const vsg::dbox&)>& visit) {
+bool visitChangedVoxelColumns(const VoxelTerrain& a,const VoxelTerrain& b,const std::function<void(const VoxelBounds&)>& visit) {
     const auto dims=b.dimensions();const auto origin=b.gridOrigin();const auto step=b.resolution_m;
     if(a.dimensions()!=dims||a.gridOrigin()!=origin||a.resolution_m!=step||a.appearance()!=b.appearance())return false;
     if(&a==&b)return true;
-    const auto& old=a.occupancy();const auto& next=b.occupancy();
-    std::vector<bool> changed(size_t(dims[0])*dims[2],false);
-    for(size_t i=0;i<next.size();++i)if(old[i]!=next[i]) {
-        const auto row=i/dims[0]/dims[1];
-        changed[row*dims[0]+i%dims[0]]=true;
-    }
-    for(int z=0;z<dims[2];++z)for(int x=0;x<dims[0];) {
-        const auto row=size_t(z)*dims[0];
-        if(!changed[row+x]){++x;continue;}
-        const int first=x++;
-        while(x<dims[0]&&changed[row+x])++x;
+    voxel::visitChangedColumns(a.grid(),a.cells(),b.cells(),[&](int z,int first,int x) {
         // Revisit exposed neighbor faces and their shared-vertex owners.
-        visit({origin+vsg::dvec3(first-2,0,z-2)*step,origin+vsg::dvec3(x+2,0,z+3)*step});
-    }
+        visit({origin+glm::dvec3(first-2,0,z-2)*step,origin+glm::dvec3(x+2,0,z+3)*step});
+    });
     return true;
 }
 Polygon clip(const Polygon& input,double height,bool keepAbove) {
     Polygon result;if(!input.count)return result;
-    auto inside=[&](const vsg::dvec3& p){return keepAbove?p.y>=height:p.y<=height;};
+    auto inside=[&](const glm::dvec3& p){return keepAbove?p.y>=height:p.y<=height;};
     auto previous=input[input.count-1];bool prev=inside(previous);
     for(const auto& p:input) {
         const bool next=inside(p);
@@ -253,7 +243,7 @@ std::shared_ptr<const VoxelEarthPatch> VoxelEarthPatch::load(const json& source,
     patch->sub_=integer(source.value("hd_subdivisions",2),1,8,"HD subdivisions");
     const auto path=EarthDataService::resolveUri(source.at("map").get<std::string>(),documentPath);
     const auto surface=EarthDataService::loadMap(path,anchor,source.value("earth",json::object()));
-    if(surface->backend()!=EarthBackend::Rocky)throw std::invalid_argument("Earth patch requires an elevation/imagery map or local heightmap; native volumes use source.type=volume");
+    if(surface->backend()!=EarthBackend::Heightfield)throw std::invalid_argument("Earth patch requires an elevation/imagery map or local heightmap; native volumes use source.type=volume");
     patch->x_=surface->min_x;patch->z_=surface->min_z;
     auto cells=[&](double span){const double n=span/patch->cell_;if(n<1||n>4096||std::abs(n-std::round(n))>1e-7)throw std::invalid_argument("Earth patch coverage must span an integer number of voxel cells");return int(std::round(n));};
     patch->nx_=cells(surface->max_x-surface->min_x);patch->nz_=cells(surface->max_z-surface->min_z);
@@ -352,7 +342,7 @@ json VoxelEarthPatch::inferredThermalMaterials(const VoxelTerrain& volume, doubl
         if (*dominant >= 5) classes[size_t(z)*nx_+x] = uint8_t(dominant-votes.begin());
     }
     auto grid = std::vector<uint8_t>(volume.cellCount());
-    const auto& occupied = volume.occupancy();
+    const auto& occupied = volume.cells();
     const int pitch = nx_*sub_+1;
     for (int z=0;z<nz_;++z) for (int x=0;x<nx_;++x) {
         const auto zone = classes[size_t(z)*nx_+x];
@@ -391,7 +381,7 @@ EarthSurfaceSnapshotPtr VoxelEarthPatch::makeSurface(std::shared_ptr<const Voxel
     mesh->revision=provenance_.value("surface_revision",uint64_t(1469598103934665603ULL));mesh->source=provenance_.at("earth").value("map",std::string());
     if(provenance_.contains("geo_anchor")) {
         const auto& a=provenance_.at("geo_anchor");mesh->anchor.lat_deg=a.at("lat").get<double>();mesh->anchor.lon_deg=a.at("lon").get<double>();mesh->anchor.alt_m=a.at("alt").get<double>();mesh->anchor.heading_deg=a.at("heading_deg").get<double>();
-        simcore::geo::makeEnuToWorldMatrix(mesh->anchor);
+        simcore::geo::nativegeo::makeEnuToWorldMatrix(mesh->anchor);
     }
     mesh->dem_spacing_m=provenance_.value("dem_spacing_m",0.);mesh->imagery_spacing_m=provenance_.value("imagery_spacing_m",0.);
     mesh->resolution_m=(mode=="hd"||(smoothVoxel_&&!rigidFragment))?cell_/sub_:cell_;mesh->provenance_assumed=provenance_.value("provenance_assumed",false)||provenance_.value("source_coarse",false);
@@ -401,10 +391,10 @@ EarthSurfaceSnapshotPtr VoxelEarthPatch::makeSurface(std::shared_ptr<const Voxel
     const auto height=[&](int x,int z){return heights_[size_t(std::clamp(z,0,gradientRows-1))*pitch+std::clamp(x,0,pitch-1)];};
     const auto gradient=[&](int x,int z) {
         const int a=std::max(0,x-1),b=std::min(pitch-1,x+1),c=std::max(0,z-1),d=std::min(gradientRows-1,z+1);
-        return vsg::dvec3((height(b,z)-height(a,z))/((b-a)*stride),0,(height(x,d)-height(x,c))/((d-c)*stride));
+        return glm::dvec3((height(b,z)-height(a,z))/((b-a)*stride),0,(height(x,d)-height(x,c))/((d-c)*stride));
     };
-    const auto smooth=[&](const vsg::dvec3& p,uint8_t role,vsg::vec3& geometric) {
-        if(vsg::dot(geometric,geometric)>0)geometric=vsg::normalize(geometric);
+    const auto smooth=[&](const glm::dvec3& p,uint8_t role,glm::vec3& geometric) {
+        if(glm::dot(geometric,geometric)>0)geometric=glm::normalize(geometric);
         // Only intact DEM caps can use the gradient. Cut walls and floors
         // retain the geometric normal, including at a block boundary.
         if(role!=0)return;
@@ -412,15 +402,15 @@ EarthSurfaceSnapshotPtr VoxelEarthPatch::makeSurface(std::shared_ptr<const Voxel
         const int ix=std::min(pitch-2,int(x)),iz=std::min(gradientRows-2,int(z));
         const double u=x-ix,v=z-iz;
         const auto g=gradient(ix,iz)*((1-u)*(1-v))+gradient(ix+1,iz)*(u*(1-v))+gradient(ix,iz+1)*((1-u)*v)+gradient(ix+1,iz+1)*(u*v);
-        const auto normal=vsg::vec3(vsg::normalize(vsg::dvec3(-g.x,1,-g.z)));
-        if(vsg::dot(normal,geometric)>.7071067f)geometric=normal;
+        const auto normal=glm::vec3(glm::normalize(glm::dvec3(-g.x,1,-g.z)));
+        if(glm::dot(normal,geometric)>.7071067f)geometric=normal;
     };
     const auto begin=std::chrono::steady_clock::now();
     if(mode=="voxel"&&(!smoothVoxel_||rigidFragment))mesh->copy(*mesh->occupancy);
     else {
-        const auto& occupied=mesh->occupancy->occupancy();
+        const auto& occupied=mesh->occupancy->cells();
         auto solid=[&](int x,int y,int z){return x>=0&&x<n[0]&&y>=0&&y<n[1]&&z>=0&&z<n[2]&&occupied[(size_t(z)*n[1]+y)*n[0]+x];};
-        auto point=[&](int x,int z){return vsg::dvec3(x_+x*cell_/sub_,heights_[size_t(z)*pitch+x],z_+z*cell_/sub_);};
+        auto point=[&](int x,int z){return glm::dvec3(x_+x*cell_/sub_,heights_[size_t(z)*pitch+x],z_+z*cell_/sub_);};
         const auto appendColumn=[&](PatchMesh& output,int x,int z) {
           const int gx=(x+offset[0])*sub_,gz=(z+offset[2])*sub_;
           double minimum=std::numeric_limits<double>::infinity();
@@ -448,7 +438,7 @@ EarthSurfaceSnapshotPtr VoxelEarthPatch::makeSurface(std::shared_ptr<const Voxel
                     }
                 }
             }
-            auto side=[&](int ax,int az,int bx,int bz,vsg::dvec3 outward) {
+            auto side=[&](int ax,int az,int bx,int bz,glm::dvec3 outward) {
                 for(int i=0;i<sub_;++i) {
                     const auto a=point(gx+ax*sub_+(bx-ax)*i,gz+az*sub_+(bz-az)*i);
                     const auto b=point(gx+ax*sub_+(bx-ax)*(i+1),gz+az*sub_+(bz-az)*(i+1));
@@ -458,7 +448,7 @@ EarthSurfaceSnapshotPtr VoxelEarthPatch::makeSurface(std::shared_ptr<const Voxel
                     for(size_t k=1;k<cutCount;++k) {
                         auto p=a+(b-a)*cuts[k-1],q=a+(b-a)*cuts[k];if(std::max(p.y,q.y)<=low+1e-10)continue;
                         p.y=std::clamp(p.y,low,high);q.y=std::clamp(q.y,low,high);
-                        const vsg::dvec3 p0(p.x,low,p.z),q0(q.x,low,q.z);
+                        const glm::dvec3 p0(p.x,low,p.z),q0(q.x,low,q.z);
                         output.triangle(p0,q0,q,outward);output.triangle(p0,q,p,outward);
                     }
                 }
@@ -481,7 +471,7 @@ EarthSurfaceSnapshotPtr VoxelEarthPatch::makeSurface(std::shared_ptr<const Voxel
             const auto* old=dynamic_cast<const PatchMesh*>(previous.get());
             // The smooth voxel and HD paths share the same caps and walls.
             if(old&&old->patch==this&&(old->mode==mode||smoothVoxel_)&&!old->rigid&&old->tiles.size()==dirty.size()&&
-               visitChangedVoxelColumns(*old->occupancy,*mesh->occupancy,[&](const vsg::dbox& changed){
+               visitChangedVoxelColumns(*old->occupancy,*mesh->occupancy,[&](const VoxelBounds& changed){
                    for(int tz=0;tz<rows;++tz)if(zPosition(zAt(tz))<=changed.max.z&&zPosition(zAt(tz+1))>=changed.min.z)
                        for(int tx=0;tx<columns;++tx)if(xPosition(xAt(tx))<=changed.max.x&&xPosition(xAt(tx+1))>=changed.min.x)
                            dirty[tz*columns+tx]=true;
@@ -514,7 +504,7 @@ EarthSurfaceSnapshotPtr VoxelEarthPatch::makeSurface(std::shared_ptr<const Voxel
     if(!mesh->fullAtlas&&!rgba_.empty()&&!mesh->imagery_uv.empty()){
         // Keep the original pixel grid and linear sampling, including a
         // filtering gutter. Detached pieces must not each copy a 16MiB map.
-        vsg::vec2 minimum(1,1),maximum(0,0);for(const auto& uv:mesh->imagery_uv)for(int a=0;a<2;++a){minimum[a]=std::min(minimum[a],uv[a]);maximum[a]=std::max(maximum[a],uv[a]);}
+        glm::vec2 minimum(1,1),maximum(0,0);for(const auto& uv:mesh->imagery_uv)for(int a=0;a<2;++a){minimum[a]=std::min(minimum[a],uv[a]);maximum[a]=std::max(maximum[a],uv[a]);}
         const int x0=std::clamp(int(std::floor(double(minimum.x)*width_-.5))-1,0,int(width_)-1),z0=std::clamp(int(std::floor(double(minimum.y)*height_-.5))-1,0,int(height_)-1);
         const int x1=std::clamp(int(std::ceil(double(maximum.x)*width_-.5))+1,x0,int(width_)-1),z1=std::clamp(int(std::ceil(double(maximum.y)*height_-.5))+1,z0,int(height_)-1);
         mesh->imagery_width=uint32_t(x1-x0+1);mesh->imagery_height=uint32_t(z1-z0+1);mesh->imagery_rgba.resize(size_t(mesh->imagery_width)*mesh->imagery_height*4);
@@ -568,21 +558,67 @@ void refreshVoxelEarthObject(VoxelSceneObject& object) {
         object.geometry=object.earth->makeSurface(object.volume,object.terrainMode,object.body.motion!="static",object.geometry);
 }
 bool visitVoxelEarthChangedColumns(const VoxelSceneObject& before,const VoxelSceneObject& after,
-                                  const std::function<void(const vsg::dbox&)>& visit) {
+                                  const std::function<void(const VoxelBounds&)>& visit) {
     if(before.id!=after.id||!before.earth||before.earth!=after.earth||before.terrainMode!=after.terrainMode||
        before.body.motion!="static"||after.body.motion!="static"||!before.volume||!after.volume)
         return false;
     return visitChangedVoxelColumns(*before.volume,*after.volume,visit);
 }
-void validateVoxelEarthView(const VoxelSceneSnapshot& scene,const vsg::dvec3& position,const vsg::dvec3& forward,
-    const vsg::dvec3& up,double fov,double aspect,double range) {
+bool visitVoxelEarthDisplayChanges(const VoxelSceneObject& before,const VoxelSceneObject& after,
+                                   const VoxelChangeVisitor& visit) {
+    if(before.id!=after.id||!before.earth||!after.earth||before.terrainMode!=after.terrainMode||
+       before.body.motion!="static"||after.body.motion!="static"||!before.volume||!after.volume)
+        return false;
+    const auto publish=[&](const auto& box) {
+        visit({{box.min.x,box.min.y,box.min.z},{box.max.x,box.max.y,box.max.z}});
+    };
+    if(before.earth==after.earth)return visitVoxelEarthChangedColumns(before,after,publish);
+
+    const auto& a=*before.earth;
+    const auto& b=*after.earth;
+    if(a.x_!=b.x_||a.z_!=b.z_||a.bottom_!=b.bottom_||a.cell_!=b.cell_||a.nx_!=b.nx_||a.nz_!=b.nz_||
+       a.ny_!=b.ny_||a.sub_!=b.sub_||a.smoothVoxel_!=b.smoothVoxel_||a.seaMaskEpsilon_!=b.seaMaskEpsilon_||
+       a.seaReference_!=b.seaReference_||a.width_!=b.width_||a.height_!=b.height_||a.rgba_!=b.rgba_)
+        return false;
+    if(!visitChangedVoxelColumns(*before.volume,*after.volume,publish))return false;
+    const int pitch=b.nx_*b.sub_+1,rows=b.nz_*b.sub_+1;
+    const auto step=b.cell_/b.sub_,halo=2*b.cell_;
+    // A sculpt can change the smooth cap inside a cell without changing
+    // its occupancy bit. Include the neighboring normal/face owners.
+    for(int z=0;z<rows;++z) {
+        int first=pitch,last=-1;
+        for(int x=0;x<pitch;++x)if(a.heights_[size_t(z)*pitch+x]!=b.heights_[size_t(z)*pitch+x]) {
+            first=std::min(first,x);
+            last=x;
+        }
+        if(last>=0)visit({{b.x_+first*step-halo,0,b.z_+z*step-halo},
+                          {b.x_+last*step+halo,0,b.z_+z*step+halo}});
+    }
+    return true;
+}
+bool sampleVoxelTerrainHeights(const VoxelSceneSnapshot& scene,std::vector<TerrainHeightProbe>& probes) {
+    for(auto& probe:probes)probe.height.reset();
+    bool hasTerrain=false;
+    // Walk each immutable terrain index once per batch, retaining scene tie order.
+    for(const auto& [id,object]:scene.objects) {
+        if(object.role!="terrain")continue;
+        hasTerrain=true;
+        for(auto& probe:probes) {
+            const auto hit=raycastVoxelScene(scene,{probe.east,100000.,probe.south},{0.,-1.,0.},200000.,true,id);
+            if(hit&&(!probe.height||hit->position.y>*probe.height))probe.height=hit->position.y;
+        }
+    }
+    return hasTerrain;
+}
+void validateVoxelEarthView(const VoxelSceneSnapshot& scene,const glm::dvec3& position,const glm::dvec3& forward,
+    const glm::dvec3& up,double fov,double aspect,double range) {
     std::set<const VoxelEarthPatch*> patches;
     for(const auto& [id,o]:scene.objects)if(o.earth&&o.earth->strictCoverage())patches.insert(o.earth.get());
     if(patches.empty())return;
-    if(!std::isfinite(vsg::length(position))||!std::isfinite(vsg::length(forward))||!std::isfinite(vsg::length(up))||
-       vsg::length(forward)<1e-12||vsg::length(vsg::cross(forward,up))<1e-12||!std::isfinite(fov)||fov<=0||fov>=179||!std::isfinite(aspect)||aspect<=0||!std::isfinite(range)||range<=0)
+    if(!std::isfinite(glm::length(position))||!std::isfinite(glm::length(forward))||!std::isfinite(glm::length(up))||
+       glm::length(forward)<1e-12||glm::length(glm::cross(forward,up))<1e-12||!std::isfinite(fov)||fov<=0||fov>=179||!std::isfinite(aspect)||aspect<=0||!std::isfinite(range)||range<=0)
         throw std::invalid_argument("invalid Earth aperture/footprint");
-    const auto f=vsg::normalize(forward),r=vsg::normalize(vsg::cross(f,up)),u=vsg::cross(r,f);
+    const auto f=glm::normalize(forward),r=glm::normalize(glm::cross(f,up)),u=glm::cross(r,f);
     const double tangent=std::tan(fov*3.14159265358979323846/360);
     bool downward=false,upward=false;
     for(int z:{-1,1})for(int x:{-1,1}){const auto d=f+r*(x*tangent)+u*(z*tangent/aspect);downward=downward||d.y<0;upward=upward||d.y>=0;}
@@ -590,7 +626,7 @@ void validateVoxelEarthView(const VoxelSceneSnapshot& scene,const vsg::dvec3& po
     for(const auto* patch:patches) {
         const auto box=patch->bounds();bool covered=position.y>=box.min.y;
         for(int z:{-1,1})for(int x:{-1,1}) {
-            const auto d=vsg::normalize(f+r*(x*tangent)+u*(z*tangent/aspect));
+            const auto d=glm::normalize(f+r*(x*tangent)+u*(z*tangent/aspect));
             if(d.y>=0)continue;
             const double distance=(box.min.y-position.y)/d.y;if(distance<0){covered=false;continue;}
             const auto p=position+d*distance;

@@ -1,0 +1,227 @@
+#version 450
+
+layout(local_size_x=64) in;
+
+struct NativeCluster {
+    mat4 localToWorld;
+    vec4 low;
+    vec4 high;
+    vec4 sphere;
+    vec4 geometricErrorM;
+    uvec4 indexCount;
+    uvec4 firstIndex;
+    ivec4 vertexOffset;
+    uvec4 instance;
+};
+
+// The scalar fields give an exact 20-byte stride, matching Vulkan's
+// VkDrawIndexedIndirectCommand for each compatible geometry binding.
+struct IndirectCommand {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(std430,set=0,binding=0) readonly buffer ClusterBuffer {
+    NativeCluster clusters[];
+};
+layout(std430,set=0,binding=1) writeonly buffer CommandBuffer {
+    IndirectCommand commands[];
+};
+layout(std430,set=0,binding=2) buffer SpatialDemand {uint coverage[];};
+layout(push_constant) uniform ClusterPass {
+    vec4 viewport; // width, height, allowed geometric error in pixels
+    uvec4 counts;
+    mat4 clip;
+} pass;
+
+const uint tiers=3u;
+const uint absent=0xffffffffu;
+
+bool finite4(vec4 value) {
+    return !any(isnan(value))&&!any(isinf(value));
+}
+
+float supportValue(vec4 plane,vec3 centre,vec3 halfSpan) {
+    return dot(plane,vec4(centre,1.0))+dot(abs(plane.xyz),halfSpan);
+}
+
+bool visible(NativeCluster cluster,mat4 rows) {
+    if(!finite4(cluster.low)||!finite4(cluster.high)||any(greaterThan(cluster.low.xyz,cluster.high.xyz)))return false;
+    if(!finite4(rows[0])||!finite4(rows[1])||!finite4(rows[2])||!finite4(rows[3]))return false;
+    vec3 centre=.5*cluster.low.xyz+.5*cluster.high.xyz;
+    vec3 halfSpan=.5*cluster.high.xyz-.5*cluster.low.xyz;
+    vec4 w=rows[3];
+    float maximumAbsW=abs(dot(w,vec4(centre,1.0)))+dot(abs(w.xyz),halfSpan);
+    if(isnan(maximumAbsW)||isinf(maximumAbsW))return false;
+    float tolerance=1.e-5*max(1.0,maximumAbsW);
+    // Vulkan clip depth is [0,w] for both forward and reverse depth.
+    return supportValue(w+rows[0],centre,halfSpan)>=-tolerance&&
+           supportValue(w-rows[0],centre,halfSpan)>=-tolerance&&
+           supportValue(w+rows[1],centre,halfSpan)>=-tolerance&&
+           supportValue(w-rows[1],centre,halfSpan)>=-tolerance&&
+           supportValue(rows[2],centre,halfSpan)>=-tolerance&&
+           supportValue(w-rows[2],centre,halfSpan)>=-tolerance;
+}
+
+float projectedAxis(vec4 axis,vec4 centre,float radius,float wSlope,float nearestW,float pixels) {
+    float slope=length(axis.xyz);
+    float furthestNdc=(abs(dot(axis,centre))+radius*slope)/nearestW;
+    return .5*pixels*(slope+furthestNdc*wSlope)/nearestW;
+}
+
+bool projectedScale(mat4 rows,vec4 sphere,out float pixelsPerMetre) {
+    if(!finite4(sphere)||sphere.w<0.0)return false;
+    vec4 centre=vec4(sphere.xyz,1.0);
+    float wSlope=length(rows[3].xyz);
+    float nearestW=dot(rows[3],centre)-sphere.w*wSlope;
+    if(nearestW<=1.e-4)return false;
+    // wSlope is zero for orthographic cameras, reducing this to that
+    // projection's constant scale. Width handles non-square viewports.
+    pixelsPerMetre=length(vec2(projectedAxis(rows[0],centre,sphere.w,wSlope,nearestW,pass.viewport.x),
+        projectedAxis(rows[1],centre,sphere.w,wSlope,nearestW,pass.viewport.y)));
+    return !isnan(pixelsPerMetre)&&!isinf(pixelsPerMetre);
+}
+
+uint chooseTier(NativeCluster cluster,mat4 rows) {
+    uint desired=0u;
+    uint finest=absent;
+    uint selected=absent;
+    float pixelsPerMetre=0.0;
+    bool canCoarsen=pass.viewport.z>0.0&&projectedScale(rows,cluster.sphere,pixelsPerMetre);
+    for(uint tier=0u;tier<tiers;++tier) {
+        float error=cluster.geometricErrorM[tier];
+        bool fits=canCoarsen&&error>=0.0&&error*pixelsPerMetre<=pass.viewport.z;
+        if((cluster.instance.z&(1u<<tier))!=0u&&(desired==0u||fits))desired=tier+1u;
+        if(cluster.indexCount[tier]==0u)continue;
+        if(finest==absent)finest=tier;
+        if(fits)selected=tier;
+    }
+    // Each cluster owns one surface leaf. Keep the projected coverage in
+    // the low half and request even a tier that has no resident binding.
+    coverage[cluster.instance.y]|=desired<<16;
+    return selected==absent?finest:selected;
+}
+
+// A visible list in depth order. Ballots use workgroup memory so this
+// also works on implementations without subgroup ballot extensions.
+shared uint hits[2];
+uvec2 lowerBits(uint n) {
+    if(n>=64u)return uvec2(~0u);
+    if(n>=32u)return uvec2(~0u,(1u<<(n-32u))-1u);
+    return uvec2((1u<<n)-1u,0u);
+}
+uint population(uvec2 v) {return uint(bitCount(v.x)+bitCount(v.y));}
+
+shared uint lengths[64];
+shared uint heads[2];
+
+IndirectCommand visibleCommand(uint item) {
+    NativeCluster c=clusters[clusters[item].firstIndex.w];
+    if((coverage[c.instance.y]&65535u)!=0u) {
+        mat4 rows=transpose(pass.clip*c.localToWorld);
+        if(visible(c,rows)) {
+            uint tier=chooseTier(c,rows);
+            if(tier!=absent) {
+                return IndirectCommand(c.indexCount[tier],1u,c.firstIndex[tier],c.vertexOffset[tier],c.instance.x);
+            }
+        }
+    }
+    return IndirectCommand(0u,0u,0u,0,0u);
+}
+
+// A counted list is also the resident visible instance stream. Encode
+// adjacent identical geometry as a range of gl_InstanceIndex values. A
+// binding boundary, invisible lane or non-contiguous ID always ends a run.
+shared uvec4 geometry[64];
+shared uint stops[2];
+uvec2 instanceRuns(inout IndirectCommand entry,uint lane,bool canMerge) {
+    geometry[lane]=uvec4(entry.indexCount,entry.firstIndex,uint(entry.vertexOffset),entry.firstInstance);
+    if(lane<2u){hits[lane]=0u;stops[lane]=0u;}
+    barrier();
+    bool head=true;
+    if(canMerge&&lane>0u&&entry.instanceCount!=0u)
+        head=any(notEqual(geometry[lane],geometry[lane-1u]+uvec4(0,0,0,1)));
+    if(head) {
+        atomicOr(stops[lane>>5u],1u<<(lane&31u));
+        if(entry.instanceCount!=0u)atomicOr(hits[lane>>5u],1u<<(lane&31u));
+    } else entry.instanceCount=0u;
+    barrier();
+    if(entry.instanceCount!=0u) {
+        uvec2 next=uvec2(stops[0],stops[1])&~lowerBits(lane+1u);
+        uint end=next.x!=0u?uint(findLSB(next.x)):next.y!=0u?32u+uint(findLSB(next.y)):64u;
+        entry.instanceCount=end-lane;
+    }
+    return uvec2(hits[0],hits[1]);
+}
+
+uint lastHead(uvec2 bits) {
+    return bits.y!=0u?32u+uint(findMSB(bits.y)):uint(max(0,findMSB(bits.x)));
+}
+
+void countedList(uint item) {
+    uint lane=gl_LocalInvocationIndex;
+    uint start=item-lane;
+    uint marker=item<pass.counts.x?clusters[item].indexCount.w:0u;
+    lengths[lane]=marker;
+    if(lane<2u)heads[lane]=0u;
+    barrier();
+    if(marker!=0u)atomicOr(heads[lane>>5u],1u<<(lane&31u));
+    barrier();
+    uvec2 runs=uvec2(heads[0],heads[1]);
+    uint first=lastHead(runs&lowerBits(lane+1u));
+    uint run=lengths[first];
+    bool member=lane-first<(run&0x7fffffffu);
+    bool owned=!member||(run&0x80000000u)==0u;
+    IndirectCommand entry=IndirectCommand(0u,0u,0u,0,0u);
+    if(owned&&item<pass.counts.x)entry=visibleCommand(item);
+    uvec2 ballot=instanceRuns(entry,lane,member&&lane!=first);
+    if(owned&&item<pass.counts.x) {
+        if(!member)commands[item]=entry;
+        else {
+            uvec2 mask=ballot&~lowerBits(first);
+            if(lane==first&&first+run<=64u)
+                commands[pass.counts.x+item].indexCount=population(mask&lowerBits(first+run));
+            if(entry.instanceCount!=0u)commands[start+first+population(mask&lowerBits(lane))]=entry;
+        }
+    }
+    // Only the last batch can extend beyond this block. Its head owns
+    // the entire tail, so no global atomics or cross-group spin waits.
+    uint tail=lastHead(runs);
+    uint length=lengths[tail];
+    if((length&0x80000000u)!=0u||tail+length<=64u)return;
+    uint base=start+tail;
+    uint total=population(ballot&~lowerBits(tail));
+    for(uint block=start+64u;block<base+length;block+=64u) {
+        barrier();
+        bool valid=block+lane<base+length;
+        entry=IndirectCommand(0u,0u,0u,0,0u);
+        if(valid)entry=visibleCommand(block+lane);
+        ballot=instanceRuns(entry,lane,true);
+        if(valid&&entry.instanceCount!=0u)commands[base+total+population(ballot&lowerBits(lane))]=entry;
+        total+=population(ballot);
+    }
+    if(lane==0u)commands[pass.counts.x+base].indexCount=total;
+}
+
+void main() {
+    if(pass.counts.z!=0u){countedList(gl_GlobalInvocationID.x);return;}
+    uint item=gl_GlobalInvocationID.x;
+    if(item>=pass.counts.x)return;
+    NativeCluster cluster=clusters[item];
+    bool packed=cluster.instance.w>=2u;
+    uint slot=packed?cluster.instance.w-2u:item*tiers;
+    for(uint tier=0u;tier<(packed?1u:tiers);++tier)
+        commands[slot+tier]=IndirectCommand(0u,0u,0u,0,0u);
+    mat4 rows=transpose(pass.clip*cluster.localToWorld);
+    if((coverage[cluster.instance.y]&65535u)==0u||!visible(cluster,rows))return;
+    uint tier=chooseTier(cluster,rows);
+    if(tier==absent)return;
+    // When every resident tier shares the same bound slab, a single
+    // indirect slot selects both the index range and base vertex.
+    uint selectedSlot=cluster.instance.w!=0u?slot:slot+tier;
+    commands[selectedSlot]=IndirectCommand(cluster.indexCount[tier],1u,cluster.firstIndex[tier],
+        cluster.vertexOffset[tier],cluster.instance.x);
+}

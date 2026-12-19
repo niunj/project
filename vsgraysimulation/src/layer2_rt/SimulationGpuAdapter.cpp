@@ -1,9 +1,9 @@
+#include <simcore/NativeGeodesy.h>
 #include <vsgraysim/layer2_rt/SimulationGpuAdapter.h>
 #include <vsgraysim/Simulation.h>
 #include <rocky_env/GpuSensorRuntime.h>
 #include <rocky_env/SensorInstance.h>
-#include <rocky_env/EnvPhysicsService.h>
-#include <rocky_env/EnvApi.h>
+#include <rocky_env/SensorAtmosphere.h>
 #include <simcore/UtcEpoch.h>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
@@ -18,7 +18,7 @@ struct SimulationGpuAdapter::Impl {
     PhysParamManagerPtr parameters;
     nlohmann::json scenario;
     gpu::GpuSensorRuntime runtime;
-    gpu::EnvPhysicsService environment;
+    gpu::SensorAtmosphere environment;
     std::vector<std::string> bodies;
     std::vector<double> grounds;
     std::vector<std::tuple<std::size_t,std::string,std::size_t>> topology;
@@ -36,7 +36,7 @@ struct SimulationGpuAdapter::Impl {
     struct BodyGeometry {
         std::string id;
         std::vector<Vec3> triangles;
-        vsg::dmat4 transform;
+        glm::dmat4 transform;
     };
     std::shared_ptr<const std::vector<BodyGeometry>> terrain_inputs;
     uint64_t input_geometry_revision=0;
@@ -68,15 +68,12 @@ struct SimulationGpuAdapter::Impl {
         std::map<const GeoUnitPhysParams*,uint32_t> material_indices;
         std::vector<gpu::SceneInstance> result;
         auto makeMesh=[&](const std::vector<Vec3>& triangles,const std::string& id) {
-            auto pos=vsg::vec3Array::create(triangles.size());
-            auto props=vsg::vec2Array::create(triangles.size());
-            auto mat=vsg::uintArray::create(triangles.size());
-            auto uv=vsg::vec2Array::create(triangles.size());
-            auto slots=vsg::uintArray::create(triangles.size());
-            auto indices=vsg::uintArray::create(triangles.size());
+            auto mesh=std::make_shared<gpu::SensorMesh>();
+            mesh->positions.resize(triangles.size());mesh->thermal.resize(triangles.size());
+            mesh->material.resize(triangles.size());mesh->indices.resize(triangles.size());
             for(std::size_t t=0;t<triangles.size()/3;++t) {
                 const auto* physical=parameters->findFace(id,uint32_t(t));
-                uint32_t material=0; vsg::vec2 thermal(290,.92f);
+                uint32_t material=0; glm::vec2 thermal(290,.92f);
                 if(physical) {
                     gpu::RadarMaterial value;
                     value.emissivity=physical->ir_emissivity[0]; value.eps_lwir=physical->ir_emissivity[0];
@@ -92,12 +89,10 @@ struct SimulationGpuAdapter::Impl {
                 }
                 for(std::size_t k=0;k<3;++k) {
                     const auto i=3*t+k; const auto& v=triangles[i];
-                    (*pos)[i]={v.x,v.y,v.z}; (*props)[i]=thermal; (*mat)[i]=material;
-                    (*uv)[i]={0,0}; (*slots)[i]=0; (*indices)[i]=uint32_t(i);
+                    mesh->positions[i]={v.x,v.y,v.z};mesh->thermal[i]=thermal;
+                    mesh->material[i]=material;mesh->indices[i]=uint32_t(i);
                 }
             }
-            auto mesh=vsg::VertexIndexDraw::create(); mesh->assignArrays({pos,props,mat,uv,slots});
-            mesh->assignIndices(indices); mesh->indexCount=uint32_t(triangles.size()); mesh->instanceCount=1;
             return mesh;
         };
         for(const auto& body:input) {
@@ -119,29 +114,29 @@ struct SimulationGpuAdapter::Impl {
             constexpr float e=200000;
             const std::vector<Vec3> vertices{{-e,0,-e},{e,0,-e},{e,0,e},{-e,0,-e},{e,0,e},{-e,0,e}};
             gpu::SceneInstance instance; instance.id="__physics_ground_"+std::to_string(i);
-            instance.geometry=makeMesh(vertices,instance.id); instance.transform=vsg::translate(0.,grounds[i],0.);
+            instance.geometry=makeMesh(vertices,instance.id); instance.transform=glm::translate(glm::dmat4(1.),{0.,grounds[i],0.});
             result.push_back(std::move(instance));
         }
         if(result.empty()) throw std::runtime_error("GPU scene has no authoritative physics geometry");
         return result;
     }
-    void truth(uint32_t id,double time,gpu::GpuAperture& aperture,std::vector<vsg::dmat4>& transforms,std::vector<bool>& visible) {
+    void truth(uint32_t id,double time,gpu::GpuAperture& aperture,std::vector<glm::dmat4>& transforms,std::vector<bool>& visible) {
         Simulation::SensorPose pose;
         if(!simulation.sampleSensorPose(id,time,pose)) throw std::runtime_error("GPU aperture truth unavailable at "+std::to_string(time));
         const auto bounds=footprints.at(id);simulation.validateEarthMeasurement(pose,bounds[0],bounds[1],bounds[2]);
-        aperture={pose.position,pose.direction,pose.up};
+        aperture={(pose.position),(pose.direction),(pose.up)};
         for(const auto& body:bodies) {
             simcore::RigidState state;
             if(!simulation.physics()->sampleBody(body,time,state))
                 throw std::runtime_error("GPU body truth unavailable for "+body+" at "+std::to_string(time));
             transforms.push_back(state.matrix()); visible.push_back(true);
         }
-        for(double height:grounds) { transforms.push_back(vsg::translate(pose.position.x,height,pose.position.z)); visible.push_back(true); }
+        for(double height:grounds) { transforms.push_back(glm::translate(glm::dmat4(1.),{pose.position.x,height,pose.position.z})); visible.push_back(true); }
     }
     gpu::EnvAnswer answer(uint32_t id,double time,const gpu::BandSpec& band) {
         const auto snapshot=simulation.physics()->snapshot();
         const auto epoch=simcore::parseUtcEpoch(snapshot->epoch_utc);
-        rockyenv::EnvFrame frame; frame.model=simcore::geo::makeEnuToWorldMatrix(snapshot->anchor);
+        gpu::WeatherObservation frame; frame.model=simcore::geo::nativegeo::makeEnuToWorldMatrix(snapshot->anchor);
         frame.year=epoch.year; frame.month=epoch.month; frame.day=epoch.day; frame.hours_utc=epoch.hours()+time/3600.; frame.time_sec=time;
         auto weather=scenario.value("atmosphere",nlohmann::json::object());
         weather.update(scenario.value("environment",nlohmann::json::object()));
@@ -154,7 +149,7 @@ struct SimulationGpuAdapter::Impl {
         gpu::EnvRequest request; request.band=band; request.sim_time=time; request.hours_utc=frame.hours_utc;
         request.alt=pose.position.y; request.lat=snapshot->anchor.lat_deg; request.lon=snapshot->anchor.lon_deg;
         request.los_el_deg=std::asin(std::clamp(pose.direction.y,-1.,1.))*180/M_PI;
-        return environment.answer(request);
+        return environment.answerAtmosphere(request);
     }
 };
 
@@ -188,7 +183,7 @@ SimulationGpuAdapter::SimulationGpuAdapter(Simulation& simulation,PhysParamManag
             p.n_fast=signal.value("range_gates",512u); p.bandwidth_hz=signal.value("chirp_bandwidth",30e6);
             p.pulse_width_s=signal.value("chirp_duration",1e-6); p.sample_rate_hz=signal.value("fs",p.bandwidth_hz);
             p.range_max_m=description.range_m; p.fov_h_deg=spec.profile.fov_deg;
-            p.fov_v_deg=2*std::atan(std::tan(vsg::radians(p.fov_h_deg)*.5)*p.height/p.width)*180/M_PI;
+            p.fov_v_deg=2*std::atan(std::tan(glm::radians(p.fov_h_deg)*.5)*p.height/p.width)*180/M_PI;
             p.beam_width_rad=description.beam_width; spec.radar=p; spec.echo_only=description.type=="sar";
             spec.radar->transmit_power_w=description.power;
             impl_->types[spec.id]=spec.echo_only ? SensorType::SAR : SensorType::RADAR;

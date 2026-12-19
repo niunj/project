@@ -1,3 +1,4 @@
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 #include <vsgraysim/earth/EnvironmentTerrain.h>
 #include <algorithm>
 #include <cmath>
@@ -20,7 +21,7 @@ float EnvironmentTerrain::waterBedENU(double x,double z,float level) const {
 }
 
 vsg::vec3 EnvironmentTerrain::normalENU(double x,double z) const {
-    return surface_ ? vsg::vec3(surface_->sampleLocal(x,z).normal) : vsg::vec3(0,1,0);
+    return surface_ ? vsg::vec3(simcore::toScene(surface_->sampleLocal(x,z).normal)) : vsg::vec3(0,1,0);
 }
 
 bool EnvironmentTerrain::isLand(double x,double z,float level) const {

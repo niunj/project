@@ -1,10 +1,9 @@
 #pragma once
 #include <vsgraysim/earth/EarthSurface.h>
+#include <vsgraysim/earth/GlassSlab.h>
 #include <vsgraysim/earth/SceneWeather.h>
-#include <vsg/nodes/Group.h>
-#include <vsg/maths/box.h>
-#include <vsg/maths/quat.h>
-#include <vsg/nodes/MatrixTransform.h>
+#include <glm/vec3.hpp>
+#include <vsgraysim/earth/VoxelSpatialMath.h>
 #include <functional>
 #include <map>
 #include <memory>
@@ -15,36 +14,38 @@
 #include <future>
 #include <atomic>
 
+namespace vsgraysim::world { struct WorldAssets; }
+namespace vsgraysim::render { struct PublishedCloudVolume; }
 namespace vsgraysim::earth {
 class VoxelTerrain;
 class VoxelTerrainPhysics;
 class VoxelEarthPatch;
 class VoxelOcean;
 class VoxelSensorMaterials;
-class SurfaceClusterDisplay;
 struct VoxelBodySettings {
     std::string motion="prescribed"; // prescribed / static / dynamic
     bool fracture=false,anchorAll=false;
     double fractureEnergyPerArea=1000.; // J/m² per face bond
     double friction=.6,restitution=.1,linearDamping=.02,angularDamping=.02;
     double ballastMassKg=0; // optional explicit point mass, separate from occupied material
-    vsg::dvec3 ballastPosition{};
+    glm::dvec3 ballastPosition{};
     double crushRadius=0., crushYieldSpeed=4., crushMaxStrain=.65;
 };
 struct VoxelRotorDrive {
     std::string carrier;
-    vsg::dvec3 pivot{}; // carrier-local metres, with the rotor mesh centred at its hub
-    vsg::dvec3 axis{0.,1.,0.};
+    glm::dvec3 pivot{}; // carrier-local metres, with the rotor mesh centred at its hub
+    glm::dvec3 axis{0.,1.,0.};
     double rpm=0.,phaseDeg=0.;
     double startSeconds=0.,spinUpSeconds=0.;
     bool waterJet=false;
+    double stopSeconds=0.,spinDownSeconds=0.; // optional authored shutdown; zero stop means continuously driven
     double rpmAt(double seconds) const;
     double angleAt(double seconds) const; // radians
 };
 struct VoxelPoseKeyframe {
     double seconds;
-    vsg::dvec3 position;
-    vsg::dquat rotation;
+    glm::dvec3 position;
+    glm::dquat rotation{1.,0.,0.,0.};
 };
 enum class VoxelMotionResponse { None, Waves, Gusts };
 struct VoxelSceneObject {
@@ -54,36 +55,47 @@ struct VoxelSceneObject {
     std::shared_ptr<const VoxelEarthPatch> earth;
     EarthSurfaceSnapshotPtr geometry;
     std::string terrainMode="voxel"; // hd (static clipped DEM) / voxel
-    vsg::dmat4 basePose;
-    vsg::dvec3 velocity{};
-    vsg::dvec3 angularVelocity{}; // world radians/s; velocity is model-origin velocity
+    glm::dmat4 basePose{1.};
+    glm::dvec3 velocity{};
+    glm::dvec3 angularVelocity{}; // world radians/s; velocity is model-origin velocity
     VoxelBodySettings body;
     std::optional<VoxelRotorDrive> rotor;
     std::shared_ptr<const std::vector<VoxelPoseKeyframe>> poseTrack;
     VoxelMotionResponse motionResponse=VoxelMotionResponse::None;
-    std::set<uint32_t> anchors;
+    // Adjacent snapshots often share many static Earth support cells.
+    const std::set<uint32_t>& anchors() const {
+        static const std::set<uint32_t> empty;
+        return anchors_?*anchors_:empty;
+    }
+    void replaceAnchors(std::set<uint32_t> cells) {
+        anchors_=cells.empty()?nullptr:std::make_shared<const std::set<uint32_t>>(std::move(cells));
+    }
     std::set<uint64_t> brokenBonds; // cell*3 + positive axis
     std::string parentId;
     uint64_t motionOriginTick=0;
     uint64_t crushedAtTick=0;
     nlohmann::json material,provenance;
+    GlassSlab glassSlab;
     std::shared_ptr<const VoxelSensorMaterials> sensorMaterials;
-    vsg::dmat4 pose(uint64_t tick,double fixedStep) const;
+    glm::dmat4 pose(uint64_t tick,double fixedStep) const;
     double massKg() const;
-    vsg::dbox localBounds() const;
-    vsg::dvec3 localCentreOfMass() const;
+    VoxelBounds localBounds() const;
+    glm::dvec3 localCentreOfMass() const;
     const EarthSurfaceSnapshot& surface() const;
+private:
+    std::shared_ptr<const std::set<uint32_t>> anchors_;
 };
 struct VoxelContact {
     std::string a,b;
-    vsg::dvec3 pointA{},pointB{},normalOnB{};
+    glm::dvec3 pointA{},pointB{},normalOnB{};
     double impulseNs=0,penetrationM=0;
 };
 /// Visit changed column spans and their geometry neighbors for the same static
 /// Earth patch. Returns false if the caller must rebuild all derived data.
 bool visitVoxelEarthChangedColumns(const VoxelSceneObject& before,const VoxelSceneObject& after,
-                                  const std::function<void(const vsg::dbox&)>& visit);
+                                  const std::function<void(const VoxelBounds&)>& visit);
 struct VoxelSceneSnapshot {
+    std::shared_ptr<const render::PublishedCloudVolume> publishedCloud; // transient display publication
     std::shared_ptr<const VoxelOcean> ocean;
     uint64_t revision=0,contentRevision=0,tick=0;
     double fixedStep=0.02;
@@ -91,13 +103,14 @@ struct VoxelSceneSnapshot {
     nlohmann::json utcOrigin={{"year",2026},{"month",9},{"day",10},{"hours_utc",4.}};
     SceneWeather weather;
     std::map<std::string,VoxelSceneObject> objects;
-    vsg::dvec3 gravity{0,-9.81,0};
+    glm::dvec3 gravity{0,-9.81,0};
     uint64_t nextFragment=1;
     std::vector<VoxelContact> contacts;
     nlohmann::json journal=nlohmann::json::array();
     nlohmann::json loadDiagnostics=nlohmann::json::array(); // transient preparation results, not physical/checkpoint state
     nlohmann::json scenePresentation; // transient read-only broker data, bound to tick and revision
     double sampleTime=-1.; // transient interpolated measurement state, never a checkpoint
+    std::shared_ptr<const world::WorldAssets> visualAssets; // transient, excluded from physics and checkpoints
     double timeSeconds() const {return sampleTime>=0?sampleTime:double(tick)*fixedStep;}
 };
 using VoxelSceneSnapshotPtr=std::shared_ptr<const VoxelSceneSnapshot>;
@@ -112,7 +125,14 @@ struct VoxelSceneReader {
     std::function<void(const std::string&,std::function<void(VoxelSceneSnapshotPtr)>)> addParticipant;
     std::function<void(const std::string&)> removeParticipant;
 };
-struct VoxelSceneHit {std::string object;double distance=0;vsg::dvec3 position{},normal{};};
+struct VoxelSceneHit {std::string object;double distance=0;glm::dvec3 position{},normal{};};
+struct VoxelSurfaceCell {
+    std::array<int,3> index;
+    glm::dvec3 center;
+    double size;
+};
+std::optional<VoxelSurfaceCell> pickVoxelSurfaceCell(const VoxelSceneObject&,const glm::dvec3& localOrigin,
+                                                    const glm::dvec3& localDirection,double localRange);
 
 /// Owner-thread edits and stepping; snapshots may be retained/read concurrently.
 /// A failed transaction or publication preparation leaves state and events intact.
@@ -141,7 +161,7 @@ public:
     std::vector<VoxelSceneSnapshotPtr> history() const;
     bool paused() const;
     void setPaused(bool);
-    /// Paused authoring only. Commands: add/remove/place/material/sensor_materials, target_properties, sensor_paint and terrain_brush.
+    /// Paused authoring. Includes terrain_brush, voxel_boolean, visual_paint and sensor_paint.
     void edit(const nlohmann::json& commands,uint64_t expectedRevision,VoxelSceneSnapshotPtr prepared={});
     // Undo a paused authoring transaction using its pre-edit snapshot.
     void restoreAuthored(VoxelSceneSnapshotPtr,uint64_t expectedRevision);
@@ -165,27 +185,20 @@ public:
     void setPreparePublication(std::function<void(VoxelSceneSnapshotPtr)>);
     void addPublicationParticipant(const std::string& key,std::function<void(VoxelSceneSnapshotPtr)>);
     void removePublicationParticipant(const std::string& key);
-    std::optional<VoxelSceneHit> rigidRaycast(const vsg::dvec3&,const vsg::dvec3&,double);
+    std::optional<VoxelSceneHit> rigidRaycast(const glm::dvec3&,const glm::dvec3&,double);
     nlohmann::json checkpoint() const;
+    nlohmann::json checkpointForWorker() const;
     void saveCheckpoint(const std::string& path) const;
-    std::optional<VoxelSceneHit> raycast(const vsg::dvec3& origin,const vsg::dvec3& direction,double distance) const;
+    std::optional<VoxelSceneHit> raycast(const glm::dvec3& origin,const glm::dvec3& direction,double distance) const;
 private:
+    friend class VoxelLiveArchiveReader;
+    struct LiveGeometry;
+    static std::unique_ptr<VoxelScene> load(const nlohmann::json&,const std::string&,const LiveGeometry*);
+    nlohmann::json checkpoint(bool shareVolumes) const;
     VoxelScene();
     struct Impl;std::unique_ptr<Impl> impl_;
 };
 VoxelSceneReader readVoxelScene(VoxelScene&);
-struct VoxelSceneDisplay {
-    vsg::ref_ptr<vsg::Group> node;
-    std::map<std::string,vsg::ref_ptr<vsg::MatrixTransform>> placements;
-    struct Drawing{EarthSurfaceSnapshotPtr source;nlohmann::json material;vsg::ref_ptr<vsg::Node> node;bool externalLighting=false,terrain=false;};
-    std::map<std::string,Drawing> drawings;
-    std::optional<size_t> contextDrawable;
-    std::shared_ptr<SurfaceClusterDisplay> clusters;
-    size_t reusedDrawings=0,builtDrawings=0;
-    uint64_t contentRevision=0;
-    void sync(const VoxelSceneSnapshot&);
-};
-VoxelSceneDisplay makeVoxelSceneDisplay(const VoxelSceneSnapshot&,const VoxelSceneDisplay* reuse=nullptr,bool externalOceanLighting=false);
-std::optional<VoxelSceneHit> raycastVoxelScene(const VoxelSceneSnapshot&,const vsg::dvec3&,const vsg::dvec3&,double,
+std::optional<VoxelSceneHit> raycastVoxelScene(const VoxelSceneSnapshot&,const glm::dvec3&,const glm::dvec3&,double,
     bool terrainOnly=false,std::string_view objectId={});
 }

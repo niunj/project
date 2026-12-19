@@ -1,5 +1,5 @@
 #include "UsdVoxelImport.h"
-#include "../../src/earth/AssimpVoxelImport.h"
+
 
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/usd/sdf/assetPath.h>
@@ -11,7 +11,7 @@
 #include <pxr/usd/usdGeom/xformCache.h>
 #include <pxr/usd/usdShade/materialBindingAPI.h>
 #include <pxr/usd/usdShade/shader.h>
-#include <vsg/all.h>
+
 
 #include <algorithm>
 #include <array>
@@ -57,16 +57,16 @@ Primvar<Array> readPrimvar(const usd::UsdGeomPrimvarsAPI& api, const usd::TfToke
 }
 
 struct Material {
-    vsg::vec4 diffuse{1, 1, 1, 1};
-    vsg::vec3 emissive{};
+    glm::vec4 diffuse{1, 1, 1, 1};
+    glm::vec3 emissive{};
     float roughness = .5f, metallic = 0.f;
     usd::TfToken uv{"st"};
-    vsg::ref_ptr<vsg::Data> image, normal;
+    assets::ImagePtr image, normal, emissionImage;
     bool bound = false;
 };
 
-vsg::ref_ptr<vsg::Data> readTexture(const usd::UsdShadeInput& input, bool srgb, usd::TfToken& uv,
-                                  bool& haveUV, std::map<std::pair<std::string, bool>, vsg::ref_ptr<vsg::Data>>& images) {
+assets::ImagePtr readTexture(const usd::UsdShadeInput& input, bool srgb, usd::TfToken& uv,
+                                  bool& haveUV, std::map<std::pair<std::string, bool>, assets::ImagePtr>& images) {
     if (!input || !input.HasConnectedSource()) return {};
     usd::UsdShadeConnectableAPI source;
     usd::TfToken output;
@@ -107,26 +107,26 @@ vsg::ref_ptr<vsg::Data> readTexture(const usd::UsdShadeInput& input, bool srgb, 
     if (path.empty() && std::filesystem::path(asset.GetAssetPath()).is_absolute()) path = asset.GetAssetPath();
     if (path.empty()) invalid(texture.GetPrim(), "cannot resolve texture " + asset.GetAssetPath());
     auto [entry, inserted] = images.try_emplace({path, srgb});
-    if (inserted) entry->second = loadVoxelTexture(path, srgb);
+    if (inserted) entry->second = assets::readImage(path,srgb?assets::TextureEncoding::Srgb:assets::TextureEncoding::Data);
     if (!entry->second) invalid(texture.GetPrim(), "cannot decode texture " + path);
     return entry->second;
 }
 
-vsg::dvec3 canonical(const usd::GfVec3d& v, bool zUp) {
+glm::dvec3 canonical(const usd::GfVec3d& v, bool zUp) {
     if (zUp) return {v[0], v[2], -v[1]};
     return {v[0], v[1], v[2]};
 }
 
 // Project a simple polygon to its dominant plane, then clip concave ears.
-std::vector<std::array<size_t, 3>> triangulate(const std::vector<vsg::dvec3>& points, const usd::UsdPrim& prim) {
+std::vector<std::array<size_t, 3>> triangulate(const std::vector<glm::dvec3>& points, const usd::UsdPrim& prim) {
     if (points.size() == 3) return {{0, 1, 2}};
-    vsg::dvec3 normal{};
+    glm::dvec3 normal{};
     for (size_t i = 1; i + 1 < points.size(); ++i)
-        normal += vsg::cross(points[i] - points.front(), points[i + 1] - points.front());
+        normal += glm::cross(points[i] - points.front(), points[i + 1] - points.front());
     size_t axis = 0;
     for (size_t j = 1; j < 3; ++j) if (std::abs(normal[j]) > std::abs(normal[axis])) axis = j;
     const auto turn = [&](size_t a, size_t b, size_t c) {
-        return vsg::cross(points[b] - points[a], points[c] - points[a])[axis] * (normal[axis] < 0 ? -1 : 1);
+        return glm::cross(points[b] - points[a], points[c] - points[a])[axis] * (normal[axis] < 0 ? -1 : 1);
     };
     const double epsilon = std::abs(normal[axis]) * 1e-12;
     if (!(epsilon > 0)) invalid(prim, "degenerate polygon");
@@ -156,24 +156,17 @@ std::vector<std::array<size_t, 3>> triangulate(const std::vector<vsg::dvec3>& po
 }
 
 struct Batch {
-    std::vector<vsg::dvec3> points;
-    std::vector<vsg::vec3> normals;
-    std::vector<vsg::vec2> uv;
-    std::vector<vsg::vec4> colors;
+    std::vector<glm::dvec3> points;
+    std::vector<glm::vec3> normals;
+    std::vector<glm::vec2> uv;
+    std::vector<glm::vec4> colors;
 };
-
-template<class Array, class Items>
-vsg::ref_ptr<Array> copyArray(const Items& source) {
-    auto data = Array::create(source.size());
-    std::copy(source.begin(), source.end(), data->begin());
-    return data;
-}
 
 class Importer {
 public:
     Importer(double units, bool zUp) : units_(units), zUp_(zUp) {}
 
-    void append(const usd::UsdGeomMesh& mesh, vsg::Group& result) {
+    void append(const usd::UsdGeomMesh& mesh, const glm::dmat4& transform,const assets::CornerSink& emit) {
         const auto prim = mesh.GetPrim();
         const auto matrix = xforms_.GetLocalToWorldTransform(prim);
         const double determinant = matrix.GetDeterminant3();
@@ -194,11 +187,11 @@ public:
             mesh.GetSubdivisionSchemeAttr().Get(&scheme) && scheme != usd::UsdGeomTokens->none)
             invalid(prim, "tessellate authored subdivision before voxel import");
 
-        std::vector<vsg::dvec3> worldPoints;
+        std::vector<glm::dvec3> worldPoints;
         worldPoints.reserve(points.size());
         for (const auto& p : points) {
             const auto value = canonical(matrix.Transform(usd::GfVec3d(p)), zUp_) * units_;
-            if (!std::isfinite(vsg::length(value))) invalid(prim, "nonfinite mesh point");
+            if (!std::isfinite(glm::length(value))) invalid(prim, "nonfinite mesh point");
             worldPoints.push_back(value);
         }
         usd::UsdGeomPrimvarsAPI primvars(prim);
@@ -249,9 +242,9 @@ public:
             auto [uvSet, inserted] = uvSets.try_emplace(material.uv);
             if (inserted) uvSet->second = readPrimvar<usd::VtVec2fArray>(primvars, material.uv);
             const auto& uv = uvSet->second;
-            if (uv.values.empty() && (material.image || material.normal))
+            if (uv.values.empty() && (material.image || material.normal || material.emissionImage))
                 invalid(prim, "missing texture coordinates " + material.uv.GetString());
-            std::vector<vsg::dvec3> polygon;
+            std::vector<glm::dvec3> polygon;
             polygon.reserve(count);
             for (size_t i = 0; i < count; ++i) polygon.push_back(worldPoints[indices[firstCorner + i]]);
             for (auto triangle : triangulate(polygon, prim)) {
@@ -261,8 +254,8 @@ public:
                     batch.points.push_back(polygon[i]);
                     if (!normals.values.empty()) {
                         auto n = canonical(normalMatrix.TransformDir(usd::GfVec3d(normals.at(face, firstCorner+i, point, prim))), zUp_);
-                        if (!std::isfinite(vsg::length(n))) invalid(prim, "nonfinite mesh normal");
-                        if (vsg::length(n) > 0) n = vsg::normalize(n);
+                        if (!std::isfinite(glm::length(n))) invalid(prim, "nonfinite mesh normal");
+                        if (glm::length(n) > 0) n = glm::normalize(n);
                         batch.normals.emplace_back(n);
                     }
                     if (!uv.values.empty()) {
@@ -281,24 +274,30 @@ public:
 
         for (const auto& [path, batch] : batches) {
             const auto& material = materials.at(path);
-            auto draw = vsg::VertexIndexDraw::create();
-            draw->assignArrays({copyArray<vsg::dvec3Array>(batch.points)});
-            // The voxel collector uses the full position array for unindexed draws.
-            draw->indexCount = uint32_t(batch.points.size());
-            draw->instanceCount = 1;
-            if (!batch.normals.empty()) draw->setObject("voxel.import.normal", copyArray<vsg::vec3Array>(batch.normals));
-            if (!batch.uv.empty()) draw->setObject("voxel.import.uv", copyArray<vsg::vec2Array>(batch.uv));
-            if (!batch.colors.empty()) draw->setObject("voxel.import.color", copyArray<vsg::vec4Array>(batch.colors));
-            if (material.image) draw->setObject("voxel.import.image", material.image);
-            if (material.normal) draw->setObject("voxel.import.normal_image", material.normal);
-            draw->setValue("voxel.import.diffuse", material.diffuse);
-            draw->setValue("voxel.import.emissive", material.emissive);
-            draw->setValue("voxel.import.roughness", material.roughness);
-            draw->setValue("voxel.import.metallic", material.metallic);
-            draw->setValue("voxel.import.appearance", material.bound || !batch.colors.empty());
-            result.addChild(draw);
+            assets::Corner corner;
+            corner.present=material.bound||!batch.colors.empty();
+            corner.emissive=material.emissive;
+            corner.metallic=material.metallic;
+            corner.roughness=material.roughness;
+            corner.image=material.image;
+            corner.normalImage=material.normal;
+            corner.emissionImage=material.emissionImage;
+            if(corner.image)corner.baseEncoding=corner.image->encoding;
+            if(corner.emissionImage)corner.emissionEncoding=corner.emissionImage->encoding;
+            const auto normalTransform=glm::transpose(glm::inverse(glm::dmat3(transform)));
+            for(size_t i=0;i<batch.points.size();++i) {
+                corner.color=material.diffuse;
+                if(!batch.colors.empty())corner.color*=batch.colors[i];
+                if(!batch.uv.empty())corner.uv=batch.uv[i];
+                if(!batch.normals.empty()) {
+                    const auto n=normalTransform*glm::dvec3(batch.normals[i]);
+                    corner.normal=glm::length(n)>0.?glm::vec3(glm::normalize(n)):glm::vec3(0);
+                }
+                emit(glm::dvec3(transform*glm::dvec4(batch.points[i],1.)),corner);
+            }
         }
     }
+    size_t triangles() const {return triangleCount_;}
 
 private:
     Material readMaterial(const usd::UsdShadeMaterial& material) {
@@ -320,17 +319,20 @@ private:
         };
         float opacity = 1.f;
         scalar("opacity", opacity);
-        result.diffuse = vsg::vec4(rgb[0],rgb[1],rgb[2],opacity);
+        result.diffuse = glm::vec4(rgb[0],rgb[1],rgb[2],opacity);
         bool haveUV = false;
         result.image = readTexture(diffuse, true, result.uv, haveUV, images_);
-        if (result.image) result.diffuse = vsg::vec4(1,1,1,opacity);
+        if (result.image) result.diffuse = glm::vec4(1,1,1,opacity);
         result.normal = readTexture(shader.GetInput(usd::TfToken("normal")), false, result.uv, haveUV, images_);
         scalar("metallic", result.metallic);
         scalar("roughness", result.roughness);
         if (const auto input = shader.GetInput(usd::TfToken("emissiveColor"))) {
-            if (input.HasConnectedSource() || !input.Get(&rgb))
-                invalid(shader.GetPrim(), "expected a color value for emissiveColor");
-            result.emissive = {rgb[0],rgb[1],rgb[2]};
+            result.emissionImage=readTexture(input,true,result.uv,haveUV,images_);
+            if (result.emissionImage) result.emissive={1,1,1};
+            else {
+                if (!input.Get(&rgb)) invalid(shader.GetPrim(), "expected a color value for emissiveColor");
+                result.emissive={rgb[0],rgb[1],rgb[2]};
+            }
         }
         return result;
     }
@@ -339,23 +341,21 @@ private:
     bool zUp_;
     usd::UsdGeomXformCache xforms_;
     size_t triangleCount_ = 0;
-    std::map<std::pair<std::string,bool>, vsg::ref_ptr<vsg::Data>> images_;
+    std::map<std::pair<std::string,bool>, assets::ImagePtr> images_;
 };
 }
 
-vsg::ref_ptr<vsg::Node> loadUsdVoxelMesh(const std::string& path) {
+void streamUsdVoxelMesh(const std::string& path,const glm::dmat4& transform,const assets::CornerSink& emit) {
     const auto stage = usd::UsdStage::Open(path);
     if (!stage) throw std::runtime_error("cannot open USD model: " + path);
     const double units = usd::UsdGeomGetStageMetersPerUnit(stage);
     if (!std::isfinite(units) || units <= 0) throw std::runtime_error("invalid USD metersPerUnit: " + path);
     Importer importer(units, usd::UsdGeomGetStageUpAxis(stage) == usd::UsdGeomTokens->z);
-    auto result = vsg::Group::create();
     for (const auto& prim : stage->Traverse(usd::UsdTraverseInstanceProxies())) {
         if (const usd::UsdGeomMesh mesh{prim}; mesh && mesh.ComputeVisibility() != usd::UsdGeomTokens->invisible &&
             mesh.ComputePurpose() != usd::UsdGeomTokens->guide && mesh.ComputePurpose() != usd::UsdGeomTokens->proxy)
-            importer.append(mesh, *result);
+            importer.append(mesh,transform,emit);
     }
-    if (result->children.empty()) throw std::runtime_error("USD model has no visible render mesh: " + path);
-    return result;
-}
+    if (!importer.triangles()) throw std::runtime_error("USD model has no visible render mesh: " + path);
+ }
 }

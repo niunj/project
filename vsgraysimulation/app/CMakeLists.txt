@@ -1,7 +1,7 @@
 # ---------------------------------------------------------------------------
 # vsgraysim 进程入口点
 #
-# 每个软件为独立进程, 通过 QProcess 由 Launcher 启动管理。
+# 每个软件为独立进程, 通过 ProcessRuntime 由 Launcher 启动管理。
 # 所有 GUI 窗口代码在 vsgraysim_gui_lib (STATIC) 中,
 # 3D 视口代码在 vsgraysim_viewport3d (OBJECT) 中。
 # -----------------------------------------------------------------------------
@@ -9,15 +9,12 @@
 # ---- 1. Launcher 进程管理器 ----
 add_executable(vsgraysim_launcher
     launcher/main.cpp
+    ../gui/LauncherWindow.cpp
+    ../gui/HealthPanel.cpp
 )
-target_link_libraries(vsgraysim_launcher PRIVATE
-    vsgraysim_gui_lib
-    vsgraysim_algo
-    vsgraysim_ipc
-    vsgraysim_telemetry
-    vsgraysim_common
-    Qt6::Widgets
-)
+target_include_directories(vsgraysim_launcher PRIVATE "${CMAKE_SOURCE_DIR}/gui")
+target_link_libraries(vsgraysim_launcher PRIVATE vsgraysim::process_runtime Qt6::Widgets Threads::Threads spdlog::spdlog)
+target_compile_definitions(vsgraysim_launcher PRIVATE QT6_PLUGIN_PATH="${QT6_PREFIX}/plugins")
 set_target_properties(vsgraysim_launcher PROPERTIES
     AUTOMOC ON
     AUTOUIC ON
@@ -31,7 +28,7 @@ target_link_libraries(vsgraysim_scene_designer PRIVATE
     vsgraysim_gui_lib
     vsgraysim_viewport3d
     vsgraysim_algo
-    vsgraysim_core
+    vsgraysim_runtime
     vsgraysim_ipc
     vsgraysim_telemetry
     vsgraysim_common
@@ -51,7 +48,7 @@ target_link_libraries(vsgraysim_sim_control PRIVATE
     vsgraysim_gui_lib
     vsgraysim_viewport3d
     vsgraysim_algo
-    vsgraysim_core
+    vsgraysim_runtime
     vsgraysim_ipc
     vsgraysim_telemetry
     vsgraysim_platform
@@ -66,15 +63,17 @@ set_target_properties(vsgraysim_sim_control PROPERTIES
 # ---- 5. 统一显控工作台 (装订式工作模式, 由导航页以 --assemble 启动) ----
 add_executable(vsgraysim_control
     control/main.cpp
+    control/ServiceConnection.cpp
 )
 target_link_libraries(vsgraysim_control PRIVATE
     vsgraysim_gui_lib
     vsgraysim_algo
-    vsgraysim_core
+    vsgraysim_runtime
     vsgraysim_ipc
     vsgraysim_telemetry
     vsgraysim_common
     Qt6::Widgets
+    Qt6::Network
 )
 set_target_properties(vsgraysim_control PROPERTIES
     AUTOMOC ON
@@ -91,7 +90,7 @@ target_link_libraries(vsgraysim_env_lab PRIVATE
     vsgraysim_gui_lib
     vsgraysim_viewport3d
     vsgraysim_algo
-    vsgraysim_core
+    vsgraysim_runtime
     vsgraysim_ipc
     vsgraysim_telemetry
     vsgraysim_common
@@ -108,13 +107,24 @@ target_include_directories(vsgraysim_env_lab PRIVATE
 # ---- 体素场景工坊: authoring / deterministic runtime / checkpoints ----
 add_executable(vsgraysim_voxel_workshop voxel_workshop/main.cpp)
 target_link_libraries(vsgraysim_voxel_workshop PRIVATE
-    vsgraysim_gui_lib vsgraysim_viewport3d vsgraysim_core
+    vsgraysim_gui_lib vsgraysim_viewport3d vsgraysim_runtime
     vsgraysim_algo vsgraysim_ipc vsgraysim_telemetry vsgraysim_common Qt6::Widgets)
 set_target_properties(vsgraysim_voxel_workshop PROPERTIES AUTOMOC ON AUTOUIC ON)
 
 if(TARGET vsgraysim_sim_service)
-    add_executable(vsgraysim_web_view web_view/main.cpp)
-    target_link_libraries(vsgraysim_web_view PRIVATE vsgraysim_gui_lib vsgraysim_viewport3d vsgraysim_deployment_adapter Qt6::Widgets)
+    add_library(vsgraysim_native_model_studio STATIC web_view/NativeModelStudio.cpp)
+    target_link_libraries(vsgraysim_native_model_studio PUBLIC vsgraysim_voxel_vulkan vsgraysim_native_publication)
+    if(BUILD_TESTING)
+        add_executable(sim_native_model_studio_tests ../tests/native_model_studio_tests.cpp)
+        target_link_libraries(sim_native_model_studio_tests PRIVATE vsgraysim_native_model_studio)
+        add_test(NAME native_model_studio COMMAND sim_native_model_studio_tests)
+        set_tests_properties(native_model_studio PROPERTIES TIMEOUT 120)
+    endif()
+    add_executable(vsgraysim_web_view web_view/main.cpp web_view/ModelSensorPreview.cpp)
+    target_link_libraries(vsgraysim_web_view PRIVATE vsgraysim::process_runtime vsgraysim_native_model_studio)
+    target_link_libraries(vsgraysim_web_view PRIVATE vsgraysim_view_environment)
+    target_link_libraries(vsgraysim_web_view PRIVATE vsgraysim_engine_sdk vsgraysim::video
+        vsgraysim_deployment_adapter vsgraysim_native_publication Qt6::Widgets)
     set_target_properties(vsgraysim_web_view PROPERTIES BUILD_RPATH "${VSGRAYSIM_GUI_RPATH_DIRS}")
     target_link_options(vsgraysim_web_view PRIVATE "-Wl,--disable-new-dtags")
     target_compile_definitions(vsgraysim_web_view PRIVATE QT6_PLUGIN_PATH="${QT6_PREFIX}/plugins")
@@ -123,7 +133,7 @@ if(TARGET vsgraysim_sim_service)
 endif()
 
 # ---- 公共 RPATH 设置 ----
-foreach(_tgt vsgraysim_launcher vsgraysim_scene_designer
+foreach(_tgt vsgraysim_scene_designer
              vsgraysim_sim_control vsgraysim_control vsgraysim_voxel_workshop)
     set_target_properties(${_tgt} PROPERTIES
         BUILD_RPATH_USE_ORIGIN TRUE

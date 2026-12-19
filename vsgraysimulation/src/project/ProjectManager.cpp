@@ -17,7 +17,7 @@ ProjectManager::ProjectManager(std::shared_ptr<UndoRedoSystem> undo_redo)
 
 TerrainProductPtr ProjectManager::newTerrainProject(const std::string& name,
                                                     const std::string& crs,
-                                                    const vsg::dbox& bounds,
+                                                    const TerrainBounds& bounds,
                                                     double resolution) {
     closeProject();
 

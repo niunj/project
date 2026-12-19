@@ -2,6 +2,8 @@
 #include "../../lib/usd_bridge/SceneUsd.h"
 
 #include <algorithm>
+#include <stdexcept>
+#include <glm/gtx/matrix_decompose.hpp>
 #include <random>
 #include <sstream>
 #include <iomanip>
@@ -12,23 +14,17 @@ namespace vsgraysim {
 
 // ---- Transform ----
 
-vsg::dmat4 Transform::matrix() const {
-    vsg::dmat4 m = vsg::translate(translation);
-    m = m * vsg::rotate(rotation);
-    m = m * vsg::scale(scale);
-    return m;
+glm::dmat4 Transform::matrix() const {
+    return glm::scale(glm::translate(glm::dmat4(1.0), translation) * glm::mat4_cast(rotation), scale);
 }
 
-Transform Transform::fromMatrix(const vsg::dmat4& m) {
-    Transform t;
-    vsg::dvec3 translation;
-    vsg::dquat rotation;
-    vsg::dvec3 scale;
-    vsg::decompose(m, translation, rotation, scale);
-    t.translation = translation;
-    t.rotation = rotation;
-    t.scale = scale;
-    return t;
+Transform Transform::fromMatrix(const glm::dmat4& m) {
+    Transform result;
+    glm::dvec3 skew;
+    glm::dvec4 perspective;
+    if (!glm::decompose(m, result.scale, result.rotation, result.translation, skew, perspective))
+        throw std::invalid_argument("Cannot decompose a singular scene transform");
+    return result;
 }
 
 // ---- Query helpers ----

@@ -1,5 +1,7 @@
 #include "PlatformManager.h"
 #include "AircraftMotion.h"
+#include "PlatformMotionFactory.h"
+#include <simcore/Orientation.h>
 #include <vsgraysim/broker/FlightControl.h>
 #include <vsgraysim/layer0_phys/PhysicsEngine.h>
 #include <iostream>
@@ -17,6 +19,26 @@ FlightControlCommand command(uint32_t id,const std::string& client="pilot") {
 }
 void advance(PlatformManager& manager,PhysicsEngine& physics,double& time,double dt=.1) {
     TimeTick tick;tick.dt=dt;time+=dt;tick.sim_time=time;manager.onPreTick(tick);physics.step(dt);manager.onPostTick(tick);
+}
+void scenePose() {
+    Entity entity;
+    entity.tags = {"aircraft"};
+    entity.entity_id = "pose-check";
+    entity.world_transform.translation = {12, 800, -32};
+    entity.world_transform.rotation = simcore::bodyHeading(311, 16, -28);
+    const auto state = PlatformMotionFactory::buildInitialState(entity);
+    require(glm::length(state.matrix()[2] - entity.world_transform.matrix()[2]) < 1e-10,
+            "scene axes changed during platform creation");
+    PlatformManager manager;
+    require(manager.initialize({}), "platform initialization failed");
+    uint32_t next = 1;
+    const auto id = PlatformMotionFactory::createFromJSON(nlohmann::json(entity), manager, next);
+    require(id != 0, "could not create platform from scene JSON");
+    const auto snapshot = manager.getPlatformSnapshot(id);
+    require(std::abs(snapshot.at("yaw").get<double>() - 311) < 1e-8 &&
+            std::abs(snapshot.at("pitch").get<double>() - 16) < 1e-8 &&
+            std::abs(snapshot.at("roll").get<double>() + 28) < 1e-8,
+            "scene quaternion was not preserved in platform telemetry");
 }
 void realExecution() {
     PhysicsEngine physics;physics.setGravity({0,0,0});
@@ -127,8 +149,8 @@ void capabilitiesAndParameters() {
     controls.flight_mode="manual";controls.throttle=.9;controls.aileron=.4;controls.elevator=.2;controls.rudder=.1;EnvironmentContext env;
     for(int i=0;i<100;++i)a.update(.01,env,controls,sa);
     for(int i=0;i<200;++i)b.update(.005,env,controls,sb);
-    require(vsg::length(sa.position-sb.position)<.5 && std::abs(sa.roll-sb.roll)<.5 && std::abs(sa.pitch-sb.pitch)<.5,"manual control depends materially on integration cadence");
+    require(glm::length(sa.position-sb.position)<.5 && std::abs(sa.roll-sb.roll)<.5 && std::abs(sa.pitch-sb.pitch)<.5,"manual control depends materially on integration cadence");
     std::cout<<"PASS: capability rejection, transactional envelope validation and controller timestep consistency\n";
 }
 }
-int main(){try{realExecution();aircraftSystemsTransport();gravityAndRoute();capabilitiesAndParameters();return 0;}catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}}
+int main(){try{scenePose();realExecution();aircraftSystemsTransport();gravityAndRoute();capabilitiesAndParameters();return 0;}catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}}

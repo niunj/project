@@ -13,6 +13,7 @@ struct VoxelSensorSession::Impl {
     VoxelSceneReader scene;std::string key;GpuSensorRuntime gpu;
     const bool incremental=std::getenv("VSGRAYSIM_REFERENCE_SENSOR_ACCELERATION")==nullptr;
     VoxelSensorSession::TopologyBuild latestBuild;
+    std::function<bool(uint32_t)> topologyDemand;
     VoxelSceneSensorData active;double activeFrom=0,advancedThrough=0;
     struct Prepared {VoxelSceneSensorData data;std::unique_ptr<GpuSensorRuntime> gpu;};
     std::map<uint64_t,Prepared> pending;
@@ -32,7 +33,7 @@ struct VoxelSensorSession::Impl {
         const auto elapsed=[&]{return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();};
         Prepared staged;staged.data=makeVoxelSceneSensorData(candidate,incremental);staged.gpu=std::make_unique<GpuSensorRuntime>();
         const double dataMs=elapsed();
-        auto build=base->captureTexturedSceneBuilder(incremental);
+        auto build=base->captureTexturedSceneBuilder(incremental,topologyDemand);
         build(*staged.gpu,staged.data.instances,staged.data.materials,&staged.data.textures);
         const auto built=staged.gpu->sceneBuildStatistics();
         pending[candidate->contentRevision]=std::move(staged);
@@ -40,7 +41,7 @@ struct VoxelSensorSession::Impl {
     }
     void measure(double time,double end,const VoxelSensorSession::Aperture& aperture,
                  const GpuSensorRuntime::Environment& environment,const GpuSensorRuntime::Sink& sink,const std::function<bool(uint32_t)>& enabled) {
-        auto truth=[&](uint32_t id,double t,GpuAperture& output,std::vector<vsg::dmat4>& transforms,std::vector<bool>& masks){
+        auto truth=[&](uint32_t id,double t,GpuAperture& output,std::vector<glm::dmat4>& transforms,std::vector<bool>& masks){
             output=aperture(id,t);
             // At a topology cut the old segment is left-closed at acquisition
             // end. No geometry born at the cut may leak into an earlier exposure.
@@ -48,14 +49,14 @@ struct VoxelSensorSession::Impl {
             const auto state=scene.sample(sample);
             if(state->contentRevision!=active.snapshot->contentRevision)throw std::runtime_error("voxel measurement geometry is outside its validity interval");
             const auto& spec=specifications.at(id);
-            validateVoxelEarthView(*state,output.position,output.forward,output.up,spec.profile.fov_deg,
+            validateVoxelEarthView(*state,(output.position),(output.forward),(output.up),spec.profile.fov_deg,
                 double(spec.profile.width)/spec.profile.height,spec.radar?spec.radar->range_max_m:1e5);
             transforms.reserve(active.instances.size());masks.reserve(active.instances.size());
-            const std::string* owner=nullptr;vsg::dmat4 pose;
+            const std::string* owner=nullptr;glm::dmat4 pose;
             for(const auto& instance:active.instances) {
                 if(!owner||*owner!=instance.id) {
                     owner=&instance.id;
-                    pose=state->objects.at(instance.id).pose(state->tick,state->fixedStep);
+                    pose=(state->objects.at(instance.id).pose(state->tick,state->fixedStep));
                 }
                 transforms.push_back(pose);masks.push_back(instance.visible);
             }
@@ -77,11 +78,11 @@ struct VoxelSensorSession::Impl {
         gpu.advanceTo(time,truth,thermalEnvironment,sink,enabled,activeFrom);
     }
 };
-VoxelSensorSession::VoxelSensorSession(VoxelScene& scene,const std::vector<GpuSensorSpec>& sensors,vsg::Device* device,
-                                       const std::string& participant,std::shared_ptr<rockyenv::CloudSceneBinding> cloud)
+VoxelSensorSession::VoxelSensorSession(VoxelScene& scene,const std::vector<GpuSensorSpec>& sensors,rockyenv::sensor::SensorDevicePtr device,
+                                       const std::string& participant,std::shared_ptr<rockyenv::sensor::SensorCloudSource> cloud)
     :VoxelSensorSession(readVoxelScene(scene),sensors,device,participant,std::move(cloud)) {}
-VoxelSensorSession::VoxelSensorSession(VoxelSceneReader scene,const std::vector<GpuSensorSpec>& sensors,vsg::Device* device,
-                                       const std::string& participant,std::shared_ptr<rockyenv::CloudSceneBinding> cloud)
+VoxelSensorSession::VoxelSensorSession(VoxelSceneReader scene,const std::vector<GpuSensorSpec>& sensors,rockyenv::sensor::SensorDevicePtr device,
+                                       const std::string& participant,std::shared_ptr<rockyenv::sensor::SensorCloudSource> cloud)
     :impl_(std::make_unique<Impl>(scene,participant)) {
     if(scene.snapshot()->ocean)throw std::invalid_argument("legacy GPU sensors do not model ocean refraction/underwater spectral transport; use traceVoxelOceanScene for medium-aware geometry");
     auto& state=*impl_;state.active=makeVoxelSceneSensorData(scene.snapshot(),state.incremental);state.activeFrom=state.advancedThrough=scene.snapshot()->timeSeconds();
@@ -95,6 +96,7 @@ uint64_t VoxelSensorSession::rejectedSceneWindows()const{return impl_->gpu.rejec
 uint64_t VoxelSensorSession::contentRevision()const{return impl_->active.snapshot->contentRevision;}
 GpuSensorRuntime::Statistics VoxelSensorSession::statistics()const{return impl_->gpu.statistics();}
 VoxelSensorSession::TopologyBuild VoxelSensorSession::latestTopologyBuild()const{return impl_->latestBuild;}
+void VoxelSensorSession::setTopologyBuildDemand(std::function<bool(uint32_t)> demand){impl_->topologyDemand=std::move(demand);}
 void VoxelSensorSession::advanceTo(double time,const Aperture& aperture,const GpuSensorRuntime::Environment& environment,const GpuSensorRuntime::Sink& sink,const std::function<bool(uint32_t)>& enabled) {
     auto& state=*impl_;
     if(!aperture||!sink||!std::isfinite(time)||time<state.advancedThrough||time>state.scene.snapshot()->timeSeconds()+1e-10)throw std::invalid_argument("invalid voxel measurement target/providers");

@@ -2,11 +2,11 @@
   "format": "voxel-deployment-catalog-v1",
   "models": {
     "survey-vessel": {
-      "label": "近岸测量船",
+      "label": "CG-57 Lake Champlain 巡洋舰",
       "kind": "ship",
-      "platform_model": "surface-vessel",
-      "source": {"type":"mesh","path":"models/OceanDemo/test-vessel.vsgb","max_dimension":128,"up_axis":"y","fill_interior":true},
-      "material": {"density_kg_m3":400,"temperature_k":294,"color_rgba":[1,1,1,1]}
+      "platform_model": "cg57",
+      "source": {"type":"mesh","path":"models/CG-57/cg57.vsgb","max_dimension":512,"up_axis":"y","fill_interior":true},
+      "material": {"density_kg_m3":108.74694272395267,"temperature_k":294,"color_rgba":[1,1,1,1]}
     },
     "skywalker-x8": {
       "label": "Skywalker X8 固定翼测绘无人机",

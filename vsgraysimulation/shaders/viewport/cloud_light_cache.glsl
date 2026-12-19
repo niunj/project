@@ -1,9 +1,9 @@
 // Display-only normalized bulk condensate; poses and mass envelopes stay live.
 layout(set=0,binding=12) uniform CloudLightCache {vec4 data[218];} cloudLightCache;
 #if defined(CLOUD_LIGHT_CACHE_WRITE) || defined(CLOUD_LIGHT_FIELD_WRITE)
-layout(set=0,binding=13,std430) buffer CloudLightKeys {vec4 keys[145];} cloudLightKeys;
+layout(set=0,binding=13,std430) buffer CloudLightKeys {vec4 keys[288];} cloudLightKeys;
 #else
-layout(set=0,binding=13,std430) readonly buffer CloudLightKeys {vec4 keys[145];} cloudLightKeys;
+layout(set=0,binding=13,std430) readonly buffer CloudLightKeys {vec4 keys[288];} cloudLightKeys;
 #endif
 #ifdef CLOUD_LIGHT_CACHE_WRITE
 layout(set=0,binding=11,r32f) uniform writeonly image3D cloudLightAtlas;

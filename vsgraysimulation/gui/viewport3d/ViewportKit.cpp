@@ -2,7 +2,7 @@
 /// @brief 3D 视口共享组件库实现 (见 ViewportKit.h)。
 #include "ViewportKit.h"
 
-#include <vsg/io/read.h>
+#include <vsgraysim/core/DisplayAsset.h>
 #include <vsg/lighting/AmbientLight.h>
 #include <vsg/lighting/DirectionalLight.h>
 #include <vsg/maths/transform.h>
@@ -13,7 +13,7 @@
 #include <vsg/state/InputAssemblyState.h>
 #include <vsg/state/RasterizationState.h>
 #include <vsg/utils/Builder.h>
-#include <vsg/io/read.h>
+#include <vsgraysim/core/DisplayAsset.h>
 #include <vsg/state/ShaderStage.h>
 #include <vsg/utils/ShaderCompiler.h>
 #include <vsg/state/GraphicsPipeline.h>
@@ -45,6 +45,7 @@
 #include "vsgraysim/core/ObjLoader.h"
 
 namespace vsgraysim { namespace gui { namespace ViewportKit {
+
 
 // ---------------------------------------------------------------------------
 // Lights / paths / models
@@ -85,7 +86,7 @@ vsg::ref_ptr<vsg::Node> loadModelNode(const std::string& path,
         spdlog::error("ViewportKit::loadModelNode: missing/empty '{}'", path);
         return {};
     }
-    auto node = vsg::read_cast<vsg::Node>(path, options);
+    auto node = vsgraysim::readDisplayAsset(path, options);
     if (node) return node;
     std::string ext = p.extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(),
@@ -118,7 +119,7 @@ vsg::ref_ptr<vsg::StateGroup> makeLineSegments(
             tex->set(tx, ty, vsg::ubvec4(cr, cg, cb, 255));
 
     vsg::StateInfo si;
-    si.lighting = true;
+    si.lighting = !style.unlit;
     si.image = tex;
     auto builder = vsg::Builder::create();
     auto sg = builder->createStateGroup(si);
@@ -161,7 +162,9 @@ vsg::ref_ptr<vsg::StateGroup> makeLineSegments(
         (*idx)[i] = static_cast<uint32_t>(i);
 
     auto vid = vsg::VertexIndexDraw::create();
-    vid->assignArrays({verts, nrm, uv});
+    if (style.unlit)
+        vid->assignArrays({verts,nrm,uv,vsg::vec4Array::create(1,vsg::vec4(1.,1.,1.,1.))});
+    else vid->assignArrays({verts,nrm,uv});
     vid->assignIndices(idx);
     vid->indexCount = static_cast<uint32_t>(verts->size());
     vid->instanceCount = 1;
@@ -205,7 +208,7 @@ vsg::ref_ptr<vsg::StateGroup> makeBlendedMesh(
     }
 
     vsg::StateInfo si;
-    si.lighting  = true;
+    si.lighting  = !style.unlit;
     si.image     = tex;
     si.blending  = true;          // 半透明混合管线 (区别于线段的写法)
     auto builder = vsg::Builder::create();
@@ -214,6 +217,8 @@ vsg::ref_ptr<vsg::StateGroup> makeBlendedMesh(
     // 保持 TRIANGLE_LIST; 关闭背面剔除 (覆盖面正反视均可见), 可选深度偏移。
     auto patchStates = [&style](const auto& cmds) {
         for (auto& sc : cmds) {
+            if (auto ds = sc.template cast<vsg::DepthStencilState>(); ds && style.unlit)
+                ds->depthWriteEnable = VK_FALSE;
             if (auto rs = sc.template cast<vsg::RasterizationState>()) {
                 rs->cullMode = VK_CULL_MODE_NONE;
                 if (style.depth_bias) {
@@ -243,7 +248,10 @@ vsg::ref_ptr<vsg::StateGroup> makeBlendedMesh(
         (*idx)[i] = static_cast<uint32_t>(i);
 
     auto vid = vsg::VertexIndexDraw::create();
-    vid->assignArrays({verts, nrm, uv});
+    if (style.unlit)
+        vid->assignArrays({verts,nrm,uv,vsg::vec4Array::create(1,vsg::vec4(1.,1.,1.,1.))});
+    else
+        vid->assignArrays({verts,nrm,uv});
     vid->assignIndices(idx);
     vid->indexCount    = static_cast<uint32_t>(tri_pts.size());
     vid->instanceCount = 1;
@@ -330,7 +338,7 @@ vsg::ref_ptr<vsg::StateGroup> makeFrustumWalls(
     const vsg::dvec3& apex, const vsg::dvec3& fwd,
     const vsg::dvec3& right, const vsg::dvec3& up,
     double length, double fov_h_deg, double fov_v_deg,
-    const QColor& color, float alpha_apex, float alpha_far)
+    const QColor& color, float alpha_apex, float alpha_far, const LineStyle& style)
 {
     if (length <= 0.0) return {};
     const vsg::dvec3 fc = apex + fwd * length;                    // 远端中心
@@ -353,8 +361,7 @@ vsg::ref_ptr<vsg::StateGroup> makeFrustumWalls(
     quad(c[1], c[2]);   // 右
     quad(c[2], c[3]);   // 顶
     quad(c[3], c[0]);   // 左
-    return makeBlendedMesh(pts, uvs, color, alpha_apex, alpha_far,
-                           {/*width*/1.0f, /*depth_bias*/false});
+    return makeBlendedMesh(pts, uvs, color, alpha_apex, alpha_far,style);
 }
 
 // ---------------------------------------------------------------------------

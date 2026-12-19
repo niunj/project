@@ -22,14 +22,14 @@ BrushEngine::BrushEngine(LayerStack* layer_stack, TerrainProduct* terrain_produc
     }
 }
 
-void BrushEngine::beginStroke(const vsg::dvec3& world_pos, double pressure) {
+void BrushEngine::beginStroke(const glm::dvec3& world_pos, double pressure) {
     current_stroke_.clear();
     current_stroke_.push_back({world_pos, pressure, 0.0});
     stroke_active_ = true;
     last_stroke_record_.reset();
 }
 
-void BrushEngine::addStrokePoint(const vsg::dvec3& world_pos, double pressure) {
+void BrushEngine::addStrokePoint(const glm::dvec3& world_pos, double pressure) {
     if (!stroke_active_) return;
     current_stroke_.push_back({world_pos, pressure, 0.0});
     applyAtPoint(world_pos, pressure);
@@ -41,12 +41,12 @@ void BrushEngine::endStroke() {
     // Record for undo would be handled by createStrokeCommand
 }
 
-void BrushEngine::applyDab(const vsg::dvec3& world_pos, double pressure) {
+void BrushEngine::applyDab(const glm::dvec3& world_pos, double pressure) {
     beginStroke(world_pos, pressure);
     endStroke();
 }
 
-void BrushEngine::updatePreview(const vsg::dvec3& world_pos) {
+void BrushEngine::updatePreview(const glm::dvec3& world_pos) {
     preview_.center = world_pos;
     preview_.radius = params_.radius;
     preview_.visible = true;
@@ -90,7 +90,7 @@ double BrushEngine::falloffWeight(double distance) const {
     return 1.0 - r;
 }
 
-void BrushEngine::applyAtPoint(const vsg::dvec3& world_pos, double pressure) {
+void BrushEngine::applyAtPoint(const glm::dvec3& world_pos, double pressure) {
     HeightLayer* layer = getTargetLayer();
     if (!layer || !layer->tile_store) return;
 

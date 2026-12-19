@@ -1,7 +1,7 @@
 #pragma once
 void cloudLightCacheChecks(sensor::GpuContext& context,VoxelWeatherFrame frame,
                            vsg::ref_ptr<vsg::vec4Array> packed,const std::string& production) {
-    auto* device=context.device();
+    auto* device=recordingDevice(context);
     // A dormant cloud must acquire its profile before its mass envelope grows.
     (*packed)[16].w=0;packed->dirty();
     CloudLightCache cache(device,packed);cache.update(frame);

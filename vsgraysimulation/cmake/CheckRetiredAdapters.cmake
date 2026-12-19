@@ -1,0 +1,13 @@
+# Keep this check independent from the stricter VSG-core migration gate.
+foreach(path IN ITEMS legacy_graphics third_party/vsg third_party/vsgBullet third_party/rocky third_party/vsgXchange third_party/vsgImGui cmake/VsgImGui.cmake)
+    if(EXISTS "${SOURCE_ROOT}/${path}")
+        message(FATAL_ERROR "Removed dependency reintroduced: ${path}")
+    endif()
+endforeach()
+execute_process(COMMAND "${NM}" -C "${BINARY}" OUTPUT_VARIABLE symbols RESULT_VARIABLE status)
+if(NOT status EQUAL 0 OR symbols STREQUAL "")
+    message(FATAL_ERROR "Cannot inspect ${BINARY}")
+endif()
+if(symbols MATCHES "(^|[^a-zA-Z0-9_])(vsgImGui|vsgXchange|vsgBullet|rocky|vsg)::")
+    message(FATAL_ERROR "Retired adapter referenced by ${BINARY}: ${CMAKE_MATCH_0}")
+endif()

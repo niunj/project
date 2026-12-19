@@ -1,4 +1,5 @@
 #include <vsgraysim/broker/VoxelEquipmentSource.h>
+#include <vsgraysim/world/WorldAssets.h>
 #include <vsgraysim/broker/VoxelEquipmentProcess.h>
 #include <vsgraysim/broker/BrokerNet.h>
 #include <vsgraysim/broker/SimDataBroker.h>
@@ -6,7 +7,10 @@
 #include <vsgraysim/earth/VoxelScenePackage.h>
 #include <vsgraysim/earth/ScenePresentation.h>
 #include <vsgraysim/earth/SceneAcoustics.h>
+#include <vsgraysim/earth/RadioValidation.h>
 #include <simcore/Orientation.h>
+#include <vsgraysim/render/PublishedCloudVolume.h>
+#include <cstring>
 #include <chrono>
 #include <algorithm>
 #include <cmath>
@@ -19,6 +23,7 @@
 #include <unistd.h>
 
 namespace vsgraysim {
+using vsgraysim::earth::operator*;
 namespace {
 using json=nlohmann::json;
 namespace fs=std::filesystem;
@@ -30,22 +35,24 @@ std::string resolve(const json& value,const fs::path& directory) {
     auto path=fs::path(value.get<std::string>());if(path.is_relative())path=directory/path;
     path=fs::weakly_canonical(path);if(!fs::is_regular_file(path))throw std::invalid_argument("missing scene resource: "+path.string());return path.string();
 }
-json matrixJson(const vsg::dmat4& m) {auto out=json::array();for(int c=0;c<4;++c)for(int r=0;r<4;++r)out.push_back(m[c][r]);return out;}
-vsg::dvec3 vector(const json& j) {
+json matrixJson(const glm::dmat4& m) {auto out=json::array();for(int c=0;c<4;++c)for(int r=0;r<4;++r)out.push_back(m[c][r]);return out;}
+glm::dvec3 vector(const json& j) {
     if(!j.is_array()||j.size()!=3)throw std::invalid_argument("invalid published velocity");
-    vsg::dvec3 out(j[0].get<double>(),j[1].get<double>(),j[2].get<double>());
-    if(!std::isfinite(vsg::length(out)))throw std::invalid_argument("nonfinite published velocity");return out;
+    glm::dvec3 out(j[0].get<double>(),j[1].get<double>(),j[2].get<double>());
+    if(!std::isfinite(glm::length(out)))throw std::invalid_argument("nonfinite published velocity");return out;
 }
 }
 json voxelSceneDescriptor(earth::VoxelSceneSnapshotPtr state,const std::string& archive){
     json poses=json::object();for(const auto& [id,o]:state->objects)poses[id]={{"pose",matrixJson(o.pose(state->tick,state->fixedStep))},{"velocity",{o.velocity.x,o.velocity.y,o.velocity.z}},{"angular_velocity",{o.angularVelocity.x,o.angularVelocity.y,o.angularVelocity.z}}};
-    return {{"checkpoint_file",archive},{"revision",state->revision},{"content_revision",state->contentRevision},{"tick",state->tick},{"fixed_step_seconds",state->fixedStep},{"objects",poses}};
+    json descriptor={{"checkpoint_file",archive},{"revision",state->revision},{"content_revision",state->contentRevision},{"tick",state->tick},{"fixed_step_seconds",state->fixedStep},{"objects",poses}};
+    if(state->visualAssets)descriptor["world_assets"]=state->visualAssets->manifest.string();
+    return descriptor;
 }
 VoxelSceneProject VoxelSceneProject::open(const std::string& path) {
     VoxelSceneProject out;out.path=fs::absolute(path).lexically_normal().string();out.document=read(out.path,256ULL*1024*1024);
     if(out.document.value("format",std::string())==earth::VoxelScenePackage::format){out.packageManifest=earth::VoxelScenePackage::inspect(out.path);out.document=out.packageManifest.at("topic");out.document["scene"]=out.path;out.document["earth_map"]=earth::VoxelScenePackage::resolveResource(out.document.at("earth_map"),out.path);}
     auto& j=out.document;if(j.at("format")!="earth-scene-topic-v1")throw std::invalid_argument("expected an Earth scene topic");
-    for(const auto& f:j.items())if(f.key()!="format"&&f.key()!="name"&&f.key()!="scene"&&f.key()!="earth_map"&&f.key()!="sky"&&f.key()!="clouds"&&f.key()!="camera"&&f.key()!="earth"&&f.key()!="paused"&&f.key()!="equipment"&&f.key()!="checkpoint"&&f.key()!="terrain_paging"&&f.key()!="acoustics")throw std::invalid_argument("unknown scene topic field: "+f.key());
+    for(const auto& f:j.items())if(f.key()!="format"&&f.key()!="name"&&f.key()!="scene"&&f.key()!="earth_map"&&f.key()!="sky"&&f.key()!="clouds"&&f.key()!="camera"&&f.key()!="earth"&&f.key()!="paused"&&f.key()!="equipment"&&f.key()!="checkpoint"&&f.key()!="terrain_paging"&&f.key()!="acoustics"&&f.key()!="radio_validation")throw std::invalid_argument("unknown scene topic field: "+f.key());
     if(j.contains("acoustics"))earth::validateAcousticTopic(j.at("acoustics"));
     if(j.contains("terrain_paging") && j.at("terrain_paging")!="quad-v1")
         throw std::invalid_argument("unsupported scene topic terrain paging layout");
@@ -55,6 +62,8 @@ VoxelSceneProject VoxelSceneProject::open(const std::string& path) {
     out.mapPath=resolve(j.at("earth_map"),directory);
     if(fs::file_size(out.scenePath)>256ULL*1024*1024)throw std::invalid_argument("topic source scene exceeds 256 MiB");
     j["scene"]=out.scenePath;j["earth_map"]=out.mapPath;
+    if (j.contains("radio_validation") && !j.at("radio_validation").is_object())
+        throw std::invalid_argument("radio_validation must embed a bounded study request");
     if(j.contains("checkpoint")&&j.at("checkpoint").at("format")!="voxel-scene-checkpoint-v1")throw std::invalid_argument("invalid authored voxel checkpoint");
     if(j.contains("equipment")) {
         if(j["equipment"].is_string()) {
@@ -113,11 +122,20 @@ void applyVoxelModelMaterials(earth::VoxelScene& scene, const json& bindings) {
     auto edits = json::array();
     for (const auto& [id, binding] : bindings.items()) {
         const auto found = state->objects.find(id);
-        if (found == state->objects.end() || found->second.role != "target")
+        if (found == state->objects.end() || (found->second.role!="target" && found->second.role!="terrain"))
             throw std::invalid_argument("invalid model material target: " + id);
-        edits.push_back({{"kind","sensor_paint"},{"object",id},{"region",nullptr},{"material",binding.at("material")}});
+        const auto& material=binding.at("material");
+        auto patches=json::array();
+        if (!material.empty()) patches.push_back({{"region",nullptr},{"material",material}});
+        for (auto region : binding.value("regions",json::array())) {
+            auto properties=region.at("material");
+            region.erase("material");
+            patches.push_back({{"region",std::move(region)},{"material",std::move(properties)}});
+        }
+        if (!patches.empty())
+            edits.push_back({{"kind","sensor_paint"},{"object",id},{"patches",std::move(patches)}});
     }
-    scene.edit(edits, state->revision);
+    if (!edits.empty()) scene.edit(edits, state->revision);
 }
 
 struct VoxelEquipmentSource::AcousticPublication {
@@ -127,7 +145,7 @@ struct VoxelEquipmentSource::AcousticPublication {
     double last=-1.;
 };
 
-VoxelEquipmentSource::VoxelEquipmentSource(VoxelSceneProject project,vsg::Device* device):project_(std::move(project)),device_(device) {
+VoxelEquipmentSource::VoxelEquipmentSource(VoxelSceneProject project,rockyenv::sensor::SensorDevicePtr device):project_(std::move(project)),device_(device) {
     owner_=std::thread([this]{for(;;){std::function<void()> task;{std::unique_lock lock(taskMutex_);taskWake_.wait(lock,[this]{return stopping_||!tasks_.empty();});if(stopping_&&tasks_.empty())return;task=std::move(tasks_.front());tasks_.pop_front();}task();}});
 }
 void VoxelEquipmentSource::onOwner(std::function<void()> action) {
@@ -150,6 +168,12 @@ bool VoxelEquipmentSource::initialize(const json& options,
             prepare(*scene_,project_);
         }
         const auto config=project_.equipmentConfig();equipment_config_=config;
+        if (project_.document.contains("radio_validation")) {
+            const auto& request=project_.document.at("radio_validation");
+            if (!config.visualOnly || request.dump().size()>16384)
+                throw std::invalid_argument("synthetic radio validation requires a visual-only topic and a bounded request");
+            radioValidation_=std::make_unique<earth::RadioValidation>(request);
+        }
         if(!config.visualOnly&&!config.equipment.empty()&&project_.document.value("clouds",json::object()).value("cover",.5)!=0)throw std::invalid_argument("GPU voxel equipment currently supports explicit clear-sky land topics only");
         if(project_.document.value("sky",json::object()).value("time_scale",1.)!=1)throw std::invalid_argument("equipment and sky must use the same simulation UTC");
         if(options.contains("initial_positions") || options.contains("initial_model_bindings")){
@@ -183,7 +207,7 @@ bool VoxelEquipmentSource::initialize(const json& options,
                 throw std::invalid_argument("M1A2 presentation requires the M1A2 voxel asset");
             auto& visual=presentation_[p.id];
             visual.initialVolume=body.volume;
-            visual.position=body.pose(snap->tick,snap->fixedStep)*vsg::dvec3{};
+            visual.position=body.pose(snap->tick,snap->fixedStep)*glm::dvec3{};
             visual.tick=snap->tick;
         }
         if(options.contains("archive_directory")) {
@@ -193,14 +217,19 @@ bool VoxelEquipmentSource::initialize(const json& options,
             std::string directory=(fs::temp_directory_path()/"vsgraysim_scene_XXXXXX").string();
             if(!::mkdtemp(directory.data()))throw std::runtime_error("cannot create published scene cache");archiveDirectory_=directory;
         }
+        if(options.contains("incremental_geometry_publication")&&
+           options.at("incremental_geometry_publication").get<bool>()&&!scene_->snapshot()->ocean)
+            liveArchive_=std::make_unique<earth::VoxelLiveArchiveWriter>(archiveDirectory_);
         if(config.visualOnly){
             std::lock_guard lock(publicationMutex_);
             diagnostics_={{"visual_only",true}};
         }else if(!config.equipment.empty()&&options.contains("measurement_worker")){
             auto document=project_.equipmentDocument;document["topic"]=project_.path;
-            measurement_process_=std::make_unique<VoxelEquipmentProcess>(*scene_,config,std::move(document),options.at("measurement_worker").get<std::string>(),archiveDirectory_+"/gpu-pool");
+            measurement_process_=std::make_unique<VoxelEquipmentProcess>(*scene_,config,std::move(document),
+                options.at("measurement_worker").get<std::string>(),archiveDirectory_+"/gpu-pool",
+                options.value("measurement_queue_capacity",size_t(1)),liveArchive_.get());
             {std::lock_guard lock(publicationMutex_);diagnostics_["gpu_pool"]=measurement_process_->diagnostics();}
-        }else if(!config.equipment.empty())runtime_=std::make_unique<earth::VoxelEquipmentRuntime>(*scene_,config,device_.get(),false);
+        }else if(!config.equipment.empty())runtime_=std::make_unique<earth::VoxelEquipmentRuntime>(*scene_,config,device_,false);
         if(!config.visualOnly)for(const auto& sounder:config.sounders){
             const auto id=sounder.equipment.equipment_id;
             SimDataBroker::instance().resetEquipmentChannel(id);
@@ -209,15 +238,17 @@ bool VoxelEquipmentSource::initialize(const json& options,
         }
         publishState();initialized=true;
     } catch(const std::exception& error) {
-        unregisterSounders();measurement_process_.reset();runtime_.reset();scene_.reset();std::lock_guard lock(publicationMutex_);error_=error.what();
+        unregisterSounders();measurement_process_.reset();liveArchive_.reset();runtime_.reset();radioValidation_.reset();scene_.reset();std::lock_guard lock(publicationMutex_);error_=error.what();
     }
     });return initialized;
 }
 void VoxelEquipmentSource::shutdown(){onOwner([this]{
-    onStop();unregisterSounders();measurement_process_.reset();runtime_.reset();scene_.reset();presentation_.clear();acoustics_.reset();
+    onStop();unregisterSounders();measurement_process_.reset();liveArchive_.reset();runtime_.reset();radioValidation_.reset();scene_.reset();presentation_.clear();acoustics_.reset();
     std::lock_guard lock(publicationMutex_);
-    presentationState_=nullptr;
-    published_.reset();
+    hostEarth_.reset();
+    deferEarth_=false;
+    world_->setPaused(true);
+    world_=std::make_shared<world::WorldRuntime>();
 });}
 bool VoxelEquipmentSource::hasPresentationControls() const {
     for(const auto& platform:equipment_config_.platforms)if(!platform.displayRig.empty())return true;
@@ -230,7 +261,7 @@ double courseSpeedLimit(const earth::VoxelEquipmentPlatform& platform,const eart
     const auto& object=found->second;
     if(object.body.motion!="prescribed"||object.poseTrack||object.rotor||object.body.fracture||!object.parentId.empty())return 0;
     if(platform.modelId=="skywalker-x8")return 35;
-    if(platform.modelId=="surface-vessel")return 12;
+    if(platform.modelId=="surface-vessel"||platform.modelId=="cg57")return 12;
     return 0;
 }
 }
@@ -255,19 +286,20 @@ void VoxelEquipmentSource::setPrescribedCourse(uint32_t platformId,double headin
             throw std::invalid_argument("course heading or speed out of range");
         const auto& object=state->objects.at(platform->object);
         const auto actual=object.pose(state->tick,state->fixedStep);
-        vsg::dvec3 position,scale;
-        vsg::dquat rotation;
-        vsg::decompose(actual,position,rotation,scale);
-        const auto angles=simcore::headingAngles(rotation);
+        glm::dvec3 position,scale;
+        glm::dquat rotation;
+        earth::spatial::decompose(actual,position,rotation,scale);
+        const auto angles=simcore::bodyHeadingAngles(rotation);
         const double localHeading=heading-state->anchor.heading_deg;
-        const auto course=simcore::headingRotation(localHeading-platform->modelHeadingDeg,angles.y,angles.z);
-        const double radians=simcore::geo::deg2rad(localHeading);
+        const auto course=simcore::bodyHeading(localHeading-platform->modelHeadingDeg,angles.y,angles.z);
+        const double radians=simcore::geo::nativegeo::deg2rad(localHeading);
         const json command={{"kind","place"},{"object",platform->object},
-            {"pose",matrixJson(vsg::translate(position)*vsg::rotate(course))},
+            {"pose",matrixJson(vsgraysim::earth::spatial::translation(position)*vsgraysim::earth::spatial::rotation(course))},
             {"velocity_mps",{speed*std::sin(radians),object.velocity.y,-speed*std::cos(radians)}},
             {"angular_velocity_rad_s",{0,0,0}}};
         // The world owner already runs this command between fixed steps.
         // Reuse the same pose transaction and collision representation as authoring.
+        if(measurement_process_)measurement_process_->flush();
         const bool originallyPaused=scene_->paused();
         scene_->setPaused(true);
         try {
@@ -323,8 +355,9 @@ void VoxelEquipmentSource::onTick(const TimeTick& tick) {
     onOwner([&]{if(!scene_)return;
     try {
         const auto begin=std::chrono::steady_clock::now();
-        if(measurement_process_)measurement_process_->ensureStarted(archivePath_);
+        if(measurement_process_)measurement_process_->beforeTick(archivePath_);
         const auto physicsBegin=std::chrono::steady_clock::now();
+        const auto previousContent=scene_->snapshot()->contentRevision;
         const auto advance=scene_->advanceTo(initialTime_+tick.sim_time,1);
         const auto advanced=std::chrono::steady_clock::now();
         // Publish geometry before any product tagged with the new version.
@@ -341,13 +374,17 @@ void VoxelEquipmentSource::onTick(const TimeTick& tick) {
             sensors={{"sensor_ms",stats.sensorMs},{"published",stats.published},{"rejected_windows",stats.rejectedWindows}};
         }
         std::lock_guard lock(publicationMutex_);diagnostics_={{"scene_ms",ms(physicsBegin,advanced)},{"scene_publication_ms",ms(advanced,published)},{"source_tick_ms",ms(begin,finished)},{"sensor_ms",sensors.at("sensor_ms")},{"published",sensors.at("published")},{"rejected_windows",sensors.at("rejected_windows")},{"visual_only",equipment_config_.visualOnly}};if(measurement_process_)diagnostics_["gpu_pool"]=sensors;
-        if(advance.events||advance.crushedBodies)
-            diagnostics_["topology_timings_ms"]={{"carve",advance.damageCarveMs},{"volume",advance.damageVolumeMs},
+        const auto state=scene_->snapshot();
+        if(state->contentRevision!=previousContent)
+            lastTopology_={{"tick",state->tick},{"content_revision",state->contentRevision},
+                {"complete_world_step",ms(begin,finished)},{"scene_advance",ms(physicsBegin,advanced)},
+                {"scene_publication",ms(advanced,published)},{"carve",advance.damageCarveMs},{"volume",advance.damageVolumeMs},
                 {"surface",advance.topologyRefreshMs},{"collision",advance.collisionRefreshMs},
                 {"terrain_mesh",advance.terrainMeshMs},{"terrain_mesh_stitch",advance.terrainMeshStitchMs},
                 {"terrain_mesh_rebuilt",advance.terrainMeshRebuilt},{"terrain_mesh_reused",advance.terrainMeshReused},
                 {"terrain_bvh",advance.terrainBvhMs},{"terrain_bvh_rebuilt",advance.terrainBvhRebuilt},
                 {"terrain_bvh_reused",advance.terrainBvhReused}};
+        if(!lastTopology_.is_null())diagnostics_["topology_timings_ms"]=lastTopology_;
     } catch(const std::exception& error){std::lock_guard lock(publicationMutex_);error_=error.what();}
     });
 }
@@ -394,9 +431,30 @@ void VoxelEquipmentSource::servicePresentationCommands() {
     });
 }
 
+void VoxelEquipmentSource::setRadioValidationMode(const std::string& mode) {
+    onOwner([&]{
+        if (!radioValidation_) throw std::invalid_argument("当前会话没有传播校验链路");
+        radioValidation_->select(mode);
+        publishState();
+    });
+}
+
+void VoxelEquipmentSource::deferEarthContextToHost() {
+    std::lock_guard lock(publicationMutex_);
+    deferEarth_=true;
+}
+
+json VoxelEquipmentSource::hostEarthContext() const {
+    std::lock_guard lock(publicationMutex_);
+    return hostEarth_.value();
+}
+
 void VoxelEquipmentSource::publishState() {
     const auto state=scene_->snapshot();
-    if(archivedContent_!=state->contentRevision) {
+    if(archivedContent_!=state->contentRevision&&liveArchive_) {
+        archivePath_=liveArchive_->publish(state);
+        archivedContent_=state->contentRevision;
+    } else if(archivedContent_!=state->contentRevision) {
         const auto path=fs::path(archiveDirectory_)/("geometry_"+std::to_string(state->contentRevision)+".json");
         const auto pending=path.string()+".pending";
         try {
@@ -427,6 +485,7 @@ void VoxelEquipmentSource::publishState() {
     auto atmosphere=project_.document.value("sky",json::object());atmosphere["cloud_cover"]=0;atmosphere["wind_speed"]=0;atmosphere["visibility"]=equipment_config_.visibilityM;
     json context={{"geo_anchor",{{"lat",a.lat_deg},{"lon",a.lon_deg},{"alt",a.alt_m},{"heading_deg",a.heading_deg}}},{"earth",{{"map",project_.mapPath}}},{"simulation",{{"epoch_utc",epoch.str()}}},{"atmosphere",atmosphere},{"source_scenario",project_.path},{"voxel_scene",descriptor}};
     context["utc_origin"]=u;
+    context["clouds"]=project_.document.value("clouds",json::object());
     if(project_.document.contains("camera"))context["voxel_camera"]=project_.document.at("camera");
     if(project_.packageManifest.contains("terrain_pages"))context["terrain_display_paging"]=true;
     auto telemetry=earth::voxelEquipmentPlatformTelemetry(equipment_config_,state);
@@ -438,11 +497,11 @@ void VoxelEquipmentSource::publishState() {
         const auto& object=state->objects.at(platform.at("scene_object").get<std::string>());
         if(object.volume!=visual.initialVolume)continue;
         const auto matrix=object.pose(state->tick,state->fixedStep);
-        const auto pos=matrix*vsg::dvec3{};
-        const auto axis=matrix*vsg::dvec4(0.,0.,1.,0.);
+        const auto pos=matrix*glm::dvec3{};
+        const auto axis=matrix*glm::dvec4(0.,0.,1.,0.);
         const auto delta=pos-visual.position;
         if(state->tick>visual.tick)
-            visual.travel+=vsg::dot(delta,vsg::dvec3(axis.x,axis.y,axis.z));
+            visual.travel+=glm::dot(delta,glm::dvec3(axis.x,axis.y,axis.z));
         visual.tick=state->tick;
         visual.position=pos;
         const auto& spec=*std::find_if(equipment_config_.platforms.begin(),equipment_config_.platforms.end(),
@@ -457,6 +516,7 @@ void VoxelEquipmentSource::publishState() {
     }
     auto equipmentState=earth::voxelEquipmentStateTelemetry(equipment_config_,*state);
     auto presentation=earth::scenePresentation(equipment_config_,*state,equipmentState,snapshot().get());
+    if (radioValidation_) presentation["radio_validation"]=radioValidation_->sample(*state);
     if(const auto acousticTopic=project_.document.find("acoustics");acousticTopic!=project_.document.end()){
         earth::appendAcousticSources(*acousticTopic,*state,presentation);
         if(!acoustics_)acoustics_=std::make_unique<AcousticPublication>();
@@ -479,15 +539,17 @@ void VoxelEquipmentSource::publishState() {
         }
         presentation["acoustic_readings"]=acoustics_->readings;
     }
-    earth::retainSceneSoundEvents(presentation,presentationState_,*state);
+    const auto previous=world_->read();
+    const json emptyPresentation;
+    earth::retainSceneSoundEvents(presentation,previous?previous->frame->presentation:emptyPresentation,*state);
     for(auto& row:telemetry)
         for(const auto& status:presentation.at("platforms"))
             if(row.at("platform_id")==status.at("id"))row["model_state"]=status.at("state");
     auto visualList=json::array();
     for(const auto& sample:telemetry)if(sample.contains("presentation"))visualList.push_back(sample);
     if(!visualList.empty())context["voxel_scene"]["presentation"]=std::move(visualList);
-    auto equipment=equipmentVisuals(*state);
-    if(!equipment.at("items").empty())context["voxel_scene"]["equipment_visuals"]=std::move(equipment);
+    auto equipment=buildEquipmentVisuals(*state);
+    if(!equipment.at("items").empty())context["voxel_scene"]["equipment_visuals"]=equipment;
     context["voxel_scene"]["equipment_states"]=std::move(equipmentState);
     context["voxel_scene"]["scene_presentation"]=presentation;
     if(!equipment_config_.connections.empty()) {
@@ -500,8 +562,13 @@ void VoxelEquipmentSource::publishState() {
         }
         context["voxel_scene"]["model_state_messages"]=std::move(messages);
     }
-    BrokerNet::instance().setEarthContext(context.dump());BrokerNet::instance().setPlatformTelemetry(telemetry.dump());
-    std::lock_guard lock(publicationMutex_);published_=state;platforms_=std::move(telemetry);presentationState_=std::move(presentation);
+    BrokerNet::instance().setPlatformTelemetry(telemetry.dump());
+    std::lock_guard lock(publicationMutex_);
+    if(!deferEarth_)BrokerNet::instance().setEarthContext(context.dump());
+    // The bus can be embedded without a network role. Preserve the exact
+    // descriptor directly instead of fetching it back from a heartbeat.
+    hostEarth_=std::move(context);
+    world_->publish(state,std::move(telemetry),std::move(presentation),std::move(equipment));
 }
 bool VoxelEquipmentSource::hasDataDemand() const {
     const auto demanded=[](uint32_t id){
@@ -513,25 +580,80 @@ bool VoxelEquipmentSource::hasDataDemand() const {
            std::any_of(equipment_config_.sounders.begin(),equipment_config_.sounders.end(),
                [&](const auto& sounder){return demanded(sounder.equipment.equipment_id);});
 }
-void VoxelEquipmentSource::idleMeasurements(){onOwner([this]{if(measurement_process_){measurement_process_->idle();const auto state=measurement_process_->diagnostics();std::lock_guard lock(publicationMutex_);diagnostics_["gpu_pool"]=state;}});}
+bool VoxelEquipmentSource::pollMeasurements() {
+    bool available = true;
+    onOwner([&]{ if (measurement_process_) available = measurement_process_->poll(); });
+    return available;
+}
+void VoxelEquipmentSource::flushMeasurements() {
+    onOwner([&]{ if (measurement_process_) measurement_process_->flush(); });
+}
+json VoxelEquipmentSource::takeMeasurementTimings() {
+    auto samples = json::array();
+    onOwner([&]{ if (measurement_process_) samples = measurement_process_->takeTimings(); });
+    return samples;
+}
+void VoxelEquipmentSource::idleMeasurements() {
+    onOwner([this]{
+        if (!measurement_process_) return;
+        measurement_process_->idle();
+        refreshEquipmentVisuals();
+        const auto state = measurement_process_->diagnostics();
+        std::lock_guard lock(publicationMutex_);
+        diagnostics_["sensor_ms"] = state.at("sensor_ms");
+        diagnostics_["published"] = state.at("published");
+        diagnostics_["rejected_windows"] = state.at("rejected_windows");
+        diagnostics_["gpu_pool"] = state;
+    });
+}
 bool VoxelEquipmentSource::isHealthy() const {std::lock_guard lock(publicationMutex_);return error_.empty();}
 nlohmann::json VoxelEquipmentSource::diagnostics() const {std::lock_guard lock(publicationMutex_);auto out=diagnostics_.is_object()?diagnostics_:json::object();out["error"]=error_;return out;}
-earth::VoxelSceneSnapshotPtr VoxelEquipmentSource::snapshot() const {std::lock_guard lock(publicationMutex_);return published_;}
-nlohmann::json VoxelEquipmentSource::platforms() const {std::lock_guard lock(publicationMutex_);return platforms_;}
+earth::VoxelSceneSnapshotPtr VoxelEquipmentSource::snapshot() const {std::lock_guard lock(publicationMutex_);auto p=world_->read();return p?p->frame->scene:nullptr;}
+nlohmann::json VoxelEquipmentSource::platforms() const {std::lock_guard lock(publicationMutex_);auto p=world_->read();return p?p->frame->platforms:json::array();}
+nlohmann::json VoxelEquipmentSource::buildEquipmentVisuals(const earth::VoxelSceneSnapshot& state) const {
+    return earth::voxelEquipmentVisualTelemetry(equipment_config_,state,true,[this](double seconds){
+        try {return scene_->sample(seconds);}
+        catch (const std::out_of_range&) {return earth::VoxelSceneSnapshotPtr{};}
+    });
+}
+void VoxelEquipmentSource::refreshEquipmentVisuals() {
+    // Pending measurements and lease changes may arrive while the physics tick is paused.
+    if (std::none_of(equipment_config_.equipment.begin(),equipment_config_.equipment.end(),[](const auto& spec){
+        return spec.sensor.radar && spec.sensor.radar->terrain_footprint;
+    })) return;
+    const auto state=snapshot();
+    if (!state) return;
+    auto next=buildEquipmentVisuals(*state);
+    std::lock_guard lock(publicationMutex_);
+    const auto current=world_->read();
+    if(!current||current->frame->scene!=state||current->equipment==next)return;
+    if(hostEarth_) {
+        auto& scene=hostEarth_->at("voxel_scene");
+        if(next.at("items").empty())scene.erase("equipment_visuals");
+        else scene["equipment_visuals"]=next;
+        if(!deferEarth_)BrokerNet::instance().setEarthContext(hostEarth_->dump());
+    }
+    world_->refresh(state,std::move(next));
+}
 nlohmann::json VoxelEquipmentSource::equipmentVisuals(const earth::VoxelSceneSnapshot& state) const {
-    return earth::voxelEquipmentVisualTelemetry(equipment_config_,state);
+    {
+        std::lock_guard lock(publicationMutex_);
+        if(auto p=world_->read();p&&p->frame->scene.get()==&state)return p->equipment;
+    }
+    return earth::voxelEquipmentVisualTelemetry(equipment_config_,state,true);
 }
 nlohmann::json VoxelEquipmentSource::presentationState(const earth::VoxelSceneSnapshot& state) const {
     std::lock_guard lock(publicationMutex_);
-    if(!published_||published_.get()!=&state)return nullptr;
-    return presentationState_;
+    auto p=world_->read();
+    if(!p||p->frame->scene.get()!=&state)return nullptr;
+    return p->frame->presentation;
 }
 void VoxelEquipmentSource::saveRecovery(const std::string& path) {
     onOwner([&]{
         if(!scene_||!isHealthy())throw std::runtime_error("cannot checkpoint an unhealthy source");
         // This source owns event scheduling. Once a revision is published,
         // another owner operation that changes the checkpoint swaps the scene snapshot.
-        if(archivedState_.lock()==scene_->snapshot()&&archivedPaused_==scene_->paused()) {
+        if(!liveArchive_&&archivedState_.lock()==scene_->snapshot()&&archivedPaused_==scene_->paused()) {
             const auto destination=fs::absolute(path);
             const auto temporary=destination.string()+".link-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
             std::error_code error;
@@ -571,16 +693,87 @@ earth::VoxelSceneSnapshotPtr VoxelSceneReadView::update(const json& descriptor) 
     const auto path=descriptor.at("checkpoint_file").get<std::string>();const auto content=descriptor.at("content_revision").get<uint64_t>();
     auto geometry=geometry_;
     if(path!=archivePath_||!geometry||geometry->contentRevision!=content) {
-        auto decoded=earth::VoxelScene::load(read(path,256ULL*1024*1024),path);geometry=decoded->snapshot();
+        const auto document=read(path,256ULL*1024*1024);
+        if(document.at("format")==earth::VoxelLiveArchiveReader::format)
+            geometry=liveArchive_.read(document,path,geometry);
+        else geometry=earth::VoxelScene::load(document,path)->snapshot();
         if(geometry->contentRevision!=content)throw std::invalid_argument("published voxel geometry revision mismatch");
     }
     auto state=std::make_shared<earth::VoxelSceneSnapshot>(*geometry);
+    // Preserve the source manifest across local live-archive rebases. A
+    // checkpoint in the worker cache is not the source scene directory.
+    if(auto it=descriptor.find("world_assets");it!=descriptor.end()) {
+        const fs::path manifest=it->get<std::string>();
+        if(!manifest.is_absolute())throw std::invalid_argument("expected a local world asset path");
+        if(!state->visualAssets||state->visualAssets->manifest!=manifest) {
+            auto bound=std::make_shared<earth::VoxelSceneSnapshot>(*geometry);
+            bound->visualAssets=world::WorldAssets::resolve({},manifest);
+            state->visualAssets=bound->visualAssets;
+            geometry=std::move(bound);
+        }
+    }
     state->tick=descriptor.at("tick").get<uint64_t>();state->revision=descriptor.at("revision").get<uint64_t>();
     if(!content||content>1000000000000ULL||state->tick>1000000000000ULL||state->revision>1000000000000ULL||state->revision<content||descriptor.at("fixed_step_seconds").get<double>()!=state->fixedStep)throw std::invalid_argument("invalid published voxel time/revision");
     const auto audio=descriptor.find("scene_presentation");
     if(audio!=descriptor.end()&&audio->is_object()&&audio->contains("version")&&audio->at("version")==1&&
        audio->contains("tick")&&audio->at("tick")==state->tick&&audio->contains("revision")&&audio->at("revision")==state->revision)
         state->scenePresentation=*audio;
+    if(auto it=descriptor.find("local_cloud");it!=descriptor.end()) {
+        const auto& pub=*it;
+        const auto revision=std::stoull(pub.at("revision").get<std::string>());
+        const auto tick=std::stoull(pub.at("field_tick").get<std::string>());
+        if(tick>state->tick)throw std::invalid_argument("cloud publication is ahead of scene");
+        if(!cloud_||cloud_->generation!=pub.at("generation")||cloud_->revision!=revision||
+           cloud_->sha256!=pub.at("sha256") || cloud_->fieldTick!=tick) {
+            auto field=std::make_shared<render::PublishedCloudVolume>();
+            field->generation=pub.at("generation");field->sha256=pub.at("sha256");
+            field->revision=revision;field->fieldTick=tick;
+            field->size=pub.at("shape_xyz").get<std::array<uint32_t,3>>();
+            field->origin=pub.at("origin_east_up_north_m").get<std::array<float,3>>();
+            field->cellMetres=pub.at("voxel_m");
+            field->windTravel=pub.value("wind_travel_east_north_m",std::array<double,2>{});
+            if(!std::isfinite(field->windTravel[0])||!std::isfinite(field->windTravel[1]))
+                throw std::invalid_argument("invalid cloud wind travel");
+            size_t count=1;
+            for(auto n:field->size) {
+                if(n==0||n>1024)throw std::invalid_argument("invalid cloud extent");
+                count*=n;
+            }
+            if(count>8*1024*1024||pub.at("bytes")!=count*16||
+               pub.at("format")!="rgba32f-le-x-fastest"||!std::isfinite(field->cellMetres)||field->cellMetres<=0||
+               !std::all_of(field->origin.begin(),field->origin.end(),[](float v){return std::isfinite(v);}))
+                throw std::invalid_argument("invalid cloud volume layout");
+            std::vector<uint8_t> bytes(count*16);
+            std::ifstream in(pub.at("file").get<std::string>(),std::ios::binary);
+            if(!in.read(reinterpret_cast<char*>(bytes.data()),bytes.size())||
+                earth::VoxelScenePackage::sha256(bytes)!=field->sha256)
+                throw std::runtime_error("cloud field unavailable or changed before scene delivery");
+            field->liquidKgM3.resize(count);
+            const auto dims=field->size;
+            auto lo=dims;
+            std::array<uint32_t,3> hi{};
+            size_t index=0;
+            // Even a diagonal ray through omitted liquid loses at most 1e-6 in optical depth.
+            const double diagonal=field->cellMetres*std::hypot(double(dims[0]),double(dims[1]),double(dims[2]));
+            const double negligible=1.e-6/(150.*diagonal);
+            for(uint32_t z=0;z<dims[2];++z)for(uint32_t y=0;y<dims[1];++y)
+                for(uint32_t x=0;x<dims[0];++x,++index) {
+                    auto& liquid=field->liquidKgM3[index];
+                    std::memcpy(&liquid,bytes.data()+16*index+4,4);
+                    if(!std::isfinite(liquid)||liquid<0.f)throw std::invalid_argument("invalid published liquid density");
+                    if(liquid<=negligible)continue;
+                    lo={std::min(lo[0],x),std::min(lo[1],y),std::min(lo[2],z)};
+                    hi={std::max(hi[0],x),std::max(hi[1],y),std::max(hi[2],z)};
+                }
+            if(lo[0]<dims[0])for(size_t axis=0;axis<3;++axis) {
+                // Trilinear interpolation reaches half a cell beyond the first and last occupied cells.
+                field->liquidMin[axis]=field->origin[axis]+field->cellMetres*std::max(0.f,float(lo[axis])-.5f);
+                field->liquidMax[axis]=field->origin[axis]+field->cellMetres*std::min(float(dims[axis]),float(hi[axis])+1.5f);
+            }
+            cloud_=std::move(field);
+        }
+        state->publishedCloud=cloud_;
+    } else cloud_.reset();
     const auto& poses=descriptor.at("objects");if(!poses.is_object()||poses.size()!=state->objects.size())throw std::invalid_argument("published voxel object set differs from geometry");
     for(auto& [id,object]:state->objects) {
         const auto& value=poses.at(id);const auto& m=value.at("pose");if(!m.is_array()||m.size()!=16)throw std::invalid_argument("invalid published voxel pose");

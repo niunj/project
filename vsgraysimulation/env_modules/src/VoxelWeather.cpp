@@ -1,20 +1,26 @@
 #include <rocky_env/VoxelWeather.h>
+#include <vsg/vk/Context.h>
+#include <vsg/vk/CommandPool.h>
+#include <vsgraysim/render/detail/CloudObjects.h>
 #include <rocky_env/AtmosphereRender.h>
-#include <rocky_env/CloudStepClock.h>
+#include <vsgraysim/render/CloudStepClock.h>
 #include <rocky_env/VoxelCloudCluster.h>
 #include <rocky_env/GpuVoxelCloud.h>
 #include "EarthShader.h"
+#include "AtmosphereLUT.h"
 #include "CloudTemporal.h"
 #include "WeatherReflection.h"
 #include "CloudLightCache.h"
 #include "CloudLightField.h"
+#include "CloudSurfaceShadow.h"
 #include "Precipitation.h"
-#include <vsg/commands/Draw.h>
+#include "VsgVoxelDraw.h"
 #include <vsg/commands/Commands.h>
 #include <vsg/nodes/StateGroup.h>
 #include <vsg/core/Array2D.h>
 #include <vsg/core/Array3D.h>
 #include <vsg/utils/GraphicsPipelineConfigurator.h>
+#include "VsgGraphicsPipelineBinding.h"
 #include <vsg/state/DescriptorImage.h>
 #include <algorithm>
 #include <array>
@@ -29,6 +35,7 @@
 #include <utility>
 
 namespace rockyenv {
+using vsgraysim::render::CloudStepClock;
 namespace {
 constexpr double pi=3.141592653589793, a=6378137., b=6356752.314245;
 constexpr CloudVoxelLayout voxelLayout{};
@@ -36,13 +43,15 @@ constexpr float referenceLiquidWaterKgM3=.003f;
 constexpr int sparsePageX=40,sparsePageY=20,sparsePageZ=40;
 constexpr int sparseBrickSide=8,sparseAtlasAxis=9,sparseSlotSide=sparseBrickSide+2;
 constexpr int sparseAtlasSide=sparseAtlasAxis*sparseSlotSide;
-constexpr int cloudBinSide=12,cloudObjectsLimit=cloudBinSide*cloudBinSide;
+using vsgraysim::render::detail::cloudBinSide;
+using vsgraysim::render::detail::cloudObjectsLimit;
+using vsgraysim::render::detail::cloudObjectHalfSpan;
+using vsgraysim::render::detail::cloudBinWidth;
 constexpr int cloudBinSlots=12,cloudObjectStart=16,cloudObjectStride=3;
 constexpr int cloudBinStart=cloudObjectStart+cloudObjectsLimit*cloudObjectStride;
 constexpr int cloudFlowIndex=cloudBinStart+cloudObjectsLimit*(cloudBinSlots/4);
 constexpr int cloudAgeStart=cloudFlowIndex+1;
 constexpr int cloudParameterCount=cloudAgeStart+cloudObjectsLimit/4;
-constexpr float cloudObjectHalfSpan=40000.f,cloudBinWidth=2.f*cloudObjectHalfSpan/cloudBinSide;
 static_assert(cloudParameterCount*sizeof(vsg::vec4)<=16384,"cloud uniform exceeds the Vulkan minimum");
 
 struct EllipsoidProjection {vsg::dvec3 surface,up;double altitude=0;};
@@ -102,11 +111,6 @@ struct SparsePlanetCloud {
 };
 SparsePlanetCloud& sparseCloud() { static SparsePlanetCloud value;return value; }
 float smooth(float x) { x=std::clamp(x,0.f,1.f); return x*x*(3-2*x); }
-float cloudObjectRandom(uint32_t seed) {
-    seed=(seed^(seed>>16))*0x7feb352du;
-    seed=(seed^(seed>>15))*0x846ca68bu;
-    return float((seed^(seed>>16))>>8)/16777216.f;
-}
 int objectBinCoordinate(float p) {
     return int(std::floor((p+cloudObjectHalfSpan)/cloudBinWidth));
 }
@@ -119,9 +123,6 @@ void updateCloudObjects(const VoxelWeatherFrame& f) {
         if(data[13].w!=0.f){data[13].w=0.f;data.dirty();}
         return;
     }
-    const bool authored=f.overcastAmount>=0.f;
-    const bool layer=f.overcast&&!authored;
-    const float grey=authored?std::clamp(f.overcastAmount,0.f,1.f):0.f;
     const auto viewer=projectWgs84(f.eye);
     const vsg::dvec3 residentOrigin(data[12].x,data[12].y,data[12].z);
     const bool keepChart=data[13].w>0.f&&vsg::length(viewer.surface-residentOrigin)<20000.;
@@ -135,68 +136,29 @@ void updateCloudObjects(const VoxelWeatherFrame& f) {
     const vsg::vec2 wind{float(vsg::dot(tangent,east))*f.windSpeed,float(vsg::dot(tangent,north))*f.windSpeed};
     const float windLength=std::hypot(wind.x,wind.y);
     const auto seed=uint32_t(std::llround(std::abs(chart.surface.x)+3.*std::abs(chart.surface.y)))|1u;
-    const float depth=f.cloudHeight-f.cloudBase;
     std::fill(data.data()+cloudBinStart,data.data()+cloudFlowIndex,vsg::vec4{});
     const auto airflow=windLength>.001f ? wind/windLength : vsg::vec2(1.f,0.f);
     data[cloudFlowIndex]=vsg::vec4(airflow.x,airflow.y,windLength,0.f);
+    const auto clouds=vsgraysim::render::detail::makeCloudObjects({
+        f.seconds,f.cover,f.cloudBase,f.cloudHeight,{wind.x,wind.y},seed,f.overcastAmount,f.overcast});
     std::array<int,cloudObjectsLimit> binCounts{};
-    int count=0;
-    for(int z=0;z<cloudBinSide;++z)for(int x=0;x<cloudBinSide;++x) {
-        if(layer&&(x%2||z%2))continue;
-        const uint32_t id=seed+uint32_t(x+z*cloudBinSide)*7919u;
-        const auto random=[id](uint32_t stream){return cloudObjectRandom(id+stream*0x9e3779b9u);};
-        const float membership=authored?smooth((.10f+.89f*f.cover-random(1))/.10f):1.f;
-        if(!layer&&random(1)>.10f+.89f*f.cover)continue;
-        const float life=80.f+150.f*random(2);
-        const double cycles=f.seconds/life+random(3);
-        const float age=float(cycles-std::floor(cycles));
-        const float envelope0=layer ? .78f+.22f*std::sin(float(cycles*2.*pi)) :
-            smooth(age/.19f)*smooth((1.f-age)/.30f);
-        const float growth0=layer ? .93f+.07f*std::sin(float(cycles*2.*pi)) :
-            .59f+.41f*smooth(age/.48f);
-        const float envelope=envelope0*membership;
-        const float growth=growth0;
-        const float size=(layer ? 11100.f+1900.f*random(4) : 1460.f+2250.f*random(4))*growth*(1.f+.3f*grey);
-        const vsg::vec2 drift=wind*(.60f+.54f*random(5));
-        const auto horizontal=[&](int cell,float jitter,float speed) {
-            const double base=(cell+(layer ? 1.f : .5f)+.67f*(jitter-.5f))*cloudBinWidth-cloudObjectHalfSpan;
-            return float(layer ? std::remainder(base+speed*f.seconds,2.*cloudObjectHalfSpan) : base+speed*life*age);
-        };
-        const float rise=layer ? .5f+.5f*std::sin(float(cycles*2.*pi)) : age;
-        vsg::vec3 centre{
-            horizontal(x,random(6),drift.x),
-            f.cloudBase+depth*(layer ? .44f+.12f*random(7) : .22f+.32f*random(7))+(110.f+130.f*random(8))*rise,
-            horizontal(z,random(9),drift.y)};
-        const float development=random(10);
-        float halfHeight=std::min(depth*(layer ? .29f+.11f*development : .11f+.31f*development*development)*growth,
-            std::max(1.f,(std::min(centre.y-f.cloudBase,f.cloudHeight-centre.y))/1.95f));
-        if(!layer) {
-            // A shared condensation level with independently developing tops.
-            // The old centre-first height clamp flattened almost every cloud.
-            const float base=f.cloudBase+std::min(140.f,.04f*depth)*random(7)+
-                             (45.f+55.f*random(8))*rise;
-            halfHeight=std::min({depth*(.115f+.29f*development)*growth,
-                size*(.22f+.66f*development*development),
-                std::max(1.f,(f.cloudHeight-base)/2.80f)});
-            centre.y=base+.82f*halfHeight;
-        }
-        const vsg::vec3 radii{size,halfHeight,size*(.69f+.57f*random(11))};
-        const float yaw=f.windSpeed>.01f ? std::atan2(wind.y,wind.x)+1.4f*(random(12)-.5f) :
-            2.f*float(pi)*random(12);
-        const int row=cloudObjectStart+count*cloudObjectStride;
-        data[row]=vsg::vec4(centre,envelope*(layer ? .20f+.11f*random(13) : .036f+.094f*random(13))*(1.f+.8f*grey));
-        data[row+1]=vsg::vec4(radii,std::max(radii.x,radii.z)*2.40f);
-        data[row+2]=vsg::vec4(std::cos(yaw),std::sin(yaw),random(14),random(15));
-        data[cloudAgeStart+count/4][count%4]=life*age;
-        const float reach=data[row+1].w;
-        for(int iz=std::max(0,objectBinCoordinate(centre.z-reach));iz<=std::min(cloudBinSide-1,objectBinCoordinate(centre.z+reach));++iz)
-            for(int ix=std::max(0,objectBinCoordinate(centre.x-reach));ix<=std::min(cloudBinSide-1,objectBinCoordinate(centre.x+reach));++ix) {
+    const int count=int(clouds.count);
+    const auto vec4=[](const auto& values){return vsg::vec4(values[0],values[1],values[2],values[3]);};
+    for(int index=0;index<count;++index) {
+        const auto& object=clouds.objects[index];
+        const int row=cloudObjectStart+index*cloudObjectStride;
+        data[row]=vec4(object.centerAndDensity);
+        data[row+1]=vec4(object.radiiAndReach);
+        data[row+2]=vec4(object.shape);
+        data[cloudAgeStart+index/4][index%4]=object.ageSeconds;
+        const float x=object.centerAndDensity[0],z=object.centerAndDensity[2],reach=object.radiiAndReach[3];
+        for(int iz=std::max(0,objectBinCoordinate(z-reach));iz<=std::min(cloudBinSide-1,objectBinCoordinate(z+reach));++iz)
+            for(int ix=std::max(0,objectBinCoordinate(x-reach));ix<=std::min(cloudBinSide-1,objectBinCoordinate(x+reach));++ix) {
                 const int slot=binCounts[iz*cloudBinSide+ix]++;
                 const int offset=objectBinOffset(ix,iz);
-                if(slot<cloudBinSlots)data[offset+slot/4][slot%4]=float(count+1);
+                if(slot<cloudBinSlots)data[offset+slot/4][slot%4]=float(index+1);
                 else data[offset].x=-1.f; // crowded bins use the full bounded list
             }
-        ++count;
     }
     data[12]=vsg::vec4(vsg::vec3(chart.surface),float(count));
     data[13]=vsg::vec4(vsg::vec3(east),cloudObjectHalfSpan);
@@ -726,6 +688,14 @@ vsg::dvec3 advectedCloudPoint(const vsg::dvec3& point,const vsg::vec4& rotation)
 vsg::ref_ptr<vsg::Data> planetCloudTexture() { return cloudVolume(); }
 vsg::ref_ptr<vsg::Data> planetCloudDetailTexture() { return cloudDetail(); }
 vsg::ref_ptr<vsg::Data> planetSparseCloudPageTable() { return sparseCloud().pages; }
+vsg::ref_ptr<vsg::Sampler> planetSparseCloudPageSampler() {
+    auto sampler = vsg::Sampler::create();
+    sampler->addressModeU = sampler->addressModeV = sampler->addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler->minFilter = sampler->magFilter = VK_FILTER_NEAREST;
+    sampler->mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sampler->maxLod = 0.f;
+    return sampler;
+}
 vsg::ref_ptr<vsg::Data> planetSparseCloudAtlas() { return sparseCloud().atlas; }
 vsg::ref_ptr<vsg::Data> planetSparseCloudParameters() { return sparseCloud().parameters; }
 CloudVoxelLayout planetCloudVoxelLayout() { return voxelLayout; }
@@ -1101,7 +1071,7 @@ struct VoxelWeather::GpuState {
     float cloudBase=std::numeric_limits<float>::quiet_NaN();
     double lastSeconds=0.;
     uint32_t frameCounter=0;   ///< drives the interleaved ray-jitter cycle
-    bool anchorValid=false,stepRequired=false;
+    bool anchorValid=false,stepRequired=false,weatherPreview=false;
     GpuState() {
         layout->properties.dataVariance=vsg::DYNAMIC_DATA;
         fallback->properties.format=VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -1114,9 +1084,34 @@ std::shared_ptr<CloudGpuResources> createCloudGpuResources(vsg::Device* device) 
     resources->layout->properties.dataVariance=vsg::DYNAMIC_DATA;
     resources->weather=vsg::vec4Array::create(2,vsg::vec4{});
     resources->weather->properties.dataVariance=vsg::DYNAMIC_DATA;
-    resources->reflectionState=vsg::vec4Array::create(2,vsg::vec4{});resources->reflectionState->properties.dataVariance=vsg::DYNAMIC_DATA;
+    resources->reflectionState=vsg::vec4Array::create(4,vsg::vec4{});resources->reflectionState->properties.dataVariance=vsg::DYNAMIC_DATA;
     auto black=vsg::vec4Array2D::create(1,1,vsg::vec4{});black->properties.format=VK_FORMAT_R32G32B32A32_SFLOAT;
     resources->reflection=vsg::ImageInfo::create(vsg::Sampler::create(),black);
+    auto darkSky=vsg::vec4Array3D::create(1,1,1,vsg::vec4{});
+    darkSky->properties.format=VK_FORMAT_R32G32B32A32_SFLOAT;
+    darkSky->properties.imageViewType=VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    resources->skyLighting=vsg::ImageInfo::create(vsg::Sampler::create(),darkSky);
+    auto clearShadow=vsg::vec4Array2D::create(1,1,vsg::vec4(1.f,1.f,0.f,1.f));
+    clearShadow->properties.format=VK_FORMAT_R32G32B32A32_SFLOAT;
+    auto shadowSampler=vsg::Sampler::create();
+    shadowSampler->addressModeU=shadowSampler->addressModeV=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    shadowSampler->maxLod=0.f;
+    resources->surfaceCloudShadow=vsg::ImageInfo::create(shadowSampler,clearShadow);
+    resources->surfaceCloudShadowState=vsg::vec4Array::create(6,vsg::vec4{});
+    resources->surfaceCloudShadowState->properties.dataVariance=vsg::DYNAMIC_DATA;
+    resources->skyViewToWorld=vsg::mat4Value::create(vsg::mat4());
+    resources->skyViewToWorld->properties.dataVariance=vsg::DYNAMIC_DATA;
+    resources->surfaceMaterialView=vsg::vec4Value::create(vsg::vec4{});
+    resources->surfaceMaterialView->properties.dataVariance=vsg::DYNAMIC_DATA;
+    resources->localIrradiance=vsg::ImageInfo::create(vsg::Sampler::create(),darkSky);
+    resources->localIrradianceState=vsg::vec4Array::create(14,vsg::vec4{});
+    resources->localIrradianceState->properties.dataVariance=vsg::DYNAMIC_DATA;
+    resources->localIrradiancePass=vsg::Group::create();
+    resources->localReflectionCapture=vsg::ImageInfo::create(vsg::Sampler::create(),black);
+    resources->localReflection=vsg::ImageInfo::create(vsg::Sampler::create(),darkSky);
+    resources->localReflectionState=vsg::vec4Array::create(14,vsg::vec4{});
+    resources->localReflectionState->properties.dataVariance=vsg::DYNAMIC_DATA;
+    resources->localReflectionPass=vsg::Group::create();
     resources->ownerDevice=device;
     if(device) {
         GpuVoxelCloudConfig config;
@@ -1141,6 +1136,43 @@ std::shared_ptr<CloudGpuResources> createCloudGpuResources(vsg::Device* device) 
     }
     return resources;
 }
+// Legacy cloud producers export only descriptor handles. The receiver records
+// all sensor work itself and retains the producer for the lifetime of the pass.
+std::vector<sensor::SensorDispatch::Binding> CloudSceneBinding::bindings(const sensor::SensorDevicePtr& host) {
+    auto device=resources->ownerDevice;
+    if(!device||!host||device->vk()!=host->vk())throw std::invalid_argument("cloud and receiver must share a device");
+    auto context=vsg::Context::create(device);
+    context->graphicsQueue=device->getQueue(host->queueFamily());
+    context->commandPool=vsg::CommandPool::create(device,host->queueFamily());
+    std::vector<sensor::SensorDispatch::Binding> result;
+    for(const auto& descriptor:descriptors->descriptors) {
+        descriptor->compile(*context);
+        sensor::SensorDispatch::Binding binding{2,descriptor->dstBinding,descriptor->descriptorType};
+        if(auto* image=descriptor->cast<vsg::DescriptorImage>()) {
+            const auto& info=*image->imageInfoList.at(0);
+            binding.image={info.sampler->vk(context->deviceID),info.imageView->vk(context->deviceID),info.imageLayout};
+        } else if(auto* buffer=descriptor->cast<vsg::DescriptorBuffer>()) {
+            auto& info=*buffer->bufferInfoList.at(0);
+            binding.buffer={info.buffer->vk(context->deviceID),info.offset,info.range};
+        } else throw std::invalid_argument("unsupported cloud descriptor");
+        result.push_back(binding);
+    }
+    if(context->record())context->waitForCompletion();
+    return result;
+}
+void CloudSceneBinding::prepare(VkCommandBuffer cb) {
+    const auto id=resources->ownerDevice->deviceID;
+    for(const auto& descriptor:descriptors->descriptors) {
+        auto* buffer=descriptor->cast<vsg::DescriptorBuffer>();
+        if(!buffer)continue;
+        auto& info=*buffer->bufferInfoList.at(0);
+        if(info.data&&info.data->dynamic())
+            vkCmdUpdateBuffer(cb,info.buffer->vk(id),info.offset,info.data->dataSize(),info.data->dataPointer());
+    }
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_UNIFORM_READ_BIT};
+    vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&barrier,0,nullptr,0,nullptr);
+}
+
 std::shared_ptr<CloudSceneBinding> createCloudSceneBinding(
     std::shared_ptr<CloudGpuResources> resources,const vsg::dmat4& localToECEF) {
     if(!resources)throw std::invalid_argument("missing cloud resources");
@@ -1151,7 +1183,7 @@ std::shared_ptr<CloudSceneBinding> createCloudSceneBinding(
     sampler->addressModeV=sampler->addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     auto local=vsg::Sampler::create();local->maxLod=VK_LOD_CLAMP_NONE;
     local->addressModeU=local->addressModeV=local->addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    auto pages=vsg::Sampler::create();pages->maxLod=0;pages->minFilter=pages->magFilter=VK_FILTER_NEAREST;
+    auto pages=planetSparseCloudPageSampler();
     auto& cloud=*result->resources;
     vsg::Descriptors descriptors{vsg::DescriptorBuffer::create(transform,0),
         vsg::DescriptorBuffer::create(cloud.weather,1),
@@ -1168,12 +1200,12 @@ std::shared_ptr<CloudSceneBinding> createCloudSceneBinding(
     result->layout=vsg::DescriptorSetLayout::create(bindings);
     result->descriptors=vsg::DescriptorSet::create(result->layout,descriptors);return result;
 }
-VoxelWeather::VoxelWeather(vsg::Device* device,std::shared_ptr<CloudGpuResources> cloud)
+VoxelWeather::VoxelWeather(vsg::Device* device,std::shared_ptr<CloudGpuResources> cloud,bool externalLocalLighting)
     : gpu_(std::make_unique<GpuState>()),cloudResources_(cloud?std::move(cloud):createCloudGpuResources(device)) {
     if(device && cloudResources_->ownerDevice && cloudResources_->ownerDevice!=device)
         throw std::invalid_argument("voxel cloud belongs to a different Vulkan device");
     gpu_->field=cloudResources_->field;gpu_->layout=cloudResources_->layout;
-    parameters_=vsg::vec4Array::create(15,vsg::vec4{});
+    parameters_=vsg::vec4Array::create(17,vsg::vec4{});
     parameters_->properties.dataVariance=vsg::DYNAMIC_DATA;
     node=vsg::Group::create();
     auto sampler=vsg::Sampler::create();
@@ -1189,18 +1221,48 @@ VoxelWeather::VoxelWeather(vsg::Device* device,std::shared_ptr<CloudGpuResources
     airSampler->maxLod=0.f;
     auto transmission=referenceAtmosphereTransmittance();
     reflection_=std::make_unique<WeatherReflection>(device,cloudResources_);
+    if(!cloudResources_->atmosphere)cloudResources_->atmosphere=createReferenceAtmosphereLut();
+    const auto& atmosphere=cloudResources_->atmosphere;
+    if(!atmosphere)throw std::runtime_error("cannot initialize reference sky scattering");
     lightCache_=std::make_unique<CloudLightCache>(device,sparseCloud().parameters);
     lightField_=std::make_unique<CloudLightField>(device,sparseCloud().parameters,parameters_,*lightCache_);
-    environmentCommands_=vsg::Switch::create();environmentCommands_->addChild(true,lightCache_->commands);environmentCommands_->addChild(true,lightField_->commands);environmentCommands_->addChild(true,reflection_->commands);
-    temporal_=std::make_unique<CloudTemporal>(device);environmentCommands_->addChild(true,temporal_->commands);vsg::ref_ptr<vsg::Node> directCloud;auto reflectionDraw=vsg::Group::create();
+    surfaceShadow_=std::make_unique<CloudSurfaceShadow>(device,cloudResources_);
+    environmentCommands_=vsg::Switch::create();
+    const bool profile=std::getenv("VSGRAYSIM_WEATHER_PROFILE")!=nullptr;
+    const auto addWeatherPass=[&](const char* name,vsg::ref_ptr<vsg::Node> node) {
+        if(profile) {
+            auto measured=vsg::InstrumentationNode::create(node);
+            measured->setName(name);
+            node=measured;
+        }
+        environmentCommands_->addChild(true,node);
+    };
+    addWeatherPass("weather.cloud_density",lightCache_->commands);
+    addWeatherPass("weather.cloud_lighting",lightField_->commands);
+    addWeatherPass("weather.surface_cloud_shadow",surfaceShadow_->commands);
+    addWeatherPass("weather.sky_reflection",reflection_->commands);
+    temporal_=std::make_unique<CloudTemporal>(device);
+    addWeatherPass("weather.cloud_temporal",temporal_->commands);
+    vsg::ref_ptr<vsg::Node> directCloud;
+    auto reflectionDraw=vsg::Group::create();
+    if(!externalLocalLighting) {
+        addWeatherPass("weather.local_irradiance",cloudResources_->localIrradiancePass);
+        addWeatherPass("weather.local_reflection",cloudResources_->localReflectionPass);
+    }
     for(auto& draw:lightingDraws_)draw=vsg::Switch::create();
     for (auto name : {"planet_sea.frag","planet_cloud.frag","planet_cloud_cached.frag","planet_cloud_raw.frag","planet_cloud_raw_cached.frag","planet_sky_reflection.frag","planet_cloud_reflection.frag","planet_cloud_reflection_cached.frag"}) {
+        const bool skyCapture=std::string_view(name)=="planet_sky_reflection.frag";
         const bool probe=std::string_view(name).find("_reflection")!=std::string_view::npos;
         const bool cached=std::string_view(name).find("_cached")!=std::string_view::npos;
         const bool raw=std::string_view(name).find("_raw")!=std::string_view::npos;
         const bool cloudPass=std::string_view(name)!="planet_sea.frag";
+        auto fragment=vsgraysim::earth::earthShader(name);
+        if(skyCapture&&std::getenv("VSGRAYSIM_REFERENCE_SKY_LIGHTING"))
+            fragment->specializationConstants[0]=vsg::uintValue::create(0);
+        if(!cloudPass&&std::getenv("VSGRAYSIM_REFERENCE_MARINE_RADIANCE"))
+            fragment->specializationConstants[1]=vsg::uintValue::create(1);
         auto set=vsg::ShaderSet::create(vsg::ShaderStages{
-            vsgraysim::earth::earthShader(probe?"planet_cloud_reflection.vert":raw?"planet_cloud_raw.vert":"planet_weather.vert"),vsgraysim::earth::earthShader(name)});
+            vsgraysim::earth::earthShader(probe?"planet_cloud_reflection.vert":raw?"planet_cloud_raw.vert":"planet_weather.vert"),fragment});
         if(!raw&&!probe)set->addPushConstantRange("camera","",VK_SHADER_STAGE_VERTEX_BIT,0,128);
         set->addDescriptorBinding("parameters","",0,0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_FRAGMENT_BIT|VK_SHADER_STAGE_VERTEX_BIT,{});
         set->addDescriptorBinding("map","",0,1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,{});
@@ -1220,7 +1282,25 @@ VoxelWeather::VoxelWeather(vsg::Device* device,std::shared_ptr<CloudGpuResources
             set->addDescriptorBinding("cloudLightField","",0,15,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_FRAGMENT_BIT,{});
         }
         if(raw)set->addDescriptorBinding("temporal","",0,10,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,{});
+        if(skyCapture)set->addDescriptorBinding("atmosphericScattering","",0,16,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,{});
+        if(!cloudPass) {
+            set->addDescriptorBinding("skyLighting","",0,16,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,{});
+            set->addDescriptorBinding("skyLightingState","",0,17,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_FRAGMENT_BIT,{});
+            set->addDescriptorBinding("surfaceCloudShadow","",0,18,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,{});
+            set->addDescriptorBinding("surfaceCloudShadowState","",0,19,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_FRAGMENT_BIT,{});
+        }
         auto cfg=vsg::GraphicsPipelineConfigurator::create(set);
+        if(skyCapture) {
+            const auto scattering=vsg::ImageView::create(atmosphere->textures().scattering);
+            cfg->assignTexture("atmosphericScattering",vsg::ImageInfoList{
+                vsg::ImageInfo::create(atmosphere->sampler(),scattering,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)});
+        }
+        if(!cloudPass) {
+            cfg->assignTexture("skyLighting",vsg::ImageInfoList{cloudResources_->skyLighting});
+            cfg->assignDescriptor("skyLightingState",cloudResources_->reflectionState);
+            cfg->assignTexture("surfaceCloudShadow",vsg::ImageInfoList{cloudResources_->surfaceCloudShadow});
+            cfg->assignDescriptor("surfaceCloudShadowState",cloudResources_->surfaceCloudShadowState);
+        }
         if(raw)cfg->assignDescriptor("temporal",temporal_->parameters);
         cfg->assignDescriptor("parameters",parameters_);
         cfg->assignTexture("map",oceanMask(),sampler);
@@ -1229,10 +1309,7 @@ VoxelWeather::VoxelWeather(vsg::Device* device,std::shared_ptr<CloudGpuResources
         auto sparseSampler=vsg::Sampler::create();
         sparseSampler->addressModeU=sparseSampler->addressModeV=sparseSampler->addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         sparseSampler->maxLod=0;
-        auto pageSampler=vsg::Sampler::create();
-        pageSampler->addressModeU=pageSampler->addressModeV=pageSampler->addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        pageSampler->magFilter=pageSampler->minFilter=VK_FILTER_NEAREST;pageSampler->maxLod=0;
-        cfg->assignTexture("sparseCloudPages",sparseCloud().pages,pageSampler);
+        cfg->assignTexture("sparseCloudPages",planetSparseCloudPageTable(),planetSparseCloudPageSampler());
         cfg->assignTexture("sparseCloudAtlas",sparseCloud().atlas,sparseSampler);
         cfg->assignDescriptor("sparseCloud",sparseCloud().parameters);
         auto gpuSampler=vsg::Sampler::create();
@@ -1246,7 +1323,14 @@ VoxelWeather::VoxelWeather(vsg::Device* device,std::shared_ptr<CloudGpuResources
         depth->depthCompareOp=VK_COMPARE_OP_GREATER_OR_EQUAL;
         auto blend=weatherLayerBlend();
         if(probe){depth->depthTestEnable=VK_FALSE;blend=weatherReflectionBlend();}
-        if(raw){depth->depthTestEnable=VK_FALSE;blend->attachments.resize(2);for(auto& a:blend->attachments){a.blendEnable=VK_FALSE;a.colorWriteMask=VK_COLOR_COMPONENT_R_BIT|VK_COLOR_COMPONENT_G_BIT|VK_COLOR_COMPONENT_B_BIT|VK_COLOR_COMPONENT_A_BIT;}}
+        if(raw){
+            depth->depthTestEnable=VK_FALSE;
+            auto attachment=blend->attachments.front();
+            attachment.blendEnable=VK_FALSE;
+            attachment.colorWriteMask=VK_COLOR_COMPONENT_R_BIT|VK_COLOR_COMPONENT_G_BIT|
+                                      VK_COLOR_COMPONENT_B_BIT|VK_COLOR_COMPONENT_A_BIT;
+            blend->attachments.assign(2,attachment);
+        }
         auto raster=vsg::RasterizationState::create(); raster->cullMode=VK_CULL_MODE_NONE;
         for(auto& state:cfg->pipelineStates) {
             if(state.cast<vsg::DepthStencilState>()) state=depth;
@@ -1256,7 +1340,8 @@ VoxelWeather::VoxelWeather(vsg::Device* device,std::shared_ptr<CloudGpuResources
         set->variants.emplace(cfg->shaderHints,set->stages);
         cfg->init();
         auto group=vsg::StateGroup::create(); cfg->copyTo(group);
-        group->addChild(vsg::Draw::create(3,1,0,0));
+        vsgraysim::render::bindNativeVoxelGraphics(*group);
+        group->addChild(vsgraysim::render::VsgVoxelDraw::create(3,1,0,0));
         if(probe){
             if(std::string_view(name).find("planet_cloud_reflection")!=std::string_view::npos){
                 lightingDraws_[2]->addChild(!cached,group);
@@ -1273,7 +1358,38 @@ VoxelWeather::VoxelWeather(vsg::Device* device,std::shared_ptr<CloudGpuResources
     precipitation_=std::make_unique<Precipitation>();node->addChild(precipitation_->node);
 }
 VoxelWeather::~VoxelWeather()=default;
-bool VoxelWeather::updateTemporal(vsg::Camera* camera,uint32_t width,uint32_t height,bool active){environmentCommands_->setAllChildren(true);auto frame=lastFrame_;if(!active){frame.cloudObjects=false;frame.clouds=false;}lightCache_->update(frame);lightField_->update(frame);const bool cached=(*lightField_->state)[1].w>.5f;for(auto& draw:lightingDraws_)draw->setSingleChildOn(cached?1:0);reflection_->update(frame);return temporal_->update(camera,width,height,frame);}
+bool VoxelWeather::updateTemporal(vsg::Camera* camera,uint32_t width,uint32_t height,bool active,
+                                  const RetireResources& retire) {
+    environmentCommands_->setAllChildren(true);
+    auto frame=lastFrame_;
+    if(!active) {frame.cloudObjects=false;frame.clouds=false;}
+    surfaceShadow_->update(frame);
+    lightCache_->update(frame);
+    const bool populate=gpu_->weatherPreview;
+    const bool completingSky=skyDeferred_&&!populate;
+    lightField_->update(frame,!skyDeferred_);
+    // A clear viewport already has a usable sky capture. Give the first
+    // cloudy frame to the preview, then populate the caches, then refresh sky.
+    const bool startPreview=!skyDeferred_&&lightField_->previewBake()&&(*cloudResources_->reflectionState)[0].w>0.f;
+    if(startPreview) {
+        lightCache_->deferBake();
+        lightField_->deferPreview();
+    }
+    const bool cached=(*lightField_->state)[1].w>.5f;
+    for(auto& draw:lightingDraws_)draw->setSingleChildOn(cached?1:0);
+    if(camera) {
+        const auto view=vsg::mat4(vsg::inverse(camera->viewMatrix->transform()));
+        if (view != cloudResources_->skyViewToWorld->value()) {
+            cloudResources_->skyViewToWorld->value()=view;
+            cloudResources_->skyViewToWorld->dirty();
+        }
+    }
+    gpu_->weatherPreview=startPreview;
+    skyDeferred_=startPreview||populate;
+    reflection_->update(frame,skyDeferred_);
+    return temporal_->update(camera,width,height,frame,lightField_->baking(),populate||completingSky,
+                            startPreview||populate||lightField_->previewBake(),(*lightField_->state)[2].w,retire);
+}
 vsg::Node* VoxelWeather::temporalCommands()const{return environmentCommands_;}
 vsg::vec4 VoxelWeather::temporalState()const{if(temporal_->display->children.size()<2||!temporal_->display->children[1].mask)return {};const auto& p=*temporal_->parameters;return {p[8].z,p[8].w,p[12].x,p[8].x};}
 void VoxelWeather::update(const VoxelWeatherFrame& f) {
@@ -1386,7 +1502,9 @@ void VoxelWeather::update(const VoxelWeatherFrame& f) {
         u[12].w=float(vsg::dot(relative,vector(p[14])));
         u[7].w=float(vsg::dot(relative,vector(p[15])));
     }
-    u[13]=vsg::vec4(f.fogVisibility,f.fogHeight,f.seaLevel,0);u[14]=vsg::vec4(f.fogLight,0);
+    u[13]=vsg::vec4(f.fogVisibility,f.fogHeight,f.seaLevel,f.snow);u[14]=vsg::vec4(f.fogLight,0);
+    u[15]=vsg::vec4(f.waterAbsorption,0.f);
+    u[16]=vsg::vec4(f.waterScattering,0.f);
     u.dirty();
     (*cloudResources_->weather)[0]=advection(f);
     (*cloudResources_->weather)[1]=vsg::vec4(f.clouds?f.cover:0.f,f.opticalDepth,f.cloudBase,f.cloudHeight);

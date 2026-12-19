@@ -104,11 +104,15 @@ def scene_for(main_rpm, tail_rpm):
     rpm = {'main-rotor': main_rpm, 'tail-rotor': tail_rpm}
     objects = []
     for name, cell in settings.items():
-        part = {'id': name, 'role': 'target', 'physics': {'motion': 'prescribed'},
+        part = {'id': name, 'role': 'target', 'visual_voxel_subdivision': 8, 'physics': {'motion': 'prescribed'},
                 'source': {'type': 'mesh', 'path': f'{name}.obj', 'up_axis': 'y',
                            'voxel_size_m': cell, 'surface_detail': 'source_clipped', 'import_workers': 4}}
         if name == 'body':
             part.update(position_m=origin, velocity_mps=[1.8, 0, -.5], rotation_deg=[0, 18, 0])
+            part['source']['display_glass_map'] = {
+                'path': str(MODEL / 'AH-64.mcm'), 'material_id': 2069,
+                'transmission': .88, 'roughness': .14,
+            }
         else:
             part['rotor_drive'] = {'carrier': 'body', 'pivot_m': PIVOTS[name], 'axis': axes[name], 'rpm': rpm[name]}
         objects.append(part)

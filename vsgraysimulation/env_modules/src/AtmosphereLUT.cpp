@@ -100,11 +100,17 @@ bool AtmosphereLUT::generateReference() {
     return init()&&generate(molecular,aerosol,aerosolExtinction,ozone);
 }
 
+std::shared_ptr<const AtmosphereLUT> createReferenceAtmosphereLut() {
+    auto atmosphere=std::make_shared<AtmosphereLUT>();
+    if(!atmosphere->generateReference())return {};
+    return atmosphere;
+}
+
 vsg::ref_ptr<vsg::Data> referenceAtmosphereTransmittance() {
     static const auto table=[] {
-        AtmosphereLUT atmosphere;
-        if(!atmosphere.generateReference())throw std::runtime_error("cannot generate reference atmospheric transmission");
-        return atmosphere.textures().transmittance->data;
+        auto atmosphere=createReferenceAtmosphereLut();
+        if(!atmosphere)throw std::runtime_error("cannot generate reference atmospheric transmission");
+        return atmosphere->textures().transmittance->data;
     }();
     return table;
 }

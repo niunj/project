@@ -5,7 +5,7 @@
 /// 将平台运动模型产生的期望速度应用到 Bullet3 刚体，由物理引擎
 /// 处理重力、碰撞、地形交互后，读取结果回平台运动状态。
 
-#include "PlatformTypes.h"
+#include "PlatformCategory.h"
 #include "vsgraysim/layer0_phys/PhysicsEngine.h"
 
 #include <cstdint>
@@ -32,9 +32,9 @@ public:
     /// @param extents      碰撞盒半尺寸 (m)
     bool createBody(uint32_t platform_id, const std::string& name,
                     PlatformCategory category,
-                    const vsg::dvec3& initial_pos,
-                    const vsg::dvec3& initial_rot,
-                    const vsg::dvec3& extents);
+                    const glm::dvec3& initial_pos,
+                    const glm::dvec3& initial_rot,
+                    const glm::dvec3& extents);
 
     /// 解除控制；只删除此桥创建的刚体，保留复用的场景刚体。
     void removeBody(uint32_t platform_id);
@@ -42,23 +42,23 @@ public:
     // ---- 同步接口 ----
 
     /// 将运动模型期望速度施加到刚体 (pre-step)
-    void applyVelocity(uint32_t platform_id, const vsg::dvec3& velocity);
+    void applyVelocity(uint32_t platform_id, const glm::dvec3& velocity);
     void setAuthority(uint32_t platform_id, bool kinematic);
-    void applyMotionCommand(uint32_t platform_id, const MotionState& desired,
+    void applyMotionCommand(uint32_t platform_id, const simcore::RigidState& desired,
                             double end_time, double dt, bool kinematic);
 
     /// 施加中央力 (导弹助推/飞机推力)
-    void applyCentralForce(uint32_t platform_id, const vsg::dvec3& force);
+    void applyCentralForce(uint32_t platform_id, const glm::dvec3& force);
 
     /// 读取物理引擎结果回 MotionState (post-step)
-    bool readMotionState(uint32_t platform_id, MotionState& state) const;
+    bool readMotionState(uint32_t platform_id, simcore::RigidState& state) const;
 
     // ---- 查询 ----
 
     bool bodyExists(uint32_t platform_id) const;
-    vsg::dvec3 getPosition(uint32_t platform_id) const;
-    vsg::dvec3 getVelocity(uint32_t platform_id) const;
-    vsg::dquat getRotation(uint32_t platform_id) const;
+    glm::dvec3 getPosition(uint32_t platform_id) const;
+    glm::dvec3 getVelocity(uint32_t platform_id) const;
+    glm::dquat getRotation(uint32_t platform_id) const;
 
     /// 移除所有刚体
     void removeAllBodies();
@@ -66,7 +66,7 @@ public:
     size_t bodyCount() const { return records_.size(); }
 
 // ---- 默认参数 (公共, 供创建时使用) ----
-    static vsg::dvec3 defaultExtents(PlatformCategory cat);
+    static glm::dvec3 defaultExtents(PlatformCategory cat);
     static float defaultMass(PlatformCategory cat);
 
 private:

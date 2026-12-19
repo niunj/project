@@ -1,6 +1,6 @@
 #pragma once
 #include <QObject>
-#include <QProcess>
+#include <memory>
 #include <QNetworkAccessManager>
 #include <QUrl>
 #include <map>
@@ -19,8 +19,7 @@ public:
     void connectService(const QUrl&, const QString& run);
     bool command(const std::string&);
     void setCourse(uint32_t platform, double heading, double speed);
-    void selectEquipment(uint32_t);
-    std::function<void(const nlohmann::json&)> productChanged;
+    void setRadioValidationMode(const QString&);
     std::function<void(const QString&)> serviceNotice;
     void poll();
     void restart();
@@ -33,7 +32,7 @@ private:
     using Reply = std::function<void(Json, bool)>;
     void launch(bool recover);
     void pollService();
-    void request(const QByteArray& method, const QString& path, Json body, Reply, const QString& lease = {}, const QByteArray& throughTick = {});
+    void request(const QByteArray& method, const QString& path, Json body, Reply, const QString& lease = {});
     void acquire(const QString& kind, uint32_t target, std::function<void(QString)>);
     void sendServiceCommand(const QString& path, const QString& kind, uint32_t target, Json body);
     QString runPath(const QString& tail = {}) const;
@@ -42,14 +41,14 @@ private:
     QString serviceRun_, serviceClient_, serviceGeneration_, serviceJob_;
     std::map<std::pair<QString, uint32_t>, QString> serviceLeases_;
     std::chrono::steady_clock::time_point servicePolled_{}, serviceRenewed_{};
-    bool serviceReading_ = false, serviceSubmitting_ = false, productReading_ = false;
-    uint32_t selectedEquipment_ = 0;
-    QProcess process_;
+    bool serviceReading_ = false, serviceSubmitting_ = false;
+    struct Local;
+    std::unique_ptr<Local> local_;
     QTemporaryDir cache_;
     QString project_,directory_,generation_,recovery_;
     nlohmann::json status_=nlohmann::json::object();
     uint64_t seq_=0;
-    int crashes_=0;
+
     bool closing_=false;
     std::chrono::steady_clock::time_point changedAt_,commandAt_;
     qint64 stamp_=-1;

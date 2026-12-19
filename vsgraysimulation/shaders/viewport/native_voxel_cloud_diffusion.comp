@@ -1,0 +1,160 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_voxel.glsl"
+#define NATIVE_CLOUD_GLOBAL_BUFFER voxelFrame.clouds
+#include "native_voxel_volume_cloud.glsl"
+
+// Keep three independent source responses. Multiplying by the current
+// illuminants at the receiver leaves this volume independent of exposure.
+layout(local_size_x=5,local_size_y=4,local_size_z=4) in;
+layout(set=0,binding=1,rgba16f) uniform image2D field;
+layout(push_constant) uniform Iterate { uint control; } pass;
+
+vec3 incident(ivec3 node,int slot) {
+    vec3 cell=(vec3(node)+.5)/vec3(diffusionSize)*vec3(nativeCloudTransportGrid(slot)-1);
+    ivec3 low=ivec3(floor(cell));
+    vec3 f=fract(cell);
+    vec3 sum=vec3(0);
+    for(int i=0;i<8;++i) {
+        ivec3 bit=ivec3(i&1,(i>>1)&1,(i>>2)&1);
+        ivec3 p=low+bit;
+        vec3 w=mix(vec3(1)-f,f,vec3(bit));
+        ivec2 address=ivec2(p.x+nativeCloudTransportSize*p.y,
+            nativeCloudNoiseRows+slot*nativeCloudTransportSize+p.z);
+        vec3 tau=imageLoad(field,address).xyz;
+        // Average transmittance, not optical depth, over the coarse cell.
+        sum+=w.x*w.y*w.z*exp(-max(tau,vec3(0))*vec3(.73,.51,.32));
+    }
+    return sum;
+}
+
+// Inverse of the cloud-space shear. Positions and neighbour offsets
+// must use the same basis as the direct-light transport lattice.
+vec3 cloudMetric(vec3 local,vec3 radii) {
+    return vec3(local.x-.20*local.y, local.y, local.z)*radii;
+}
+
+void main() {
+    // Four 80-lane groups cover 8*8*5 filtered cells. Read only completed
+    // bank 1 after its graph barrier. Partition all 4800 fine voxels once.
+    if((pass.control>>8u)==5u) {
+        int slot=int(pass.control&255u)+int(gl_WorkGroupID.z);
+        int lane=int(80u*gl_WorkGroupID.x+gl_LocalInvocationIndex);
+        ivec3 c=ivec3(lane%8,(lane/8)%8,lane/64);
+        ivec3 lo=c*diffusionSize/cloudBankSize;
+        ivec3 hi=(c+1)*diffusionSize/cloudBankSize;
+        vec4 sum=vec4(0);
+        float weight=0.;
+        for(int z=lo.z;z<hi.z;++z)for(int y=lo.y;y<hi.y;++y)for(int x=lo.x;x<hi.x;++x) {
+            vec4 v=imageLoad(field,diffusionAddress(ivec3(x,y,z),slot,1));
+            // A clear neighbour supplies boundary light, not a full
+            // scattering source. Retain a small weight at the outer skin.
+            float optical=96.*max(0.,v.w);
+            float w=.07+optical/(1.+optical);
+            sum+=w*v;
+            weight+=w;
+        }
+        imageStore(field,cloudBankAddress(c,slot),sum/weight);
+        return;
+    }
+    ivec3 p=ivec3(gl_GlobalInvocationID);
+    int slot=int(pass.control&255u)+p.z/diffusionSize.z;
+    p.z%=diffusionSize.z;
+    int order=int(pass.control>>8u);
+    NativeCloudObject cloud=voxelFrame.clouds[slot];
+    vec3 radii=max(vec3(1),cloud.radiiSeed.xyz);
+    vec3 span=nativeCloudShapeMax-nativeCloudShapeMin;
+    vec3 stepM=radii*span/vec3(diffusionSize);
+    stepM.y=length(vec2(stepM.y,.20*radii.x*span.y/float(diffusionSize.y)));
+    ivec2 dst=diffusionAddress(p,slot,order&1);
+    if(order==0) {
+        vec3 local=nativeCloudShapeMin+span*((vec3(p)+.5)/vec3(diffusionSize));
+        vec2 h=nativeCloudHeading(cloud);
+        vec3 metres=cloudMetric(local,radii);
+        vec2 xz=h*metres.x+vec2(-h.y,h.x)*metres.z;
+        vec3 point=cloud.centerExtinction.xyz+vec3(xz.x,metres.y,xz.y);
+        float sigma=nativeCloudExtinction(nativeCloudDensity(cloud,point,
+            clamp(.35*min(stepM.x,min(stepM.y,stepM.z)),3.,48.),.55,nativeCloudWeatherProfile()));
+        imageStore(field,dst,vec4(incident(p,slot),sigma));
+        return;
+    }
+    // Propagate independent unit responses for direct sunlight, sky and
+    // the local sunward path. Each successive order loses directional
+    // memory. Changing the colour of an illuminant never dirties the field.
+    int src=1-(order&1);
+    vec4 here=imageLoad(field,diffusionAddress(p,slot,src));
+    // After the last bounce the other bank is free. Store a bounded
+    // incident first moment in cloud-chart coordinates. The six faces
+    // form a symmetric quadrature, so an isotropic field gives zero.
+    // W tracks the local mean available to diffuse into dark pockets.
+    if(order==4) {
+        vec3 moment=vec3(0);
+        float total=0.;
+        vec3 stride=span/vec3(diffusionSize);
+        for(int i=0;i<6;++i) {
+            ivec3 d=ivec3(0);
+            d[i/2]=(i&1)==0?-1:1;
+            ivec3 q=clamp(p+d,ivec3(0),diffusionSize-1);
+            vec4 tap=imageLoad(field,diffusionAddress(q,slot,src));
+            vec3 v=cloudMetric(vec3(d)*stride,radii);
+            float ds=max(.01,length(v));
+            float tau=.5*ds*(here.w+tap.w);
+            float power=dot(tap.xyz,vec3(.53,.35,.12))/(1.+.17*tau);
+            total+=power;
+            moment+=power*(v/ds);
+        }
+        vec2 axis=nativeCloudHeading(cloud);
+        vec2 horizontal=axis*moment.x+vec2(-axis.y,axis.x)*moment.z;
+        vec3 chart=vec3(horizontal.x,moment.y,horizontal.y)/max(.002,total);
+        imageStore(field,dst,vec4(chart,total/6.));
+        return;
+    }
+    float path=here.a*min(stepM.x,min(stepM.y,stepM.z));
+    if(path<1.e-5) {
+        // A clear node supplies boundary illumination, not scattering.
+        imageStore(field,dst,here);
+        return;
+    }
+    vec3 world,energy;
+    nativeCloudIlluminant(world,energy);
+    vec3 sun=nativeUnit(vec3(dot(world,voxelFrame.cloudEast.xyz),dot(world,voxelFrame.cloudUp.xyz),
+                             dot(world,voxelFrame.cloudNorth.xyz)),vec3(0,1,0));
+    vec2 h=nativeCloudHeading(cloud);
+    vec3 localSun=vec3(dot(sun.xz,h),sun.y,dot(sun.xz,vec2(-h.y,h.x)));
+    vec3 strideLocal=span/vec3(diffusionSize);
+    float memory=order==1?.64:(order==2?.36:.17);
+    vec3 flux=vec3(0),norm=vec3(0);
+    // Six faces, then twelve diagonals in the second and third orders.
+    // Integrate along the actual sheared cell axes, including both
+    // intermediate face densities to prevent light leaking across a corner.
+    for(int i=0;i<(order==1?6:18);++i) {
+        ivec3 d=ivec3(0);
+        bool diagonal=i>=6;
+        int axis=diagonal?(i-6)/4:i/2;
+        d[axis]=(i&1)==0?-1:1;
+        if(diagonal)d[(axis+1)%3]=(i&2)==0?-1:1;
+        ivec3 q=p+d;
+        if(any(lessThan(q,ivec3(0)))||any(greaterThanEqual(q,diffusionSize)))continue;
+        vec4 adjacent=imageLoad(field,diffusionAddress(q,slot,src));
+        vec3 v=cloudMetric(vec3(d)*strideLocal,radii);
+        float ds=max(.01,length(v));
+        float sigma=.5*(here.a+adjacent.a);
+        if(diagonal) {
+            ivec3 side=ivec3(0);
+            side[axis]=d[axis];
+            float a=imageLoad(field,diffusionAddress(p+side,slot,src)).a;
+            float b=imageLoad(field,diffusionAddress(q-side,slot,src)).a;
+            sigma=.5*sigma+.25*(a+b);
+        }
+        float tau=sigma*ds;
+        float cosine=dot(localSun,v)/ds;
+        // Reduced scattering and absorption are separated. The convex
+        // angular weights conserve constant radiance in the lossless case.
+        vec3 angular=1.+memory*vec3(cosine,.78*v.y/ds,.55*cosine);
+        vec3 w=angular*((diagonal?.48:1.)/(ds*ds*(1.+.42*tau)));
+        flux+=w*adjacent.rgb*exp(-.016*min(tau,32.));
+        norm+=w;
+    }
+    float scatter=.88*(1.-exp(-3.8*path));
+    imageStore(field,dst,vec4(mix(here.rgb,flux/max(norm,vec3(1.e-20)),scatter),here.a));
+}

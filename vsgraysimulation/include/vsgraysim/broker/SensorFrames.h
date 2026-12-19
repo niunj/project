@@ -18,6 +18,7 @@
 #include <optional>
 
 #include "vsgraysim/core/SensorTypes.h"
+#include "vsgraysim/broker/VisibleCameraCapture.h"
 
 namespace vsgraysim {
 
@@ -297,21 +298,32 @@ struct VisFrame {
     // === 数据载荷 ===
     uint32_t    width = 0;
     uint32_t    height = 0;
-    std::vector<float> intensity;       // 强度 (0-1 归一化)
+    std::vector<float> intensity;       // P0 加权辐亮度，P4 归一化 DN
+    std::vector<float> linear_rgb;      // 可选 P0 RGB 子波段辐亮度，逐像素交错
+    std::optional<VisibleCameraCapture> camera;
 
     // === 质量标志 ===
     uint32_t    quality_flags = 0;
     uint8_t     stage = 4;              // 产品分级 P0..P4 (同 IrFrame)
 
     bool empty() const { return width == 0 || height == 0; }
+    static constexpr size_t max_rgb_pixels = 1'000'000;
+    bool hasLinearRgb() const {
+        const uint64_t pixels = uint64_t(width) * height;
+        return stage == 0 && pixels && pixels <= max_rgb_pixels && linear_rgb.size() == 3 * pixels;
+    }
     void clear() {
         width = height = 0;
         intensity.clear();
+        linear_rgb.clear();
+        camera.reset();
     }
     void resize(uint32_t w, uint32_t h) {
         width = w;
         height = h;
         intensity.resize(size_t(w) * h);
+        linear_rgb.clear();
+        camera.reset();
     }
 };
 

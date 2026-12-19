@@ -1,3 +1,4 @@
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 #include <vsgraysim/earth/VoxelSceneSensors.h>
 #include "earth_aviation_capture.h"
 #include "viewport3d/EarthViewFeature.h"
@@ -160,17 +161,17 @@ void runEarthAircraftDebrisCapture(const QString& output,bool impactCrush) {
         reference.collision=before->objects.at("aircraft").collision;
         frame(comparison,"02-at-contact-without-crush");
         frame(compacted,"03-at-contact-with-crush");
-        require(voxel->display().placements.at("aircraft")->matrix==wreck.pose(compacted->tick,compacted->fixedStep),
+        require(voxel->display().placements.at("aircraft")->matrix==simcore::toScene(wreck.pose(compacted->tick,compacted->fixedStep)),
             "display lost the fused impact pose");
         auto sensor=makeVoxelSceneSensorData(compacted);
         const auto exposed=std::find_if(sensor.instances.begin(),sensor.instances.end(),
             [](const auto& item){return item.id=="aircraft";});
-        require(exposed!=sensor.instances.end()&&exposed->transform==wreck.pose(compacted->tick,compacted->fixedStep),
+        require(exposed!=sensor.instances.end()&&exposed->transform==(wreck.pose(compacted->tick,compacted->fixedStep)),
             "sensor topology did not receive the impact snapshot");
         unsigned rayMatches=0,changedColumns=0;
         const auto bodyPose=wreck.pose(compacted->tick,compacted->fixedStep);
         for(int z=-6;z<=6;++z)for(int x=-4;x<=4;++x){
-            const auto eye=bodyPose*V(x*.63+.022,10.,z*.93+.036);
+            const auto eye=bodyPose*glm::dvec3(x*.63+.022,10.,z*.93+.036);
             const auto a=scene->raycast(eye,{0,-1,0},20);
             const auto b=scene->rigidRaycast(eye,{0,-1,0},20);
             if(a&&a->object=="aircraft"){
@@ -258,7 +259,7 @@ void runEarthAircraftDebrisCapture(const QString& output,bool impactCrush) {
         require(o.body.motion=="dynamic","fractured piece did not enter rigid-body simulation");
         const auto com=bodyCentre(*fracture,o);
         const auto push=(separation(o)-weightedVelocity)*o.massKg();
-        const auto point=com+V(.47,.13,.08);
+        const auto point=com+glm::dvec3(.47,.13,.08);
         scene->schedule({{"kind","impulse"},{"object",id},{"tick",2},{"space","scene"},
             {"point_m",{point.x,point.y,point.z}},{"impulse_ns",{push.x,push.y,push.z}}});
     }
@@ -282,11 +283,11 @@ void runEarthAircraftDebrisCapture(const QString& output,bool impactCrush) {
         for(const auto& id:pieceIds) {
             const auto& o=s->objects.at(id);const auto p=bodyCentre(*s,o);
             for(const auto& other:pieceIds)
-                maxSpread=std::max(maxSpread,vsg::length(p-bodyCentre(*s,s->objects.at(other))));
-            if(vsg::length(o.angularVelocity)>.14)rolling=true;
-            require(o.pose(s->tick,s->fixedStep)==voxel->display().placements.at(id)->matrix,
+                maxSpread=std::max(maxSpread,glm::length(p-bodyCentre(*s,s->objects.at(other))));
+            if(glm::length(o.angularVelocity)>.14)rolling=true;
+            require(simcore::toScene(o.pose(s->tick,s->fixedStep))==voxel->display().placements.at(id)->matrix,
                     "debris viewport and collider truth disagree on pose");
-            parts.push_back({{"id",id},{"x",p.x},{"y",p.y},{"z",p.z},{"angular_speed",vsg::length(o.angularVelocity)}});
+            parts.push_back({{"id",id},{"x",p.x},{"y",p.y},{"z",p.z},{"angular_speed",glm::length(o.angularVelocity)}});
         }
         records.push_back({{"t",s->timeSeconds()},{"pieces",parts},{"contacts",s->contacts.size()}});
         if(frame==7)capture("03-falling");
@@ -307,10 +308,10 @@ void runEarthAircraftDebrisCapture(const QString& output,bool impactCrush) {
     for(const auto& id:pieceIds) {
         const auto& body=final->objects.at(id);
         const auto instance=std::find_if(sensor.instances.begin(),sensor.instances.end(),[&](const auto& value){return value.id==id;});
-        require(instance!=sensor.instances.end()&&instance->transform==body.pose(final->tick,final->fixedStep),
+        require(instance!=sensor.instances.end()&&instance->transform==(body.pose(final->tick,final->fixedStep)),
                 "sensor geometry did not receive the fragment pose");
         const auto p=bodyCentre(*final,body);
-        const V eye=p+V(.021,32,.037);
+        const auto eye=p+glm::dvec3(.021,32,.037);
         const auto a=scene->raycast(eye,{0,-1,0},80), b=scene->rigidRaycast(eye,{0,-1,0},80);
         require(bool(a)==bool(b)&&(!a||(a->object==b->object&&std::abs(a->distance-b->distance)<.035)),
             "raster terrain or fragment disagrees with collision ray");

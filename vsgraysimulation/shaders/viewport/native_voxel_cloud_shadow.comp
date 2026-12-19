@@ -1,0 +1,149 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_voxel.glsl"
+#define NATIVE_CLOUD_GLOBAL_BUFFER voxelFrame.clouds
+#include "native_voxel_volume_cloud.glsl"
+#include "native_voxel_published_field.glsl"
+
+#include "native_voxel_cloud_deep.glsl"
+
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=1,rgba16f) uniform writeonly image2D transmittanceField;
+layout(push_constant) uniform CloudShadowChart {vec4 window;uint phase;} cloudShadow;
+
+shared uint possibleClouds[2];
+
+vec3 toCloudAxes(vec3 world) {
+    return vec3(dot(world,voxelFrame.cloudEast.xyz),dot(world,voxelFrame.cloudUp.xyz),
+        dot(world,voxelFrame.cloudNorth.xyz));
+}
+
+vec2 projectVector(vec3 world,vec2 slope) {
+    return world.xz-world.y*slope;
+}
+
+// Each workgroup builds a conservative list of cloud objects whose
+// projection can overlap this tile. Off-camera objects are eligible.
+bool overlapsTile(NativeCloudObject cloud,vec2 slope,vec2 minimum,vec2 maximum) {
+    if(cloud.centerExtinction.w<=0.0||any(lessThanEqual(cloud.radiiSeed.xyz,vec3(0))))return false;
+    vec3 east=voxelFrame.cloudEast.xyz,up=voxelFrame.cloudUp.xyz,north=voxelFrame.cloudNorth.xyz;
+    vec3 origin=voxelFrame.cloudOrigin.xyz-vec3(0,cloudShadow.window.w,0);
+    vec3 centre=origin+east*cloud.centerExtinction.x+up*cloud.centerExtinction.y+north*cloud.centerExtinction.z;
+    vec2 projected=projectVector(centre,slope);
+    float reach=cloud.radiiSeed.w>0.0?cloud.radiiSeed.w:2.40*max(cloud.radiiSeed.x,cloud.radiiSeed.z);
+    vec2 halfSize=reach*(abs(projectVector(east,slope))+abs(projectVector(north,slope)))+
+        1.90*cloud.radiiSeed.y*abs(projectVector(up,slope));
+    return all(greaterThanEqual(projected+halfSize,minimum))&&all(lessThanEqual(projected-halfSize,maximum));
+}
+
+vec4 cloudOpticalDepth(vec4 cuts,vec3 origin,vec3 direction,uvec2 search,float footprint,float pathLimit) {
+    vec2 intervals[NATIVE_CLOUD_CAPACITY];
+    uvec2 candidates=uvec2(0u);
+    float first=pathLimit,last=0.0,summedLength=0.0;
+    while(any(notEqual(search,uvec2(0u)))) {
+        uint index=nativeCloudPopIndex(search);
+        vec2 interval=nativeCloudInterval(voxelFrame.clouds[index],origin,direction,pathLimit);
+        if(interval.y<=interval.x)continue;
+        intervals[index]=interval;
+        candidates[index>>5u]|=1u<<(index&31u);
+        first=min(first,interval.x);
+        last=max(last,interval.y);
+        summedLength+=interval.y-interval.x;
+    }
+    if(first>=last)return vec4(0);
+
+    // The field resolves broad ground shadows. No high frequency rim noise
+    // is required below the projected footprint of one shadow map texel.
+    bool inner=footprint<60.;
+    const int sampleLimit=64;
+    float stepSize=max(inner?24.:45.,max(.55*footprint,min(summedLength,last-first)/(inner?36.:20.)));
+    vec4 opticalDepth=vec4(0);
+    float cursor=first;
+    int steps=0;
+    for(int advance=0;advance<2*NATIVE_CLOUD_CAPACITY+sampleLimit&&cursor<last&&steps<sampleLimit;++advance) {
+        uvec2 segmentObjects=uvec2(0u);
+        uvec2 remaining=candidates;
+        float boundary=last;
+        while(any(notEqual(remaining,uvec2(0u)))) {
+            uint index=nativeCloudPopIndex(remaining);
+            vec2 interval=intervals[index];
+            if(interval.y<=cursor) {
+                candidates[index>>5u]&=~(1u<<(index&31u));
+                continue;
+            }
+            if(interval.x<=cursor)segmentObjects[index>>5u]|=1u<<(index&31u);
+            boundary=min(boundary,interval.x>cursor?interval.x:interval.y);
+        }
+        if(all(equal(segmentObjects,uvec2(0u)))) {cursor=boundary;continue;}
+        // Reserve capacity for the back of an overlapping stack.
+        float end=min(boundary,cursor+max(stepSize,(last-cursor)/float(sampleLimit-steps)));
+        // Max overlap is the same density combination as visible ray
+        // marching. Summing independent object depths darkens overlap twice.
+        int dominant;
+        float density=nativeCloudSampleRay(origin+direction*(.5*(cursor+end)),footprint,segmentObjects,dominant);
+        opticalDepth+=nativeCloudExtinction(density)*max(vec4(0),end-max(cuts,vec4(cursor)));
+        if(opticalDepth.w>9.0)return opticalDepth;
+        cursor=end;
+        ++steps;
+    }
+    return opticalDepth;
+}
+
+void main() {
+    uvec2 tile=gl_WorkGroupID.xy;
+    if(cloudShadow.phase>4u) {
+        tile.x=2u*tile.x+((tile.y+cloudShadow.phase)&1u);
+    } else if(cloudShadow.phase!=0u) {
+        uint parity=cloudShadow.phase-1u;
+        tile=2u*tile+uvec2(parity&1u,parity>>1u);
+    }
+    ivec2 texel=ivec2(tile*gl_WorkGroupSize.xy+gl_LocalInvocationID.xy);
+    ivec2 extent=imageSize(transmittanceField);
+    vec3 solar=voxelFrame.sunDirection.xyz;
+    uint objectCount=min(voxelFrame.options.w,uint(NATIVE_CLOUD_CAPACITY));
+    if((objectCount==0u&&publishedCloud.size.x==0u)||cloudShadow.window.z<=0.0||solar.y<=.04) {
+        if(all(lessThan(texel,extent)))imageStore(transmittanceField,texel,vec4(1));
+        return;
+    }
+
+    bool inner=texel.y>=extent.x;
+    int width=inner?extent.y-extent.x:extent.x;
+    // Whole workgroups only. Padding in the bottom right is never sampled.
+    if(int(tile.x*gl_WorkGroupSize.x)>=width)return;
+    ivec2 pixel=texel-ivec2(0,inner?extent.x:0);
+    float scale=inner?nativeInnerShadowSpan(extent):1.;
+    float footprint=cloudShadow.window.z*scale/float(width);
+    vec2 corner=cloudShadow.window.xy+.5*(1.-scale)*cloudShadow.window.z;
+    vec2 tileMin=corner+vec2(pixel-ivec2(gl_LocalInvocationID.xy))*footprint;
+    vec2 tileMax=tileMin+vec2(gl_WorkGroupSize.xy)*footprint;
+    uint lane=gl_LocalInvocationIndex;
+    if(lane<2u)possibleClouds[lane]=0u;
+    barrier();
+    if(lane<objectCount&&overlapsTile(voxelFrame.clouds[lane],solar.xz/solar.y,tileMin,tileMax))
+        atomicOr(possibleClouds[lane>>5u],1u<<(lane&31u));
+    barrier();
+
+    if(any(greaterThanEqual(texel,extent)))return;
+    uvec2 candidates=uvec2(possibleClouds[0],possibleClouds[1]);
+    if(publishedCloud.size.x==0u&&all(equal(candidates,uvec2(0u)))) {
+        imageStore(transmittanceField,texel,vec4(1));
+        return;
+    }
+    vec2 horizontal=corner+(vec2(pixel)+.5)*footprint;
+    vec3 world=vec3(horizontal.x,cloudShadow.window.w,horizontal.y);
+    vec3 origin=toCloudAxes(world-voxelFrame.cloudOrigin.xyz);
+    vec3 direction=nativeUnit(toCloudAxes(solar),vec3(0,1,0));
+    const float limit=160000.;
+    vec2 local=publishedCloud.size.x>0u?publishedCloudSpan(origin,direction,limit):vec2(0);
+    // Integrate each segment once, retaining only the portion above
+    // each receiver. The published volume replaces the regional field.
+    vec4 cuts=vec4(0.,max(vec3(0),(nativeDeepHeights().xyz-origin.y)/max(.001,direction.y)));
+    vec4 depth;
+    if(local.y>local.x) {
+        depth=cloudOpticalDepth(cuts,origin,direction,candidates,footprint,local.x);
+        depth+=publishedDeepDepth(origin,direction,local.y,cuts);
+        if(depth.w<12.)depth+=cloudOpticalDepth(cuts-local.y,origin+direction*local.y,direction,
+                                               candidates,footprint,limit-local.y);
+    } else depth=cloudOpticalDepth(cuts,origin,direction,candidates,footprint,limit);
+    imageStore(transmittanceField,texel,exp(-depth));
+}

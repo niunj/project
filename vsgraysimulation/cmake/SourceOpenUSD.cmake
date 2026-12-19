@@ -48,7 +48,10 @@ ExternalProject_Add(vsgraysim_openusd
     BUILD_BYPRODUCTS ${_usd_byproducts}
     BUILD_ALWAYS TRUE
     LOG_CONFIGURE TRUE LOG_BUILD TRUE LOG_INSTALL TRUE LOG_OUTPUT_ON_FAILURE TRUE)
-add_dependencies(vsgraysim_openusd vsgraysim_verify_dependencies)
+# The independent Vulkan SDK does not configure the product graph or its legacy source lock.
+if(TARGET vsgraysim_verify_dependencies)
+    add_dependencies(vsgraysim_openusd vsgraysim_verify_dependencies)
+endif()
 foreach(_component IN LISTS _usd_component_names)
     add_library(OpenUSD::${_component} SHARED IMPORTED GLOBAL)
     set_target_properties(OpenUSD::${_component} PROPERTIES

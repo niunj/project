@@ -39,22 +39,9 @@ const gui::ViewportKit::LineStyle kGridLineStyle{1.0f, true};
 // ---------------------------------------------------------------------------
 // 生命周期
 // ---------------------------------------------------------------------------
-void ReferenceGridFeature::onAttach(ViewportContext& ctx)
+void ReferenceGridFeature::onAttach(ViewportContext&)
 {
-    root_ = vsg::Group::create();
-
-    // 固定大小网格分块挂在可移动变换下; 细分/粗分线各一个容器,
-    // 内容重建时原地替换, 容器保持挂载。
-    tile_mt_ = vsg::MatrixTransform::create();
-    minor_sg_ = vsg::StateGroup::create();
-    major_sg_ = vsg::StateGroup::create();
-    tile_mt_->addChild(minor_sg_);
-    tile_mt_->addChild(major_sg_);
-
-    // 跟随内容根: rocky 地理模式下铺在锚点 ENU 切平面, 局部模式铺在世界原点。
-    if (auto world = ctx.contentRoot()) world->addChild(root_);
-    rebuild(ctx);
-    spdlog::info("ReferenceGridFeature: infinite grid + XYZ axes built");
+    rebuild_pending_ = true;
 }
 
 void ReferenceGridFeature::onDetach(ViewportContext& ctx)
@@ -68,12 +55,32 @@ void ReferenceGridFeature::onDetach(ViewportContext& ctx)
     major_verts_ = {};
 }
 
+// Only the compatibility renderer needs VSG nodes. The native viewport
+// consumes the authored settings and samples the shared terrain snapshot.
+void ReferenceGridFeature::mountCompatibility(ViewportContext& ctx)
+{
+    root_ = vsg::Group::create();
+
+    // 固定大小网格分块挂在可移动变换下; 细分/粗分线各一个容器,
+    // 内容重建时原地替换, 容器保持挂载。
+    tile_mt_ = vsg::MatrixTransform::create();
+    minor_sg_ = vsg::StateGroup::create();
+    major_sg_ = vsg::StateGroup::create();
+    tile_mt_->addChild(minor_sg_);
+    tile_mt_->addChild(major_sg_);
+
+    // 跟随内容根: rocky 地理模式下铺在锚点 ENU 切平面, 局部模式铺在世界原点。
+    if (auto world = ctx.contentRoot()) world->addChild(root_);
+    spdlog::info("ReferenceGridFeature: infinite grid + XYZ axes built");
+}
+
 // ---------------------------------------------------------------------------
 // 帧驱动: 分块跟随相机 + 按需贴地重铺
 // ---------------------------------------------------------------------------
 void ReferenceGridFeature::onFrame(ViewportContext& ctx, const FrameTick& tick)
 {
     (void)tick;
+    if(!root_)mountCompatibility(ctx);
     if (rebuild_pending_) {
         rebuild_pending_ = false;
         rebuild(ctx);

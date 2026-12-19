@@ -1,0 +1,33 @@
+{
+  "format": "earth-scene-topic-v1",
+  "name": "台北南港 · 建筑与 G 63 光照样板",
+  "scene": "../earth/taipei-nangang-g63-render.vscene.json",
+  "earth_map": "../earth/taipei-region.map.json",
+  "paused": true,
+  "camera": {
+    "eye_m": [
+      7,
+      8.5,
+      8.7
+    ],
+    "target_m": [
+      -1,
+      7.0,
+      -2
+    ]
+  },
+  "equipment": {
+    "format": "voxel-equipment-v1",
+    "visual_only": true,
+    "equipment": [],
+    "platforms": [
+      {
+        "id": 963,
+        "name": "Mercedes-AMG G 63",
+        "kind": "ground-vehicle",
+        "model_id": "mercedes-amg-g63",
+        "object": "g63-body"
+      }
+    ]
+  }
+}

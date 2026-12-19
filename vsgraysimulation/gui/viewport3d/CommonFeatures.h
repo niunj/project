@@ -39,7 +39,7 @@ private:
 };
 
 /// 右下角 Blender 式 XYZ 轴向指示。
-/// 经 vsgImGui 前景绘制层渲染 (Vulkan render pass 内, 所有部署形态下可靠可见;
+/// 经 ImGui 前景绘制层渲染 (Vulkan render pass 内, 所有部署形态下可靠可见;
 /// QWidget overlay 在 WA_PaintOnScreen 的 Vulkan 原生表面上会被 present 旁路)。
 class AxisGizmoFeature : public IViewportFeature {
 public:
@@ -48,13 +48,14 @@ public:
     void onAttach(ViewportContext& ctx) override;
     void onDetach(ViewportContext& ctx) override;
     void onFrame(ViewportContext& ctx, const FrameTick& tick) override;
+    void drawNative(){if(enabled())draw();}
 private:
     void draw();                       ///< 每帧 ImGui 前景层绘制
     ViewportContext* ctx_ = nullptr;
     vsg::dmat4 view_ = vsg::dmat4(1.0);
     bool has_view_   = false;
     bool registered_ = false;          ///< ImGui 回调惰性注册标志 (等待 imGuiReady)
-    // 存活哨兵: vsgImGui::RenderImGui 只提供 add 无移除接口, 本对象析构后
+    // 存活哨兵: PreviewUiCommand 只提供 add 无移除接口, 本对象析构后
     // 残留回调不得再触碰 this —— 由该共享标志守护 (onDetach 置 false)。
     std::shared_ptr<bool> imgui_alive_ = std::make_shared<bool>(true);
 };

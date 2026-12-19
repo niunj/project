@@ -81,6 +81,7 @@ void cameraMatrices(const vsg::Camera* cam,
 struct LineStyle {
     float width = 1.0f;        ///< 线宽
     bool  depth_bias = false;  ///< 负深度偏移 (避免与地形 z-fighting)
+    bool  unlit = false;       ///< 视口辅助线保持可见，不随场景光照变暗
 };
 
 /// 默认灯光组: 环境光 (0.35) + 太阳平行光 (1.2), 方向 (-0.5,-1,-0.35)。
@@ -130,7 +131,7 @@ vsg::ref_ptr<vsg::StateGroup> makeFrustumWalls(
     const vsg::dvec3& right, const vsg::dvec3& up,
     double length, double fov_h_deg, double fov_v_deg,
     const QColor& color,
-    float alpha_apex = 0.30f, float alpha_far = 0.05f);
+    float alpha_apex = 0.30f, float alpha_far = 0.05f, const LineStyle& style = {});
 
 /// 阵营光柱: 过 center 的两片正交竖直矩形 (X/Z 向), 自底向上渐隐。
 /// 态势显示中标识平台归属/位置的经典表现 (远距离仍可见)。

@@ -1,8 +1,6 @@
 // radar_scatter.comp —— P1.1: 雷达散射体提取 (G-buffer 消费者, 替换 radar_scatter RT 三段)。
-// σ 模型 (与旧 radar_scatter.rchit 同式): 法向入射菲涅尔反射率 |Γ|² (复介电常数)
-// × sigma0 线性 × 粗糙度衰减, 相位取 arg(Γ)。
-// 散射体槽位 = G-buffer 像素索引 (每线程独占, 无原子竞争); hit=0 (天空) 槽位清零;
-// 速度恒 0 (静态场景, 微多普勒待动目标接入)。
+// One nearest visible surface sample per primary ray. Coherent surface mode
+// writes the projected area times a scalar s-polarized reflection coefficient.
 #version 460
 
 layout(local_size_x = 256) in;
@@ -13,9 +11,30 @@ layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inG1;   // (pos.x
 layout(set = 0, binding = 2) coherent buffer ScatterPos { vec4 scatterPos[]; };  // [pos.xyz, hit]
 layout(set = 0, binding = 3) coherent buffer ScatterSig { vec4 scatterSig[]; };  // [σ.re, σ.im, R0, 0]
 layout(set = 0, binding = 4) buffer MatBuf { vec4 radarMats[]; };                // 3 vec4/材质 (批次4: +介电模型)
+layout(set = 0, binding = 5, rgba32f) uniform readonly image2D inG2;
+layout(set = 0, binding = 6) uniform Params {
+    vec4 ant[256];
+    vec4 beam[256];
+    vec4 m0;
+    vec4 m1;
+    vec4 m2;
+    vec4 m3;
+} pr;
 
-// 批次4: 雷达载频 push (x = Hz, RadarChain 构建期 c/λ 打包; 介电模型频变消费)
+// (carrier Hz, transmitted power, tan(horizontal / 2), tan(vertical / 2))
 layout(push_constant) uniform ScatPush { vec4 freq; };
+
+vec2 complexRoot(vec2 value) {
+    const float magnitude = length(value);
+    return vec2(sqrt(max(magnitude + value.x, 0.0) * 0.5),
+        (value.y < 0.0 ? -1.0 : 1.0) * sqrt(max(magnitude - value.x, 0.0) * 0.5));
+}
+
+vec2 complexDivide(vec2 numerator, vec2 denominator) {
+    return vec2(dot(numerator, denominator),
+        numerator.y * denominator.x - numerator.x * denominator.y)
+        / max(dot(denominator, denominator), 1e-12);
+}
 
 void main() {
     const uint pid = gl_GlobalInvocationID.x;
@@ -26,7 +45,7 @@ void main() {
     const ivec2 px = ivec2(int(pid % uint(size.x)), int(pid / uint(size.x)));
     const vec4 g0 = imageLoad(inG0, px);
 
-    if (g0.w < 0.5) {
+    if (g0.w < 0.5 || g0.z <= 0.0) {
         scatterPos[pid] = vec4(0.0, 0.0, 0.0, 0.0);   // hit=0 (天空, 每 CPI 全量重写)
         return;
     }
@@ -55,11 +74,38 @@ void main() {
         eps = vec2(4.9 + (80.0 - 4.9) / d,
                    wt * (80.0 - 4.9) / d + 4.3 / (w * 8.8541878128e-12));
     } else if (dModel == 2) {
-        eps = vec2(0.0);   // 良导体极限: √εr→0 → Γ=−1, |Γ|²=1, 相位 π
+        eps = vec2(0.0);   // 旧公式用零值编码 Γ=−1，相干表面模型直接取理想导体系数。
     } else if (dModel == 3) {
         eps = m0.xy * pow(1.0e10 / max(freq.x, 1.0), 0.35);   // 低频 εr 增大 (趋肤效应方向)
     }
 
+    if (pr.m3.z > 0.5) {
+        const uint pulse = pr.m2.w > 0.5 ? uint(pr.m2.w) - 1u : 0u;
+        const vec3 direction = normalize(pos - pr.ant[pulse].xyz);
+        const float incidence = clamp(-dot(direction, imageLoad(inG2, px).xyz), 0.0, 1.0);
+        // e^(+iwt), outgoing propagation e^(-ikR), loss is -Im(epsilon).
+        vec2 gamma = vec2(0.0);
+        if (dModel == 2) {
+            gamma = vec2(-1.0, 0.0);
+        } else if (any(notEqual(eps, vec2(1.0, 0.0)))) {
+            const vec2 refracted = vec2(1.0, -1.0) *
+                complexRoot(vec2(eps.x - (1.0 - incidence * incidence), eps.y));
+            const vec2 cosine = vec2(incidence, 0.0);
+            gamma = complexDivide(cosine - refracted, cosine + refracted);
+        }
+        const vec2 slope = (2.0 * (vec2(px) + 0.5) / vec2(size) - 1.0) * freq.zw;
+        const float perspective = inversesqrt(1.0 + dot(slope, slope));
+        const float solidAngle = (4.0 * freq.z * freq.w / float(size.x * size.y))
+                               * perspective * perspective * perspective;
+        const float projectedArea = range * range * solidAngle;
+        const float strength = sqrt(max(freq.y, 0.0)) * pow(10.0, m0.z / 20.0)
+                             / (1.0 + 2.0 * clamp(m0.w, 0.0, 1.0));
+        scatterPos[pid] = vec4(pos, 1.0);
+        scatterSig[pid] = vec4(gamma * (strength * projectedArea), range, m1.z);
+        return;
+    }
+
+    // Legacy normal-incidence convention preserves existing relative outputs.
     // 法向入射菲涅尔: Γ = (√εr − 1)/(√εr + 1), √εr 主支:
     // a = √((|εr|+x)/2), b = sign(y)·√((|εr|−x)/2)
     const float epsAbs = length(eps);

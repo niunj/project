@@ -1,3 +1,5 @@
+#include <vsgraysim/asset_runtime/File.h>
+#include <vsgraysim/asset_runtime/Budget.h>
 #include "VoxelTerrainPages.h"
 #include <algorithm>
 #include <array>
@@ -84,7 +86,7 @@ void validateManifest(const json &m) {
         m.at("topic").at("format") != "earth-scene-topic-v1" || m.at("coordinates") != "east-up-south-metres")
         throw std::invalid_argument("unsupported scene package version/codec/coordinates");
     if (!m.at("assets").is_object() || m.at("assets").size() > 4096 || !m.at("objects").is_array() ||
-        m.at("objects").size() > 256)
+        m.at("objects").size() > asset::SceneBudget::objects)
         throw std::invalid_argument("invalid scene package index");
     uint64_t total = 0;
     for (const auto &item : m.at("assets").items()) {
@@ -116,14 +118,14 @@ void validateManifest(const json &m) {
             reference(object.at("sensor_materials"));
     }
     for (const auto *key : {"earth_patches", "surface_appearances"}) {
-        if (!m.at(key).is_object() || m.at(key).size() > 256)
+        if (!m.at(key).is_object() || m.at(key).size() > asset::SceneBudget::objects)
             throw std::invalid_argument("invalid package shared table");
         for (const auto &item : m.at(key).items())
             reference(item.value());
     }
     if (!m.contains("terrain_pages")) return;
     const auto& catalog = m.at("terrain_pages");
-    if (!catalog.is_object() || catalog.size() > 256)
+    if (!catalog.is_object() || catalog.size() > asset::SceneBudget::objects)
         throw std::invalid_argument("invalid terrain page catalog");
     std::set<std::string> owners;
     for (const auto& [patch, entry] : catalog.items()) {
@@ -143,18 +145,57 @@ void validateManifest(const json &m) {
     }
 }
 
-json readAsset(const fs::path& path, const json& manifest, const std::string& id) {
-    const auto& entry = manifest.at("assets").at(id);
-    const auto size = entry.at("expanded_bytes").get<uint64_t>();
-    const auto compressed = bytes(assetPath(path, entry), assetLimit);
-    if (compressed.size() != entry.at("stored_bytes").get<uint64_t>())
-        throw std::invalid_argument("scene asset length mismatch");
-    std::vector<uint8_t> data(size);
-    uLongf decoded = size;
-    if (uncompress(data.data(), &decoded, compressed.data(), compressed.size()) != Z_OK ||
-        decoded != size || VoxelScenePackage::sha256(data) != id)
-        throw std::invalid_argument("corrupt scene package asset: " + id);
-    return json::from_cbor(data);
+// Cache verified CBOR, not a mutable JSON tree. The file stamp supplements
+// the digest so a corrupted or replaced asset cannot hide behind a warm hit.
+using Packed=std::vector<uint8_t>;
+struct Resource {
+    asset::File file;
+    std::string digest;
+    size_t expanded;
+    asset::Kind kind;
+    Resource(asset::File source,std::string hash,size_t size,asset::Kind type)
+        :file(std::move(source)),digest(std::move(hash)),expanded(size),kind(type){}
+    Resource(const fs::path& path,const json& manifest,const std::string& id,asset::Kind type)
+        :file(assetPath(path,manifest.at("assets").at(id))),digest(id),
+         expanded(manifest.at("assets").at(id).at("expanded_bytes").get<size_t>()),kind(type) {
+        if(file.bytes!=manifest.at("assets").at(id).at("stored_bytes").get<uint64_t>())
+            throw std::invalid_argument("scene asset length mismatch");
+    }
+    asset::Key key()const {
+        return file.key(kind,"cbor-zlib/"+digest+"/"+std::to_string(expanded));
+    }
+    std::shared_ptr<const Packed> operator()() const {
+        const auto compressed=bytes(file.path,assetLimit);
+        auto data=std::make_shared<Packed>(expanded);
+        uLongf decoded=expanded;
+        if(uncompress(data->data(),&decoded,compressed.data(),compressed.size())!=Z_OK||
+           decoded!=expanded||VoxelScenePackage::sha256(*data)!=digest)
+            throw std::invalid_argument("corrupt scene package asset: "+digest);
+        file.verify();
+        return data;
+    }
+    static size_t weight(const Packed& data){return sizeof(data)+data.capacity();}
+    std::shared_ptr<const Packed> verified()const {
+        return asset::Cache::shared().load<Packed>(key(),*this,weight);
+    }
+    json read()const {return json::from_cbor(*verified());}
+};
+
+template<class Wanted,class Accept>
+void readTerrainPages(const fs::path& path,const json& manifest,const json& ids,Wanted wanted,Accept accept) {
+    // Limit speculation to four pages of a single patch. Large pages are
+    // decoded on the existing scene worker to bound simultaneous expansion.
+    std::array<asset::Ticket<Packed>,4> tickets;
+    for(int page=0;page<4;++page)if(wanted(page)) {
+        Resource item(path,manifest,ids[page],asset::Kind::Terrain);
+        if(item.expanded<=(8u<<20)&&item.file.bytes<=(8u<<20))
+            tickets[page]=asset::Cache::shared().request<Packed>(item.key(),item,Resource::weight);
+    }
+    for(int page=0;page<4;++page)if(wanted(page)) {
+        auto data=tickets[page].valid()?json::from_cbor(*tickets[page].get()):
+            Resource(path,manifest,ids[page],asset::Kind::Terrain).read();
+        accept(page,std::move(data));
+    }
 }
 
 } // namespace
@@ -297,10 +338,10 @@ json VoxelScenePackage::checkpoint(const std::string &name) {
         ownerPatches.emplace(entry.at("object").get<std::string>(), patch);
         for (const auto& digest : entry.at("pages")) ++references[digest];
     }
-    auto read = [&](const std::string &id) -> json {
+    auto read = [&](const std::string &id,asset::Kind kind=asset::Kind::Voxel) -> json {
         if (auto found = cache.find(id); found != cache.end())
             return found->second;
-        auto value = readAsset(path, manifest, id);
+        auto value = Resource(path,manifest,id,kind).read();
         if (references.at(id) > 1) cache.emplace(id, value);
         return value;
     };
@@ -317,7 +358,7 @@ json VoxelScenePackage::checkpoint(const std::string &name) {
         if (const auto owner = ownerPatches.find(id); owner != ownerPatches.end()) {
             const auto& ref = owner->second;
             const auto& pages = catalog.at(ref);
-            auto patch = read(manifest.at("earth_patches").at(ref));
+            auto patch = read(manifest.at("earth_patches").at(ref),asset::Kind::Terrain);
             auto& volume = object.at("volume");
             if (object.at("earth_patch_ref") != ref || object.at("parent_id") != "" ||
                 object.at("physics").at("motion") != "static" || object.at("base_pose") != entry.at("grid").at("base_pose") ||
@@ -326,7 +367,8 @@ json VoxelScenePackage::checkpoint(const std::string &name) {
                 patch.contains("sea_reference_m") || volume.contains("occupied_runs"))
                 throw std::invalid_argument("terrain page state disagrees with its catalog");
             std::array<json, 4> data;
-            for (size_t i = 0; i < data.size(); ++i) data[i] = read(pages.at("pages")[i]);
+            readTerrainPages(path,manifest,pages.at("pages"),[](int){return true;},
+                [&](int i,json value){data[i]=std::move(value);});
             terrain_pages::restore(terrain_pages::Layout(pages.at("grid")), data, patch, volume);
             result["earth_patches"][ref] = std::move(patch);
         }
@@ -338,7 +380,8 @@ json VoxelScenePackage::checkpoint(const std::string &name) {
         if (!manifest.at(key).empty()) {
             for (const auto &entry : manifest.at(key).items())
                 if (!result.contains(key) || !result.at(key).contains(entry.key()))
-                    result[key][entry.key()] = read(entry.value());
+                    result[key][entry.key()] = read(entry.value(),key==std::string_view("earth_patches")?
+                        asset::Kind::Terrain:asset::Kind::Texture);
         }
     }
     return result;
@@ -357,17 +400,16 @@ std::future<json> VoxelScenePackage::terrainPagesAsync(const std::string& name,
         for (const auto& [patch, entry] : catalog.items()) {
             const auto& grid = entry.at("grid");
             const terrain_pages::Layout layout(grid);
-            for (int page = 0; page < 4; ++page) {
-                const auto region = layout.bounds(page);
-                if (region[0] > bounds[2] || region[1] > bounds[3] ||
-                    region[2] < bounds[0] || region[3] < bounds[1])
-                    continue;
-                auto data = readAsset(path, manifest, entry.at("pages")[page]);
+            readTerrainPages(path,manifest,entry.at("pages"),[&](int page) {
+                const auto region=layout.bounds(page);
+                return region[0]<=bounds[2]&&region[1]<=bounds[3]&&region[2]>=bounds[0]&&region[3]>=bounds[1];
+            },[&](int page,json data){
+                const auto region=layout.bounds(page);
                 terrain_pages::validatePage(layout, page, data);
                 result.push_back({{"patch", patch}, {"object", entry.at("object")}, {"page", page},
                     {"grid", grid}, {"cell_rect", layout.cells(page)}, {"height_rect", layout.heights(page)},
                     {"imagery_rect", layout.pixels(page)}, {"bounds_xz_m", region}, {"data", std::move(data)}});
-            }
+            });
         }
         return result;
     });
@@ -401,7 +443,7 @@ json VoxelScenePackage::save(const std::string &name, const json &topic, const j
             manifest["topic"]["earth_map"] = "repo://" + relative.generic_string();
     }
     uint64_t total = 0;
-    auto store = [&](const json &value) {
+    auto store = [&](const json &value,asset::Kind kind=asset::Kind::Voxel) {
         const auto data = json::to_cbor(value);
         if (data.empty() || data.size() > assetLimit)
             throw std::invalid_argument("scene package exceeds binary budget");
@@ -413,26 +455,28 @@ json VoxelScenePackage::save(const std::string &name, const json &topic, const j
         total += data.size();
         const auto uri = folder + "/" + digest + ".cborz";
         const auto asset = assetPath(path, {{"uri", uri}});
-        std::vector<uint8_t> compressed;
+        uint64_t stored;
         if (fs::exists(asset)) {
-            json entry = {{"uri", uri}};
-            compressed = bytes(assetPath(path, entry), assetLimit);
-            std::vector<uint8_t> decoded(data.size());
-            uLongf length = decoded.size();
-            if (uncompress(decoded.data(), &length, compressed.data(), compressed.size()) != Z_OK ||
-                length != data.size() || decoded != data)
+            // An unchanged page may already have been verified on restore.
+            // Still compare the canonical bytes before retaining its digest.
+            Resource existing(asset::File(asset),digest,data.size(),kind);
+            stored=existing.file.bytes;
+            if (*existing.verified()!=data)
                 throw std::invalid_argument(
                     "existing content-addressed asset is corrupt; existing manifest retained");
+            existing.file.verify();
         } else {
+            std::vector<uint8_t> compressed;
             uLongf length = compressBound(data.size());
             compressed.resize(length);
             if (compress2(compressed.data(), &length, data.data(), data.size(), Z_BEST_SPEED) != Z_OK)
                 throw std::runtime_error("scene package compression failed");
             compressed.resize(length);
             atomicWrite(asset, compressed);
+            stored=compressed.size();
         }
         manifest["assets"][digest] = {
-            {"uri", uri}, {"stored_bytes", compressed.size()}, {"expanded_bytes", data.size()}};
+            {"uri", uri}, {"stored_bytes", stored}, {"expanded_bytes", data.size()}};
         return digest;
     };
     const auto paging = topic.value("terrain_paging", std::string());
@@ -460,7 +504,7 @@ json VoxelScenePackage::save(const std::string &name, const json &topic, const j
                     auto patch = original;
                     const auto chunks = terrain_pages::split(terrain_pages::Layout(grid), patch, volume);
                     auto assets = json::array();
-                    for (const auto& chunk : chunks) assets.push_back(store(chunk));
+                    for (const auto& chunk : chunks) assets.push_back(store(chunk,asset::Kind::Terrain));
                     pagedPatches.emplace(ref, std::move(patch));
                     manifest["terrain_pages"][ref] = {
                         {"object", object.at("id")}, {"grid", grid}, {"pages", std::move(assets)}};
@@ -482,7 +526,8 @@ json VoxelScenePackage::save(const std::string &name, const json &topic, const j
         for (const auto &entry : table.items()) {
             const auto paged = key == std::string_view("earth_patches") ?
                 pagedPatches.find(entry.key()) : pagedPatches.end();
-            manifest[key][entry.key()] = store(paged == pagedPatches.end() ? entry.value() : paged->second);
+            manifest[key][entry.key()] = store(paged == pagedPatches.end() ? entry.value() : paged->second,
+                key==std::string_view("earth_patches")?asset::Kind::Terrain:asset::Kind::Texture);
         }
     }
     manifest["residency"] = {{"mode", "bounded-authoritative-checkpoint"},

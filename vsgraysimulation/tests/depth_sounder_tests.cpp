@@ -26,14 +26,15 @@ int main()try {
     const auto& sounder=config.sounders.front();
     auto scene=earth::VoxelScene::load({{"format","voxel-scene-v1"},{"geo_anchor",{{"lat",25.22},{"lon",121.8}}},
         {"ocean",{{"wave_height_m",0},{"swell_height_m",0},{"bottom_m",-40}}},
-        {"objects",json::array({box("assumed-bed","terrain",-16),box("alvin","target",-5),box("survey-vessel","target",1)})}});
+        {"objects",json::array({box("assumed-bed","terrain",-16),box("alvin","target",-12),box("survey-vessel","target",1)})}});
     auto state=scene->snapshot();
     const auto origin=sounder.origin(*state);
     require(origin.has_value(),"ship mount did not resolve");
     const auto reading=sounder.sample(*state,*origin);
     require(reading.valid()&&reading.bottom==BottomReturn::Valid&&std::abs(reading.water_depth_m-15.)<1e-7,
         "expected designated seabed at 15 m despite a voxel object in the beam");
-    require(std::abs(reading.clearance_m-13.7)<1e-7&&std::abs(reading.two_way_ms-2.*13.7/1.5)<1e-7,
+    const double clearance=15.+origin->y;
+    require(std::abs(reading.clearance_m-clearance)<1e-7&&std::abs(reading.two_way_ms-2.*clearance/1.5)<1e-7,
         "clearance and water depth use different origins");
     auto reduced=sounder;reduced.rangeMetres=2.;
     require(reduced.sample(*state,*origin).bottom==BottomReturn::NoBottom,"short range reported a return");
@@ -41,8 +42,9 @@ int main()try {
     auto bad=reading;bad.two_way_ms=0.;require(!bad.valid(),"bad frame timing accepted");
     auto nearEcho=sounder;nearEcho.waterColumnReturns=true;
     auto hit=nearEcho.sample(*state,*origin);
-    require(hit.valid()&&hit.bottom==BottomReturn::NoBottom&&std::abs(hit.echo_range_m-2.7)<1e-7&&
-        std::abs(hit.echoDepthM()-4.)<1e-7&&std::abs(hit.echoTwoWayMs()-3.6)<1e-7,
+    const double range=11.+origin->y;
+    require(hit.valid()&&hit.bottom==BottomReturn::NoBottom&&std::abs(hit.echo_range_m-range)<1e-7&&
+        std::abs(hit.echoDepthM()-11.)<1e-7&&std::abs(hit.echoTwoWayMs()-2.*range/1.5)<1e-7,
         "water-column return and transducer-relative geometry disagree");
     const auto clear=nearEcho.sample(*state,{11.,origin->y,origin->z});
     require(clear.valid()&&clear.echo_range_m==0.,"off-beam object generated an echo");

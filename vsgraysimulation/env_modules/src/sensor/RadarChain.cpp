@@ -1,3 +1,6 @@
+#include "SensorBindings.h"
+#include "SensorComputeCommand.h"
+#include <rocky_env/SensorRecorderBridge.h>
 /// @file RadarChain.cpp —— B6/P1.1: 雷达回波链 GPU 前端 + P1 段处理 GPU 化 (纯 compute)。
 ///
 /// P1.1 改造: 散射体提取由 radar_scatter RT 三段改为 radar_scatter.comp
@@ -29,6 +32,8 @@
 namespace rockyenv {
 namespace sensor {
 
+
+
 namespace {
 
 constexpr uint32_t kMaxAnt = 256;   // UBO ant/beam 数组容量 (= 着色器)
@@ -51,7 +56,7 @@ struct ResetTimestamps : vsg::Inherit<vsg::Command, ResetTimestamps> {
 
 bool loadStage(VkShaderStageFlagBits stage, const char* name,
                vsg::ref_ptr<vsg::ShaderStage>& out) {
-    out = vsg::ShaderStage::read(stage, "main", resolveEnvShader(name));
+    out = vsg::ShaderStage::read(stage, "main", resolveEnvShader(name), vsg::Options::create());
     if (!out) {
         std::fprintf(stderr, "[RadarChain] shader 加载失败: %s\n", name);
         return false;
@@ -100,54 +105,7 @@ void fftRef(std::vector<std::complex<double>>& a, bool inverse) {
 // 一次性传输 CB: device local → host visible 拷出 (dump/验收路径专用)。
 bool readbackDeviceBuffer(vsg::Device& deviceArg, vsg::Buffer* src,
                           VkDeviceSize bytes, void* dst) {
-    if (!src) return false;
-    auto device = vsg::ref_ptr<vsg::Device>(&deviceArg);
-    const int gfxFamily = device->getPhysicalDevice()->getQueueFamily(VK_QUEUE_GRAPHICS_BIT);
-    auto queue = device->getQueue(uint32_t(gfxFamily));
-
-    auto host = vsg::Buffer::create(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                    VK_SHARING_MODE_EXCLUSIVE);
-    host->compile(device.get());
-    auto hostMem = vsg::DeviceMemory::create(device.get(), host->getMemoryRequirements(device->deviceID),
-                                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    host->bind(hostMem, 0);
-
-    auto pool = vsg::CommandPool::create(device, uint32_t(gfxFamily));
-    auto cb = pool->allocate(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
-    // [B6] 帧提交 (compute) 与读回 CB 间存在跨提交竞争 (两次运行结果漂移
-    // 实证), 验收路径设备空闲等待换确定性。
-    if(queue->waitIdle()!=VK_SUCCESS) return false;
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cb->vk(), &bi);
-
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(cb->vk(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-
-    VkBufferCopy region{0, 0, bytes};
-    vkCmdCopyBuffer(cb->vk(), src->vk(device->deviceID), host->vk(device->deviceID), 1, &region);
-    vkEndCommandBuffer(cb->vk());
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = 1;
-    VkCommandBuffer vkCb = cb->vk();
-    si.pCommandBuffers = &vkCb;
-    auto fence = vsg::Fence::create(device);
-    if (queue->submit(si, fence.get()) != VK_SUCCESS || fence->wait(UINT64_MAX) != VK_SUCCESS) {
-        std::fprintf(stderr, "[RadarChain] 缓冲回读提交失败\n");
-        return false;
-    }
-    void* mapped = nullptr;
-    if (hostMem->map(0, bytes, 0, &mapped) != VK_SUCCESS || !mapped) {
-        std::fprintf(stderr, "[RadarChain] 缓冲 map 失败\n");
-        return false;
-    }
-    std::memcpy(dst, mapped, size_t(bytes));
-    hostMem->unmap();
-    return true;
+    return src&&diagnosticRead(deviceArg,{{nullptr,src,VK_IMAGE_LAYOUT_UNDEFINED,bytes,dst}});
 }
 
 } // namespace
@@ -181,6 +139,17 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
         !std::isfinite(params_.pulse_width_s) || params_.pulse_width_s <= 0.0 ||
         params_.cpi_pulses < 2 || (params_.cpi_pulses & (params_.cpi_pulses - 1)) != 0) {
         result.error = "invalid radar timing, wavelength or CPI (requires power of two >= 2)";
+        return result;
+    }
+    const bool direct = params_.propagation == RadarPropagationModel::CoherentSurface;
+    if (direct && (!std::isfinite(params_.range_max_m) || params_.range_max_m > 100000.0 ||
+        !std::isfinite(params_.beam_width_rad) || params_.beam_width_rad < .001 || params_.beam_width_rad >= M_PI_2 ||
+        !std::isfinite(params_.fov_h_deg) || params_.fov_h_deg <= 0.0 || params_.fov_h_deg >= 179.0 ||
+        !std::isfinite(params_.fov_v_deg) || params_.fov_v_deg <= 0.0 || params_.fov_v_deg >= 179.0 ||
+        !std::isfinite(params_.one_way_loss_db_per_km) || params_.one_way_loss_db_per_km < 0.0 ||
+        !std::isfinite(params_.receiver_voltage_gain) || params_.receiver_voltage_gain <= 0.0 ||
+        !std::isfinite(float(params_.transmit_power_w * params_.receiver_voltage_gain * params_.receiver_voltage_gain)))) {
+        result.error = "invalid coherent-surface propagation parameters";
         return result;
     }
     auto device = vsg::ref_ptr<vsg::Device>(&deviceArg);
@@ -241,83 +210,48 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
     // ---- 散射体 SSBO (compute 写 / compute 读, 每槽位 2 vec4; 自管 device local ——
     //      P1.3 barrier 在 build 期需要有效 buffer 引用, 不用 vsg 延迟分配) ----
     const VkDeviceSize scatBytes = VkDeviceSize(nScat) * sizeof(vsg::vec4);   // [pos.xyz, hit] / [σ.re, σ.im, R0, 0]
-    auto makeScatter = [&](vsg::ref_ptr<vsg::Buffer>& buf,
-                           vsg::ref_ptr<vsg::DeviceMemory>& mem) {
-        buf = vsg::Buffer::create(scatBytes,
-                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                  VK_SHARING_MODE_EXCLUSIVE);
-        buf->compile(device.get());
-        mem = vsg::DeviceMemory::create(device.get(), buf->getMemoryRequirements(device->deviceID),
-                                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        buf->bind(mem, 0);
+    const auto storageOwner=SensorRecorderBridge::share(device);
+    auto makeStorage=[&](VkDeviceSize bytes,vsg::ref_ptr<vsg::Buffer>& buf) {
+        buf=StorageBinding::create(device.get(),storageOwner,bytes,false);
+        return vsg::BufferInfo::create(buf,0,bytes);
     };
-    makeScatter(scatterPosBuf_, scatterPosMem_);
-    makeScatter(scatterSigBuf_, scatterSigMem_);
-    scatterPosInfo_ = vsg::BufferInfo::create(scatterPosBuf_, 0, scatBytes);
-    scatterSigInfo_ = vsg::BufferInfo::create(scatterSigBuf_, 0, scatBytes);
+    scatterPosInfo_=makeStorage(scatBytes,scatterPosBuf_);
+    scatterSigInfo_=makeStorage(scatBytes,scatterSigBuf_);
+    auto echoInfo=makeStorage(cpxBytes,echoBuf_);
 
-    // ---- 回波 SSBO (自管 device local: STORAGE|TRANSFER_SRC|TRANSFER_DST) ----
-    echoBuf_ = vsg::Buffer::create(cpxBytes,
-                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                   VK_SHARING_MODE_EXCLUSIVE);
-    echoBuf_->compile(device.get());
-    echoMem_ = vsg::DeviceMemory::create(device.get(), echoBuf_->getMemoryRequirements(device->deviceID),
-                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    echoBuf_->bind(echoMem_, 0);
-    auto echoInfo = vsg::BufferInfo::create(echoBuf_, 0, cpxBytes);
-
-    // ---- P1 段处理缓冲 (device local; 复数中间 ×3 + 幅度 + 组峰值) ----
-    auto makeStorage = [&](VkDeviceSize bytes, VkBufferUsageFlags extra,
-                           vsg::ref_ptr<vsg::Buffer>& buf,
-                           vsg::ref_ptr<vsg::DeviceMemory>& mem) -> vsg::ref_ptr<vsg::BufferInfo> {
-        buf = vsg::Buffer::create(bytes,
-                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT | extra,
-                                  VK_SHARING_MODE_EXCLUSIVE);
-        buf->compile(device.get());
-        mem = vsg::DeviceMemory::create(device.get(), buf->getMemoryRequirements(device->deviceID),
-                                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        buf->bind(mem, 0);
-        return vsg::BufferInfo::create(buf, 0, bytes);
-    };
-    auto tmpInfo   = makeStorage(cpxBytes, 0, tmpBuf_, tmpMem_);
-    auto rangeInfo = makeStorage(cpxBytes, 0, rangeBuf_, rangeMem_);
-    auto rdInfo    = makeStorage(cpxBytes, 0, rdBuf_, rdMem_);
+    auto tmpInfo   = makeStorage(cpxBytes,tmpBuf_);
+    auto rangeInfo = makeStorage(cpxBytes,rangeBuf_);
+    auto rdInfo    = makeStorage(cpxBytes,rdBuf_);
     const VkDeviceSize prodBytes = VkDeviceSize(nCells) * sizeof(float);
-    auto prodInfo  = makeStorage(prodBytes, 0, prodBuf_, prodMem_);
+    auto prodInfo  = makeStorage(prodBytes,prodBuf_);
     const uint32_t nGroupsProd = (nCells + 255) / 256;
-    auto gmaxInfo  = makeStorage(VkDeviceSize(nGroupsProd) * sizeof(float), 0, gmaxBuf_, gmaxMem_);
+    auto gmaxInfo  = makeStorage(VkDeviceSize(nGroupsProd) * sizeof(float),gmaxBuf_);
 
     // ---- P2.1 分桶 CSR 缓冲 (uint SSBO; offs 多 1 槽存桶尾界=有效散射体总数) ----
-    auto countInfo  = makeStorage(VkDeviceSize(nFast) * 4, 0, countBuf_, countMem_);
-    auto cursorInfo = makeStorage(VkDeviceSize(nFast) * 4, 0, cursorBuf_, cursorMem_);
-    auto offsInfo   = makeStorage((VkDeviceSize(nFast) + 1) * 4, 0, offsBuf_, offsMem_);
-    auto spanInfo   = makeStorage(4, 0, spanBuf_, spanMem_);
-    auto metaInfo   = makeStorage(VkDeviceSize(nScat) * 4, 0, metaBuf_, metaMem_);
-    auto idxInfo    = makeStorage(VkDeviceSize(nScat) * 4, 0, idxBuf_, idxMem_);
+    auto countInfo  = makeStorage(VkDeviceSize(nFast) * 4,countBuf_);
+    auto cursorInfo = makeStorage(VkDeviceSize(nFast) * 4,cursorBuf_);
+    auto offsInfo   = makeStorage((VkDeviceSize(nFast) + 1) * 4,offsBuf_);
+    auto spanInfo   = makeStorage(4,spanBuf_);
+    auto metaInfo   = makeStorage(VkDeviceSize(nScat) * 4,metaBuf_);
+    auto idxInfo    = makeStorage(VkDeviceSize(nScat) * 4,idxBuf_);
     // 桶序载荷重排 (散布写 → 合成 coalesced 读, 消除逐脉冲随机回读)
-    auto posSortInfo = makeStorage(scatBytes, 0, posSortBuf_, posSortMem_);
-    auto sigSortInfo = makeStorage(scatBytes, 0, sigSortBuf_, sigSortMem_);
-    auto metaSortInfo = makeStorage(VkDeviceSize(nScat) * 4, 0, metaSortBuf_, metaSortMem_);
+    auto posSortInfo = makeStorage(scatBytes,posSortBuf_);
+    auto sigSortInfo = makeStorage(scatBytes,sigSortBuf_);
+    auto metaSortInfo = makeStorage(VkDeviceSize(nScat) * 4,metaSortBuf_);
     // 段部分和 (S 份 echo 布局; 合成 pass 每组单写者槽, reduce pass 无原子汇总)
-    auto partSumInfo = makeStorage(cpxBytes * kEchoSeg, 0, partSumBuf_, partSumMem_);
+    auto partSumInfo = makeStorage(cpxBytes * kEchoSeg,partSumBuf_);
     const uint32_t groundTileWidth=(w+63)/64,groundTileHeight=(h+63)/64;
     terrainCells_=params_.terrain_footprint?
         ((w+groundTileWidth-1)/groundTileWidth)*((h+groundTileHeight-1)/groundTileHeight):0;
     const VkDeviceSize groundBytes=VkDeviceSize(terrainCells_)*sizeof(vsg::vec4);
-    auto groundInfo=terrainCells_?makeStorage(groundBytes,0,terrainBuf_,terrainMem_):nullptr;
+    auto groundInfo=terrainCells_?makeStorage(groundBytes,terrainBuf_):nullptr;
     // ---- P2.2 行变换分段 + 列转置中间缓冲 (仅 n_fast > 512) ----
     vsg::ref_ptr<vsg::BufferInfo> tmpAInfo, tmpBInfo, tmp2Info, rdTInfo;
     if (nFast > 512) {
-        tmpAInfo = makeStorage(cpxBytes, 0, tmpABuf_, tmpAMem_);
-        tmpBInfo = makeStorage(cpxBytes, 0, tmpBBuf_, tmpBMem_);
-        tmp2Info = makeStorage(cpxBytes, 0, tmp2Buf_, tmp2Mem_);
-        rdTInfo  = makeStorage(cpxBytes, 0, rdTBuf_, rdTMem_);
+        tmpAInfo = makeStorage(cpxBytes,tmpABuf_);
+        tmpBInfo = makeStorage(cpxBytes,tmpBBuf_);
+        tmp2Info = makeStorage(cpxBytes,tmp2Buf_);
+        rdTInfo  = makeStorage(cpxBytes,rdTBuf_);
     }
 
     // ---- P1 脉压共轭参考谱 (CPU 预计算, host visible 上传一次) ----
@@ -333,26 +267,13 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
         }
         fftRef(ref, false);   // 正变换 → 共轭谱 (GPU 载入时乘, 逆变换在 pass B)
         const VkDeviceSize refBytes = VkDeviceSize(params_.n_fast) * sizeof(vsg::vec2);
-        refSpecBuf_ = vsg::Buffer::create(refBytes,
-                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                              VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                          VK_SHARING_MODE_EXCLUSIVE);
-        refSpecBuf_->compile(device.get());
-        refSpecMem_ = vsg::DeviceMemory::create(device.get(), refSpecBuf_->getMemoryRequirements(device->deviceID),
-                                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        refSpecBuf_->bind(refSpecMem_, 0);
-        void* mapped = nullptr;
-        if (refSpecMem_->map(0, refBytes, 0, &mapped) != VK_SUCCESS || !mapped) {
-            result.error = "参考谱上传 map 失败";
-            return result;
-        }
-        auto* rf = static_cast<float*>(mapped);
+        auto reference=StorageBinding::create(device.get(),storageOwner,refBytes,true);
+        refSpecBuf_=reference;
+        auto* rf=static_cast<float*>(reference->mapped());
         for (uint32_t i = 0; i < params_.n_fast; ++i) {
             rf[2 * i + 0] = float(ref[i].real());
             rf[2 * i + 1] = float(-ref[i].imag());   // conj(ref 谱)
         }
-        refSpecMem_->unmap();
     }
     auto refSpecInfo = vsg::BufferInfo::create(refSpecBuf_, 0,
                                                VkDeviceSize(params_.n_fast) * sizeof(vsg::vec2));
@@ -374,43 +295,33 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
     // m2: P5 (beamWidth, gExp, hasBeam, 0) —— gExp 由 -3dB 波束宽度标定:
     // cos(bw)^gExp = 0.5 → gExp = ln0.5 / ln cos(bw) (限幅防退化)
     p[8] = float(params_.beam_width_rad);
-    float gExp = 1.0f;
-    if (params_.beam_width_rad > 0.0 && params_.beam_width_rad < 1.5) {
-        gExp = std::clamp(float(std::log(0.5) / std::log(std::cos(float(params_.beam_width_rad)))),
-                          1.0f, 5000.0f);
-    }
+    const float gExp = radarBeamExponent(params_.beam_width_rad,params_.propagation);
     p[9] = gExp;
     p[10] = 0.0f;                               // m2.z hasBeam (setPulses 置位)
     p[12] = float(params_.receiver_noise_iq_rms);
+    p[14] = direct ? 1.0f : 0.0f;
+    p[15] = float(params_.one_way_loss_db_per_km);
 
     // ---- 散射提取描述符 (b0 G0 / 1 G1 / 2 scatterPos / 3 scatterSig / 4 matData) ----
-    auto scatDsl = vsg::DescriptorSetLayout::create();
-    scatDsl->addBinding(0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    scatDsl->addBinding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    for (uint32_t b = 2; b <= 4; ++b)
-        scatDsl->addBinding(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
     auto g0Info = vsg::ImageInfo::create(vsg::ref_ptr<vsg::Sampler>{}, gbuffer->g0,
                                          VK_IMAGE_LAYOUT_GENERAL);
     auto g1Info = vsg::ImageInfo::create(vsg::ref_ptr<vsg::Sampler>{}, gbuffer->g1,
                                          VK_IMAGE_LAYOUT_GENERAL);
-    auto scatSet = vsg::DescriptorSet::create(scatDsl, vsg::Descriptors{
+    auto g2Info = vsg::ImageInfo::create(vsg::ref_ptr<vsg::Sampler>{}, gbuffer->g2,
+                                         VK_IMAGE_LAYOUT_GENERAL);
+    auto scatSet = vsg::Descriptors{
         vsg::DescriptorImage::create(g0Info, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
         vsg::DescriptorImage::create(g1Info, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{scatterPosInfo_}, 2, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{scatterSigInfo_}, 3, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{matInfo}, 4, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-    });
+        vsg::DescriptorImage::create(g2Info, 5, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        vsg::DescriptorBuffer::create(paramsData_, 6, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+    };
 
     // ---- 回波 compute 描述符 (P2.1 CSR 消费: b0 posSorted / 1 sigSorted /
     //      2 partSum / 3 params UBO / 4 metaSorted / 5 offs / 6 span) ----
-    auto compDsl = vsg::DescriptorSetLayout::create();
-    for (uint32_t b = 0; b <= 6; ++b) {
-        compDsl->addBinding(b,
-                            b == 3 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                                   : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                            1, VK_SHADER_STAGE_COMPUTE_BIT);
-    }
-    auto compSet = vsg::DescriptorSet::create(compDsl, vsg::Descriptors{
+    auto compSet = vsg::Descriptors{
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{posSortInfo}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{sigSortInfo}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{partSumInfo}, 2, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
@@ -418,53 +329,33 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{metaSortInfo}, 4, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{offsInfo}, 5, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{spanInfo}, 6, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-    });
+    };
     // 段归约 reduce: b0 partSum / b1 echo
-    auto reduceDsl = vsg::DescriptorSetLayout::create();
-    for (uint32_t b = 0; b <= 1; ++b)
-        reduceDsl->addBinding(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    reduceDsl->addBinding(2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    auto reduceSet = vsg::DescriptorSet::create(reduceDsl, vsg::Descriptors{
+    auto reduceSet = vsg::Descriptors{
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{partSumInfo}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{echoInfo}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(paramsData_, 2, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
-    });
+    };
 
     // ---- P2.1 分桶/扫描/散布 描述符 (zero/bin/scan/csr) ----
-    auto zeroDsl = vsg::DescriptorSetLayout::create();
-    for (uint32_t b = 0; b <= 1; ++b)
-        zeroDsl->addBinding(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    auto zeroSet = vsg::DescriptorSet::create(zeroDsl, vsg::Descriptors{
+    auto zeroSet = vsg::Descriptors{
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{countInfo}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{spanInfo}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-    });
-    auto binDsl = vsg::DescriptorSetLayout::create();
-    for (uint32_t b = 0; b <= 5; ++b) {
-        binDsl->addBinding(b,
-                           b == 5 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                                  : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                           1, VK_SHADER_STAGE_COMPUTE_BIT);
-    }
-    auto binSet = vsg::DescriptorSet::create(binDsl, vsg::Descriptors{
+    };
+    auto binSet = vsg::Descriptors{
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{scatterPosInfo_}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{scatterSigInfo_}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{countInfo}, 2, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{spanInfo}, 3, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{metaInfo}, 4, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(paramsData_, 5, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
-    });
-    auto scanDsl = vsg::DescriptorSetLayout::create();
-    for (uint32_t b = 0; b <= 2; ++b)
-        scanDsl->addBinding(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    auto scanSet = vsg::DescriptorSet::create(scanDsl, vsg::Descriptors{
+    };
+    auto scanSet = vsg::Descriptors{
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{countInfo}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{offsInfo}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{cursorInfo}, 2, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-    });
-    auto csrDsl = vsg::DescriptorSetLayout::create();
-    for (uint32_t b = 0; b <= 7; ++b)
-        csrDsl->addBinding(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    auto csrSet = vsg::DescriptorSet::create(csrDsl, vsg::Descriptors{
+    };
+    auto csrSet = vsg::Descriptors{
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{metaInfo}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{cursorInfo}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{idxInfo}, 2, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
@@ -473,98 +364,76 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{posSortInfo}, 5, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{sigSortInfo}, 6, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{metaSortInfo}, 7, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-    });
+    };
 
     // ---- P1 段处理描述符 ----
     // clear: b0 echo
-    auto clearDsl = vsg::DescriptorSetLayout::create();
-    for (uint32_t b = 0; b <= 1; ++b)
-        clearDsl->addBinding(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    auto clearSet = vsg::DescriptorSet::create(clearDsl, vsg::Descriptors{
+    auto clearSet = vsg::Descriptors{
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{echoInfo}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{partSumInfo}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-    });
+    };
     // fft: b0 src / b1 dst / b2 refSpec (三 pass 各一组 set)
-    auto fftDsl = vsg::DescriptorSetLayout::create();
-    for (uint32_t b = 0; b <= 2; ++b)
-        fftDsl->addBinding(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    auto fftSetA = vsg::DescriptorSet::create(fftDsl, vsg::Descriptors{
+    auto fftSetA = vsg::Descriptors{
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{echoInfo}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{tmpInfo}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{refSpecInfo}, 2, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-    });
-    auto fftSetB = vsg::DescriptorSet::create(fftDsl, vsg::Descriptors{
+    };
+    auto fftSetB = vsg::Descriptors{
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{tmpInfo}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{rangeInfo}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{refSpecInfo}, 2, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-    });
-    auto fftSetC = vsg::DescriptorSet::create(fftDsl, vsg::Descriptors{
+    };
+    auto fftSetC = vsg::Descriptors{
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{rangeInfo}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{rdInfo}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{refSpecInfo}, 2, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-    });
+    };
     // P2.2 分段/转置描述符 (仅 n_fast > 512, 中间缓冲存在时创建):
     //   R1_A: echo→tmpA (512 点分段子正变换)  R1_B: tmp→tmpB (分段子逆变换, 载入乘共轭谱)
     //   C2: tmp2→rdT (列变换行模式, 转置后布局 [e][t])
     //   tail: b0 src / b1 dst (A: tmpA→tmp, B: tmpB→range)
     //   trans: b0 src / b1 dst (1: range→tmp2, 2: rdT→rd)
-    vsg::ref_ptr<vsg::DescriptorSet> tailSetA, tailSetB, transSet1, transSet2;
-    vsg::ref_ptr<vsg::DescriptorSet> fftSetR1A, fftSetR1B, fftSetC2;
-    vsg::ref_ptr<vsg::PipelineLayout> tailLayout, transLayout;
+    vsg::Descriptors tailSetA, tailSetB, transSet1, transSet2;
+    vsg::Descriptors fftSetR1A, fftSetR1B, fftSetC2;
     if (nFast > 512) {
-        fftSetR1A = vsg::DescriptorSet::create(fftDsl, vsg::Descriptors{
+        fftSetR1A = vsg::Descriptors{
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{echoInfo}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{tmpAInfo}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{refSpecInfo}, 2, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-        });
-        fftSetR1B = vsg::DescriptorSet::create(fftDsl, vsg::Descriptors{
+        };
+        fftSetR1B = vsg::Descriptors{
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{tmpInfo}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{tmpBInfo}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{refSpecInfo}, 2, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-        });
-        fftSetC2 = vsg::DescriptorSet::create(fftDsl, vsg::Descriptors{
+        };
+        fftSetC2 = vsg::Descriptors{
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{tmp2Info}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{rdTInfo}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{refSpecInfo}, 2, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-        });
-        auto tailDsl = vsg::DescriptorSetLayout::create();
-        for (uint32_t b = 0; b <= 1; ++b)
-            tailDsl->addBinding(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-        tailSetA = vsg::DescriptorSet::create(tailDsl, vsg::Descriptors{
+        };
+        tailSetA = vsg::Descriptors{
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{tmpAInfo}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{tmpInfo}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-        });
-        tailSetB = vsg::DescriptorSet::create(tailDsl, vsg::Descriptors{
+        };
+        tailSetB = vsg::Descriptors{
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{tmpBInfo}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{rangeInfo}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-        });
-        auto transDsl = vsg::DescriptorSetLayout::create();
-        for (uint32_t b = 0; b <= 1; ++b)
-            transDsl->addBinding(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-        transSet1 = vsg::DescriptorSet::create(transDsl, vsg::Descriptors{
+        };
+        transSet1 = vsg::Descriptors{
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{rangeInfo}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{tmp2Info}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-        });
-        transSet2 = vsg::DescriptorSet::create(transDsl, vsg::Descriptors{
+        };
+        transSet2 = vsg::Descriptors{
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{rdTInfo}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{rdInfo}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-        });
-        tailLayout = vsg::PipelineLayout::create(
-            vsg::DescriptorSetLayouts{tailDsl},
-            vsg::PushConstantRanges{{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FftPush)}});
-        transLayout = vsg::PipelineLayout::create(
-            vsg::DescriptorSetLayouts{transDsl},
-            vsg::PushConstantRanges{{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(vsg::uivec4)}});
+        };
     }
     // product: b0 rd / b1 prod / b2 gmax (两 pass 共享 set, push 区分)
-    auto prodDsl = vsg::DescriptorSetLayout::create();
-    for (uint32_t b = 0; b <= 2; ++b)
-        prodDsl->addBinding(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT);
-    auto prodSet = vsg::DescriptorSet::create(prodDsl, vsg::Descriptors{
+    auto prodSet = vsg::Descriptors{
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{rdInfo}, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{prodInfo}, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{gmaxInfo}, 2, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-    });
+    };
 
     // ---- compute shader 加载 (散射 + 分桶 4 段 + 回波/归约 + FFT/product + 条件 tail/trans) ----
     vsg::ref_ptr<vsg::ShaderStage> shScat, shClear, shZero, shBin, shScan, shCsr,
@@ -609,51 +478,12 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
         }
     }
 
-    const VkPushConstantRange clearPushRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(vsg::uivec4)};
-    const VkPushConstantRange fftPushRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FftPush)};
-    const VkPushConstantRange prodPushRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ProdPush)};
-    const VkPushConstantRange scatPushRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(vsg::vec4)};   // 批次4: 载频
-    auto scatLayout = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{scatDsl},
-                                                  vsg::PushConstantRanges{scatPushRange});
-    auto clearLayout = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{clearDsl},
-                                                   vsg::PushConstantRanges{clearPushRange});
-    auto compLayout = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{compDsl},
-                                                  vsg::PushConstantRanges{});
-    auto fftLayout = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{fftDsl},
-                                                 vsg::PushConstantRanges{fftPushRange});
-    auto prodLayout = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{prodDsl},
-                                                  vsg::PushConstantRanges{prodPushRange});
-    // P2.1 分桶 pass 布局: zero/scan/csr 用 uivec4 push, bin 参数全走 UBO (无 push)
-    auto zeroLayout = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{zeroDsl},
-                                                  vsg::PushConstantRanges{clearPushRange});
-    auto binLayout  = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{binDsl},
-                                                  vsg::PushConstantRanges{});
-    auto scanLayout = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{scanDsl},
-                                                  vsg::PushConstantRanges{clearPushRange});
-    auto csrLayout  = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{csrDsl},
-                                                  vsg::PushConstantRanges{clearPushRange});
-    auto reduceLayout = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{reduceDsl},
-                                                    vsg::PushConstantRanges{clearPushRange});
-    auto cpScat = vsg::ComputePipeline::create(scatLayout, shScat);
-    auto cpClear = vsg::ComputePipeline::create(clearLayout, shClear);
-    auto cpZero = vsg::ComputePipeline::create(zeroLayout, shZero);
-    auto cpBin = vsg::ComputePipeline::create(binLayout, shBin);
-    auto cpScan = vsg::ComputePipeline::create(scanLayout, shScan);
-    auto cpCsr = vsg::ComputePipeline::create(csrLayout, shCsr);
-    auto cp = vsg::ComputePipeline::create(compLayout, shEcho);
-    auto cpReduce = vsg::ComputePipeline::create(reduceLayout, shReduce);
-    auto cpFft = vsg::ComputePipeline::create(fftLayout, shFft);
-    auto cpProduct = vsg::ComputePipeline::create(prodLayout, shProduct);
-    vsg::ref_ptr<vsg::ComputePipeline> cpTail, cpTrans;   // P2.2 (n_fast > 512)
-    if (nFast > 512) {
-        cpTail = vsg::ComputePipeline::create(tailLayout, shTail);
-        cpTrans = vsg::ComputePipeline::create(transLayout, shTrans);
-    }
-
     // ---- push 值 ----
     // 批次4: 散射提取 push — x=雷达载频 Hz (c/λ, 构建期定值; 介电模型频变消费)
+    const double gain = direct ? params_.receiver_voltage_gain : 1.0;
     auto scatPush = vsg::Value<vsg::vec4>::create(
-        vsg::vec4(float(2.99792458e8 / std::max(params_.lambda, 1e-9)), float(params_.transmit_power_w), 0.0f, 0.0f));
+        vsg::vec4(float(RadarSampling::lightSpeed / params_.lambda), float(params_.transmit_power_w * gain * gain),
+            float(std::tan(params_.fov_h_deg * M_PI / 360.0)), float(std::tan(params_.fov_v_deg * M_PI / 360.0))));
     // P1 段处理 push (构建期定值; 段参数随 params 固定)
     auto clearPush = vsg::Value<vsg::uivec4>::create(
         vsg::uivec4(2u * nCells, 2u * nCells * kEchoSeg, 0u, 0u));   // echo + partSum 清零个数
@@ -723,8 +553,7 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
     // ---- 常驻命令链 (独立 compute commandGraph, P1.2):
     //      清零 → 散射提取 → 回波合成 → 脉压 → 慢时间 FFT → product ----
     commandGraph = vsg::CommandGraph::create(device,
-                                             device->getPhysicalDevice()->getQueueFamily(
-                                                 VK_QUEUE_GRAPHICS_BIT));   // 同 family (gfx|compute); queue index 由上层 task 选
+                                             rockyenv::sensor::SensorRecorderBridge::queueFamily(*device));   // 同 family (gfx|compute); queue index 由上层 task 选
 
     // [P2] 链首时间戳复位 (每帧时间戳独立)
     if (tsValid_) {
@@ -736,11 +565,7 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
     // [P1] 链首清零 (echo + partSum; 与回读解耦)
     const uint32_t clearElems = 2u * nCells * kEchoSeg;
     const uint32_t clearGroups = (clearElems + 255) / 256;
-    commandGraph->addChild(vsg::BindComputePipeline::create(cpClear));
-    commandGraph->addChild(vsg::BindDescriptorSets::create(
-        VK_PIPELINE_BIND_POINT_COMPUTE, clearLayout, 0, vsg::DescriptorSets{clearSet}));
-    commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, clearPush));
-    commandGraph->addChild(vsg::Dispatch::create(clearGroups, 1, 1));
+    commandGraph->addChild(SensorComputeCommand::create(shClear, clearSet, VkExtent3D{clearGroups, 1, 1}, clearPush));
     // 清零(echo 写) → 散射/回波 有序 (P1.3: 按 echo buffer)
     commandGraph->addChild(vsg::PipelineBarrier::create(
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
@@ -749,11 +574,7 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
     const auto clearEnd=commandGraph->children.size();
     // [P1.1] 散射体提取 (radar_scatter.comp, 读 G-buffer → 散射体缓冲)
     const uint32_t nScatGroups = (nScat + 255) / 256;
-    commandGraph->addChild(vsg::BindComputePipeline::create(cpScat));
-    commandGraph->addChild(vsg::BindDescriptorSets::create(
-        VK_PIPELINE_BIND_POINT_COMPUTE, scatLayout, 0, vsg::DescriptorSets{scatSet}));
-    commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, scatPush));   // 批次4: 载频
-    commandGraph->addChild(vsg::Dispatch::create(nScatGroups, 1, 1));
+    commandGraph->addChild(SensorComputeCommand::create(shScat, scatSet, VkExtent3D{nScatGroups, 1, 1}, scatPush));
     // 散射体写 → 回波读 (P1.3: 按 scatterPos/Sig buffer)
     commandGraph->addChild(vsg::PipelineBarrier::create(
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
@@ -761,21 +582,13 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
         bufBarrier(scatterSigInfo_->buffer.get(), VkDeviceSize(nScat) * sizeof(vsg::vec4))));
 
     if(terrainCells_){
-        auto dsl=vsg::DescriptorSetLayout::create();
-        for(uint32_t binding=0;binding<3;++binding)
-            dsl->addBinding(binding,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT);
-        dsl->addBinding(3,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT);
-        auto set=vsg::DescriptorSet::create(dsl,vsg::Descriptors{
+        auto set=vsg::Descriptors{
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{scatterPosInfo_},0,0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{scatterSigInfo_},1,0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
             vsg::DescriptorBuffer::create(vsg::BufferInfoList{groundInfo},2,0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-            vsg::DescriptorBuffer::create(paramsData_,3,0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)});
-        auto layout=vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{dsl},vsg::PushConstantRanges{clearPushRange});
+            vsg::DescriptorBuffer::create(paramsData_,3,0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)};
         auto push=vsg::Value<vsg::uivec4>::create(vsg::uivec4(w,h,groundTileWidth,groundTileHeight));
-        commandGraph->addChild(vsg::BindComputePipeline::create(vsg::ComputePipeline::create(layout,shGround)));
-        commandGraph->addChild(vsg::BindDescriptorSets::create(VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,vsg::DescriptorSets{set}));
-        commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT,0,push));
-        commandGraph->addChild(vsg::Dispatch::create((terrainCells_+63)/64,1,1));
+        commandGraph->addChild(SensorComputeCommand::create(shGround, set, VkExtent3D{(terrainCells_+63)/64,1,1}, push));
     }
 
     // ---- [P2.1] 分桶 CSR 四 pass: zero → bin → scan → csr ----
@@ -789,36 +602,27 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
         ts0->slot = 0;
         commandGraph->addChild(ts0);
     }
-    commandGraph->addChild(vsg::BindComputePipeline::create(cpZero));
-    commandGraph->addChild(vsg::BindDescriptorSets::create(
-        VK_PIPELINE_BIND_POINT_COMPUTE, zeroLayout, 0, vsg::DescriptorSets{zeroSet}));
-    commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, zeroPush));
-    commandGraph->addChild(vsg::Dispatch::create(fastGroups, 1, 1));
-    commandGraph->addChild(vsg::BindComputePipeline::create(cpBin));
-    commandGraph->addChild(vsg::BindDescriptorSets::create(
-        VK_PIPELINE_BIND_POINT_COMPUTE, binLayout, 0, vsg::DescriptorSets{binSet}));
-    commandGraph->addChild(vsg::Dispatch::create(scatGroups, 1, 1));
+    commandGraph->addChild(SensorComputeCommand::create(shZero, zeroSet, VkExtent3D{fastGroups, 1, 1}, zeroPush));
+    // The next dispatch atomically updates both arrays. Make the reset
+    // visible before binning so it cannot erase freshly counted scatterers.
+    commandGraph->addChild(vsg::PipelineBarrier::create(
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+        bufBarrier(countBuf_.get(), VkDeviceSize(nFast) * sizeof(uint32_t)),
+        bufBarrier(spanBuf_.get(), sizeof(uint32_t))));
+    commandGraph->addChild(SensorComputeCommand::create(shBin, binSet, VkExtent3D{scatGroups, 1, 1}));
     // bin 写 (count/meta/span) → scan 读 count (P1.3 按缓冲 barrier)
     commandGraph->addChild(vsg::PipelineBarrier::create(
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
         bufBarrier(countBuf_.get(), VkDeviceSize(nFast) * 4),
         bufBarrier(metaBuf_.get(), VkDeviceSize(nScat) * 4),
         bufBarrier(spanBuf_.get(), 4)));
-    commandGraph->addChild(vsg::BindComputePipeline::create(cpScan));
-    commandGraph->addChild(vsg::BindDescriptorSets::create(
-        VK_PIPELINE_BIND_POINT_COMPUTE, scanLayout, 0, vsg::DescriptorSets{scanSet}));
-    commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, scanPush));
-    commandGraph->addChild(vsg::Dispatch::create(1, 1, 1));   // 单工作组 1024 线程 ×4 元素
+    commandGraph->addChild(SensorComputeCommand::create(shScan, scanSet, VkExtent3D{1, 1, 1}, scanPush));
     // scan 写 (offs/cursor) → csr 原子散布
     commandGraph->addChild(vsg::PipelineBarrier::create(
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
         bufBarrier(offsBuf_.get(), VkDeviceSize(nFast + 1) * 4),
         bufBarrier(cursorBuf_.get(), VkDeviceSize(nFast) * 4)));
-    commandGraph->addChild(vsg::BindComputePipeline::create(cpCsr));
-    commandGraph->addChild(vsg::BindDescriptorSets::create(
-        VK_PIPELINE_BIND_POINT_COMPUTE, csrLayout, 0, vsg::DescriptorSets{csrSet}));
-    commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, csrPush));
-    commandGraph->addChild(vsg::Dispatch::create(scatGroups, 1, 1));
+    commandGraph->addChild(SensorComputeCommand::create(shCsr, csrSet, VkExtent3D{scatGroups, 1, 1}, csrPush));
     // csr 写 (idx + 桶序载荷重排) → echo 顺序读
     commandGraph->addChild(vsg::PipelineBarrier::create(
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
@@ -830,16 +634,13 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
     // [B6/P2.1] 回波合成 (二维工作组 = 128-bin 块 × 单脉冲; 无 CPI enable=0 早退);
     // [P2] 时间戳打点 (槽1=echo前, 槽2=echo后; 槽0 在分桶链前)
     const uint32_t echoGroupsX = (nFast + 127) / 128;
-    commandGraph->addChild(vsg::BindComputePipeline::create(cp));
-    commandGraph->addChild(vsg::BindDescriptorSets::create(
-        VK_PIPELINE_BIND_POINT_COMPUTE, compLayout, 0, vsg::DescriptorSets{compSet}));
     if (tsValid_) {   // 槽1: csr barrier 之后 (分桶四 pass 耗时 = 槽1−槽0)
         auto tsEchoStart = WriteTimestamp::create();
         tsEchoStart->pool = tsPool_;
         tsEchoStart->slot = 1;
         commandGraph->addChild(tsEchoStart);
     }
-    commandGraph->addChild(vsg::Dispatch::create(echoGroupsX, params_.cpi_pulses, kEchoSeg));
+    commandGraph->addChild(SensorComputeCommand::create(shEcho, compSet, VkExtent3D{echoGroupsX, params_.cpi_pulses, kEchoSeg}));
     if (tsValid_) {
         auto ts1 = WriteTimestamp::create();
         ts1->pool = tsPool_;
@@ -852,11 +653,7 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
         bufBarrier(partSumBuf_.get(), cpxBytes * kEchoSeg)));
     // [P2.1] 段归约: 每 (脉冲, bin) 一线程无原子汇总 S 段 → echo
     const uint32_t reduceGroups = (nCells + 255) / 256;
-    commandGraph->addChild(vsg::BindComputePipeline::create(cpReduce));
-    commandGraph->addChild(vsg::BindDescriptorSets::create(
-        VK_PIPELINE_BIND_POINT_COMPUTE, reduceLayout, 0, vsg::DescriptorSets{reduceSet}));
-    commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, reducePush));
-    commandGraph->addChild(vsg::Dispatch::create(reduceGroups, 1, 1));
+    commandGraph->addChild(SensorComputeCommand::create(shReduce, reduceSet, VkExtent3D{reduceGroups, 1, 1}, reducePush));
     // echo 写 → 脉压读 (P1.3: 按 echo buffer)
     commandGraph->addChild(vsg::PipelineBarrier::create(
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
@@ -866,87 +663,49 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
     if (nFast <= 512) {
         // ---- [P1] 原单段 FFT 路径 (n_fast ≤ 512, 零回归) ----
         // 脉压: 正变换 (echo→tmp) → 逆变换×共轭谱 (tmp→range, 1/N)
-        commandGraph->addChild(vsg::BindComputePipeline::create(cpFft));
-        commandGraph->addChild(vsg::BindDescriptorSets::create(
-            VK_PIPELINE_BIND_POINT_COMPUTE, fftLayout, 0, vsg::DescriptorSets{fftSetA}));
-        commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, fftPushA));
-        commandGraph->addChild(vsg::Dispatch::create(params_.cpi_pulses, 1, 1));
+        commandGraph->addChild(SensorComputeCommand::create(shFft, fftSetA, VkExtent3D{params_.cpi_pulses, 1, 1}, fftPushA));
         // tmp 写 → pass B 读 (P1.3: 按 tmp buffer)
         commandGraph->addChild(vsg::PipelineBarrier::create(
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
             bufBarrier(tmpBuf_.get(), cpxBytes)));
-        commandGraph->addChild(vsg::BindDescriptorSets::create(
-            VK_PIPELINE_BIND_POINT_COMPUTE, fftLayout, 0, vsg::DescriptorSets{fftSetB}));
-        commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, fftPushB));
-        commandGraph->addChild(vsg::Dispatch::create(params_.cpi_pulses, 1, 1));
+        commandGraph->addChild(SensorComputeCommand::create(shFft, fftSetB, VkExtent3D{params_.cpi_pulses, 1, 1}, fftPushB));
         // range 写 → 慢时间读 (P1.3: 按 range buffer)
         commandGraph->addChild(vsg::PipelineBarrier::create(
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
             bufBarrier(rangeBuf_.get(), cpxBytes)));
 
         // 慢时间 FFT (range→rd, 列变换转置寻址)
-        commandGraph->addChild(vsg::BindDescriptorSets::create(
-            VK_PIPELINE_BIND_POINT_COMPUTE, fftLayout, 0, vsg::DescriptorSets{fftSetC}));
-        commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, fftPushC));
-        commandGraph->addChild(vsg::Dispatch::create(params_.n_fast, 1, 1));
+        commandGraph->addChild(SensorComputeCommand::create(shFft, fftSetC, VkExtent3D{params_.n_fast, 1, 1}, fftPushC));
     } else {
         // ---- [P2.2] 行变换分段扩容路径 (n_fast = 512·F): ----
         // R1_A(512 点跨步 F 子序列) → tailA(twiddle+外层 F 点 DFT) →
         // R1_B(载入乘共轭谱) → tailB(×1/N) → trans1 → fftC2(列变换行模式) → trans2
-        commandGraph->addChild(vsg::BindComputePipeline::create(cpFft));
-        commandGraph->addChild(vsg::BindDescriptorSets::create(
-            VK_PIPELINE_BIND_POINT_COMPUTE, fftLayout, 0, vsg::DescriptorSets{fftSetR1A}));
-        commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, fftPushR1A));
-        commandGraph->addChild(vsg::Dispatch::create(params_.cpi_pulses * (nFast / 512), 1, 1));
+        commandGraph->addChild(SensorComputeCommand::create(shFft, fftSetR1A, VkExtent3D{params_.cpi_pulses * (nFast / 512), 1, 1}, fftPushR1A));
         commandGraph->addChild(vsg::PipelineBarrier::create(
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
             bufBarrier(tmpABuf_.get(), cpxBytes)));
-        commandGraph->addChild(vsg::BindComputePipeline::create(cpTail));
-        commandGraph->addChild(vsg::BindDescriptorSets::create(
-            VK_PIPELINE_BIND_POINT_COMPUTE, tailLayout, 0, vsg::DescriptorSets{tailSetA}));
-        commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, tailPushA));
-        commandGraph->addChild(vsg::Dispatch::create((params_.cpi_pulses * 512 + 255) / 256, 1, 1));
+        commandGraph->addChild(SensorComputeCommand::create(shTail, tailSetA, VkExtent3D{(params_.cpi_pulses * 512 + 255) / 256, 1, 1}, tailPushA));
         commandGraph->addChild(vsg::PipelineBarrier::create(
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
             bufBarrier(tmpBuf_.get(), cpxBytes)));
-        commandGraph->addChild(vsg::BindComputePipeline::create(cpFft));
-        commandGraph->addChild(vsg::BindDescriptorSets::create(
-            VK_PIPELINE_BIND_POINT_COMPUTE, fftLayout, 0, vsg::DescriptorSets{fftSetR1B}));
-        commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, fftPushR1B));
-        commandGraph->addChild(vsg::Dispatch::create(params_.cpi_pulses * (nFast / 512), 1, 1));
+        commandGraph->addChild(SensorComputeCommand::create(shFft, fftSetR1B, VkExtent3D{params_.cpi_pulses * (nFast / 512), 1, 1}, fftPushR1B));
         commandGraph->addChild(vsg::PipelineBarrier::create(
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
             bufBarrier(tmpBBuf_.get(), cpxBytes)));
-        commandGraph->addChild(vsg::BindComputePipeline::create(cpTail));
-        commandGraph->addChild(vsg::BindDescriptorSets::create(
-            VK_PIPELINE_BIND_POINT_COMPUTE, tailLayout, 0, vsg::DescriptorSets{tailSetB}));
-        commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, tailPushB));
-        commandGraph->addChild(vsg::Dispatch::create((params_.cpi_pulses * 512 + 255) / 256, 1, 1));
+        commandGraph->addChild(SensorComputeCommand::create(shTail, tailSetB, VkExtent3D{(params_.cpi_pulses * 512 + 255) / 256, 1, 1}, tailPushB));
         commandGraph->addChild(vsg::PipelineBarrier::create(
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
             bufBarrier(rangeBuf_.get(), cpxBytes)));
         // 列变换: 全局转置 (coalesced) → 行模式 N=cpi → 转置还原
-        commandGraph->addChild(vsg::BindComputePipeline::create(cpTrans));
-        commandGraph->addChild(vsg::BindDescriptorSets::create(
-            VK_PIPELINE_BIND_POINT_COMPUTE, transLayout, 0, vsg::DescriptorSets{transSet1}));
-        commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, transPush1));
-        commandGraph->addChild(vsg::Dispatch::create((nFast + 31) / 32, (params_.cpi_pulses + 31) / 32, 1));
+        commandGraph->addChild(SensorComputeCommand::create(shTrans, transSet1, VkExtent3D{(nFast + 31) / 32, (params_.cpi_pulses + 31) / 32, 1}, transPush1));
         commandGraph->addChild(vsg::PipelineBarrier::create(
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
             bufBarrier(tmp2Buf_.get(), cpxBytes)));
-        commandGraph->addChild(vsg::BindComputePipeline::create(cpFft));
-        commandGraph->addChild(vsg::BindDescriptorSets::create(
-            VK_PIPELINE_BIND_POINT_COMPUTE, fftLayout, 0, vsg::DescriptorSets{fftSetC2}));
-        commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, fftPushC2v));
-        commandGraph->addChild(vsg::Dispatch::create(nFast, 1, 1));
+        commandGraph->addChild(SensorComputeCommand::create(shFft, fftSetC2, VkExtent3D{nFast, 1, 1}, fftPushC2v));
         commandGraph->addChild(vsg::PipelineBarrier::create(
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
             bufBarrier(rdTBuf_.get(), cpxBytes)));
-        commandGraph->addChild(vsg::BindComputePipeline::create(cpTrans));
-        commandGraph->addChild(vsg::BindDescriptorSets::create(
-            VK_PIPELINE_BIND_POINT_COMPUTE, transLayout, 0, vsg::DescriptorSets{transSet2}));
-        commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, transPush2));
-        commandGraph->addChild(vsg::Dispatch::create((params_.cpi_pulses + 31) / 32, (nFast + 31) / 32, 1));
+        commandGraph->addChild(SensorComputeCommand::create(shTrans, transSet2, VkExtent3D{(params_.cpi_pulses + 31) / 32, (nFast + 31) / 32, 1}, transPush2));
     }
     // rd 写 → product 读 (P1.3: 按 rd buffer)
     commandGraph->addChild(vsg::PipelineBarrier::create(
@@ -954,18 +713,13 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
         bufBarrier(rdBuf_.get(), cpxBytes)));
 
     // [P1] product: 取模+组峰值 → 全局归一化
-    commandGraph->addChild(vsg::BindComputePipeline::create(cpProduct));
-    commandGraph->addChild(vsg::BindDescriptorSets::create(
-        VK_PIPELINE_BIND_POINT_COMPUTE, prodLayout, 0, vsg::DescriptorSets{prodSet}));
-    commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, prodPush1));
-    commandGraph->addChild(vsg::Dispatch::create(nGroupsProd, 1, 1));
+    commandGraph->addChild(SensorComputeCommand::create(shProduct, prodSet, VkExtent3D{nGroupsProd, 1, 1}, prodPush1));
     // prod/gmax 写 → pass2 读 (P1.3: 按 prod/gmax buffer)
     commandGraph->addChild(vsg::PipelineBarrier::create(
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
         bufBarrier(prodBuf_.get(), prodBytes),
         bufBarrier(gmaxBuf_.get(), VkDeviceSize(nGroupsProd) * sizeof(float))));
-    commandGraph->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT, 0, prodPush2));
-    commandGraph->addChild(vsg::Dispatch::create(nGroupsProd, 1, 1));
+    commandGraph->addChild(SensorComputeCommand::create(shProduct, prodSet, VkExtent3D{nGroupsProd, 1, 1}, prodPush2));
 
     clearCommands=vsg::Commands::create(); pulseCommands=vsg::Commands::create(); processCommands=vsg::Commands::create();
     if(tsValid_) {
@@ -1040,7 +794,11 @@ void RadarChain::setPulses(const std::vector<vsg::dvec3>& antPos, bool enable,
         b[0] = float(d.x); b[1] = float(d.y); b[2] = float(d.z); b[3] = 0.0f;
     }
     f[kMaxAnt * 8 + 6] = enable ? 1.0f : 0.0f;   // m1.z enable
-    f[kMaxAnt * 8 + 8] = beam_width_rad > 0.0f ? beam_width_rad : float(params_.beam_width_rad);
+    const double width = beam_width_rad > 0.0f ? beam_width_rad : params_.beam_width_rad;
+    if (params_.propagation==RadarPropagationModel::CoherentSurface && (width<.001 || width>=M_PI_2))
+        throw std::invalid_argument("invalid half-power angle for coherent-surface radar");
+    f[kMaxAnt * 8 + 8] = float(width);
+    f[kMaxAnt * 8 + 9] = radarBeamExponent(width,params_.propagation);
     f[kMaxAnt * 8 + 10] = nb > 0 ? 1.0f : 0.0f;  // m2.z hasBeam
     f[kMaxAnt * 8 + 13] = float(receiver_seed & 0xffffffu);
     paramsData_->dirty();                        // DYNAMIC_DATA: 触发上传
@@ -1102,60 +860,11 @@ RadarChain::ScatterStats RadarChain::scatterStats(vsg::Device& deviceArg) {
     auto sigBuf = scatterSigInfo_->buffer;
     if (!posBuf || !sigBuf) return st;   // compile 前 (不应发生)
 
-    auto device = vsg::ref_ptr<vsg::Device>(&deviceArg);
-    const int gfxFamily = device->getPhysicalDevice()->getQueueFamily(VK_QUEUE_GRAPHICS_BIT);
-    auto queue = device->getQueue(uint32_t(gfxFamily));
-    const VkDeviceSize posBytes = VkDeviceSize(st.total) * sizeof(vsg::vec4);
-    const VkDeviceSize sigBytes = posBytes;
-
-    if (!scatterHostReady_) {
-        scatterHost_ = vsg::Buffer::create(posBytes + sigBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                           VK_SHARING_MODE_EXCLUSIVE);
-        scatterHost_->compile(device.get());
-        scatterHostMem_ = vsg::DeviceMemory::create(
-            device.get(), scatterHost_->getMemoryRequirements(device->deviceID),
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        scatterHost_->bind(scatterHostMem_, 0);
-        scatterHostReady_ = true;
-    }
-
-    auto pool = vsg::CommandPool::create(device, uint32_t(gfxFamily));
-    auto cb = pool->allocate(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
-    // [B6] 帧提交 (compute) 与读回 CB 间存在跨提交竞争 (两次运行结果漂移实证),
-    // 设备空闲等待换确定性 —— 与验收回读同模式。
-    if(queue->waitIdle()!=VK_SUCCESS) return st;
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cb->vk(), &bi);
-    // compute 写 → 传输读
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(cb->vk(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    VkBufferCopy r0{0, 0, posBytes};
-    vkCmdCopyBuffer(cb->vk(), posBuf->vk(device->deviceID), scatterHost_->vk(device->deviceID), 1, &r0);
-    VkBufferCopy r1{0, posBytes, sigBytes};
-    vkCmdCopyBuffer(cb->vk(), sigBuf->vk(device->deviceID), scatterHost_->vk(device->deviceID), 1, &r1);
-    vkEndCommandBuffer(cb->vk());
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = 1;
-    VkCommandBuffer vkCb = cb->vk();
-    si.pCommandBuffers = &vkCb;
-    auto fence = vsg::Fence::create(device);
-    if (queue->submit(si, fence.get()) != VK_SUCCESS || fence->wait(UINT64_MAX) != VK_SUCCESS) {
-        std::fprintf(stderr, "[RadarChain] 散射体读回提交失败\n");
-        return st;
-    }
-
-    void* mapped = nullptr;
-    if (scatterHostMem_->map(0, posBytes + sigBytes, 0, &mapped) != VK_SUCCESS || !mapped) {
-        std::fprintf(stderr, "[RadarChain] 散射体 map 失败\n");
-        return st;
-    }
-    const vsg::vec4* pos = static_cast<const vsg::vec4*>(mapped);
-    const vsg::vec4* sig = reinterpret_cast<const vsg::vec4*>(
-        static_cast<const uint8_t*>(mapped) + posBytes);
+    if(!st.total)return st;
+    std::vector<vsg::vec4> pos(st.total),sig(st.total);
+    const auto bytes=VkDeviceSize(st.total)*sizeof(vsg::vec4);
+    if(!diagnosticRead(deviceArg,{{nullptr,posBuf.get(),VK_IMAGE_LAYOUT_UNDEFINED,bytes,pos.data()},
+                                  {nullptr,sigBuf.get(),VK_IMAGE_LAYOUT_UNDEFINED,bytes,sig.data()}}))return st;
     double sigSum = 0.0;
     for (uint32_t i = 0; i < st.total; ++i) {
         if (pos[i].w < 0.5f) continue;   // 本 CPI 未命中 (天空)
@@ -1166,7 +875,6 @@ RadarChain::ScatterStats RadarChain::scatterStats(vsg::Device& deviceArg) {
         st.sigma_max = std::max(st.sigma_max, amp);
     }
     if (st.hits > 0) st.sigma_mean = float(sigSum / st.hits);
-    scatterHostMem_->unmap();
     return st;
 }
 

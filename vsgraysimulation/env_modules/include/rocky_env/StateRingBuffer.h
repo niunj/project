@@ -12,7 +12,7 @@
 #ifndef ROCKY_ENV_STATE_RING_BUFFER_H
 #define ROCKY_ENV_STATE_RING_BUFFER_H
 
-#include <vsg/maths/vec3.h>
+#include <glm/vec3.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -27,11 +27,11 @@ namespace sensor {
 /// 物理真值样本 (一物理帧一行)。
 struct StateSample {
     double t = 0.0;                 ///< 仿真时统 (s, 绝对时轴)
-    vsg::dvec3 pos{0.0, 0.0, 0.0};  ///< ENU 位置 (m)
-    vsg::dvec3 vel{0.0, 0.0, 0.0};  ///< ENU 速度 (m/s, 端点外推用)
+    glm::dvec3 pos{0.0, 0.0, 0.0};  ///< ENU 位置 (m)
+    glm::dvec3 vel{0.0, 0.0, 0.0};  ///< ENU 速度 (m/s, 端点外推用)
 };
 
-/// 定容环形缓冲 + 时间插值采样 (header-only, 零依赖 VSG 数学头以外)。
+/// 定容环形缓冲 + 时间插值采样 (与渲染设备无关)。
 class StateRingBuffer {
 public:
     explicit StateRingBuffer(size_t capacity = 1024, double extrapolationLimit = 1.0)
@@ -90,7 +90,7 @@ private:
         return buf_[(head_ + logical) % buf_.size()];
     }
 
-    static bool finite(const vsg::dvec3& v) {
+    static bool finite(const glm::dvec3& v) {
         return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
     }
     bool extrapolate(const StateSample& anchor, double t, StateSample& out) const {

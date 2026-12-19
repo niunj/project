@@ -1,3 +1,4 @@
+#include <rocky_env/SensorRecorderBridge.h>
 /// Headless cloud/sky viewpoint renderer.
 ///
 /// Renders the native volume weather field (VoxelWeather planet pass) to an
@@ -13,7 +14,7 @@
 #include <rocky_env/VoxelWeather.h>
 #include <rocky_env/GpuContext.h>
 #include <rocky_env/EnvApi.h>
-#include <simcore/GeoFrame.h>
+#include <vsgraysim/scene_adapter/GeoFrame.h>
 
 #include <vsg/app/Camera.h>
 #include <vsg/app/CommandGraph.h>
@@ -108,7 +109,7 @@ std::vector<float> readback(vsg::Device* device, vsg::ImageView* view, uint32_t 
     auto mem = vsg::DeviceMemory::create(device, buf->getMemoryRequirements(device->deviceID),
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     buf->bind(mem, 0);
-    auto pool = vsg::CommandPool::create(device, uint32_t(device->getPhysicalDevice()->getQueueFamily(VK_QUEUE_GRAPHICS_BIT)));
+    auto pool = vsg::CommandPool::create(device, rockyenv::sensor::SensorRecorderBridge::queueFamily(*device));
     auto cmd = pool->allocate(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     vkBeginCommandBuffer(cmd->vk(), &bi);
@@ -123,7 +124,7 @@ std::vector<float> readback(vsg::Device* device, vsg::ImageView* view, uint32_t 
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &raw;
-    device->getQueue(uint32_t(device->getPhysicalDevice()->getQueueFamily(VK_QUEUE_GRAPHICS_BIT)))->submit(si, fence);
+    device->getQueue(rockyenv::sensor::SensorRecorderBridge::queueFamily(*device))->submit(si, fence);
     fence->wait(30000000000ull);
     std::vector<float> out(sizeof(float)*4*w*h/sizeof(float));
     void* mapped = nullptr;
@@ -188,12 +189,11 @@ int main(int argc, char** argv) try {
     }
     fs::create_directories(outDir);
 
-    auto instance = vsg::Instance::create(vsg::Names{}, vsg::Names{}, VK_API_VERSION_1_1);
-    auto [physical, family] = instance->getPhysicalDeviceAndQueueFamily(VK_QUEUE_GRAPHICS_BIT);
-    if (!physical || family < 0) { std::cerr << "no Vulkan graphics device\n"; return 6; }
-    auto device = vsg::Device::create(physical.get(), vsg::QueueSettings{{family,{1.f}}}, vsg::Names{}, vsg::Names{});
-    std::cerr << "device: " << physical->getProperties().deviceName << '\n';
-
+    rockyenv::sensor::GpuContext computeCtx;
+    computeCtx.initialize();
+    const auto family=computeCtx.queueFamily();
+    auto device=vsg::ref_ptr<vsg::Device>(recordingDevice(computeCtx));
+    std::cerr<<"device: "<<computeCtx.deviceName()<<'\n';
     VoxelWeather weather(device.get());
     const float cloudBase = 900.f, cloudHeight = 3200.f;
     const double lat = 25.0, lon = 122.0;
@@ -342,9 +342,6 @@ int main(int argc, char** argv) try {
             // GPU init + a few solver steps so the cloud field is physically
             // seeded before the first raster.
             // GPU solver warmup (offscreen compute, no window).
-            static rockyenv::sensor::GpuContext computeCtx;
-            static bool computeReady = false;
-            if (!computeReady) { computeCtx.initialize(false, device.get()); computeReady = true; }
             if (auto* init = weather.gpuInitializationCommands()) {
                 auto cg = vsg::CommandGraph::create(vsg::ref_ptr<vsg::Device>(device.get()), uint32_t(family));
                 cg->addChild(vsg::ref_ptr<vsg::Commands>(static_cast<vsg::Commands*>(init)));

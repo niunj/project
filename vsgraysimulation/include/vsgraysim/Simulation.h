@@ -24,6 +24,7 @@
  */
 
 #pragma once
+#include <rocky_env/SensorDevice.h>
 
 #include <complex>
 #include <cstddef>
@@ -49,11 +50,12 @@
 #include "vsgraysim/layer3b_signal/SensorSignalProcessor.h"
 #include "vsgraysim/layer4_sched/SensorScheduler.h"
 #include "vsgraysim/layer4_sched/DataDispatcher.h"
-#include "vsgraysim/layer5_vis/Visualizer.h"
+
 #include "vsgraysim/earth/EarthDataService.h"
 
 namespace vsgraysim {
 class SimulationGpuAdapter;
+class SimulationViewport;
 
 struct SimulationConfig {
     std::string object_config_path     = "config/tank_multispectral.json";
@@ -90,6 +92,8 @@ public:
     /// Initialise all layers from the given config.
     /// When `cfg.headless` is true the VSG viewer (Layer 5) is skipped.
     bool init(const SimulationConfig& cfg);
+    /// Use the application's own viewport. Requires no standalone viewer library.
+    bool initHeadless(SimulationConfig cfg);
 
     /// Initialise the whole pipeline from a scenario file (the disk
     /// contract produced by the scene designer, see
@@ -138,8 +142,8 @@ public:
     /// Mount a sensor on a physics object: every frame the aperture
     /// position/direction are derived from the body pose + local_offset.
     void mountSensorOnObject(uint32_t sensor_id, const std::string& object_id,
-                             const vsg::dvec3& local_offset = {0.0, 0.0, 0.0},
-                             const vsg::dvec3& local_direction = {0.0, 0.0, -1.0});
+                             const glm::dvec3& local_offset = {0.0, 0.0, 0.0},
+                             const glm::dvec3& local_direction = {0.0, 0.0, -1.0});
     /// Access the physics engine (create/step/query rigid bodies).
     PhysicsEnginePtr physics() const { return physics_; }
     // Called between completed steps under the same owner lock as step().
@@ -157,13 +161,13 @@ public:
     void setEarthSurfaceOverride(earth::EarthSurfaceSnapshotPtr snapshot);
     const SimulationConfig& config() const { return cfg_; }
     bool gpuSensorBackendActive() const { return bool(gpu_sensor_); }
-    /// Host-owned device, configured with GpuContext::configureDevice before
+    /// Host-owned sensor session, set before
     /// creation. Set only while the simulation is stopped, before initialization.
-    void setSensorDevice(vsg::Device* device);
-    vsg::Device* sensorDevice() const { return sensor_device_; }
+    void setSensorDevice(rockyenv::sensor::SensorDevicePtr device);
+    rockyenv::sensor::SensorDevicePtr sensorDevice() const { return sensor_device_; }
     struct SensorPose {
         double time = 0;
-        vsg::dvec3 position{}, direction{0,0,-1}, up{0,1,0}, velocity{}, angular_velocity{};
+        glm::dvec3 position{}, direction{0,0,-1}, up{0,1,0}, velocity{}, angular_velocity{};
     };
     bool sampleSensorPose(uint32_t id, double time, SensorPose& out) const;
     /// Strict Earth runs reject aperture/frustum footprints beyond the pinned
@@ -240,7 +244,7 @@ private:
     earth::EarthSurfaceSnapshotPtr earth_surface_;
     earth::EarthSurfaceSnapshotPtr earth_surface_override_;
     std::unique_ptr<SimulationGpuAdapter> gpu_sensor_;
-    vsg::ref_ptr<vsg::Device> sensor_device_;
+    rockyenv::sensor::SensorDevicePtr sensor_device_;
     nlohmann::json scenario_config_;
     AtmosphereIntegratorPtr        atm_int_;
     CrossInductionDetectorPtr      xdetector_;
@@ -249,7 +253,7 @@ private:
     SignalProcessorPtr            cuda_;
     SensorSchedulerPtr            sched_;
     DataDispatcherPtr             disp_;
-    VisualizerPtr                vis_;
+    std::shared_ptr<SimulationViewport> vis_;
     bool                          running_       = false;
     bool                          initialised_   = false;
     double                         sim_time_      = 0.0;
@@ -260,8 +264,8 @@ private:
     // ---- Physics: sensor platform mounts ----
     struct SensorMount {
         std::string object_id;
-        vsg::dvec3  local_offset;
-        vsg::dvec3  local_direction;
+        glm::dvec3  local_offset;
+        glm::dvec3  local_direction;
     };
     std::map<uint32_t, SensorMount> sensor_mounts_;
 
@@ -321,6 +325,7 @@ private:
     void syncMountedSensors();
 
     // ---- internal helpers shared by init() / initFromScenario() ----
+    bool initConfigured(const SimulationConfig&,std::shared_ptr<SimulationViewport>);
     void resetLayer0();
     bool initRemainingLayers();
     bool initGpuSensors();

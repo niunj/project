@@ -1,0 +1,65 @@
+{
+  "format": "vsgraysim-terrain-region-v1",
+  "name": "静冈·沼津骏河湾",
+  "center_lon_lat": [
+    138.87827,
+    35.067144
+  ],
+  "span_m": 1000,
+  "cell_size_m": 5,
+  "utc": "2026-12-08T03:00:00Z",
+  "water": "coastal",
+  "sea_level_m": 0,
+  "water_cut_m": 0.12,
+  "source_receipt": "source.json",
+  "elevation": {
+    "type": "dtm",
+    "spacing_m": 0.5,
+    "vertical_reference": "orthometric",
+    "geoid": "jp_gsi_gsigeo2011.tif",
+    "files": [
+      "dem/08NE4824.tif",
+      "dem/08NE4825.tif",
+      "dem/08NE4826.tif",
+      "dem/08NE4827.tif",
+      "dem/08NE4834.tif",
+      "dem/08NE4835.tif",
+      "dem/08NE4836.tif",
+      "dem/08NE4837.tif",
+      "dem/08NE4844.tif",
+      "dem/08NE4845.tif",
+      "dem/08NE4846.tif",
+      "dem/08NE4847.tif",
+      "dem/08NE4855.tif",
+      "dem/08NE4856.tif",
+      "dem/08NE4857.tif",
+      "dem/08NE4865.tif",
+      "dem/08NE4866.tif",
+      "dem/08NE4867.tif"
+    ]
+  },
+  "imagery": {
+    "acquisition": "VIRTUAL SHIZUOKA FY2019",
+    "spacing_m": 0.2,
+    "files": [
+      "rgb/08NE4824.tif",
+      "rgb/08NE4825.tif",
+      "rgb/08NE4826.tif",
+      "rgb/08NE4827.tif",
+      "rgb/08NE4834.tif",
+      "rgb/08NE4835.tif",
+      "rgb/08NE4836.tif",
+      "rgb/08NE4837.tif",
+      "rgb/08NE4844.tif",
+      "rgb/08NE4845.tif",
+      "rgb/08NE4846.tif",
+      "rgb/08NE4847.tif",
+      "rgb/08NE4855.tif",
+      "rgb/08NE4856.tif",
+      "rgb/08NE4857.tif",
+      "rgb/08NE4865.tif",
+      "rgb/08NE4866.tif",
+      "rgb/08NE4867.tif"
+    ]
+  }
+}

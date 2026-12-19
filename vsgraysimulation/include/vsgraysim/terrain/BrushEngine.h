@@ -9,7 +9,6 @@
 #include "vsgraysim/terrain/LayerStack.h"
 #include "vsgraysim/project/ICommand.h"
 
-#include <vsg/maths/vec3.h>
 
 #include <vector>
 #include <string>
@@ -66,18 +65,18 @@ struct BrushParams {
 
 /// Brush stroke point
 struct StrokePoint {
-    vsg::dvec3 world_pos;      // World position
+    glm::dvec3 world_pos{0.0};      // World position
     double pressure = 1.0;     // 0-1
     double timestamp = 0.0;
 };
 
 /// Brush preview (for real-time visualization)
 struct BrushPreview {
-    vsg::dvec3 center;         // World center
+    glm::dvec3 center{0.0};         // World center
     double radius;             // World radius
-    std::vector<vsg::dvec3> ring_vertices; // Ring geometry for preview
+    std::vector<glm::dvec3> ring_vertices; // Ring geometry for preview
     std::vector<uint32_t> ring_indices;
-    vsg::vec4 color = {1, 1, 0, 0.5};
+    glm::vec4 color = {1, 1, 0, 0.5};
     bool visible = false;
 };
 
@@ -90,16 +89,16 @@ public:
     // ---- Stroke handling ----
 
     /// Begin a new stroke
-    void beginStroke(const vsg::dvec3& world_pos, double pressure = 1.0);
+    void beginStroke(const glm::dvec3& world_pos, double pressure = 1.0);
 
     /// Add point to current stroke
-    void addStrokePoint(const vsg::dvec3& world_pos, double pressure = 1.0);
+    void addStrokePoint(const glm::dvec3& world_pos, double pressure = 1.0);
 
     /// End current stroke
     void endStroke();
 
     /// Apply single brush dab (for click-based editing)
-    void applyDab(const vsg::dvec3& world_pos, double pressure = 1.0);
+    void applyDab(const glm::dvec3& world_pos, double pressure = 1.0);
 
     // ---- Parameters ----
 
@@ -110,7 +109,7 @@ public:
     // ---- Preview ----
 
     /// Update preview position (call every frame)
-    void updatePreview(const vsg::dvec3& world_pos);
+    void updatePreview(const glm::dvec3& world_pos);
 
     /// Get preview geometry for rendering
     const BrushPreview& getPreview() const { return preview_; }
@@ -127,7 +126,7 @@ public:
 
 private:
     // Apply brush at a single point
-    void applyAtPoint(const vsg::dvec3& world_pos, double pressure);
+    void applyAtPoint(const glm::dvec3& world_pos, double pressure);
 
     // Compute falloff weight at distance
     double falloffWeight(double distance) const;

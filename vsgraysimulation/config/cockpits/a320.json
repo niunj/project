@@ -33,7 +33,7 @@
     "up_axis": "y",
     "maximum_dimension_m": 38,
     "chase_distance_m": 80,
-    "label": "通用双发客机示意外观",
+    "label": "A320",
     "view_azimuth_deg": 30
   },
   "instruments": [

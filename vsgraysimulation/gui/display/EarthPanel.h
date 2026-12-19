@@ -1,15 +1,13 @@
 #pragma once
 #include <QWidget>
 #include <QElapsedTimer>
-#include <vsgraysim/broker/VoxelEquipmentSource.h>
+#include <vsgraysim/engine/SceneReadView.h>
 #include <nlohmann/json.hpp>
-#include <vsg/core/ref_ptr.h>
-#include <vsg/nodes/Group.h>
-#include <vsg/nodes/MatrixTransform.h>
 #include <map>
 class QDoubleSpinBox;class QComboBox;class QCheckBox;class QLabel;class QPushButton;class QVBoxLayout;
 namespace vsgraysim::viewport3d {class Viewport3DView;}
 namespace vsgraysim::gui::display {
+class RadioValidationReadout;
 /// Read-only Earth situation display using the same viewport and dataset
 /// contract as the scene designer and simulation controller.
 class EarthPanel : public QWidget {
@@ -38,6 +36,7 @@ private:
     void focusSelected();
     void updateStatus();
     void updateAcousticMeter();
+    void updateRadioReadout(const nlohmann::json&);
     void synchronizeCockpit();
     void updatePresentationControl(const nlohmann::json&);
     void sendPresentationPose();
@@ -48,6 +47,7 @@ private:
     QCheckBox* follow_;
     QCheckBox* audio_;
     QLabel *status_,*placeholder_,*position_,*acoustic_meter_;
+    RadioValidationReadout* radioReadout_=nullptr;
     QPushButton* focus_;
     QWidget* poseBar_;
     QDoubleSpinBox *poseYaw_,*posePitch_;
@@ -65,9 +65,6 @@ private:
     bool native_rendering_=false,online_=false,running_=false,invalid_context_=false;
     double sim_time_=0;
     uint64_t context_revision_=0;
-    vsg::ref_ptr<vsg::Group> markers_;
-    vsg::ref_ptr<vsg::Node> marker_shape_;
-    std::map<uint32_t,vsg::ref_ptr<vsg::MatrixTransform>> marker_nodes_;
     bool cockpit_mode_=false,shared_cockpit_=false,cockpit_fresh_=false;
     nlohmann::json cockpit_state_=nlohmann::json::object(),cockpit_view_={{"view_mode","pilot"}};
 };

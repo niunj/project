@@ -1,0 +1,215 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_voxel_solid_hit.glsl"
+#define NATIVE_QUERY_SET 0
+#define NATIVE_QUERY_VIEW_BINDING 0
+#define NATIVE_QUERY_DIRECTORY_BINDING 1
+#define NATIVE_QUERY_CELLS_BINDING 2
+#include "native_voxel_query.glsl"
+
+layout(std430,set=0,binding=3) readonly buffer NativeSolidResults {
+    NativePackedSolidHit hits[];
+} nativeSolid;
+#ifdef NATIVE_SOLID_EDGE_HDR32
+layout(set=0,binding=4,rgba32f) uniform writeonly image2D targetColor;
+#else
+layout(set=0,binding=4,rgba16f) uniform writeonly image2D targetColor;
+#endif
+layout(set=0,binding=6) uniform sampler2D sceneColor;
+layout(set=0,binding=7) uniform sampler2D sceneDepth;
+
+layout(push_constant) uniform EdgeRegion {
+    uvec4 bounds;
+    uint singleTarget;
+    uint cacheMode; // 0 disabled, 1 initialize, 2 reuse
+} region;
+
+#define NATIVE_SOLID_EDGE_OPAQUE 1
+#include "native_voxel_solid_edge.glsl"
+
+const uint edgeTileSide=16u;
+const uint edgeHaloSide=edgeTileSide+2u;
+// One workgroup owns its complete tile. Cache only the first 16 active
+// pixels, validating their local coordinates and the current blocker depth.
+// Water and all neighbour radiance are re-evaluated on every frame.
+layout(std430,set=0,binding=8) buffer EdgeIntersections { uint words[]; } edgeCache;
+const uint cachedRays=16u*8u;
+uint cacheBase() {
+    return 3u*cachedRays*(gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x);
+}
+const uint edgeTilePixels=edgeTileSide*edgeTileSide;
+const uint edgeWorkgroupLanes=64u;
+const uint interfaceMarker=edgeTilePixels;
+layout(local_size_x=8,local_size_y=8) in;
+shared EdgeSurface halo[edgeHaloSide*edgeHaloSide];
+shared uint activeCount,occupiedTile;
+shared vec4 rayColors[edgeWorkgroupLanes];
+shared uint activePixels[edgeTilePixels];
+shared uint edgeMask[8],interfaceMask[8];
+
+uint haloIndex(ivec2 tilePixel) {
+    return uint(tilePixel.y+1)*edgeHaloSide+uint(tilePixel.x+1);
+}
+
+float cellEdgeTolerance(uint solid) {
+    return solid==0u?0.0:1.35*view.instances[solid-1u].originCell.w;
+}
+
+bool matchingSurface(EdgeSurface reference,EdgeSurface witness,float cellTolerance) {
+    return reference.solid==witness.solid&&(reference.solid==0u||
+        abs(reference.solidDistance-witness.solidDistance)<=
+            max(cellTolerance,.015*min(reference.solidDistance,witness.solidDistance)));
+}
+
+vec4 edgeSample(ivec2 localPixel,ivec2 pixel,ivec2 extent,uint sampleIndex,uint slot) {
+    EdgeSurface centerSurface=halo[haloIndex(localPixel)];
+    float centerTolerance=cellEdgeTolerance(centerSurface.solid);
+    uint instances[edgeInstanceCapacity],count=0u;
+    // A boundary necessarily has a visible non-terrain witness. The
+    // single-instance path needs neither a local list scan nor deduplication.
+    if(region.singleTarget!=0u) {
+        instances[0]=region.singleTarget;
+        count=1u;
+    } else for(int i=0;i<9;++i) {
+        uint instance=halo[haloIndex(localPixel+edgeTaps[i])].solid;
+        if(instance==0u)continue;
+        uint known=0u;
+        while(known<count&&instance!=instances[known])++known;
+        if(known==count)instances[count++]=instance;
+    }
+    if(count==0u)return vec4(0);
+
+    float blockerDepth=centerSurface.solid==0u?centerSurface.depth:0.0;
+    float blockerTolerance=depthTolerance(blockerDepth);
+    vec3 center=texelFetch(sceneColor,pixel,0).rgb;
+    vec2 offset=edgeOffsets[sampleIndex];
+    bool cacheable=region.cacheMode!=0u&&slot<16u;
+    uint address=cacheBase()+3u*(slot*8u+sampleIndex);
+    uint tag=1u+uint(localPixel.y)*edgeTileSide+uint(localPixel.x);
+    EdgeSurface sampleSurface=emptyEdgeSurface(blockerDepth);
+    if(cacheable&&region.cacheMode==2u&&edgeCache.words[address]==tag&&edgeCache.words[address+1u]==floatBitsToUint(blockerDepth)) {
+        float distance=uintBitsToFloat(edgeCache.words[address+2u]);
+        if(distance>=0.) {
+            sampleSurface.solid=region.singleTarget;
+            sampleSurface.solidDistance=distance;
+        }
+    } else {
+        sampleSurface=edgeRay((vec2(pixel)+.5+offset)/vec2(extent),instances,count,blockerDepth);
+        if(cacheable) {
+            edgeCache.words[address]=tag;
+            edgeCache.words[address+1u]=floatBitsToUint(blockerDepth);
+            edgeCache.words[address+2u]=floatBitsToUint(sampleSurface.solid==0u?-1.:sampleSurface.solidDistance);
+        }
+    }
+    if(matchingSurface(centerSurface,sampleSurface,centerTolerance))return vec4(center,0);
+    vec3 radiance=vec3(0);
+    float support=0.0;
+    float sampleTolerance=cellEdgeTolerance(sampleSurface.solid);
+    for(int j=1;j<9;++j) {
+        EdgeSurface witness=halo[haloIndex(localPixel+edgeTaps[j])];
+        if(!matchingSurface(sampleSurface,witness,sampleTolerance)||witness.depth+blockerTolerance<blockerDepth)
+            continue;
+        ivec2 position=clamp(pixel+edgeTaps[j],ivec2(0),extent-1);
+        float weight=max(0.0,1.75-length(vec2(position-pixel)-offset));
+        radiance+=texelFetch(sceneColor,position,0).rgb*weight;
+        support+=weight;
+    }
+    return support>0.0?vec4(radiance/support,1):vec4(center,0);
+}
+
+void main() {
+    ivec2 extent=ivec2(view.frame.xy);
+    ivec2 origin=ivec2(region.bounds.xy)+ivec2(gl_WorkGroupID.xy*edgeTileSide);
+    uint lane=gl_LocalInvocationIndex;
+    if(region.cacheMode==1u) {
+        // Invalidate both quartets in their owning lane, including samples
+        // skipped this frame. No other lane reads or writes these slots.
+        uint ray=(lane/4u)*8u+lane%4u;
+        edgeCache.words[cacheBase()+3u*ray]=0u;
+        edgeCache.words[cacheBase()+3u*(ray+4u)]=0u;
+    }
+    if(lane==0u){activeCount=0u;occupiedTile=0u;}
+    if(lane<8u){edgeMask[lane]=0u;interfaceMask[lane]=0u;}
+    bool hasTarget=false;
+    // Adjacent pixels use overlapping nine-pixel neighborhoods. Load the
+    // tile and its one-pixel halo once, from the already resolved scene depth.
+    for(uint index=lane;index<edgeHaloSide*edgeHaloSide;index+=edgeWorkgroupLanes) {
+        ivec2 offset=ivec2(index%edgeHaloSide,index/edgeHaloSide)-1;
+        EdgeSurface sampleHit=edgeSurface(clamp(origin+offset,ivec2(0),extent-1),extent);
+        halo[index]=sampleHit;
+        hasTarget=hasTarget||sampleHit.solid!=0u;
+    }
+    // Include the halo so an empty tile touching a silhouette survives.
+    barrier();
+    if(hasTarget)atomicOr(occupiedTile,1u);
+    barrier();
+    if(occupiedTile==0u)return;
+
+    for(uint index=lane;index<edgeTilePixels;index+=edgeWorkgroupLanes) {
+        ivec2 localPixel=ivec2(index%edgeTileSide,index/edgeTileSide);
+        if(any(greaterThanEqual(origin+localPixel,ivec2(region.bounds.zw))))continue;
+        EdgeSurface center=halo[haloIndex(localPixel)];
+        float tolerance=cellEdgeTolerance(center.solid);
+        bool boundary=false,interfaceBoundary=false;
+        for(int i=1;i<9;++i) {
+            EdgeSurface witness=halo[haloIndex(localPixel+edgeTaps[i])];
+            if(center.solid!=witness.solid) {
+                boundary=true;
+                interfaceBoundary=true;
+                break;
+            }
+            boundary=boundary||!matchingSurface(center,witness,tolerance);
+        }
+        if(boundary) {
+            uint bit=1u<<(index&31u);
+            atomicOr(edgeMask[index>>5u],bit);
+            if(interfaceBoundary)atomicOr(interfaceMask[index>>5u],bit);
+        }
+    }
+    barrier();
+    // Atomic append order varies between waves. Rank pixels in raster
+    // order to keep cache slots stable and neighbouring rays coherent.
+    if(lane<8u) {
+        uint rank=0u;
+        for(uint j=0u;j<lane;++j)rank+=uint(bitCount(edgeMask[j]));
+        for(uint mask=edgeMask[lane];mask!=0u;mask&=mask-1u) {
+            uint bit=uint(findLSB(mask));
+            activePixels[rank++]=(lane*32u+bit)|((interfaceMask[lane]&(1u<<bit))!=0u?interfaceMarker:0u);
+        }
+        if(lane==7u)activeCount=rank;
+    }
+    barrier();
+
+    // Four adjacent lanes trace the four subpixels of one active edge.
+    // Accumulate in the original order, including the conditional second
+    // quartet. All lanes reach both barriers even in a partial final batch.
+    const uint pixelsPerBatch=edgeWorkgroupLanes/4u;
+    uint sub=lane%4u;
+    for(uint first=0u;first<activeCount;first+=pixelsPerBatch) {
+        uint index=first+lane/4u;
+        uint entry=index<activeCount?activePixels[index]:0u;
+        uint target=entry&(edgeTilePixels-1u);
+        ivec2 localPixel=ivec2(target%edgeTileSide,target/edgeTileSide);
+        ivec2 pixel=origin+localPixel;
+        vec3 sum=vec3(0);
+        bool trace=index<activeCount;
+        for(uint batch=0u;batch<2u;++batch) {
+            vec4 contribution=vec4(0);
+            if(trace)contribution=edgeSample(localPixel,pixel,extent,4u*batch+sub,index);
+            rayColors[lane]=contribution;
+            barrier();
+            if(trace) {
+                bool changed=false;
+                for(uint k=0u;k<4u;++k) {
+                    vec4 tap=rayColors[lane-sub+k];
+                    sum+=tap.rgb;
+                    changed=changed||tap.a>0.0;
+                }
+                trace=batch==0u&&changed&&(entry&interfaceMarker)!=0u;
+                if(sub==0u&&!trace&&(changed||batch==1u))
+                    imageStore(targetColor,pixel,vec4(sum*(batch==0u?.25:.125),1));
+            }
+            barrier();
+        }
+    }
+}

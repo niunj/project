@@ -1,3 +1,5 @@
+#include "SensorBindings.h"
+#include "SensorComputeCommand.h"
 #include "SensorShaderCache.h"
 /// @file GBufferPool.cpp —— P1.1: 全场景唯一求交 (G-buffer 一次 TraceRays) 实现。
 ///
@@ -13,9 +15,7 @@
 #include "rocky_env/SharedSceneResources.h"
 
 #include <vsg/all.h>
-#include <vsg/raytracing/DescriptorAccelerationStructure.h>
-#include <vsg/raytracing/RayTracingPipeline.h>
-#include <vsg/raytracing/TopLevelAccelerationStructure.h>
+#include "SensorRayScene.h"
 #include <vsg/commands/PipelineBarrier.h>
 #include <vsg/commands/Commands.h>
 
@@ -41,17 +41,7 @@ bool loadStage(VkShaderStageFlagBits stage, const char* name,
 
 /// G-buffer 图 (RGBA32F, STORAGE, GENERAL 全程)。
 vsg::ref_ptr<vsg::ImageView> makeGImage(vsg::Device* device, uint32_t w, uint32_t h) {
-    auto img = vsg::Image::create();
-    img->imageType = VK_IMAGE_TYPE_2D;
-    img->format = VK_FORMAT_R32G32B32A32_SFLOAT;
-    img->extent = VkExtent3D{w, h, 1};
-    img->mipLevels = 1;
-    img->arrayLayers = 1;
-    img->samples = VK_SAMPLE_COUNT_1_BIT;
-    img->tiling = VK_IMAGE_TILING_OPTIMAL;
-    img->usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    img->initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    return vsg::createImageView(device, img, VK_IMAGE_ASPECT_COLOR_BIT);
+    return sensorTarget(device,w,h,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
 }
 
 } // namespace
@@ -82,7 +72,7 @@ GBufferPool::Result GBufferPool::build(vsg::Device& deviceArg,
     vsg::ref_ptr<vsg::BufferInfo> posFlatInfo, idxInfo, matIdInfo;
     vsg::ref_ptr<vsg::BufferInfo> uvInfo, slotIdInfo;   // TV 彩色: uv/贴图槽号
     vsg::ref_ptr<vsg::BufferInfo> thermalNormalInfo;
-    vsg::ref_ptr<vsg::TopLevelAccelerationStructure> tlas;
+    std::shared_ptr<RayScene> tlas;
     uint32_t nVerts = 0, nTris = 0;
 
     SharedSceneResources* pool = (shared && shared->ready()) ? shared : nullptr;
@@ -115,7 +105,7 @@ GBufferPool::Result GBufferPool::build(vsg::Device& deviceArg,
             result.error = "顶点契约不符 (期望 vec3 pos)";
             return result;
         }
-        const vsg::ref_ptr<vsg::Data> posData = vid->arrays[0]->data;
+
         nVerts = uint32_t(posArr->size());
 
         vsg::ref_ptr<vsg::uintArray> idxU32;
@@ -213,19 +203,13 @@ GBufferPool::Result GBufferPool::build(vsg::Device& deviceArg,
         }
 
         // 单 BLAS + 单实例 TLAS (恒等变换; 视角由 rgen push 下发)
-        auto accelGeom = vsg::AccelerationGeometry::create();
-        accelGeom->assignVertices(posData);
-        accelGeom->assignIndices(idxU32);
-        auto blas = vsg::BottomLevelAccelerationStructure::create(device);
-        blas->geometries.push_back(accelGeom);
-        tlas = vsg::TopLevelAccelerationStructure::create(device);
-        auto inst = vsg::GeometryInstance::create();
-        inst->accelerationStructure = blas;
-        inst->transform = vsg::mat4();
-        inst->id = 0;
-        inst->mask = 0xff;
-        inst->shaderOffset = 0;
-        tlas->geometryInstances.push_back(inst);
+        RayScene::Input input;
+        input.xyz=std::as_bytes(std::span(posArr->data(),posArr->size()));
+        input.indices={idxU32->data(),idxU32->size()};
+        input.instance.transform=rayTransform(glm::dmat4(1.));
+        input.instance.mask=0xff;
+        input.instance.flags=VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+        tlas=buildRayScene(SensorRecorderBridge::share(&deviceArg),std::span(&input,1));
 
         posFlatInfo = vsg::BufferInfo::create(posFlat);
         idxInfo     = vsg::BufferInfo::create(idxU32);
@@ -242,22 +226,6 @@ GBufferPool::Result GBufferPool::build(vsg::Device& deviceArg,
 
     // ---- 描述符: b0 tlas / 1 G0 / 2 G1 / 7 G2 / 3 posFlat / 4 idx / 5 props / 6 matIdx
     //              / 10 uv / 11 texSlot (TV 彩色) / 12 G3 ----
-    auto dsl = vsg::DescriptorSetLayout::create();
-    dsl->addBinding(0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR);
-    dsl->addBinding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
-                    VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
-    dsl->addBinding(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
-                    VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
-    dsl->addBinding(7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
-                    VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
-    dsl->addBinding(12, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
-                    VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
-    for (uint32_t b = 3; b <= 6; ++b)
-        dsl->addBinding(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
-    dsl->addBinding(10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
-    dsl->addBinding(11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
-    dsl->addBinding(16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
-
     vsg::ref_ptr<vsg::BufferInfo> propsInfo;
     if (pool) {
         propsInfo = pool->propsInfo;
@@ -273,8 +241,7 @@ GBufferPool::Result GBufferPool::build(vsg::Device& deviceArg,
     auto g1Info = vsg::ImageInfo::create(vsg::ref_ptr<vsg::Sampler>{}, g1, VK_IMAGE_LAYOUT_GENERAL);
     auto g2Info = vsg::ImageInfo::create(vsg::ref_ptr<vsg::Sampler>{}, g2, VK_IMAGE_LAYOUT_GENERAL);
     auto g3Info = vsg::ImageInfo::create(vsg::ref_ptr<vsg::Sampler>{}, g3, VK_IMAGE_LAYOUT_GENERAL);
-    auto descSet = vsg::DescriptorSet::create(dsl, vsg::Descriptors{
-        vsg::DescriptorAccelerationStructure::create(vsg::AccelerationStructures{tlas}, 0, 0),
+    auto bindings = vsg::Descriptors{
         vsg::DescriptorImage::create(g0Info, 1, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
         vsg::DescriptorImage::create(g1Info, 2, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
         vsg::DescriptorImage::create(g2Info, 7, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
@@ -286,7 +253,7 @@ GBufferPool::Result GBufferPool::build(vsg::Device& deviceArg,
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{uvInfo}, 10, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{slotIdInfo}, 11, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         vsg::DescriptorBuffer::create(vsg::BufferInfoList{thermalNormalInfo}, 16, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-    });
+    };
 
     // ---- RT shader (rgen/rmiss/rchit, 源码树优先) ----
     vsg::ref_ptr<vsg::ShaderStage> rgen, rmiss, rchit;
@@ -302,23 +269,6 @@ GBufferPool::Result GBufferPool::build(vsg::Device& deviceArg,
         return result;
     }
 
-    // ---- SBT 组: [0] rgen, [1] miss, [2] triangles hit (rchit) ----
-    auto rgenGroup = vsg::RayTracingShaderGroup::create();
-    rgenGroup->type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
-    rgenGroup->generalShader = 0;
-    auto missGroup = vsg::RayTracingShaderGroup::create();
-    missGroup->type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
-    missGroup->generalShader = 1;
-    auto hitGroup = vsg::RayTracingShaderGroup::create();
-    hitGroup->type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
-    hitGroup->closestHitShader = 2;
-
-    const VkPushConstantRange pushRange{VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0, sizeof(GBufferPush)};
-    auto layout = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{dsl},
-                                              vsg::PushConstantRanges{pushRange});
-    auto rtp = vsg::RayTracingPipeline::create(layout, stages,
-                                               vsg::RayTracingShaderGroups{rgenGroup, missGroup, hitGroup});
-
     // ---- push 值 (每帧 setSensorView 更新) ----
     push_ = vsg::Value<GBufferPush>::create();
     push_->properties.dataVariance = vsg::DYNAMIC_DATA;
@@ -332,11 +282,6 @@ GBufferPool::Result GBufferPool::build(vsg::Device& deviceArg,
     // ---- 命令链: bind → [G→GENERAL] → TraceRays → [RT写→compute读] ----
     commands = vsg::Commands::create();
     if(pool && pool->sceneUpdates) commands->addChild(pool->sceneUpdates);
-    commands->addChild(vsg::BindRayTracingPipeline::create(rtp));
-    commands->addChild(vsg::BindDescriptorSets::create(
-        VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, layout, 0, vsg::DescriptorSets{descSet}));
-    commands->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0, push_));
-
     auto preBarrier = vsg::PipelineBarrier::create(
         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, 0,
         vsg::ImageMemoryBarrier::create(
@@ -361,14 +306,7 @@ GBufferPool::Result GBufferPool::build(vsg::Device& deviceArg,
             VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}));
     commands->addChild(preBarrier);
 
-    auto trace = vsg::TraceRays::create();   // ★ 全场景唯一 TraceRays (P1.1)
-    trace->raygen = rgenGroup;
-    trace->missShader = missGroup;
-    trace->hitShader = hitGroup;
-    trace->width = w_;
-    trace->height = h_;
-    trace->depth = 1;
-    commands->addChild(trace);
+    commands->addChild(SensorComputeCommand::create(stages,std::move(bindings),VkExtent3D{w_,h_,1},push_,tlas));
 
     auto postBarrier = vsg::PipelineBarrier::create(
         VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
@@ -394,9 +332,7 @@ GBufferPool::Result GBufferPool::buildCompute(vsg::Device& device,SharedSceneRes
     push_=vsg::Value<GBufferPush>::create();
     camPosData_=vsg::floatArray::create(4); for(auto& value:*camPosData_) value=0;
     camPosData_->properties.dataVariance=vsg::DYNAMIC_DATA; camPosInfo=vsg::BufferInfo::create(camPosData_);
-    auto layout=vsg::DescriptorSetLayout::create();
     vsg::Descriptors descriptors;
-    for(auto binding:{1u,2u,7u,12u}) layout->addBinding(binding,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,1,VK_SHADER_STAGE_COMPUTE_BIT);
     const vsg::ref_ptr<vsg::ImageView> images[]={g0,g1,g2,g3}; const uint32_t imageBindings[]={1,2,7,12};
     for(int i=0;i<4;++i) descriptors.push_back(vsg::DescriptorImage::create(
         vsg::ImageInfo::create(vsg::ref_ptr<vsg::Sampler>{},images[i],VK_IMAGE_LAYOUT_GENERAL),imageBindings[i],0,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
@@ -405,26 +341,19 @@ GBufferPool::Result GBufferPool::buildCompute(vsg::Device& device,SharedSceneRes
         {10,shared->uvFlatInfo},{11,shared->slotInfo},{13,shared->bvhInfo},{14,shared->primitiveInfo},{15,shared->instanceInfo},
         {16,shared->thermalNormalInfo}};
     for(const auto& [binding,buffer]:buffers) {
-        layout->addBinding(binding,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT);
         descriptors.push_back(vsg::DescriptorBuffer::create(vsg::BufferInfoList{buffer},binding,0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER));
     }
     vsg::ref_ptr<vsg::ShaderStage> stage;
     if(!loadStage(VK_SHADER_STAGE_COMPUTE_BIT,"gbuffer_compute.comp",stage)) return {false,"compute G-buffer shader missing"};
     vsg::ShaderStages stages{stage};
     if(!compileSensorStages(stages)) return {false,"compute G-buffer shader failed compilation"};
-    auto pipelineLayout=vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{layout},vsg::PushConstantRanges{{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(GBufferPush)}});
-    auto pipeline=vsg::ComputePipeline::create(pipelineLayout,stage);
-    auto descriptorSet=vsg::DescriptorSet::create(layout,descriptors);
     commands=vsg::Commands::create();
     auto before=vsg::PipelineBarrier::create(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0);
     for(auto image:images) before->imageMemoryBarriers.push_back(vsg::ImageMemoryBarrier::create(0,VK_ACCESS_SHADER_WRITE_BIT,
         VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,image->image,
         VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}));
     commands->addChild(before);
-    commands->addChild(vsg::BindComputePipeline::create(pipeline));
-    commands->addChild(vsg::BindDescriptorSets::create(VK_PIPELINE_BIND_POINT_COMPUTE,pipelineLayout,0,vsg::DescriptorSets{descriptorSet}));
-    commands->addChild(vsg::PushConstants::create(VK_SHADER_STAGE_COMPUTE_BIT,0,push_));
-    commands->addChild(vsg::Dispatch::create((w_+7)/8,(h_+7)/8,1));
+    commands->addChild(SensorComputeCommand::create(stage,std::move(descriptors),VkExtent3D{(w_+7)/8,(h_+7)/8,1},push_));
     commands->addChild(vsg::PipelineBarrier::create(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,
         vsg::MemoryBarrier::create(VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT)));
     ready_=true; return {true,{}};

@@ -108,8 +108,9 @@
       ],
       "source": {
         "type": "mesh",
-        "path": "../../models/OceanDemo/test-vessel.vsgb",
-        "max_dimension": 128,
+        "path": "../../models/CG-57/cg57.vsgb",
+        "max_dimension": 384,
+        "units_to_metres": 1,
         "up_axis": "y",
         "fill_interior": true
       },
@@ -117,7 +118,7 @@
         "motion": "prescribed"
       },
       "material": {
-        "density_kg_m3": 400,
+        "density_kg_m3": 108.74694272395267,
         "temperature_k": 294,
         "color_rgba": [
           1,
@@ -148,7 +149,7 @@
         "motion": "prescribed"
       },
       "position_m": [
-        7.5,
+        25.5,
         0.8,
         0
       ],
@@ -156,7 +157,7 @@
         {
           "seconds": 0,
           "position_m": [
-            7.5,
+            25.5,
             0.8,
             0
           ],
@@ -170,7 +171,7 @@
         {
           "seconds": 4,
           "position_m": [
-            7.5,
+            25.5,
             0.8,
             0
           ],
@@ -184,7 +185,7 @@
         {
           "seconds": 20,
           "position_m": [
-            7.5,
+            25.5,
             -6.4,
             -1.2
           ],
@@ -198,7 +199,7 @@
         {
           "seconds": 25,
           "position_m": [
-            7.5,
+            25.5,
             -6.4,
             -1.2
           ],
@@ -212,7 +213,7 @@
         {
           "seconds": 45,
           "position_m": [
-            9,
+            27,
             -6.4,
             -10
           ],
@@ -226,7 +227,7 @@
         {
           "seconds": 61,
           "position_m": [
-            9,
+            27,
             0.8,
             -10
           ],

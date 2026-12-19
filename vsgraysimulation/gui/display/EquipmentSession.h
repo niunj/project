@@ -20,7 +20,7 @@
 
 #include "vsgraysim/core/SensorTypes.h"
 #include "vsgraysim/broker/SensorFrames.h"
-#include "vsgraysim/broker/SimDataBroker.h"
+#include <vsgraysim/engine/Equipment.h>
 #include "WorkMode.h"
 
 namespace vsgraysim { namespace gui { namespace display {
@@ -91,6 +91,7 @@ public:
     bool setRadarMode(int mode_index); ///< Unsupported until a backend mode executor exists.
 
 private:
+    std::unique_ptr<engine::IEquipmentBinding> binding_;
     EquipmentChannelSpec spec_;
     uint32_t    equipment_id_ = 0;
     uint64_t    binding_generation_ = 0;

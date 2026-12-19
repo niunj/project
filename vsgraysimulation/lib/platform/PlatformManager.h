@@ -145,7 +145,7 @@ public:
     /// 请求交战: 在 target_pos 附近 gate_m 门限内关联最近的蓝方飞行目标,
     /// 指派一枚红方地空导弹解锁发射并制导拦截.
     /// 返回关联到的蓝方目标平台 ID (0=未找到目标或无可发射拦截弹).
-    uint32_t requestEngagement(const vsg::dvec3& target_pos, double gate_m,
+    uint32_t requestEngagement(const glm::dvec3& target_pos, double gate_m,
                                double sim_time);
 
     /// 拦截弹状态快照 (供仿真控制软件回传显控"制导雷达为导弹提供信息")
@@ -234,7 +234,7 @@ private:
     RelationshipGraph graph_;
 
     // 上一帧速度缓存 (用于加速度估算)
-    std::unordered_map<uint32_t, vsg::dvec3> prev_velocities_;
+    std::unordered_map<uint32_t, glm::dvec3> prev_velocities_;
 
     mutable std::mutex mtx_;
     bool initialized_ = false;

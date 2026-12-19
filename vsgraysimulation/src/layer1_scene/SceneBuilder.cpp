@@ -1,10 +1,10 @@
 #include "vsgraysim/layer1_scene/SceneBuilder.h"
-#include "vsgraysim/core/ObjLoader.h"
+#include "vsgraysim/layer0_phys/ObjCollision.h"
 
+#include "../earth/ImportedVoxelMesh.h"
+#include "../earth/VoxelModelVoxelizer.h"
+#include "../../lib/voxel_assets/AssetStream.h"
 #include <spdlog/spdlog.h>
-#include <vsg/io/read.h>
-#include <vsg/io/Options.h>
-#include <vsgXchange/all.h>
 
 #include <filesystem>
 #include <algorithm>
@@ -12,47 +12,43 @@
 
 namespace vsgraysim {
 
-SceneBuilder::SceneBuilder(PhysParamManagerPtr phys,
-                           PhysicsEnginePtr physics,
-                           vsg::ref_ptr<vsg::Options> options)
-    : phys_(std::move(phys)), physics_(std::move(physics)), options_(std::move(options)) {
-    if (!options_) {
-        options_ = vsg::Options::create();
-        // Comprehensive search paths so the GUI (which may run from
-        // build/, build/gui/, or the project root) can always find the
-        // models and config directories.
-        options_->paths = {
-            "models", "config",
-            "../models", "../config",
-            "../../models", "../../config",
-            "../build/models", "build/models",
-            "../../build/models",
-        };
-        // Register the vsgXchange readers (gltf, assimp, gdal, ...)
-        if (auto ax = vsgXchange::all::create()) {
-            options_->readerWriters = { ax };
-        }
+namespace {
+PhysicsEngine::CollisionMesh collisionInput(const std::string& path,double scale,const std::vector<ObjMeshPart>& obj) {
+    PhysicsEngine::CollisionMesh corners;
+    const auto transform=glm::scale(glm::dmat4(1.),glm::dvec3(scale));
+    auto ext=std::filesystem::path(path).extension().string();
+    std::transform(ext.begin(),ext.end(),ext.begin(),[](unsigned char c){return std::tolower(c);});
+    if(ext==".obj") {
+        return objCollisionMesh(obj,transform);
     }
+    const auto source=earth::voxelMeshSourcePath(path);
+    const auto stream=earth::detail::legacyMesh(source)?earth::detail::streamLegacyMesh:earth::detail::streamModel;
+    stream(source,transform,[&](const auto& p,const auto&){corners.push_back(p);});
+    return corners;
+}
+}
+void SceneBuilder::updatePhysicsTransforms() {
+    if(!physics_)return;
+    for(auto& asset:assets_)
+        if(asset.followsBody&&physics_->bodyExists(asset.object))
+            *asset.pose=physics_->transform(asset.object);
 }
 
-vsg::ref_ptr<vsg::Group> SceneBuilder::build() {
-    // Idempotent: build() may be called once per pipeline consumer
-    // (ray tracer, visualizer, ...).  Re-running it would reload every
-    // mesh and try to re-create duplicate rigid bodies.
-    if (root_) return root_;
+SceneBuilder::SceneBuilder(PhysParamManagerPtr phys,PhysicsEnginePtr physics,
+                           std::vector<std::filesystem::path> paths)
+    :phys_(std::move(phys)),physics_(std::move(physics)),paths_(std::move(paths)) {
+    if(paths_.empty())paths_={"models","config","../models","../config","../../models","../../config",
+                             "../build/models","build/models","../../build/models"};
+}
 
-    root_ = vsg::Group::create();
-    ms_nodes_.clear();
-    dyn_nodes_.clear();
-
-    // Helper: try to resolve a relative mesh path by checking the
-    // options_->paths search list and a few common build directories.
+void SceneBuilder::build() {
+    if(built_)return;
     auto resolveMeshPath = [&](const std::string& mesh_path) -> std::string {
         namespace fs = std::filesystem;
         // 1. Absolute or explicitly relative path that exists as-is.
         if (fs::exists(mesh_path)) return mesh_path;
         // 2. Try each option search path.
-        for (const auto& p : options_->paths) {
+        for (const auto& p : paths_) {
             std::string sp = p.string();
             fs::path candidate = fs::path(sp) / mesh_path;
             if (fs::exists(candidate)) return candidate.string();
@@ -76,60 +72,33 @@ vsg::ref_ptr<vsg::Group> SceneBuilder::build() {
                 if (fs::exists(c2)) return c2.string();
             }
         }
-        return mesh_path;  // return original; vsg::read will fail gracefully
+        return mesh_path;  // return original
     };
 
     for (const auto& cfg : phys_->objectConfigs()) {
-        auto node = MultiSpectralGeometryNode::create(cfg.object_id);
-
-        // Try to load the model mesh; if it fails we still create the node
-        // with empty children so the binding table is preserved.  Detailed
-        // diagnostics are logged by loadObjNode / vsg::read on failure.
-        vsg::ref_ptr<vsg::Node> mesh;
-        if (!cfg.mesh_path.empty()) {
-            std::string resolved = resolveMeshPath(cfg.mesh_path);
-            if (resolved != cfg.mesh_path) {
-                spdlog::info("Layer1: resolved mesh path '{}' -> '{}'",
-                             cfg.mesh_path, resolved);
-            } else {
-                // The path was returned unchanged - check whether the file
-                // actually exists so we can warn early with a useful msg.
-                namespace fs = std::filesystem;
-                if (!fs::exists(resolved)) {
-                    spdlog::error("Layer1: object '{}' - mesh file does "
-                                  "not exist: '{}' (searched options_->paths "
-                                  "and build_roots; see preceding logs)",
-                                  cfg.object_id, resolved);
-                }
-            }
-
-            auto extension = std::filesystem::path(resolved).extension().string();
-            std::transform(extension.begin(), extension.end(), extension.begin(),
-                           [](unsigned char c) { return std::tolower(c); });
-            // Keep native OBJ material slots ahead of other model readers.
-            if (extension == ".obj") mesh = loadObjNode(resolved, options_);
-            if (!mesh) mesh = vsg::read_cast<vsg::Node>(resolved, options_);
-            if (!mesh) {
-                if (extension == ".osg" || extension == ".osgb" || extension == ".osgt" || extension == ".ive")
-                    spdlog::error("Layer1: convert legacy model '{}' to GLB or OBJ before loading", resolved);
-                else
-                    spdlog::error("Layer1: failed to read model '{}'; check the path, format and external textures", resolved);
-            }
+        std::shared_ptr<MultiSpectralGeometryNode> node;
+        if(cfg.temp_update_rate_hz>0) {
+            auto dyn=std::make_shared<DynamicMultiSpectralNode>();
+            dyn->setObjectId(cfg.object_id);
+            dyn_nodes_.push_back(dyn);
+            node=std::move(dyn);
         } else {
-            spdlog::warn("Layer1: object '{}' has empty mesh_path - "
-                         "creating node without renderable mesh",
-                         cfg.object_id);
+            node=std::make_shared<MultiSpectralGeometryNode>(cfg.object_id);
+            ms_nodes_.push_back(node);
         }
-        if (mesh) {
-            if (cfg.scale!=1.0) {
-                auto scaled=vsg::MatrixTransform::create(vsg::scale(cfg.scale,cfg.scale,cfg.scale));
-                scaled->addChild(mesh); mesh=scaled;
-            }
-            // Wrap the mesh in a MatrixTransform when the object has a
-            // physics configuration.  Bullet owns the matrix (MotionState)
-            // and updates it every physics tick; the rest of the pipeline
-            // (RT, sensors, visualizer) reads the same node.
-            if (physics_) {
+        if(!cfg.mesh_path.empty()) {
+            const auto resolved=resolveMeshPath(cfg.mesh_path);
+            auto& asset=assets_.emplace_back();
+            asset.object=cfg.object_id;
+            asset.path=resolved;
+            asset.scale=cfg.scale;
+            if(!std::filesystem::exists(resolved)) {
+                spdlog::error("Layer1: missing model '{}' for '{}'",resolved,cfg.object_id);
+            } else if(physics_) {
+                auto ext=std::filesystem::path(resolved).extension().string();
+                std::transform(ext.begin(),ext.end(),ext.begin(),[](unsigned char c){return std::tolower(c);});
+                std::vector<ObjMeshPart> obj;
+                if(ext==".obj")obj=loadObjMesh(resolved);
                 RigidBodyDef def;
                 def.object_id            = cfg.object_id;
                 def.start_position       = cfg.initial_position;
@@ -139,26 +108,14 @@ vsg::ref_ptr<vsg::Group> SceneBuilder::build() {
                 def.restitution          = cfg.restitution;
                 def.friction             = cfg.friction;
                 def.use_convex_hull_shape = cfg.use_convex_hull;
-                if (auto mt = physics_->createRigidBodyFromMesh(mesh, def)) {
-                    node->addChild(mt);
-                    physics_transforms_[cfg.object_id] = mt;
-                    spdlog::info("Layer1: object '{}' - mesh wrapped in physics "
-                                 "rigid-body transform", cfg.object_id);
-                } else {
-                    node->addChild(mesh);
+                // Keep source corner order, precision, scaling and Bullet shape selection.
+                const auto input=collisionInput(resolved,cfg.scale,obj);
+                if(!input.empty()&&physics_->createRigidBodyFromMesh(input,def)) {
+                    asset.followsBody=true;
+                    *asset.pose=physics_->transform(def.object_id);
                 }
-            } else {
-                node->addChild(mesh);
             }
-            spdlog::info("Layer1: loaded mesh '{}' for object '{}'",
-                         cfg.mesh_path, cfg.object_id);
-        } else if (!cfg.mesh_path.empty()) {
-            spdlog::warn("Layer1: object '{}' - all loaders failed for "
-                         "mesh '{}'; creating node without renderable "
-                         "mesh (ray tracing will use the empty bbox)",
-                         cfg.object_id, cfg.mesh_path);
         }
-
         // Bind face ranges from the Layer-0 config.
         for (const auto& g : cfg.face_groups) {
             const auto* material=phys_->findFace(cfg.object_id,g.face_start);
@@ -169,37 +126,10 @@ vsg::ref_ptr<vsg::Group> SceneBuilder::build() {
                                 object_id_hash);
         }
 
-        // Mark dynamic objects (engine temp updates, etc.) - if the
-        // config asks for temperature updates, wrap in DynamicMultiSpectralNode.
-        if (cfg.temp_update_rate_hz > 0) {
-            auto dyn = DynamicMultiSpectralNode::create();
-            dyn->setObjectId(cfg.object_id);
-            // Move children + bindings into the dynamic variant.
-            for (auto& c : node->children) dyn->addChild(c);
-            for (auto& b : node->bindings()) {
-                dyn->bindFaceRange(b.face_start, b.face_end,
-                                   b.geo_unit_id_base, b.object_id);
-            }
-            dyn->setBandMask(node->bandMask());
-            root_->addChild(dyn);
-            dyn_nodes_.push_back(dyn);
-            spdlog::debug("Layer1: object '{}' is dynamic (temp @ {}Hz)",
-                          cfg.object_id, cfg.temp_update_rate_hz);
-        } else {
-            root_->addChild(node);
-            ms_nodes_.push_back(node);
-        }
     }
-
-    // Add sensor aperture debug geometry placeholders - real apertures are
-    // attached via addSensorAperture() at the application layer.
-    for (const auto& a : apertures_) {
-        if (a.debug_geom) root_->addChild(a.debug_geom);
-    }
-
+    built_=true;
     spdlog::info("Layer1: scene built ({} ms nodes, {} dynamic nodes, {} apertures)",
                  ms_nodes_.size(), dyn_nodes_.size(), apertures_.size());
-    return root_;
 }
 
 void SceneBuilder::addSensorAperture(const SensorAperture& a) {

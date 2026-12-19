@@ -1,3 +1,4 @@
+import base64
 import os
 import pathlib
 import subprocess
@@ -5,26 +6,41 @@ import sys
 import tempfile
 
 script = pathlib.Path(sys.argv[1]).resolve()
-names = ['sky_noon', 'sky_dusk', 'sky_midnit', 'cloud_02', 'cloud_05', 'cloud_08',
-         'ocean_w05', 'ocean_w10', 'ocean_w20', 'cloud_midnit']
-with tempfile.TemporaryDirectory(prefix='earth_visual_contract_') as directory:
+png = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMB/6XWwYQAAAAASUVORK5CYII="
+)
+
+with tempfile.TemporaryDirectory(prefix="earth_visual_contract_") as directory:
     root = pathlib.Path(directory)
-    viewer = root / 'viewer'
-    viewer.write_text('#!/bin/sh\nexit 0\n')
+    viewer = root / "viewer"
+    viewer.write_text("#!/bin/sh\nexit 0\n")
     viewer.chmod(0o700)
-    environment = dict(os.environ, ENV_VIEWER=str(viewer), ENV_REGRESS_FRAMES='1')
-    output = root / 'shots'
+    environment = dict(os.environ, EARTH_CAPTURE_TEST=str(viewer))
+    output = root / "shots"
     output.mkdir()
-    # Stale files from an old run must not hide the absence of new captures.
-    for name in names:
-        (output / (name + '.ppm')).write_bytes(b'P6\n16 16\n255\n' + bytes([100, 120, 180]) * 256)
-    result = subprocess.run(['bash', str(script), str(output)], env=environment, capture_output=True, text=True, timeout=20)
-    assert result.returncode != 0, 'missing captures falsely passed the visual matrix'
-    assert '全部通过' not in result.stdout, result.stdout
-    assert not any(output.glob('*.ppm')), 'stale captures were reused'
-    viewer.write_text('#!/bin/sh\nexit 17\n')
-    result = subprocess.run(['bash', str(script), str(output)], env=environment, capture_output=True, text=True, timeout=20)
-    assert result.returncode != 0, 'failed render processes falsely passed'
-    assert '全部通过' not in result.stdout, result.stdout
-    assert len((output / 'summary.txt').read_text().splitlines()) == len(names), 'failed cases were not accumulated'
-print('PASS: visual matrix fails on missing, stale and failed captures')
+    # A previously published image must neither hide failures nor be deleted.
+    screenshot = output / "voxel-earth.png"
+    screenshot.write_bytes(b"previous capture")
+
+    def capture():
+        return subprocess.run(
+            ["bash", str(script), str(output)], env=environment, capture_output=True, text=True, timeout=20
+        )
+
+    result = capture()
+    assert result.returncode != 0 and "[PASS]" not in result.stdout, "missing capture falsely passed"
+    assert screenshot.read_bytes() == b"previous capture"
+
+    viewer.write_text("#!/bin/sh\nexit 17\n")
+    result = capture()
+    assert result.returncode != 0, "failed render process falsely passed"
+    assert screenshot.read_bytes() == b"previous capture"
+
+    (root / "fixture.png").write_bytes(png)
+    viewer.write_text('#!/bin/sh\n[ "$1" = --native-volume-capture ] && cp "$(dirname "$0")/fixture.png" "$2"\n')
+    result = capture()
+    assert result.returncode == 0 and "[PASS]" in result.stdout, result.stderr
+    assert screenshot.read_bytes() == png
+    assert not list(output.glob(".earth-capture.*")), "temporary output leaked"
+
+print("PASS: native visual capture handles missing, stale, failed and fresh frames")

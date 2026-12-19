@@ -1,14 +1,13 @@
 #include <vsgraysim/earth/VoxelEquipmentRuntime.h>
 #include <vsgraysim/earth/VoxelOcean.h>
+#include "VoxelEquipmentEnvironment.h"
+#include "VoxelVisibleCameraProduct.h"
 #include "VoxelTerrain.h"
 #include <vsgraysim/broker/SimDataBroker.h>
 #include <vsgraysim/model_packages/SceneModelRegistry.h>
 #include <vsgraysim/model_packages/equipment/VisualRegistry.h>
-#include <rocky_env/EnvPhysicsService.h>
-#include <rocky_env/EnvApi.h>
 #include <rocky_env/RadarSampling.h>
-#include <simcore/GeoFrame.h>
-#include <vsg/maths/transform.h>
+#include <simcore/NativeGeodesy.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -23,11 +22,100 @@ namespace {
 void fields(const json& j,std::initializer_list<const char*> allowed){if(!j.is_object())throw std::invalid_argument("equipment configuration must be an object");for(const auto& f:j.items()){bool found=false;for(auto a:allowed)found|=f.key()==a;if(!found)throw std::invalid_argument("unknown equipment field: "+f.key());}}
 double number(const json& j,const char* k,double fallback,double low,double high){double n=j.value(k,fallback);if(!std::isfinite(n)||n<low||n>high)throw std::invalid_argument(std::string("invalid equipment ")+k);return n;}
 uint32_t integer(const json& j,const char* k,uint32_t fallback,uint32_t low,uint32_t high){const auto v=j.value(k,json(fallback));if(!v.is_number_integer()||v.get<double>()<low||v.get<double>()>high)throw std::invalid_argument(std::string("invalid equipment integer ")+k);return v.get<uint32_t>();}
-vsg::dvec3 vector(const json& v){if(!v.is_array()||v.size()!=3)throw std::invalid_argument("equipment vector requires three coordinates");vsg::dvec3 p(v[0].get<double>(),v[1].get<double>(),v[2].get<double>());if(!std::isfinite(vsg::length(p)))throw std::invalid_argument("nonfinite equipment vector");return p;}
+
+template<size_t N>
+std::array<double,N> cameraArray(const json& j,const char* key,std::array<double,N> fallback,double low,double high) {
+    const auto it = j.find(key);
+    if (it == j.end()) return fallback;
+    if (!it->is_array() || it->size() != N)
+        throw std::invalid_argument(std::string("invalid camera array ") + key);
+    const auto values = it->get<std::array<double,N>>();
+    for (const double value : values) if (!std::isfinite(value) || value < low || value > high)
+        throw std::invalid_argument(std::string("invalid camera coefficient ") + key);
+    return values;
+}
+
+VisibleCameraModel parseVisibleCamera(const json& j, const SensorProfile& profile, ProductStage stage) {
+    fields(j,{"profile_id","revision","channels","exposure_samples","record_raw","record_aperture","lens","readout","isp"});
+    if (uint64_t(profile.width)*profile.height > VisibleCameraCapture::maxPixels ||
+        profile.detector.bits < 4 || profile.detector.bits > 16)
+        throw std::invalid_argument("camera_model requires at most 512,000 pixels, and a 4–16 bit ADC");
+    VisibleCameraModel out;
+    out.profileId = j.at("profile_id").get<std::string>();
+    if (out.profileId.empty() || out.profileId.size() > 80)
+        throw std::invalid_argument("invalid camera profile_id");
+    out.revision = integer(j,"revision",1,1,UINT32_MAX);
+    const auto channels = j.value("channels",std::string(profile.band.type == BandType::TV ? "rgb" : "mono"));
+    if (channels != "mono" && channels != "rgb")
+        throw std::invalid_argument("camera channels must be mono or rgb");
+    out.monochrome = channels == "mono";
+    out.exposureSamples = integer(j,"exposure_samples",1,1,8);
+    out.recordRaw = j.value("record_raw",false);
+    out.recordAperture = j.value("record_aperture",false);
+    if ((out.recordRaw && stage != ProductStage::Image) ||
+        (out.recordAperture && stage == ProductStage::Scene) ||
+        (out.exposureSamples > 1 && (stage == ProductStage::Scene || out.recordAperture)))
+        throw std::invalid_argument("record_raw attaches P3 to P4; record_aperture requires a single-sample P2/P3/P4");
+    if (profile.band.type != BandType::TV && (!out.monochrome || out.recordRaw || out.recordAperture))
+        throw std::invalid_argument("infrared camera_model requires mono; request separate P0/P3 products for radiance or RAW");
+    if (profile.band.type != BandType::TV && (stage == ProductStage::Focal || stage == ProductStage::Raw))
+        throw std::invalid_argument("infrared camera broker currently supports P0/P4; P2 irradiance and integer P3 remain GPU diagnostic products");
+    auto& lens = out.lens;
+    lens.edgePsfSigmaPx = profile.optics.psf_sigma_px;
+    if (const auto lensConfig = j.find("lens"); lensConfig != j.end()) {
+        const auto& c = *lensConfig;
+        fields(c,{"principal_offset_px","distortion","edge_psf_sigma_px","thin_lens_defocus","focus_distance_m","diffraction","temperature_k","emissivity"});
+        lens.principalOffsetPx = cameraArray(c,"principal_offset_px",lens.principalOffsetPx,
+                                              -.25*std::min(profile.width,profile.height),
+                                               .25*std::min(profile.width,profile.height));
+        lens.distortion = cameraArray(c,"distortion",lens.distortion,-.5,.5);
+        lens.edgePsfSigmaPx = number(c,"edge_psf_sigma_px",lens.edgePsfSigmaPx,0,8);
+        lens.diffraction = c.value("diffraction",false);
+        lens.temperatureK = number(c,"temperature_k",293.15,100,1000);
+        lens.emissivity = number(c,"emissivity",0,0,1);
+        if (lens.emissivity + profile.optics.transmission > 1.000001)
+            throw std::invalid_argument("lens emission plus transmission exceeds unity");
+        lens.thinLensDefocus = c.value("thin_lens_defocus",false);
+        lens.focusDistanceM = number(c,"focus_distance_m",0,0,1e6);
+        const auto focalM = VisibleCameraModel::focalLengthMm(profile.width,profile.detector.pixel_pitch_um,
+                                                              profile.fov_deg)*.001;
+        if (lens.focusDistanceM && (!lens.thinLensDefocus || lens.focusDistanceM <= focalM+.001))
+            throw std::invalid_argument("focus distance requires defocus and must exceed the focal length");
+    }
+    auto& readout = out.readout;
+    readout.quantumEfficiency.fill(profile.detector.qe);
+    if (const auto readoutConfig = j.find("readout"); readoutConfig != j.end()) {
+        const auto& c = *readoutConfig;
+        fields(c,{"analog_gain","black_level_dn","dark_electrons_per_second","prnu_stddev",
+                  "dark_offset_stddev_e","defective_pixel_fraction","fixed_pattern_seed","qe_rgb"});
+        readout.analogGain = number(c,"analog_gain",1,.125,64);
+        readout.blackLevelDn = integer(c,"black_level_dn",0,0,(1u<<profile.detector.bits)-2);
+        readout.darkElectronsPerSecond = number(c,"dark_electrons_per_second",0,0,1e8);
+        readout.photoResponseStdDev = number(c,"prnu_stddev",0,0,.5);
+        readout.darkOffsetStdDevElectrons = number(c,"dark_offset_stddev_e",0,0,1e5);
+        readout.defectivePixelFraction = number(c,"defective_pixel_fraction",0,0,.1);
+        readout.fixedPatternSeed = integer(c,"fixed_pattern_seed",1,1,0xffffff);
+        readout.quantumEfficiency = cameraArray(c,"qe_rgb",readout.quantumEfficiency,0,1);
+    }
+    auto& isp = out.isp;
+    if (const auto ispConfig = j.find("isp"); ispConfig != j.end()) {
+        const auto& c = *ispConfig;
+        fields(c,{"white_balance_rgb","color_matrix_rgb","display_gain","window_low","window_high","log_strength"});
+        isp.whiteBalance = cameraArray(c,"white_balance_rgb",isp.whiteBalance,.125,8);
+        isp.colorMatrix = cameraArray(c,"color_matrix_rgb",isp.colorMatrix,-4,4);
+        isp.displayGain = number(c,"display_gain",1,.125,32);
+        isp.logStrength = number(c,"log_strength",0,0,10000);
+        isp.windowLow = number(c,"window_low",0,0,1);
+        isp.windowHigh = number(c,"window_high",1,0,1);
+        if(isp.windowHigh<=isp.windowLow)throw std::invalid_argument("camera display window must have positive width");
+    }
+    return out;
+}
+glm::dvec3 vector(const json& v){if(!v.is_array()||v.size()!=3)throw std::invalid_argument("equipment vector requires three coordinates");glm::dvec3 p(v[0].get<double>(),v[1].get<double>(),v[2].get<double>());if(!std::isfinite(glm::length(p)))throw std::invalid_argument("nonfinite equipment vector");return p;}
 }
 namespace {
-model_sdk::Vec3 sdkVector(const vsg::dvec3& v){return {v.x,v.y,v.z};}
-vsg::dvec3 vsgVector(const model_sdk::Vec3& v){return {v[0],v[1],v[2]};}
+model_sdk::Vec3 sdkVector(const glm::dvec3& v){return {v.x,v.y,v.z};}
+glm::dvec3 localVector(const model_sdk::Vec3& v){return {v[0],v[1],v[2]};}
 model_sdk::SceneTime sceneTime(const VoxelSceneSnapshot& snapshot){
     return {snapshot.tick,snapshot.revision,snapshot.contentRevision,snapshot.timeSeconds(),snapshot.fixedStep};
 }
@@ -36,21 +124,36 @@ json timeJson(const VoxelSceneSnapshot& snapshot){
     return {{"tick",time.tick},{"state_revision",time.stateRevision},{"content_revision",time.contentRevision},
         {"sim_time",time.seconds},{"fixed_step_seconds",time.stepSeconds}};
 }
-model_sdk::RigidMount mountFrame(const vsg::dvec3& position,const vsg::dvec3& forward,const vsg::dvec3& up){
-    const auto z=vsg::normalize(forward);
-    const auto x=vsg::normalize(vsg::cross(up,z));
-    const auto y=vsg::cross(z,x);
+model_sdk::RigidMount mountFrame(const glm::dvec3& position,const glm::dvec3& forward,const glm::dvec3& up){
+    const auto z=glm::normalize(forward);
+    const auto x=glm::normalize(glm::cross(up,z));
+    const auto y=glm::cross(z,x);
     return {sdkVector(position),{{{x.x,y.x,z.x},{x.y,y.y,z.y},{x.z,y.z,z.z}}}};
 }
 void applyMount(GpuAperture& aperture,const model_sdk::RigidMount& mount){
     const auto pose=model_sdk::IEquipmentRuntime::resolve({
         sdkVector(aperture.position),sdkVector(aperture.forward),sdkVector(aperture.up)},mount);
-    aperture.position=vsgVector(pose.position);
-    aperture.forward=vsgVector(pose.forward);
-    aperture.up=vsgVector(pose.up);
+    aperture.position=localVector(pose.position);
+    aperture.forward=localVector(pose.forward);
+    aperture.up=localVector(pose.up);
 }
-GpuAperture mountedAperture(const VoxelEquipmentSpec& spec,const VoxelSceneSnapshot& scene) {
+}
+
+double VoxelEquipmentSpec::Scan::angleDegrees(double seconds) const {
+    const double cycle=std::remainder(phaseDegrees+std::remainder(seconds,periodSeconds)*360./periodSeconds,360.);
+    return mode==Mode::Circular?cycle:.5*extentDegrees*std::sin(glm::radians(cycle));
+}
+
+GpuAperture voxelEquipmentAperture(const VoxelEquipmentSpec& spec,const VoxelSceneSnapshot& scene) {
     auto aperture=spec.aperture;
+    if(spec.scan){
+        const auto axis=spec.scan->axis;
+        const auto rotation=spatial::rotation(glm::radians(spec.scan->angleDegrees(scene.timeSeconds())),axis);
+        const auto forward=rotation*glm::dvec4(aperture.forward,0.);
+        const auto up=rotation*glm::dvec4(aperture.up,0.);
+        aperture.forward={forward.x,forward.y,forward.z};
+        aperture.up={up.x,up.y,up.z};
+    }
     if(spec.mountObject.empty())return aperture;
     const auto& body=scene.objects.at(spec.mountObject);
     const auto matrix=body.pose(scene.tick,scene.fixedStep);
@@ -63,6 +166,7 @@ GpuAperture mountedAperture(const VoxelEquipmentSpec& spec,const VoxelSceneSnaps
     return aperture;
 }
 
+namespace {
 std::string_view defaultEquipmentModel(std::string_view band) {
     if(band=="RADAR")return "radar";
     if(band=="SAR")return "sar";
@@ -85,7 +189,7 @@ VoxelEquipmentConfig VoxelEquipmentConfig::parse(const json& j,const std::string
     VoxelEquipmentConfig c;auto topic=std::filesystem::path(j.at("topic").get<std::string>());if(topic.is_relative())topic=std::filesystem::path(path).parent_path()/topic;c.topicPath=std::filesystem::absolute(topic).lexically_normal().string();c.visibilityM=number(j,"visibility_m",30000,100,1e6);
     c.visualOnly=j.value("visual_only",false);
     const auto& list=j.at("equipment");if(!list.is_array()||list.size()>16)throw std::invalid_argument("invalid equipment list size");std::set<uint32_t> ids;uint64_t pixels=0;
-    for(const auto& item:list){fields(item,{"id","name","platform_id","platform_name","platform_kind","model_id","band","period_seconds","width","height","fov_deg","output","aperture","optics","detector","electronics","radar","visual"});VoxelEquipmentSpec s;
+    for(const auto& item:list){fields(item,{"id","name","platform_id","platform_name","platform_kind","model_id","band","period_seconds","width","height","fov_deg","output","aperture","optics","detector","electronics","radar","visual","visible_rgb","camera_model"});VoxelEquipmentSpec s;
         s.equipment.equipment_id=s.sensor.id=integer(item,"id",0,1,UINT32_MAX);if(!ids.insert(s.sensor.id).second)throw std::invalid_argument("duplicate equipment id");
         s.equipment.name=item.at("name").get<std::string>();if(s.equipment.name.empty()||s.equipment.name.size()>128)throw std::invalid_argument("invalid equipment name");s.equipment.platform_id=integer(item,"platform_id",1,1,UINT32_MAX);s.equipment.platform_name=item.value("platform_name",std::string("多谱段观测站"));s.equipment.platform_kind=item.value("platform_kind",std::string("sensor_site"));
         const auto band=item.at("band").get<std::string>();
@@ -96,30 +200,66 @@ VoxelEquipmentConfig VoxelEquipmentConfig::parse(const json& j,const std::string
         s.sensor.period_seconds=number(item,"period_seconds",.1,.01,60);s.equipment.frame_rate=1/s.sensor.period_seconds;
         auto& p=s.sensor.profile;p.width=integer(item,"width",320,3,2048);p.height=integer(item,"height",240,3,2048);pixels+=uint64_t(p.width)*p.height;if(pixels>4'000'000)throw std::invalid_argument("equipment exceeds 4M total sensor pixels");p.fov_deg=number(item,"fov_deg",30,.1,150);
         const auto stage=item.value("output",std::string(band=="RADAR"?"P2":"P0"));
-        if(stage!="P0"&&(sar||(coherent?stage!="P2":stage!="P4")))
-            throw std::invalid_argument("imaging output must be P0/P4; pulse radar P0/P2; SAR acquisition P0");
-        s.sensor.output=stage=="P0"?ProductStage::Scene:stage=="P2"?ProductStage::Focal:ProductStage::Image;
+        const bool hasCamera = item.contains("camera_model");
+        if(stage!="P0"&&(sar||(coherent?stage!="P2":stage!="P4"&&(!hasCamera||(stage!="P2"&&stage!="P3")))))
+            throw std::invalid_argument("imaging output is P0/P4, camera_model also offers P2/P3; pulse radar P0/P2; SAR P0");
+        s.sensor.output=stage=="P0"?ProductStage::Scene:stage=="P2"?ProductStage::Focal:
+                        stage=="P3"?ProductStage::Raw:ProductStage::Image;
+        if (hasCamera && (coherent || item.contains("electronics")))
+            throw std::invalid_argument("visible camera_model uses its own ISP and cannot share a legacy electronics or radar block");
+        s.visibleRgb = item.value("visible_rgb", false);
+        if (s.visibleRgb && (band != "TV" || stage != "P0" || uint64_t(p.width)*p.height > VisFrame::max_rgb_pixels))
+            throw std::invalid_argument("visible_rgb requires TV P0 with at most 1,000,000 pixels");
         s.sensor.echo_only=coherent&&stage=="P0";
-        const auto& a=item.at("aperture");fields(a,{"position_m","look_at_m","up","mount_object","mount_id"});s.aperture.position=vector(a.at("position_m"));s.aperture.forward=vector(a.at("look_at_m"))-s.aperture.position;s.aperture.up=vector(a.value("up",json::array({0,1,0})));if(vsg::length(s.aperture.forward)<1e-8||vsg::length(vsg::cross(s.aperture.forward,s.aperture.up))<1e-8)throw std::invalid_argument("degenerate equipment aperture");s.aperture.forward=vsg::normalize(s.aperture.forward);s.aperture.up=vsg::normalize(s.aperture.up);s.mountObject=a.value("mount_object",std::string());
+        const auto& a=item.at("aperture");fields(a,{"position_m","look_at_m","up","mount_object","mount_id","scan"});s.aperture.position=vector(a.at("position_m"));s.aperture.forward=vector(a.at("look_at_m"))-s.aperture.position;s.aperture.up=vector(a.value("up",json::array({0,1,0})));if(glm::length(s.aperture.forward)<1e-8||glm::length(glm::cross(s.aperture.forward,s.aperture.up))<1e-8)throw std::invalid_argument("degenerate equipment aperture");s.aperture.forward=glm::normalize(s.aperture.forward);s.aperture.up=glm::normalize(s.aperture.up);s.mountObject=a.value("mount_object",std::string());
         s.mountId=a.value("mount_id",std::string());
         if(a.contains("mount_id")&&(s.mountId.empty()||s.mountId.size()>64||!s.mountObject.empty()))
             throw std::invalid_argument("mount_id requires a single named platform mount");
+        if(const auto scan=a.find("scan");scan!=a.end()){
+            fields(*scan,{"mode","period_seconds","phase_deg","extent_deg","axis"});
+            const auto mode=scan->at("mode").get<std::string>();
+            if(mode!="circular"&&mode!="sector")throw std::invalid_argument("equipment scan must be circular or sector");
+            const auto axis=vector(scan->value("axis",json::array({0,1,0})));
+            if(glm::length(axis)<1e-8)throw std::invalid_argument("degenerate equipment scan axis");
+            const bool sector=mode=="sector";
+            if(sector!=scan->contains("extent_deg")||!scan->contains("period_seconds"))
+                throw std::invalid_argument("equipment scan requires a period and only sector scans require an extent");
+            s.scan=VoxelEquipmentSpec::Scan{sector?VoxelEquipmentSpec::Scan::Mode::Sector:VoxelEquipmentSpec::Scan::Mode::Circular,
+                number(*scan,"period_seconds",1.,.1,3600.),number(*scan,"phase_deg",0.,-360.,360.),
+                number(*scan,"extent_deg",360.,.1,360.),glm::normalize(axis)};
+        }
         if(item.contains("optics")){const auto& o=item.at("optics");fields(o,{"f_number","transmission","psf_sigma_px","vignetting"});p.optics.f_number=number(o,"f_number",4,.5,64);p.optics.transmission=number(o,"transmission",.85,0,1);p.optics.psf_sigma_px=number(o,"psf_sigma_px",.9,0,8);p.optics.vignetting=number(o,"vignetting",.15,0,1);}
         if(item.contains("detector")){const auto& d=item.at("detector");fields(d,{"integration_ms","pixel_pitch_um","qe","netd_mk","well_ke","read_noise_e","bits"});p.detector.integration_ms=number(d,"integration_ms",8,.001,s.sensor.period_seconds*1000);p.detector.pixel_pitch_um=number(d,"pixel_pitch_um",15,.1,100);p.detector.qe=number(d,"qe",.7,0,1);p.detector.netd_mk=number(d,"netd_mk",50,0,1e5);p.detector.well_ke=number(d,"well_ke",20000,1,1e9);p.detector.read_noise_e=number(d,"read_noise_e",80,0,1e6);p.detector.bits=integer(d,"bits",14,1,24);}
+        if (hasCamera) p.visibleCamera = parseVisibleCamera(item.at("camera_model"),p,s.sensor.output);
         if(item.contains("electronics")){const auto& e=item.at("electronics");fields(e,{"agc_low_pct","agc_high_pct","gamma"});p.electronics.agc_low_pct=number(e,"agc_low_pct",.002,0,.999);p.electronics.agc_high_pct=number(e,"agc_high_pct",.998,.001,1);if(p.electronics.agc_low_pct>=p.electronics.agc_high_pct)throw std::invalid_argument("AGC percentile order");p.electronics.gamma=number(e,"gamma",1,.1,8);}
-        if(coherent){const auto& r=item.at("radar");fields(r,{"lambda_m","prf_hz","cpi_pulses","pulse_width_s","bandwidth_hz","range_min_m","range_max_m","n_fast","beam_width_rad","sample_rate_hz","transmit_power_w","receiver_noise_iq_rms","terrain_layer"});RadarChainParams q;q.width=p.width;q.height=p.height;q.lambda=number(r,"lambda_m",.03,.001,10);q.prf=number(r,"prf_hz",100,1,1e6);q.cpi_pulses=integer(r,"cpi_pulses",8,2,256);q.n_fast=integer(r,"n_fast",256,16,4096);if((q.cpi_pulses&(q.cpi_pulses-1))||(q.n_fast&(q.n_fast-1)))throw std::invalid_argument("radar FFT sizes must be powers of two");if(std::abs(q.cpi_pulses/q.prf-s.sensor.period_seconds)>1e-9)throw std::invalid_argument("this radar backend uses contiguous CPI; period_seconds must equal cpi_pulses/prf_hz");q.bandwidth_hz=number(r,"bandwidth_hz",30e6,1,1e10);q.sample_rate_hz=RadarSampling::make(q.bandwidth_hz,number(r,"sample_rate_hz",q.bandwidth_hz,1,1e10)).rate_hz;q.pulse_width_s=number(r,"pulse_width_s",1/q.sample_rate_hz,1e-10,1/q.prf);if(std::abs(q.pulse_width_s*q.sample_rate_hz-1)>1e-6)throw std::invalid_argument("this backend synthesizes impulse-equivalent echoes; pulse_width_s must equal 1/sample_rate_hz (long chirps are not generated)");q.range_min_m=number(r,"range_min_m",0,0,1e6);q.range_max_m=number(r,"range_max_m",1000,q.range_min_m+.001,1e6);if(q.range_max_m>q.range_min_m+(q.n_fast-1)*299792458./(2*q.sample_rate_hz))throw std::invalid_argument("radar range gate exceeds physical fast-time samples");q.beam_width_rad=number(r,"beam_width_rad",.1,.001,3.14);q.transmit_power_w=number(r,"transmit_power_w",1,0,1e12);q.receiver_noise_iq_rms=number(r,"receiver_noise_iq_rms",band=="RADAR"&&s.sensor.echo_only?.015:0.,0,1e6);if(2*q.range_min_m/RadarSampling::lightSpeed+q.n_fast/q.sample_rate_hz>1/q.prf)throw std::invalid_argument("radar receive window exceeds one PRI");q.terrain_footprint=r.value("terrain_layer",!sar);q.fov_h_deg=p.fov_deg;q.fov_v_deg=2*std::atan(std::tan(p.fov_deg*3.141592653589793/360)*p.height/p.width)*180/3.141592653589793;s.sensor.radar=q;s.equipment.range_max=q.range_max_m;}
+        if(coherent){const auto& r=item.at("radar");fields(r,{"lambda_m","prf_hz","cpi_pulses","pulse_width_s","bandwidth_hz","range_min_m","range_max_m","n_fast","beam_width_rad","sample_rate_hz","transmit_power_w","receiver_noise_iq_rms","terrain_layer","propagation"});RadarChainParams q;q.width=p.width;q.height=p.height;q.lambda=number(r,"lambda_m",.03,.001,10);q.prf=number(r,"prf_hz",100,1,1e6);q.cpi_pulses=integer(r,"cpi_pulses",8,2,256);q.n_fast=integer(r,"n_fast",256,16,4096);if((q.cpi_pulses&(q.cpi_pulses-1))||(q.n_fast&(q.n_fast-1)))throw std::invalid_argument("radar FFT sizes must be powers of two");if(std::abs(q.cpi_pulses/q.prf-s.sensor.period_seconds)>1e-9)throw std::invalid_argument("this radar backend uses contiguous CPI; period_seconds must equal cpi_pulses/prf_hz");q.bandwidth_hz=number(r,"bandwidth_hz",30e6,1,1e10);q.sample_rate_hz=RadarSampling::make(q.bandwidth_hz,number(r,"sample_rate_hz",q.bandwidth_hz,1,1e10)).rate_hz;q.pulse_width_s=number(r,"pulse_width_s",1/q.sample_rate_hz,1e-10,1/q.prf);if(std::abs(q.pulse_width_s*q.sample_rate_hz-1)>1e-6)throw std::invalid_argument("this backend synthesizes impulse-equivalent echoes; pulse_width_s must equal 1/sample_rate_hz (long chirps are not generated)");q.range_min_m=number(r,"range_min_m",0,0,1e6);q.range_max_m=number(r,"range_max_m",1000,q.range_min_m+.001,1e6);if(q.range_max_m>q.range_min_m+(q.n_fast-1)*299792458./(2*q.sample_rate_hz))throw std::invalid_argument("radar range gate exceeds physical fast-time samples");q.beam_width_rad=number(r,"beam_width_rad",.1,.001,3.14);q.transmit_power_w=number(r,"transmit_power_w",1,0,1e12);q.receiver_noise_iq_rms=number(r,"receiver_noise_iq_rms",band=="RADAR"&&s.sensor.echo_only?.015:0.,0,1e6);if(2*q.range_min_m/RadarSampling::lightSpeed+q.n_fast/q.sample_rate_hz>1/q.prf)throw std::invalid_argument("radar receive window exceeds one PRI");q.terrain_footprint=r.value("terrain_layer",!sar);q.fov_h_deg=p.fov_deg;q.fov_v_deg=2*std::atan(std::tan(p.fov_deg*3.141592653589793/360)*p.height/p.width)*180/3.141592653589793;
+            if(const auto propagation=r.find("propagation");propagation!=r.end()){
+                fields(*propagation,{"model","one_way_loss_db_per_km","receiver_voltage_gain"});
+                const auto model=propagation->at("model").get<std::string>();
+                if(model!="coherent_surface")
+                    throw std::invalid_argument("radar propagation model must be coherent_surface");
+                if(q.range_max_m>100000.||q.beam_width_rad>=glm::pi<double>()*.5)
+                    throw std::invalid_argument("coherent-surface radar requires range <= 100 km and half-power angle < 90 degrees");
+                q.propagation=RadarPropagationModel::CoherentSurface;
+                q.one_way_loss_db_per_km=number(*propagation,"one_way_loss_db_per_km",0.,0.,1000.);
+                q.receiver_voltage_gain=number(*propagation,"receiver_voltage_gain",1.,1e-6,1e9);
+            }
+            s.sensor.radar=q;s.equipment.range_max=q.range_max_m;
+        }
         else if(item.contains("radar"))throw std::invalid_argument("radar parameters on imaging equipment");
         if(const auto visual=item.find("visual");visual!=item.end()) {
-            fields(*visual,{"model_id","display_range_m","preview_period_seconds","phase_deg","display_horizontal_deg","display_vertical_deg"});
+            fields(*visual,{"model_id","enabled","display_range_m","preview_period_seconds","phase_deg","display_horizontal_deg","display_vertical_deg","antenna_span_m"});
             VoxelEquipmentSpec::Visual options;
-            options.model=visual->at("model_id").get<std::string>();
-            if(options.model.empty()||options.model.size()>64)
+            options.model=visual->value("model_id",std::string());
+            if((visual->contains("model_id")&&options.model.empty())||options.model.size()>64)
                 throw std::invalid_argument("invalid equipment visual model ID");
+            options.enabled=visual->value("enabled",true);
             options.rangeMetres=number(*visual,"display_range_m",100.,1.,50000.);
             options.previewPeriodSeconds=number(*visual,"preview_period_seconds",0.,0.,3600.);
             if(options.previewPeriodSeconds>0.&&options.previewPeriodSeconds<.1)
                 throw std::invalid_argument("equipment preview period must be at least .1 s");
             options.phaseDegrees=number(*visual,"phase_deg",0.,-360.,360.);
+            options.antennaSpanMetres=number(*visual,"antenna_span_m",0.,0.,30.);
             if(visual->contains("display_horizontal_deg"))options.horizontalDegrees=number(*visual,"display_horizontal_deg",30.,.1,150.);
             if(visual->contains("display_vertical_deg"))options.verticalDegrees=number(*visual,"display_vertical_deg",18.,.1,150.);
             s.visual=std::move(options);
@@ -133,10 +273,16 @@ VoxelEquipmentConfig VoxelEquipmentConfig::parse(const json& j,const std::string
         const auto* descriptor=model_packages::equipmentModel(s.equipment.model_id);
         if(!compatible(descriptor))
             throw std::invalid_argument("equipment model is incompatible with its band: "+s.equipment.model_id);
-        s.equipment.description=band+" · "+stage+(coherent?(s.sensor.echo_only?" · 原始复数回波":" · 复数距离-多普勒"):stage=="P0"?" · 物理辐亮度":" · 探测器图像");c.equipment.push_back(std::move(s));
+        if(s.visual&&s.visual->model.empty())s.visual->model=s.equipment.model_id;
+        if(c.visualOnly&&!s.scan&&coherent&&s.visual&&s.visual->previewPeriodSeconds>0.)
+            s.scan=VoxelEquipmentSpec::Scan{VoxelEquipmentSpec::Scan::Mode::Circular,s.visual->previewPeriodSeconds,
+                s.visual->phaseDegrees,360.,glm::dvec3{0.,1.,0.}};
+        s.equipment.description=band+" · "+stage+(coherent?(s.sensor.echo_only?" · 原始复数回波":" · 复数距离-多普勒"):
+            stage=="P0"?" · 物理辐亮度":stage=="P2"?" · 焦平面辐照度":stage=="P3"?" · 原始 DN":" · 相机图像");
+        c.equipment.push_back(std::move(s));
     }
     const auto platforms=j.value("platforms",json::array());if(!platforms.is_array()||platforms.size()>64)throw std::invalid_argument("invalid equipment platform list");std::set<uint32_t> platformIds;std::set<std::string> objects;
-    for(const auto& p:platforms){fields(p,{"id","object","name","kind","model_id","model_heading_deg","m1a2_display_rig","mounts"});VoxelEquipmentPlatform platform;platform.id=integer(p,"id",0,1,UINT32_MAX);platform.object=p.at("object").get<std::string>();platform.name=p.at("name").get<std::string>();platform.kind=p.at("kind").get<std::string>();platform.modelHeadingDeg=number(p,"model_heading_deg",0,-360,360);
+    for(const auto& p:platforms){fields(p,{"id","object","name","kind","model_id","model_heading_deg","m1a2_display_rig","mounts","visual"});VoxelEquipmentPlatform platform;platform.id=integer(p,"id",0,1,UINT32_MAX);platform.object=p.at("object").get<std::string>();platform.name=p.at("name").get<std::string>();platform.kind=p.at("kind").get<std::string>();platform.modelHeadingDeg=number(p,"model_heading_deg",0,-360,360);
         platform.modelId=p.value("model_id",std::string(p.contains("m1a2_display_rig")
             ? "m1a2":model_packages::platformModelForKind(platform.kind)));
         if(!model_packages::platformModel(platform.modelId))
@@ -157,9 +303,18 @@ VoxelEquipmentConfig VoxelEquipmentConfig::parse(const json& j,const std::string
                 const auto p=vector(mount.at("position_m"));
                 const auto forward=vector(mount.value("forward",json::array({0,0,1})));
                 const auto up=vector(mount.value("up",json::array({0,1,0})));
-                if(vsg::length(forward)<1e-8||vsg::length(vsg::cross(up,forward))<1e-8)
+                if(glm::length(forward)<1e-8||glm::length(glm::cross(up,forward))<1e-8)
                     throw std::invalid_argument("degenerate platform mount");
                 platform.mounts.emplace(id,mountFrame(p,forward,up));
+            }
+        }
+        if(const auto visual=p.find("visual");visual!=p.end()) {
+            fields(*visual,{"flight_trail","trail_mount_id"});
+            if(visual->contains("flight_trail"))platform.flightTrail=visual->at("flight_trail").get<bool>();
+            if(visual->contains("trail_mount_id")){
+                platform.trailMountId=visual->at("trail_mount_id").get<std::string>();
+                if(!platform.mounts.count(platform.trailMountId))
+                    throw std::invalid_argument("flight trail mount not declared on its platform: "+platform.trailMountId);
             }
         }
         if(!platformIds.insert(platform.id).second||!objects.insert(platform.object).second||platform.object.empty()||platform.object.size()>128||platform.name.empty()||platform.name.size()>128||platform.kind.empty()||platform.kind.size()>64)throw std::invalid_argument("duplicate or invalid equipment platform");c.platforms.push_back(std::move(platform));}
@@ -173,7 +328,13 @@ VoxelEquipmentConfig VoxelEquipmentConfig::parse(const json& j,const std::string
         if(!equipment.mountId.empty()){
             if(platform==c.platforms.end()||!platform->mounts.count(equipment.mountId))
                 throw std::invalid_argument("equipment mount not declared on its platform: "+equipment.mountId);
-            applyMount(equipment.aperture,platform->mounts.at(equipment.mountId));
+            const auto& mount=platform->mounts.at(equipment.mountId);
+            if(equipment.scan){
+                const auto axis=equipment.scan->axis;
+                const auto& r=mount.rotation;
+                equipment.scan->axis={glm::dot(localVector(r[0]),axis),glm::dot(localVector(r[1]),axis),glm::dot(localVector(r[2]),axis)};
+            }
+            applyMount(equipment.aperture,mount);
             equipment.mountObject=platform->object;
         }
     }
@@ -206,7 +367,7 @@ VoxelEquipmentConfig VoxelEquipmentConfig::parse(const json& j,const std::string
             info.name=entry.at("name").get<std::string>();
             info.model_id=entry.at("model_id").get<std::string>();
             sounder.seabedObject=entry.at("seabed_object").get<std::string>();
-            sounder.localPosition=vector(entry.at("mount_position_m"));
+            sounder.localPosition=(vector(entry.at("mount_position_m")));
             sounder.periodSeconds=number(entry,"period_seconds",.4,.25,10.);
             sounder.rangeMetres=number(entry,"range_m",150.,1.,300.);
             sounder.waterColumnReturns=entry.value("water_column_returns",false);
@@ -253,8 +414,8 @@ VoxelEquipmentConfig VoxelEquipmentConfig::parse(const json& j,const std::string
     }
     return c;
 }
-VoxelEquipmentRuntime::VoxelEquipmentRuntime(VoxelScene& scene,VoxelEquipmentConfig config,vsg::Device* device,bool startOnline):VoxelEquipmentRuntime(readVoxelScene(scene),std::move(config),device,startOnline){}
-VoxelEquipmentRuntime::VoxelEquipmentRuntime(VoxelSceneReader scene,VoxelEquipmentConfig config,vsg::Device* device,bool startOnline):scene_(std::move(scene)),config_(std::move(config)){
+VoxelEquipmentRuntime::VoxelEquipmentRuntime(VoxelScene& scene,VoxelEquipmentConfig config,rockyenv::sensor::SensorDevicePtr device,bool startOnline):VoxelEquipmentRuntime(readVoxelScene(scene),std::move(config),device,startOnline){}
+VoxelEquipmentRuntime::VoxelEquipmentRuntime(VoxelSceneReader scene,VoxelEquipmentConfig config,rockyenv::sensor::SensorDevicePtr device,bool startOnline):scene_(std::move(scene)),config_(std::move(config)){
     if(config_.visualOnly)throw std::invalid_argument("visual-only topic has no measurement runtime");
     if(SimDataBroker::instance().isServerOnline())throw std::runtime_error("a local broker data source is already online");
     std::vector<GpuSensorSpec> specs;for(const auto& s:config_.equipment){if(EquipmentRegistry::instance().findById(s.sensor.id))throw std::invalid_argument("equipment id already registered");if(!s.mountObject.empty()&&!scene_.snapshot()->objects.count(s.mountObject))throw std::invalid_argument("equipment mount object is missing");specs.push_back(s.sensor);}
@@ -269,17 +430,17 @@ void VoxelEquipmentRuntime::advanceMeasurements(){
     auto find=[&](uint32_t id)->const VoxelEquipmentSpec&{for(const auto& s:config_.equipment)if(s.sensor.id==id)return s;throw std::logic_error("unknown product equipment id");};
     auto aperture=[&](uint32_t id,double t){
         const auto& spec=find(id);
-        if(spec.mountObject.empty())return spec.aperture;
-        return mountedAperture(spec,*scene_.sample(t));
+        if(spec.mountObject.empty()&&!spec.scan)return spec.aperture;
+        return voxelEquipmentAperture(spec,*scene_.sample(t));
     };
-    auto environment=[&](uint32_t id,double t,const BandSpec& band){auto state=scene_.sample(t);const auto a=aperture(id,t);rockyenv::EnvFrame frame;frame.model=simcore::geo::makeEnuToWorldMatrix(state->anchor);frame.cam_pos_enu=a.position;frame.cam_pos_world=frame.model*a.position;frame.time_sec=t;const auto utc=sceneUtc(state->utcOrigin,t);frame.year=utc.year;frame.month=utc.month;frame.day=utc.day;frame.hours_utc=utc.hours;frame.cloud_cover=0;frame.wind_speed=0;frame.visibility=config_.visibilityM;
-        if(state->weather.enabled){const auto w=state->weather.sample(t);frame.cloud_cover=w.cover;frame.wind_speed=w.windSpeed;frame.visibility=w.visibility;frame.precipitation=std::min(1.,w.rain/50.);frame.cloud_base_m=w.cloudBase;frame.overcast=w.overcast;}
-        EnvPhysicsService service;service.update(frame);EnvRequest request;request.band=band;request.sim_time=t;request.hours_utc=frame.hours_utc;const auto llh=simcore::geo::ecefToGeodetic(frame.cam_pos_world.x,frame.cam_pos_world.y,frame.cam_pos_world.z);request.lat=llh.x;request.lon=llh.y;request.alt=llh.z;return service.answerAtmosphere(request);};
+    auto environment=[&](uint32_t id,double t,const BandSpec& band) {
+        return sampleEquipmentAtmosphere(*scene_.sample(t),aperture(id,t).position,t,config_.visibilityM,band);
+    };
     auto enabled=[&](uint32_t id){
         const auto info=registry.findById(id);
         return info&&info->powered&&broker.isSubscribed(id)&&mountAvailable(find(id),*scene_.snapshot());
     };
-    sensors_->advanceTo(scene_.snapshot()->timeSeconds(),aperture,environment,[&](GpuMeasurementProduct&& product){const auto& s=find(product.sensor_id);if(!enabled(product.sensor_id))return;const uint64_t revision=sensors_->contentRevision();const auto stage=uint8_t(product.stage);const auto a=aperture(product.sensor_id,.5*(product.start_time+product.end_time));const auto localToWorld=simcore::geo::makeEnuToWorldMatrix(scene_.snapshot()->anchor);const auto world=localToWorld*a.position;const auto llh=simcore::geo::ecefToGeodetic(world.x,world.y,world.z);bool accepted=false;
+    sensors_->advanceTo(scene_.snapshot()->timeSeconds(),aperture,environment,[&](GpuMeasurementProduct&& product){const auto& s=find(product.sensor_id);if(!enabled(product.sensor_id))return;const uint64_t revision=sensors_->contentRevision();const auto stage=uint8_t(product.stage);const auto a=aperture(product.sensor_id,.5*(product.start_time+product.end_time));const auto localToWorld=simcore::geo::nativegeo::makeEnuToWorldMatrix(scene_.snapshot()->anchor);const auto world=localToWorld*a.position;const auto llh=simcore::geo::nativegeo::ecefToGeodetic(world.x,world.y,world.z);bool accepted=false;
         auto common=[&](auto& f){f.sensor_id=product.sensor_id;f.platform_id=s.equipment.platform_id;f.frame_id=product.frame_id;f.sim_time=product.end_time;f.timestamp_ns=uint64_t(std::llround(product.end_time*1e9));f.surface_revision=revision;f.stage=stage;f.latitude=llh.x;f.longitude=llh.y;f.altitude=llh.z;};
         if(s.equipment.type==SensorType::SAR){
             if(!product.echo_only||product.iq.size()!=size_t(product.width)*product.height)
@@ -290,13 +451,13 @@ void VoxelEquipmentRuntime::advanceMeasurements(){
             f.range_min=product.range_min_m;f.range_resolution=299792458./(2*r.bandwidth_hz);
             f.altitude_m=llh.z;accepted=broker.publishSar(f);
         }else if(s.sensor.radar){RadarFrame f;common(f);const auto& r=*s.sensor.radar;f.resize(product.width,product.height);if(product.iq.size()!=f.rd_map.size())throw std::runtime_error("radar product shape mismatch");f.rd_map=std::move(product.iq);f.carrier_hz=product.carrier_hz;f.prf=product.prf;f.coherent_pulses=r.cpi_pulses;f.sample_rate_hz=product.sample_rate_hz;f.range_min=product.range_min_m;f.range_max=r.range_max_m;f.range_resolution=299792458./(2*r.bandwidth_hz);f.velocity_resolution=r.lambda*r.prf/(2*r.cpi_pulses);f.pulse_width=r.pulse_width_s;f.bandwidth=r.bandwidth_hz;
-            const auto ecefDirection=localToWorld*vsg::dvec4(a.forward,0.);
-            const vsg::dvec3 dir{ecefDirection.x,ecefDirection.y,ecefDirection.z};
-            const auto east=simcore::geo::geoEast(llh.x,llh.y);
-            const auto north=vsg::cross(simcore::geo::geoUp(llh.x,llh.y),east);
+            const auto ecefDirection=localToWorld*glm::dvec4(a.forward,0.);
+            const glm::dvec3 dir{ecefDirection.x,ecefDirection.y,ecefDirection.z};
+            const auto east=simcore::geo::nativegeo::geoEast(llh.x,llh.y);
+            const auto north=glm::cross(simcore::geo::nativegeo::geoUp(llh.x,llh.y),east);
             f.receiver=RadarFrame::Receiver{product.start_time,r.receiver_noise_iq_rms};
-            const auto bearing=[&](const vsg::dvec3& d){
-                return std::fmod(float(std::atan2(vsg::dot(d,east),vsg::dot(d,north))*180/3.141592653589793+360.),360.f);
+            const auto bearing=[&](const glm::dvec3& d){
+                return std::fmod(float(std::atan2(glm::dot(d,east),glm::dot(d,north))*180/3.141592653589793+360.),360.f);
             };
             f.beam_az_deg=bearing(dir);
             if(r.terrain_footprint){
@@ -304,15 +465,27 @@ void VoxelEquipmentRuntime::advanceMeasurements(){
                 f.ground->reserve(product.terrain_footprint.size());
                 for(const auto& hit:product.terrain_footprint){
                     if(hit.w<=0.f)continue;
-                    const auto delta=localToWorld*vsg::dvec4(hit.x,hit.y,hit.z,0.);
+                    const auto delta=localToWorld*glm::dvec4(hit.x,hit.y,hit.z,0.);
                     RadarFrame::GroundSample point{bearing({delta.x,delta.y,delta.z}),
-                        float(vsg::length(vsg::dvec3{hit.x,hit.y,hit.z})),hit.w};
+                        float(glm::length(glm::dvec3{hit.x,hit.y,hit.z})),hit.w};
                     if(point.valid())f.ground->push_back(point);
                 }
             }
             accepted=broker.publishRadar(f);
         }else{if(product.rgba.size()!=size_t(product.width)*product.height*4)throw std::runtime_error("image product shape mismatch");const auto& p=s.sensor.profile;
-            if(s.equipment.type==SensorType::VIS){VisFrame f;common(f);f.resize(product.width,product.height);f.wavelength=.5*(p.band.lambda_min+p.band.lambda_max)*1e9;f.fov=p.fov_deg*3.141592653589793/180;f.exposure_time=p.detector.integration_ms*.001;for(size_t i=0;i<f.intensity.size();++i)f.intensity[i]=.2126f*product.rgba[4*i]+.7152f*product.rgba[4*i+1]+.0722f*product.rgba[4*i+2];accepted=broker.publishVis(f);
+            if(s.equipment.type==SensorType::VIS){
+                VisFrame f;common(f);f.resize(product.width,product.height);
+                f.wavelength=.5*(p.band.lambda_min+p.band.lambda_max)*1e9;
+                f.fov=p.fov_deg*3.141592653589793/180;f.exposure_time=p.detector.integration_ms*.001;
+                for(size_t i=0;i<f.intensity.size();++i)
+                    f.intensity[i]=.2126f*product.rgba[4*i]+.7152f*product.rgba[4*i+1]+.0722f*product.rgba[4*i+2];
+                if(s.visibleRgb){
+                    f.linear_rgb.resize(3*f.intensity.size());
+                    for(size_t i=0;i<f.intensity.size();++i)
+                        std::copy_n(product.rgba.data()+4*i,3,f.linear_rgb.data()+3*i);
+                }
+                if(p.visibleCamera) attachVisibleCameraCapture(f,p,product);
+                accepted=broker.publishVis(f);
             }else{IrFrame f;common(f);f.resize(product.width,product.height);f.wavelength_min=p.band.lambda_min*1e6;f.wavelength_max=p.band.lambda_max*1e6;f.fov_horizontal=p.fov_deg*3.141592653589793/180;f.fov_vertical=2*std::atan(std::tan(f.fov_horizontal/2)*p.height/p.width);f.integration_time=p.detector.integration_ms*.001;f.netd=p.detector.netd_mk*.001;for(size_t i=0;i<f.radiance.size();++i)f.radiance[i]=product.rgba[4*i];accepted=broker.publishIr(f);}}
         if(!accepted)throw std::runtime_error("broker rejected voxel equipment product");++stats_.published;registry.setActive(product.sensor_id,true);
     },enabled);
@@ -321,28 +494,75 @@ void VoxelEquipmentRuntime::advanceMeasurements(){
     stats_.gpu=sensors_->statistics();
 }
 nlohmann::json VoxelEquipmentRuntime::platformTelemetry()const{return voxelEquipmentPlatformTelemetry(config_,scene_.snapshot());}
-nlohmann::json voxelEquipmentVisualTelemetry(const VoxelEquipmentConfig& config,const VoxelSceneSnapshot& state) {
+
+nlohmann::json voxelPlatformTrailVisual(const VoxelEquipmentPlatform& platform) {
+    using Family=model_sdk::PlatformFamily;
+    const auto* model=model_packages::platformModel(platform.modelId.empty()?
+        model_packages::platformModelForKind(platform.kind):std::string_view(platform.modelId));
+    const bool aircraft=model&&(model->family==Family::FixedWing||model->family==Family::Rotorcraft);
+    const auto mount=platform.mounts.find(platform.trailMountId);
+    return {{"enabled",platform.flightTrail.value_or(aircraft)},{"configured",platform.flightTrail.has_value()},
+        {"mount_local_m",mount==platform.mounts.end()?model_sdk::Vec3{}:mount->second.position}};
+}
+
+nlohmann::json voxelEquipmentVisualTelemetry(const VoxelEquipmentConfig& config,const VoxelSceneSnapshot& state,
+    bool honorPowerState,const std::function<VoxelSceneSnapshotPtr(double)>& sampleHistory) {
     json items=json::array();
     constexpr double radians=3.14159265358979323846/180.;
     for(const auto& spec:config.equipment) {
-        if(!spec.visual||!mountAvailable(spec,state))continue;
-        const auto aperture=mountedAperture(spec,state);
+        if((spec.visual&&!spec.visual->enabled)||!mountAvailable(spec,state))continue;
+        if(honorPowerState&&!config.visualOnly){
+            const auto info=EquipmentRegistry::instance().findById(spec.sensor.id);
+            if(info&&!info->powered)continue;
+        }
+        const auto aperture=voxelEquipmentAperture(spec,state);
         const auto& profile=spec.sensor.profile;
-        const auto& visual=*spec.visual;
+        const auto model=spec.visual?spec.visual->model:spec.equipment.model_id;
+        if(!model_packages::equipmentVisual(model))continue;
         const double vertical=2.*std::atan(std::tan(profile.fov_deg*radians*.5)*profile.height/profile.width)/radians;
-        const double horizontal=visual.horizontalDegrees.value_or(profile.fov_deg);
-        const double verticalAngle=visual.verticalDegrees.value_or(vertical);
-        auto item=json{{"id",spec.sensor.id},{"model_id",visual.model},{"mount",spec.mountObject},{"mount_id",spec.mountId},
+        const bool radar=spec.sensor.radar.has_value();
+        const double horizontal=!radar&&spec.visual?spec.visual->horizontalDegrees.value_or(profile.fov_deg):profile.fov_deg;
+        const double verticalAngle=!radar&&spec.visual?spec.visual->verticalDegrees.value_or(vertical):vertical;
+        const double range=radar?spec.sensor.radar->range_max_m:spec.visual?spec.visual->rangeMetres:1500.;
+        double scanAngle=spec.scan?spec.scan->angleDegrees(state.timeSeconds()):0.;
+        if(!spec.scan&&!spec.mountObject.empty()){
+            const auto& mount=state.objects.at(spec.mountObject);
+            if(mount.rotor)scanAngle=std::remainder(mount.rotor->angleAt(state.timeSeconds())/radians,360.);
+        }
+        auto item=json{{"id",spec.sensor.id},{"platform_id",spec.equipment.platform_id},{"model_id",model},{"mount",spec.mountObject},{"mount_id",spec.mountId},
             {"origin",sdkVector(aperture.position)},{"forward",sdkVector(aperture.forward)},{"up",sdkVector(aperture.up)},
-            {"horizontal_deg",horizontal},{"vertical_deg",verticalAngle},{"range_m",visual.rangeMetres},
-            {"preview_period_seconds",visual.previewPeriodSeconds},{"phase_deg",visual.phaseDegrees}};
-        if(const auto* model=model_packages::equipmentVisual(visual.model))
-            item["preview_angle_deg"]=model->azimuthDegrees({horizontal,verticalAngle,visual.rangeMetres,
-                visual.previewPeriodSeconds,visual.phaseDegrees},state.timeSeconds());
+            {"horizontal_deg",horizontal},{"vertical_deg",verticalAngle},{"range_m",range},
+            {"scan_angle_deg",scanAngle},
+            {"antenna_span_m",spec.visual?spec.visual->antennaSpanMetres:0.}};
+        if(radar){
+            const auto& params=*spec.sensor.radar;
+            const double exponent=radarBeamExponent(float(params.beam_width_rad),params.propagation);
+            const double halfPower=std::acos(std::exp(std::log(.5)/exponent));
+            item["radar_pattern"]={{"model","cosine_power"},{"exponent",exponent},
+                {"half_power_width_deg",2.*halfPower/radians},{"range_min_m",params.range_min_m},
+                {"sidelobes_modeled",false}};
+            if (sampleHistory && !config.visualOnly && spec.equipment.type==SensorType::RADAR) {
+                const auto now=state.timeSeconds();
+                auto& broker=SimDataBroker::instance();
+                const auto observation=broker.isSubscribed(spec.sensor.id)?broker.strongestRadarGroundSample(
+                    spec.sensor.id,state.contentRevision,now-2.*spec.sensor.period_seconds,now+1.e-9):std::nullopt;
+                if (observation) {
+                    const auto sample=sampleHistory(observation->midpointSeconds);
+                    if (sample && sample->contentRevision==state.contentRevision && mountAvailable(spec,*sample)) {
+                        const auto observed=voxelEquipmentAperture(spec,*sample);
+                        item["radar_observation"]={{"slant_range_m",observation->sample.slant_range_m},
+                            {"bearing_deg",observation->sample.bearing_deg},
+                            {"power_relative",observation->sample.power_relative},{"frame_id",observation->frameId},
+                            {"sample_s",observation->midpointSeconds},{"frame_end_s",observation->frameEndSeconds},
+                            {"origin",sdkVector(observed.position)},{"forward",sdkVector(observed.forward)}};
+                    }
+                }
+            }
+        }
         items.push_back(std::move(item));
     }
     auto out=timeJson(state);
-    out["version"]=1;
+    out["version"]=2;
     out["items"]=std::move(items);
     return out;
 }
@@ -366,7 +586,7 @@ nlohmann::json voxelEquipmentStateTelemetry(const VoxelEquipmentConfig& config,c
             !info||!info->powered?"off":!SimDataBroker::instance().isSubscribed(spec.sensor.id)?"standby":
             info->active?"working":"waiting";
         if(mounted){
-            const auto aperture=mountedAperture(spec,state);
+            const auto aperture=voxelEquipmentAperture(spec,state);
             item["aperture"]={{"origin",sdkVector(aperture.position)},{"forward",sdkVector(aperture.forward)},
                 {"up",sdkVector(aperture.up)}};
         }
@@ -394,7 +614,7 @@ nlohmann::json voxelModelStateMessages(const VoxelEquipmentConfig& config,const 
             const auto body=source.objects.find(entry->object);
             if(body!=source.objects.end()&&body->second.volume&&body->second.volume->occupiedCount()>0) {
                 const auto& object=body->second;
-                payload={{"available",true},{"position_m",sdkVector(object.pose(source.tick,source.fixedStep)*vsg::dvec3{})},
+                payload={{"available",true},{"position_m",sdkVector(object.pose(source.tick,source.fixedStep)*glm::dvec3{})},
                     {"velocity_mps",sdkVector(object.velocity)}};
             }
         }else{
@@ -415,15 +635,15 @@ nlohmann::json voxelModelStateMessages(const VoxelEquipmentConfig& config,const 
 nlohmann::json voxelEquipmentPlatformTelemetry(const VoxelEquipmentConfig& config,VoxelSceneSnapshotPtr state){
     json out=json::array();constexpr double radians=3.14159265358979323846/180;
     for(const auto& platform:config.platforms){const auto found=state->objects.find(platform.object);if(found==state->objects.end()||!found->second.volume->occupiedCount())continue;const auto& object=found->second;
-        const auto pose=object.pose(state->tick,state->fixedStep);const auto m=pose*vsg::rotate(platform.modelHeadingDeg*radians,0.,1.,0.);const auto position=pose*vsg::dvec3{};const auto velocity=object.velocity;
+        const auto pose=(object.pose(state->tick,state->fixedStep));const auto m=pose*spatial::rotation(platform.modelHeadingDeg*radians,{0.,1.,0.});const auto position=pose*glm::dvec3{};const auto velocity=(object.velocity);
         const double pitch=std::asin(std::clamp(-m[2][1],-1.,1.));const bool locked=std::abs(std::cos(pitch))<1e-9;
         const double yaw=locked?-std::atan2(-m[0][2],m[0][0]):-std::atan2(m[2][0],m[2][2]);const double roll=locked?0:-std::atan2(m[0][1],m[1][1]);
-        const auto world=simcore::geo::makeEnuToWorldMatrix(state->anchor)*position;const auto llh=simcore::geo::ecefToGeodetic(world.x,world.y,world.z);
+        const auto world=simcore::geo::nativegeo::makeEnuToWorldMatrix(state->anchor)*position;const auto llh=simcore::geo::nativegeo::ecefToGeodetic(world.x,world.y,world.z);
         const auto* model=model_packages::platformModel(platform.modelId.empty()?model_packages::platformModelForKind(platform.kind):platform.modelId);
         if(!model)continue;
         out.push_back({{"platform_id",platform.id},{"scene_object",platform.object},{"name",platform.name},{"kind",platform.kind},
             {"model_id",model->id},{"console",model->console},{"time",timeJson(*state)},
-            {"position",{position.x,position.y,position.z}},{"velocity",{velocity.x,velocity.y,velocity.z}},{"speed",std::hypot(velocity.x,velocity.z)},{"speed_3d",vsg::length(velocity)},
+            {"position",{position.x,position.y,position.z}},{"velocity",{velocity.x,velocity.y,velocity.z}},{"speed",std::hypot(velocity.x,velocity.z)},{"speed_3d",glm::length(velocity)},
             {"yaw",std::fmod(yaw/radians+360,360)},{"pitch",pitch/radians},{"roll",roll/radians},{"sim_time",state->timeSeconds()},{"latitude",llh.x},{"longitude",llh.y},{"altitude_m",llh.z},
             {"flight_control",{{"available",false},{"mode",object.body.motion},{"reason","voxel rigid-body pose telemetry only; no flight dynamics controller attached"}}}});
         auto& telemetry=out.back();
@@ -458,10 +678,12 @@ nlohmann::json voxelEquipmentPlatformTelemetry(const VoxelEquipmentConfig& confi
             const auto& drive=*part.rotor;
             const double t=state->timeSeconds();
             telemetry["rotors"][partId]={{"rpm",drive.rpmAt(t)},
-                {"angle_deg",std::remainder(drive.angleAt(t)*180./vsg::PI,360.)},
+                {"angle_deg",std::remainder(drive.angleAt(t)*180./glm::pi<double>(),360.)},
                 {"tick",state->tick}};
         }
     }return out;
 }
 VoxelEquipmentRuntime::Statistics VoxelEquipmentRuntime::statistics()const{return stats_;}
+VoxelSensorSession::TopologyBuild VoxelEquipmentRuntime::latestTopologyBuild()const{return sensors_->latestTopologyBuild();}
+void VoxelEquipmentRuntime::setTopologyBuildDemand(std::function<bool(uint32_t)> demand){sensors_->setTopologyBuildDemand(std::move(demand));}
 }

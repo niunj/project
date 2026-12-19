@@ -1,14 +1,12 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "scene_color.glsl"
 layout(set=0,binding=0) uniform Weather {vec4 p[10];} weather;
 layout(location=0) in vec2 uv;
 layout(location=1) flat in vec4 particle;
 layout(location=2) flat in float backlight;
 layout(location=0) out vec4 color;
 
-vec3 toneMap(vec3 light) {
-    vec3 x=max(light*weather.p[5].w,vec3(0.));
-    return clamp(x*(2.51*x+.03)/(x*(2.43*x+.59)+.14),0.,1.);
-}
 void main() {
     bool snow=particle.y>.5;
     float shape;
@@ -39,5 +37,5 @@ void main() {
         light=mix(light,vec3(weather.p[6].zw,weather.p[7].z),haze);
         alpha*=1.-.80*haze;
     }
-    color=vec4(toneMap(light)*alpha,alpha);
+    color=vec4(displayRadiance(light,weather.p[5].w)*alpha,alpha);
 }

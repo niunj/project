@@ -165,6 +165,13 @@ public:
     // avoids GUI-thread GPU downloads and gives background jobs safe lifetimes.
     void enableHostFrameCache(bool enabled);
     std::shared_ptr<const RadarFrame> radarSnapshot(uint32_t) const;
+    struct RadarGroundObservation {
+        RadarFrame::GroundSample sample;
+        uint64_t frameId;
+        double midpointSeconds, frameEndSeconds;
+    };
+    std::optional<RadarGroundObservation> strongestRadarGroundSample(
+        uint32_t id, uint64_t contentRevision, double earliestSeconds, double latestSeconds) const;
     std::shared_ptr<const SarFrame> sarSnapshot(uint32_t) const;
     std::shared_ptr<const IrFrame> irSnapshot(uint32_t) const;
     std::shared_ptr<const VisFrame> visSnapshot(uint32_t) const;

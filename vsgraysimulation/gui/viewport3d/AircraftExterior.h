@@ -10,5 +10,5 @@ inline constexpr vsg::dvec3 f16ExhaustNozzle{platform_animation::f16NozzleAt15m[
     platform_animation::f16NozzleAt15m[1],platform_animation::f16NozzleAt15m[2]};
 
 vsg::ref_ptr<vsg::Node> loadAircraftExterior(const std::string& path,const std::string& upAxis,
-    const std::string& kind,double maximumDimension,vsg::ref_ptr<vsg::Options> options,bool& representative,double headingDegrees=0);
+    const std::string& kind,double maximumDimension,vsg::ref_ptr<vsg::Options> options,bool& missingAsset,double headingDegrees=0);
 }

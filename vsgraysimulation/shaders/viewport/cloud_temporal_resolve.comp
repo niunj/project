@@ -18,7 +18,7 @@ bool depthAgrees(vec2 depth,vec2 expected,vec2 tolerance){
     return all(greaterThan(depth,vec2(0)))&&all(lessThan(abs(depth-expected),tolerance));
 }
 vec4 reconstructCloud(vec2 uv,out vec3 depth,out vec4 low,out vec4 high){
-    ivec2 size=textureSize(currentColor,0);
+    ivec2 size=ivec2(temporal.resolution.xy);
     vec2 p=uv*vec2(size)-.5,f=fract(p);ivec2 base=ivec2(floor(p));
     vec4 wx=cubicWeights(f.x),wy=cubicWeights(f.y),value=vec4(0);
     low=vec4(1e30);high=vec4(-1e30);
@@ -89,7 +89,8 @@ void main(){
     ivec2 pixel=ivec2(gl_GlobalInvocationID.xy),size=imageSize(resolvedColor);
     if(any(greaterThanEqual(pixel,size)))return;
     vec2 uv=(vec2(pixel)+.5)/vec2(size),rawUV=uv-temporal.control.zw/temporal.resolution.xy;
-    vec4 sampled=texture(currentColor,rawUV);
+    vec2 source=clamp(rawUV*temporal.resolution.xy,vec2(.5),temporal.resolution.xy-.5);
+    vec4 sampled=texture(currentColor,source/vec2(textureSize(currentColor,0)));
     if(sampled.a<.001){imageStore(resolvedColor,pixel,vec4(0));imageStore(resolvedDepth,pixel,vec4(0));return;}
     vec3 moments;vec4 low,high;
     vec4 current=reconstructCloud(rawUV,moments,low,high);

@@ -1,16 +1,7 @@
-#include "viewport3d/VoxelSceneFeature.h"
-#include "viewport3d/PlatformMotionFeature.h"
+#include "native_earth/ProductViewport.h"
 #include "EarthPanel.h"
 #include <vsgraysim/earth/EarthDataService.h>
 #include "base/WidgetFactory.h"
-#include "viewport3d/Viewport3DView.h"
-#include "viewport3d/ViewportConfig.h"
-#include "viewport3d/EarthView.h"
-#include "viewport3d/EnvFeatures.h"
-#include "viewport3d/AircraftCockpitFeature.h"
-#include "viewport3d/EngagementVisualFeature.h"
-#include "viewport3d/VsgQtWidget.h"
-#include <simcore/GeoFrame.h>
 #include <simcore/UtcEpoch.h>
 #include <QApplication>
 #include <QCheckBox>
@@ -20,13 +11,12 @@
 #include <QHBoxLayout>
 #include <QHideEvent>
 #include <QLabel>
+#include <QPainter>
+#include <QPainterPath>
 #include <QPushButton>
 #include <QShowEvent>
 #include <QSignalBlocker>
 #include <QVBoxLayout>
-#include <vsg/utils/Builder.h>
-#include <vsg/state/ViewDependentState.h>
-#include <vsg/maths/transform.h>
 #include <algorithm>
 #include <cmath>
 #include <set>
@@ -57,6 +47,75 @@ QString modelStateText(std::string_view state) {
     return QString::fromUtf8(state.data(),qsizetype(state.size()));
 }
 }
+class RadioValidationReadout final : public QWidget {
+public:
+    explicit RadioValidationReadout(QWidget* parent):QWidget(parent) {
+        setObjectName("earth_radio_validation");
+        setMinimumHeight(130);
+        setMaximumHeight(152);
+        hide();
+    }
+    bool setPacket(const json& next) {
+        if (packet_==next) return false;
+        const bool visibilityChanged=packet_.is_object()!=next.is_object();
+        packet_=next;
+        if(visibilityChanged) setVisible(packet_.is_object());
+        update();
+        return visibilityChanged;
+    }
+protected:
+    void paintEvent(QPaintEvent*) override {
+        if (!packet_.is_object()) return;
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.fillRect(rect(),QColor(19,30,43));
+        const bool geometry=packet_.value("signal_kind",std::string())=="geometry_reference";
+        const auto& loss=packet_.at("loss_db");
+        auto lossText=loss.is_number()?QString::number(loss.get<double>(),'f',2)+" dB":tr("不可用");
+        const auto extra=packet_.value("excess_db",json());
+        if (extra.is_number() && std::abs(extra.get<double>())>.005)
+            lossText+=tr("（附加 %1 dB）").arg(extra.get<double>(),0,'f',2);
+        p.setPen(QColor(225,238,246));
+        p.drawText(10,17,(geometry?tr("传播校验 · 参考几何    %1    第 %2 步 / 版本 %3"):
+            tr("传播校验 · 合成 I/Q    %1    第 %2 步 / 版本 %3")).arg(geometry?tr("平面平均海面"):lossText,
+            QString::fromStdString(packet_.at("tick").get<std::string>()),
+            QString::fromStdString(packet_.at("selection_revision").get<std::string>())));
+        p.setPen(QColor(159,184,205));
+        p.drawText(10,35,QString::fromStdString(packet_.at("label").get<std::string>()));
+        const auto legend=QString::fromStdString(packet_.value("stage_legend",std::string()));
+        if (!legend.isEmpty()) p.drawText(10,52,p.fontMetrics().elidedText(legend,Qt::ElideRight,width()-20));
+        const auto& iq=packet_.at("iq");
+        if (iq.empty()) {
+            if (!geometry) p.drawText(10,71,tr("直达信号无有效样本"));
+            return;
+        }
+        const auto amplitude=packet_.at("voltage_ratio").get<double>();
+        const auto scale=std::pow(10.,std::ceil(std::log10(std::max(amplitude,1e-12))));
+        const auto tickLabel=QString::number(scale,'g',2);
+        const auto left=std::max(36,18+p.fontMetrics().horizontalAdvance(tickLabel));
+        const int top=legend.isEmpty()?49:62;
+        const QRectF area(left,top,width()-left-14,height()-top-13);
+        p.setPen(QColor(56,75,95));
+        p.drawRect(area);
+        p.drawLine(QPointF(area.left(),area.center().y()),QPointF(area.right(),area.center().y()));
+        p.drawText(9,int(area.top())+7,QStringLiteral("+")+tickLabel);
+        p.drawText(9,int(area.bottom()),QStringLiteral("−")+tickLabel);
+        for (int component=0;component<2;++component) {
+            QPainterPath trace;
+            for (size_t i=0;i<iq.size();++i) {
+                const QPointF point(area.left()+area.width()*i/(iq.size()-1),
+                    area.center().y()-.5*area.height()*iq[i][component].get<double>()/scale);
+                if (i==0) trace.moveTo(point);
+                else trace.lineTo(point);
+            }
+            p.setPen(QPen(component?QColor(255,186,101):QColor(100,232,223),1.6));
+            p.drawPath(trace);
+            p.drawText(int(area.right())-38+18*component,int(area.top())+12,component?QStringLiteral("Q"):QStringLiteral("I"));
+        }
+    }
+private:
+    json packet_;
+};
 EarthPanel::EarthPanel(QWidget* parent):QWidget(parent) {
     setObjectName("earth_panel");setMinimumSize(300,260);
     native_rendering_=qApp&&QApplication::platformName()!="offscreen"&&QApplication::platformName()!="minimal";
@@ -95,6 +154,7 @@ EarthPanel::EarthPanel(QWidget* parent):QWidget(parent) {
     layout_->addWidget(poseBar_);poseBar_->hide();
     connect(poseApply_,&QPushButton::clicked,this,&EarthPanel::sendPresentationPose);
     placeholder_=new QLabel(this);placeholder_->setObjectName("earth_unavailable");placeholder_->setAlignment(Qt::AlignCenter);placeholder_->setWordWrap(true);placeholder_->setMinimumHeight(160);layout_->addWidget(placeholder_,1);
+    radioReadout_=new RadioValidationReadout(this);layout_->addWidget(radioReadout_);
     position_=new QLabel(this);position_->setObjectName("earth_platform_position");position_->setTextFormat(Qt::PlainText);position_->setWordWrap(true);position_->setTextInteractionFlags(Qt::TextSelectableByMouse);layout_->addWidget(position_);
     status_=new QLabel(this);status_->setObjectName("earth_context_status");status_->setTextFormat(Qt::PlainText);status_->setWordWrap(true);layout_->addWidget(status_);
     connect(focus_,&QPushButton::clicked,this,&EarthPanel::focusSelected);
@@ -102,6 +162,13 @@ EarthPanel::EarthPanel(QWidget* parent):QWidget(parent) {
     connect(follow_,&QCheckBox::toggled,this,[this](bool on){if(on)focusSelected();});updateStatus();
 }
 EarthPanel::~EarthPanel(){if(viewport_)viewport_->setAutoFrame(false);}
+void EarthPanel::updateRadioReadout(const json& packet) {
+    if(!radioReadout_->setPacket(packet)) return;
+    layout_->invalidate();
+    const int baseHeight=cockpit_mode_?200:260;
+    setMinimumHeight(packet.is_object()?std::max(baseHeight,layout_->minimumSize().height()):baseHeight);
+    if(viewport_) viewport_->markActivity();
+}
 void EarthPanel::setCockpitMode(bool on){cockpit_mode_=on;setMinimumHeight(on?200:260);platforms_->setVisible(!on);focus_->setVisible(!on);follow_->setVisible(!on);position_->setVisible(!on);}
 void EarthPanel::setCockpitTelemetry(const json& state,bool fresh){if(cockpit_state_==state&&cockpit_fresh_==fresh)return;cockpit_state_=state;cockpit_fresh_=fresh;synchronizeCockpit();updateMarkers();if(viewport_)viewport_->markActivity();}
 void EarthPanel::setCockpitView(const json& view){auto next=cockpit_view_;next.update(view);if(next==cockpit_view_)return;const auto previous=cockpit_view_.value("view_mode",std::string("pilot"));cockpit_view_=std::move(next);synchronizeCockpit();
@@ -118,14 +185,16 @@ bool EarthPanel::updateContext(const json& context,double time,bool online,bool 
             throw std::invalid_argument("invalid terrain display paging setting");
         if(context.contains("geo_anchor")) {
             const auto& a=context["geo_anchor"];simcore::geo::GeoAnchor anchor;
-            anchor.lat_deg=a.value("lat",anchor.lat_deg);anchor.lon_deg=a.value("lon",anchor.lon_deg);anchor.alt_m=a.value("alt",0.);anchor.heading_deg=a.value("heading_deg",0.);simcore::geo::makeEnuToWorldMatrix(anchor);
+            anchor.lat_deg=a.value("lat",anchor.lat_deg);anchor.lon_deg=a.value("lon",anchor.lon_deg);anchor.alt_m=a.value("alt",0.);anchor.heading_deg=a.value("heading_deg",0.);simcore::geo::nativegeo::makeEnuToWorldMatrix(anchor);
         }
         if(invalid_context_){error_.clear();invalid_context_=false;}
         const auto key=context.dump();const bool changed=key!=context_key_,stateChanged=online_!=online||running_!=running,clockChanged=time!=sim_time_;
         context_=context;context_key_=key;online_=online;running_=running;sim_time_=time;
+        if(!online||!context_.contains("voxel_scene")) updateRadioReadout(json());
         if(changed){++context_revision_;error_.clear();}
         if(context_.empty()) {
-            samples_=json::array();platforms_->clear();marker_nodes_.clear();if(markers_)markers_->children.clear();
+            samples_=json::array();platforms_->clear();
+            if(viewport_)viewport_->setMarkers({});
             if(viewport_){viewport_->setAutoFrame(false);viewport_->hide();}applied_context_key_.clear();attempted_context_key_.clear();applied_earth_key_.clear();
         } else {
             ensureViewport();
@@ -156,6 +225,9 @@ bool EarthPanel::surfaceReady(uint64_t revision) const {
 void EarthPanel::ensureViewport() {
     if(viewport_||!native_rendering_||!isVisible()||context_.empty())return;
     viewport_=new viewport3d::Viewport3DView(this);layout_->insertWidget(1,viewport_,1);
+    // HUD visibility is a layer setting. A voxel overview and an external
+    // camera must continue to use the same scene and presentation queue.
+    viewport3d::installNativeVoxelOutput(*viewport_);
     viewport_->widget()->setProperty("sceneAudioRequested",audio_->isChecked());
     viewport_->widget()->setProperty("sceneAcousticProbe",acoustic_probe_->currentData());
     viewport_->widget()->setImGuiEnabled(cockpit_mode_||shared_cockpit_);
@@ -164,13 +236,18 @@ void EarthPanel::ensureViewport() {
     viewport_->context().setSimulationTime(sim_time_);
     connect(viewport_,&viewport3d::Viewport3DView::beforeFrameTick,this,[this]{
         applyContext();
+        if(viewport_->widget()->property("earthLoading").toBool()) viewport_->markActivity();
         if(applied_context_key_==context_key_) viewport_->context().setSimulationTime(sim_time_);
         synchronizeCockpit();
     });
-    connect(viewport_,&viewport3d::Viewport3DView::vsgReady,this,[this]{applyContext();
-        if(cockpit_mode_)if(auto* view=viewport_->widget()->view();view&&view->viewDependentState){view->viewDependentState->maxShadowDistance=2000.;view->viewDependentState->shadowMapBias=.0005;}
+    connect(viewport_,&viewport3d::Viewport3DView::viewportReady,this,[this]{applyContext();
+        if(cockpit_mode_)viewport_->context().setShadowRange(2000.,.0005);
         updateMarkers();updateStatus();});
     connect(viewport_,&viewport3d::Viewport3DView::frameTick,this,[this](const viewport3d::FrameTick&){if(cockpit_mode_)updateStatus();else if(audio_->isChecked())updateAcousticMeter();});
+    connect(viewport_,&viewport3d::Viewport3DView::frameTick,this,[this]{
+        const auto* voxel=viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene");
+        updateRadioReadout(online_&&voxel?voxel->radioValidation():json());
+    });
     auto configuration=viewport3d::ViewportConfig::fromPreset("earth_display");
     if(context_.contains("voxel_scene")){
         configuration.remove("rocky_ocean");
@@ -182,22 +259,30 @@ void EarthPanel::ensureViewport() {
     if(cockpit_mode_||shared_cockpit_){auto cockpit=cockpit_view_;cockpit["scene_exterior"]=context_.contains("voxel_scene");configuration.add(viewport3d::AircraftCockpitFeature::kId,cockpit);}
     if(context_.contains("voxel_scene")||cockpit_mode_||shared_cockpit_)configuration.add(viewport3d::EngagementVisualFeature::kId);
     viewport_->applyConfig(configuration);
-    connect(viewport_->context().widget(),&gui::VsgQtWidget::initializationFailed,this,[this](const QString& message){error_=tr("三维显示初始化失败：%1").arg(message);viewport_->setAutoFrame(false);updateStatus();});
+    connect(viewport_->context().widget(),&gui::ViewportInput::initializationFailed,this,[this](const QString& message){error_=tr("三维显示初始化失败：%1").arg(message);viewport_->setAutoFrame(false);updateStatus();});
     viewport_->setIdleSuspend(!running_,1000);viewport_->setAutoFrame(online_,30);placeholder_->hide();
 }
 void EarthPanel::applyContext() {
     if(!viewport_||!viewport_->isReady()||context_.empty())return;
     if(context_.contains("voxel_scene")) {
+        const auto& descriptor=context_.at("voxel_scene");
         const auto readError=QString::fromStdString(voxel_view_.error());
         if(viewport_->property("publishedVoxelReadError").toString()!=readError)
             viewport_->setProperty("publishedVoxelReadError",readError);
-        voxel_view_.submit(context_.at("voxel_scene"));
+        voxel_view_.submit(descriptor);
         json presentation,equipmentVisuals;
-        if(auto snapshot=voxel_view_.take(&presentation,&equipmentVisuals))
-            if(auto* feature=viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene")) {
+        if(auto* feature=viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene")) {
+            if(auto snapshot=voxel_view_.take(&presentation,&equipmentVisuals)) {
                 feature->bindSnapshot(std::move(snapshot),std::move(presentation),std::move(equipmentVisuals));
+                if (context_.contains("voxel_camera")) feature->setExternalCamera(context_.at("voxel_camera"));
                 viewport_->markActivity();
             }
+            const auto publish=descriptor.find("scene_presentation");
+            if(readError.isEmpty()&&publish!=descriptor.end()&&publish->is_object()) {
+                const auto radio=publish->find("radio_validation");
+                if(radio!=publish->end()&&*radio!=feature->radioValidation()) viewport_->markActivity();
+            }
+        }
     }
     if(attempted_context_key_==context_key_)return;
     attempted_context_key_=context_key_;
@@ -218,9 +303,9 @@ void EarthPanel::applyContext() {
                     if(!surface || context.at("surface_revision")!=surface->revision)
                         throw std::runtime_error("地表版本与仿真主控不一致，请检查部署数据");
                     return surface;
-                })) { attempted_context_key_.clear(); return; }
+                })) { attempted_context_key_.clear(); viewport_->markActivity(); return; }
             } else if(!globe || !globe->loadEarthScenario(context_,source,error)) {
-                if(error=="Earth load pending"){attempted_context_key_.clear();return;}
+                if(error=="Earth load pending"){attempted_context_key_.clear();viewport_->markActivity();return;}
                 throw std::runtime_error(error.empty()?"shared Earth base is unavailable":error);
             }
             if(!context_.contains("voxel_scene")&&context_.contains("surface_revision")&&context_["surface_revision"].is_number_unsigned()) {
@@ -247,11 +332,7 @@ void EarthPanel::applyContext() {
         atmosphere["year"]=epoch.year;atmosphere["month"]=epoch.month;atmosphere["day"]=epoch.day;atmosphere["hours_utc"]=epoch.hours();
         if(context_.contains("voxel_scene")&&context_.contains("utc_origin"))atmosphere.update(context_.at("utc_origin"));
         atmosphere["cover"]=atmosphere.value("cloud_cover",.5);atmosphere["stratus_altitude"]=atmosphere.value("cloud_base",1200.0);atmosphere["cumulus_altitude"]=atmosphere.value("cloud_base",1200.0);
-        for(const auto* id:{"rocky_sky","rocky_cloud"})viewport_->configureFeature(id,atmosphere);
-        auto ocean=atmosphere;ocean.update(context_.value("ocean",json::object()));viewport_->configureFeature("rocky_ocean",ocean);
-        if(auto* sky=viewport_->featureAs<viewport3d::SkyFeature>(viewport3d::SkyFeature::kId))sky->setAtmosphereParams(atmosphere);
-        if(auto* cloud=viewport_->featureAs<viewport3d::CloudFeature>(viewport3d::CloudFeature::kId))cloud->setAtmosphereParams(atmosphere);
-        if(auto* sea=viewport_->featureAs<viewport3d::OceanFeature>(viewport3d::OceanFeature::kId))sea->setAtmosphereParams(ocean);
+        viewport_->updateEnvironment(atmosphere,context_.value("ocean",json::object()));
         applied_context_key_=context_key_;error_.clear();updateMarkers();viewport_->markActivity();
     }catch(const std::exception& exception){error_=tr("地球基座加载失败：%1").arg(QString::fromUtf8(exception.what()));viewport_->setAutoFrame(false);}
 }
@@ -290,29 +371,24 @@ void EarthPanel::updateMarkers() {
     if(context_.contains("voxel_scene")) {
         // The authoritative mesh already represents each voxel platform. The
         // legacy 12m situation sphere can completely obscure a close aircraft.
-        if(markers_&&!markers_->children.empty()){markers_->children.clear();marker_nodes_.clear();viewport_->context().requestCompile();}
+
+        viewport_->setMarkers({});
         return;
     }
-    if(!markers_){markers_=vsg::Group::create();viewport_->context().contentRoot()->addChild(markers_);}
-    if(!marker_shape_){auto builder=vsg::Builder::create();vsg::GeometryInfo geometry;geometry.color=vsg::vec4(.15f,.8f,1.f,1.f);vsg::StateInfo state;state.lighting=false;marker_shape_=builder->createSphere(geometry,state);}
-    bool membership=false;std::set<uint32_t> present;
-    for(const auto& sample:samples_) {
-        const auto id=sample["platform_id"].get<uint32_t>();
-        // Do not create a placeholder entry for the pilot's own marker. Doing
-        // so would erase it and request a full graph compile on every update.
-        if((cockpit_mode_||shared_cockpit_)&&cockpit_view_.value("view_mode",std::string("pilot"))!="overview"&&cockpit_state_.value("platform_id",uint32_t(0))==id)continue;
-        present.insert(id);auto& node=marker_nodes_[id];
-        if(!node){node=vsg::MatrixTransform::create();node->addChild(marker_shape_);markers_->addChild(node);membership=true;}
-        const auto& p=sample["position"];node->matrix=vsg::translate(p[0].get<double>(),p[1].get<double>(),p[2].get<double>())*vsg::scale(12.,12.,12.);
+    std::map<uint32_t,glm::dvec3> markers;
+    for(const auto& sample:samples_){
+        const auto id=sample.at("platform_id").get<uint32_t>();
+        if((cockpit_mode_||shared_cockpit_)&&cockpit_view_.value("view_mode",std::string("pilot"))!="overview"&&cockpit_state_.value("platform_id",0u)==id)continue;
+        const auto& p=sample.at("position");
+        markers[id]={p.at(0).get<double>(),p.at(1).get<double>(),p.at(2).get<double>()};
     }
-    for(auto it=marker_nodes_.begin();it!=marker_nodes_.end();)if(!present.count(it->first)){auto& children=markers_->children;children.erase(std::remove(children.begin(),children.end(),it->second),children.end());it=marker_nodes_.erase(it);membership=true;}else ++it;
-    if(membership)viewport_->context().requestCompile();
+    viewport_->setMarkers(std::move(markers));
 }
 void EarthPanel::focusSelected() {
     if(shared_cockpit_&&cockpit_view_.value("view_mode",std::string("overview"))!="overview")return;
     if(applied_context_key_!=context_key_) return;
     const auto state=selected();if(!viewport_||!viewport_->isReady()||!online_||state.empty()||context_.empty()||!error_.isEmpty())return;
-    const auto& p=state["position"];const auto world=viewport_->context().contentModel()*vsg::dvec4(p[0].get<double>(),p[1].get<double>(),p[2].get<double>(),1.0);
+    const auto& p=state["position"];const auto world=viewport_->context().contentModel()*glm::dvec4(p[0].get<double>(),p[1].get<double>(),p[2].get<double>(),1.0);
     viewport_->focusViewOn({world.x,world.y,world.z});viewport_->markActivity();
 }
 void EarthPanel::updateStatus() {
@@ -322,7 +398,12 @@ void EarthPanel::updateStatus() {
     if(!error_.isEmpty()){poseBar_->hide();status_->setText(error_);placeholder_->setText(error_);placeholder_->show();if(viewport_)viewport_->hide();return;}
     const auto label=online_?(running_?tr("运行中"):tr("已暂停")):tr("仿真离线，保留最后状态");
     status_->setText(tr("%1 · t=%2 s · %3 个平台 · 地球配置版本 %4").arg(label).arg(sim_time_,0,'f',3).arg(samples_.size()).arg(context_revision_));
-    if(cockpit_mode_&&cockpit_view_.value("view_mode",std::string())=="external"&&viewport_&&viewport_->isReady())if(auto* cockpit=viewport_->featureAs<viewport3d::AircraftCockpitFeature>(viewport3d::AircraftCockpitFeature::kId);cockpit&&cockpit->exteriorReady())status_->setText(status_->text()+(cockpit->representativeExterior()?tr(" · 外观示意模型"):tr(" · 机型外形模型")));
+    if(cockpit_mode_&&cockpit_view_.value("view_mode",std::string())=="external"&&viewport_&&viewport_->isReady()){
+        if(auto* cockpit=viewport_->featureAs<viewport3d::AircraftCockpitFeature>(viewport3d::AircraftCockpitFeature::kId)){
+            if(cockpit->exteriorAssetMissing())status_->setText(status_->text()+tr(" · 当前机型缺少本地外形模型"));
+            else if(cockpit->exteriorReady())status_->setText(status_->text()+tr(" · 机型外形模型"));
+        }
+    }
     if(context_.contains("surface_quality") && context_["surface_quality"]=="reference")
         status_->setText(status_->text()+tr(" · 概略参考地表"));
     if(!native_rendering_)placeholder_->setText(tr("当前 Qt 离屏环境不提供三维 Vulkan 窗口\n地球配置与平台遥测仍按真实数据同步"));

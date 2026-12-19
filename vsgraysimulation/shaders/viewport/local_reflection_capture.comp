@@ -1,0 +1,38 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "sky_lighting.glsl"
+#include "local_reflection.glsl"
+
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0) uniform Parameters {LocalReflectionState value;} params;
+layout(set=0,binding=1,std430) readonly buffer SurfaceTransfer {vec4 values[];} transfer;
+layout(set=0,binding=2) uniform sampler2DArray skyLighting;
+layout(set=0,binding=3) uniform sampler2D skyRadiance;
+layout(set=0,binding=4) uniform SkyState {vec4 flags, eye;} sky;
+layout(set=0,binding=5,rgba16f) uniform writeonly image2D capture;
+
+void main() {
+    ivec2 pixel=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size=imageSize(capture);
+    if(any(greaterThanEqual(pixel,size)))return;
+    int index=3*(pixel.y*size.x+pixel.x);
+    vec4 surface=transfer.values[index];
+    if(surface.w<=0.||sky.flags.y<=0.) {
+        imageStore(capture,pixel,vec4(0.));
+        return;
+    }
+    vec4 paint=transfer.values[index+1];
+    vec3 emission=transfer.values[index+2].rgb;
+    LocalReflectionState state=params.value;
+    mat3 toSky=transpose(skyProbeBasis(sky.eye.xyz))*mat3(state.sceneToWorld);
+    vec3 irradiance=skyDiffuse(skyLighting,toSky*surface.xyz);
+    if((int(paint.w)&1)!=0) {
+        float transmission=1.-textureLod(skyRadiance,skyHemisphereUv(toSky*state.sunDirection.xyz),0.).a;
+        irradiance+=state.sun.rgb*(max(dot(surface.xyz,state.sunDirection.xyz),0.)*transmission/skyPi);
+    }
+    if((int(paint.w)&2)!=0) {
+        float transmission=1.-textureLod(skyRadiance,skyHemisphereUv(toSky*state.moonDirection.xyz),0.).a;
+        irradiance+=state.moon.rgb*(max(dot(surface.xyz,state.moonDirection.xyz),0.)*transmission/skyPi);
+    }
+    imageStore(capture,pixel,vec4(max(irradiance*paint.rgb+emission,vec3(0.)),surface.w));
+}

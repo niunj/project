@@ -1,0 +1,280 @@
+{
+  "format": "voxel-scene-v1",
+  "geo_anchor": {
+    "lat": 25.0558,
+    "lon": 121.6138,
+    "alt": 40.0
+  },
+  "utc_origin": {
+    "year": 2026,
+    "month": 9,
+    "day": 10,
+    "hours_utc": 2.0,
+    "time_scale": 0.0
+  },
+  "fixed_step_seconds": 0.02,
+  "weather": {
+    "initial": {
+      "preset": "clear",
+      "cloud_cover": 0.12
+    }
+  },
+  "loading": {
+    "workers": 4,
+    "target_jobs": 2
+  },
+  "objects": [
+    {
+      "id": "nangang-terrain",
+      "role": "terrain",
+      "source": {
+        "type": "earth",
+        "map": "taipei-region.map.json",
+        "mode": "voxel",
+        "voxel_surface": "smooth",
+        "cell_size_m": 2,
+        "bottom_m": -34,
+        "earth": {
+          "coverage": {
+            "min_x": -180,
+            "max_x": 180,
+            "min_z": -180,
+            "max_z": 180
+          },
+          "grid_size": 181,
+          "imagery_size": 1024,
+          "strict": true
+        }
+      }
+    },
+    {
+      "id": "plaza-foundation",
+      "role": "structure",
+      "position_m": [
+        -30,
+        -4,
+        -24
+      ],
+      "source": {
+        "type": "box",
+        "dimensions": [
+          120,
+          18,
+          96
+        ],
+        "cell_size_m": 0.5
+      },
+      "material": {
+        "color_rgba": [
+          0.24,
+          0.22,
+          0.18,
+          1
+        ]
+      },
+      "physics": {
+        "motion": "static",
+        "support": "none",
+        "fracture": false
+      }
+    },
+    {
+      "id": "street-asphalt",
+      "role": "structure",
+      "position_m": [
+        0,
+        0,
+        0
+      ],
+      "source": {
+        "type": "mesh",
+        "path": "../../models/Environment/NangangRenderStudy/street.gltf",
+        "voxel_size_m": 0.2,
+        "fill_interior": false,
+        "up_axis": "y",
+        "surface_detail": "source_clipped",
+        "source_atlas_tile_texels": 4
+      },
+      "physics": {
+        "motion": "static",
+        "support": "none",
+        "fracture": false
+      }
+    },
+    {
+      "id": "sidewalk-north",
+      "role": "structure",
+      "position_m": [
+        -28,
+        5,
+        -20
+      ],
+      "source": {
+        "type": "box",
+        "dimensions": [
+          112,
+          2,
+          18
+        ],
+        "cell_size_m": 0.5
+      },
+      "material": {
+        "color_rgba": [
+          0.36,
+          0.33,
+          0.28,
+          1
+        ]
+      },
+      "physics": {
+        "motion": "static",
+        "support": "none",
+        "fracture": false
+      }
+    },
+    {
+      "id": "sidewalk-south",
+      "role": "structure",
+      "position_m": [
+        -28,
+        5,
+        16
+      ],
+      "source": {
+        "type": "box",
+        "dimensions": [
+          112,
+          2,
+          18
+        ],
+        "cell_size_m": 0.5
+      },
+      "material": {
+        "color_rgba": [
+          0.31,
+          0.29,
+          0.25,
+          1
+        ]
+      },
+      "physics": {
+        "motion": "static",
+        "support": "none",
+        "fracture": false
+      }
+    },
+    {
+      "id": "facade-1-1",
+      "role": "structure",
+      "position_m": [
+        -19.0,
+        6.0,
+        -7.0
+      ],
+      "source": {
+        "type": "mesh",
+        "path": "../../models/Environment/ModularUrbanApartments/urban_apartment_sample.gltf",
+        "units_to_metres": 1.0,
+        "voxel_size_m": 0.33,
+        "up_axis": "y",
+        "surface_detail": "source_clipped",
+        "fill_interior": false,
+        "import_workers": 2,
+        "source_atlas_tile_texels": 5
+      },
+      "physics": {
+        "motion": "static",
+        "support": "none",
+        "fracture": false
+      },
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "id": "facade-2-1",
+      "role": "structure",
+      "position_m": [
+        0.0,
+        6.0,
+        -7.0
+      ],
+      "source": {
+        "type": "mesh",
+        "path": "../../models/Environment/ModularUrbanApartments/urban_apartment_sample.gltf",
+        "units_to_metres": 1.0,
+        "voxel_size_m": 0.33,
+        "up_axis": "y",
+        "surface_detail": "source_clipped",
+        "fill_interior": false,
+        "import_workers": 2,
+        "source_atlas_tile_texels": 5
+      },
+      "physics": {
+        "motion": "static",
+        "support": "none",
+        "fracture": false
+      },
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "id": "facade-2-2",
+      "role": "structure",
+      "position_m": [
+        0.0,
+        6.0,
+        16.0
+      ],
+      "source": {
+        "type": "mesh",
+        "path": "../../models/Environment/ModularUrbanApartments/urban_apartment_sample.gltf",
+        "units_to_metres": 1.0,
+        "voxel_size_m": 0.33,
+        "up_axis": "y",
+        "surface_detail": "source_clipped",
+        "fill_interior": false,
+        "import_workers": 2,
+        "source_atlas_tile_texels": 5
+      },
+      "physics": {
+        "motion": "static",
+        "support": "none",
+        "fracture": false
+      },
+      "rotation_deg": [
+        0,
+        180,
+        0
+      ]
+    },
+    {
+      "id": "g63-body",
+      "role": "target",
+      "position_m": [
+        0,
+        5.91,
+        1.6
+      ],
+      "physics": {
+        "motion": "static",
+        "support": "none",
+        "fracture": false
+      },
+      "source": {
+        "type": "mesh",
+        "path": "../../models/Mercedes-AMG-G63/mercedes-amg-g63.glb",
+        "units_to_metres": 99.6212198196,
+        "voxel_size_m": 0.024559380595649348,
+        "up_axis": "y",
+        "surface_detail": "source_clipped",
+        "fill_interior": false
+      }
+    }
+  ]
+}

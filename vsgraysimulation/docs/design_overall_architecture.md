@@ -1,6 +1,6 @@
 # vsgraysimulation 整体业务架构
 
-> 本文档梳理 vsgraysimulation（基于 VulkanSceneGraph 的多光谱仿真系统）的整体业务架构，并说明物理引擎（Bullet3 + vsgBullet）在其中的集成位置。
+> 本文档梳理 vsgraysimulation 多光谱仿真系统的整体业务架构，以及 Bullet3 物理引擎的集成位置。
 > 物理引擎细节与处理系统设计见 [`design_physics_and_processing.md`](design_physics_and_processing.md)。
 
 ## 1. 系统定位
@@ -33,7 +33,7 @@
 │ Physics-  │             │ ionDetector  │            │              │             │
 │ Engine ①  │ ②           │              │            │              │             │
 └──────────┴─────────────┴──────────────┴────────────┴───────────────┴───────────┘
-  ① Bullet3 + vsgBullet（刚体动力学）       ② 刚体变换节点挂入场景图
+  ① Bullet3（刚体动力学）                  ② 刚体发布权威变换供显示与测量
 ```
 
 - **Layer 0（物理参数域）**：`PhysParamManager`（对象/面组配置，`ObjectPhysConfig`，含物理字段
@@ -56,8 +56,8 @@
 
 | 集成点 | 文件 | 说明 |
 |---|---|---|
-| 依赖接入 | `CMakeLists.txt` | `find_package(Bullet/vsgBullet)`，链接 `vsgbDynamics/vsgbCollision` + Bullet 库 |
-| 引擎本体 | `src/layer0_phys/PhysicsEngine.cpp` + `include/.../PhysicsEngine.h` | `vsgbDynamics::World` 封装；`createRigidBodyFromMesh`（MeshGeometryCollector 手动收顶点→btBox/ConvexHull/BVH 形状→CreationRecord→MotionState）；COM/parent 约定；`step/position/velocity/raycast/…` |
+| 依赖接入 | `CMakeLists.txt` | 链接仓库内的 Bullet3 源码构建目标 |
+| 引擎本体 | `src/layer0_phys/PhysicsEngine.cpp` + `include/.../PhysicsEngine.h` | 直接管理 `btDiscreteDynamicsWorld`。兼容网格通过 `MeshGeometryCollector` 收集顶点，创建箱形、凸包或静态 BVH 形状。引擎显式同步权威位姿，提供步进、位置、速度和射线查询。 |
 | 场景集成 | `src/layer1_scene/SceneBuilder.cpp` | `physics_enabled` 对象：刚体变换节点 `mt`（Bullet 每物理步写入位姿）挂到对象根，`build()` 幂等 |
 | 帧循环 | `src/Simulation.cpp` `step()` 第 1b 步 | `physics_->step(dt)`（120 Hz 固定子步）→ `syncMountedSensors()` |
 | 传感器挂载 | `Simulation::mountSensorOnObject()` + `SensorMount`（`Simulation.h`） | 孔径 position/direction 每帧由刚体位姿 + 局部偏移/方向变换而来 |
@@ -139,8 +139,8 @@ vsgraysimulation/
 
 - 库：`vsgraysim_common`（接口）/ `vsgraysim_cuda`（共享）/ `vsgraysim_core`（静态，Layer 0-5）；
   可执行：`vsgraysim_app`、`test_objloader`、`test_physics`、GUI 目标；
-- 依赖根：`/home/mte/Code`（VSG、vsgXchange、Bullet3、vsgBullet、Vulkan、CUDA、Qt6、nlohmann-json、spdlog）；
-- RPATH 已烘焙，无需手动设置 `LD_LIBRARY_PATH`（但 vsgBullet 的构建产物路径未全部烘焙，见文档 §3 运行示例）。
+- Vulkan、CUDA 和 Qt6 SDK 可使用本机配置。Bullet3 和兼容层依赖通过仓库内锁定源码构建。
+- 构建产物配置运行库搜索路径。依赖详情见 [构建依赖](build_dependencies.md)。
 
 ## 6. 关键设计约定
 

@@ -1,3 +1,5 @@
+#include <rocky_env/SensorSubmission.h>
+#include <VulkanRayScene.h>
 #include "vsgraysim/layer2_rt/RayTracingPipelineWrap.h"
 
 #include <spdlog/spdlog.h>
@@ -9,66 +11,21 @@
 
 #include <vulkan/vulkan.h>
 
-#include <vsg/raytracing/BuildAccelerationStructureTraversal.h>
-#include <vsg/vk/Context.h>
 
 namespace vsgraysim {
 
 // ============================================================================
 // Helper: load SPIR-V binary from file
 // ============================================================================
-static std::vector<char> loadSpirV(const std::string& path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) {
-        spdlog::error("Layer2: cannot open SPIR-V file '{}'", path);
-        return {};
-    }
-    auto sz = f.tellg();
+static std::vector<uint32_t> loadSpirV(const std::string& path) {
+    std::ifstream f(path,std::ios::binary|std::ios::ate);
+    const auto bytes=f.tellg();
+    if(bytes<=0||std::streamoff(bytes)%4!=0)throw std::runtime_error("invalid shader: "+path);
+    std::vector<uint32_t> data(size_t(bytes)/4);
     f.seekg(0);
-    std::vector<char> data(static_cast<std::size_t>(sz));
-    f.read(data.data(), sz);
+    if(!f.read(reinterpret_cast<char*>(data.data()),bytes))throw std::runtime_error("short shader: "+path);
     return data;
 }
-
-// ============================================================================
-// Helper: ray-tracing function pointers via vkGetDeviceProcAddr
-// ============================================================================
-struct RtFuncs {
-    PFN_vkCreateRayTracingPipelinesKHR  vkCreateRayTracingPipelinesKHR = nullptr;
-    PFN_vkGetRayTracingShaderGroupHandlesKHR vkGetRayTracingShaderGroupHandlesKHR = nullptr;
-    PFN_vkCmdTraceRaysKHR              vkCmdTraceRaysKHR = nullptr;
-    PFN_vkCreateAccelerationStructureKHR vkCreateAccelerationStructureKHR = nullptr;
-    PFN_vkDestroyAccelerationStructureKHR vkDestroyAccelerationStructureKHR = nullptr;
-    PFN_vkGetAccelerationStructureBuildSizesKHR vkGetAccelerationStructureBuildSizesKHR = nullptr;
-    PFN_vkCmdBuildAccelerationStructuresKHR vkCmdBuildAccelerationStructuresKHR = nullptr;
-    PFN_vkGetBufferDeviceAddressKHR    vkGetBufferDeviceAddressKHR = nullptr;
-    PFN_vkGetAccelerationStructureDeviceAddressKHR vkGetAccelerationStructureDeviceAddressKHR = nullptr;
-    PFN_vkGetMemoryFdKHR               vkGetMemoryFdKHR = nullptr;
-
-    bool load(VkDevice device) {
-        auto get = [&](auto& f, const char* name) {
-            using FuncType = std::remove_reference_t<decltype(f)>;
-            f = reinterpret_cast<FuncType>(vkGetDeviceProcAddr(device, name));
-            return f != nullptr;
-        };
-        bool ok = true;
-        ok = ok && get(vkCreateRayTracingPipelinesKHR, "vkCreateRayTracingPipelinesKHR");
-        ok = ok && get(vkGetRayTracingShaderGroupHandlesKHR, "vkGetRayTracingShaderGroupHandlesKHR");
-        ok = ok && get(vkCmdTraceRaysKHR, "vkCmdTraceRaysKHR");
-        ok = ok && get(vkCreateAccelerationStructureKHR, "vkCreateAccelerationStructureKHR");
-        ok = ok && get(vkDestroyAccelerationStructureKHR, "vkDestroyAccelerationStructureKHR");
-        ok = ok && get(vkGetAccelerationStructureBuildSizesKHR, "vkGetAccelerationStructureBuildSizesKHR");
-        ok = ok && get(vkCmdBuildAccelerationStructuresKHR, "vkCmdBuildAccelerationStructuresKHR");
-        ok = ok && get(vkGetBufferDeviceAddressKHR, "vkGetBufferDeviceAddressKHR");
-        ok = ok && get(vkGetAccelerationStructureDeviceAddressKHR, "vkGetAccelerationStructureDeviceAddressKHR");
-        // vkGetMemoryFdKHR is only required for CUDA interop; don't fail RT if it's missing.
-        get(vkGetMemoryFdKHR, "vkGetMemoryFdKHR");
-        if (!ok) {
-            spdlog::error("Layer2: missing ray-tracing extension function(s)");
-        }
-        return ok;
-    }
-};
 
 // ============================================================================
 // Internal buffer allocator
@@ -89,6 +46,9 @@ static bool allocateSSBO(VkDevice device, VkPhysicalDevice physDev,
 
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    external.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    if(exportable)bci.pNext=&external;
     bci.size  = size;
     bci.usage = usage;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -102,9 +62,10 @@ static bool allocateSSBO(VkDevice device, VkPhysicalDevice physDev,
     vkGetPhysicalDeviceMemoryProperties(physDev, &mp);
     uint32_t type_index = 0;
     bool found = false;
+    constexpr VkMemoryPropertyFlags host=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
         if ((mr.memoryTypeBits & (1u << i)) &&
-            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+            (mp.memoryTypes[i].propertyFlags & host)==host) {
             type_index = i;
             found = true;
             break;
@@ -135,8 +96,13 @@ static bool allocateSSBO(VkDevice device, VkPhysicalDevice physDev,
         s.buffer = VK_NULL_HANDLE;
         return false;
     }
-    vkBindBufferMemory(device, s.buffer, s.memory, 0);
-    s.size = mr.size;
+    if(vkBindBufferMemory(device,s.buffer,s.memory,0)!=VK_SUCCESS) {
+        vkDestroyBuffer(device,s.buffer,nullptr);
+        vkFreeMemory(device,s.memory,nullptr);
+        s={};
+        return false;
+    }
+    s.size = size;
     return true;
 }
 
@@ -145,12 +111,6 @@ static bool writeSSBO(VkDevice device, SSBO& s, const void* data, VkDeviceSize s
     void* mapped = nullptr;
     if (vkMapMemory(device, s.memory, 0, size, 0, &mapped) != VK_SUCCESS) return false;
     std::memcpy(mapped, data, static_cast<std::size_t>(size));
-    VkMappedMemoryRange range{};
-    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-    range.memory = s.memory;
-    range.offset = 0;
-    range.size   = size;
-    vkFlushMappedMemoryRanges(device, 1, &range);
     vkUnmapMemory(device, s.memory);
     return true;
 }
@@ -162,85 +122,25 @@ static void destroySSBO(VkDevice device, SSBO& s) {
 }
 
 // ============================================================================
-// Internal structure for GPU buffer memory (device-local for AS)
-// ============================================================================
-struct GpuBuffer {
-    VkBuffer       buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkDeviceSize   size   = 0;
-};
-
-static bool createGpuBuffer(VkDevice device, VkPhysicalDevice physDev,
-                             GpuBuffer& b, VkDeviceSize size,
-                             VkBufferUsageFlags usage,
-                             VkMemoryPropertyFlags props) {
-    if (b.buffer) { vkDestroyBuffer(device, b.buffer, nullptr); b.buffer = VK_NULL_HANDLE; }
-    if (b.memory) { vkFreeMemory(device, b.memory, nullptr); b.memory = VK_NULL_HANDLE; }
-    b.size = 0;
-
-    VkBufferCreateInfo bci{};
-    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size  = size;
-    bci.usage = usage;
-    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (vkCreateBuffer(device, &bci, nullptr, &b.buffer) != VK_SUCCESS) return false;
-
-    VkMemoryRequirements mr{};
-    vkGetBufferMemoryRequirements(device, b.buffer, &mr);
-    VkPhysicalDeviceMemoryProperties mp{};
-    vkGetPhysicalDeviceMemoryProperties(physDev, &mp);
-    uint32_t type_index = 0;
-    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
-        if ((mr.memoryTypeBits & (1u << i)) &&
-            ((mp.memoryTypes[i].propertyFlags & props) == props)) {
-            type_index = i; break;
-        }
-    }
-    VkMemoryAllocateInfo mai{};
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.allocationSize = mr.size;
-    mai.memoryTypeIndex = type_index;
-    if (vkAllocateMemory(device, &mai, nullptr, &b.memory) != VK_SUCCESS) {
-        vkDestroyBuffer(device, b.buffer, nullptr);
-        b.buffer = VK_NULL_HANDLE;
-        return false;
-    }
-    vkBindBufferMemory(device, b.buffer, b.memory, 0);
-    b.size = mr.size;
-    return true;
-}
-
-static void destroyGpuBuffer(VkDevice device, GpuBuffer& b) {
-    if (b.buffer) { vkDestroyBuffer(device, b.buffer, nullptr); b.buffer = VK_NULL_HANDLE; }
-    if (b.memory) { vkFreeMemory(device, b.memory, nullptr); b.memory = VK_NULL_HANDLE; }
-    b.size = 0;
-}
-
-// ============================================================================
 // RayTracingPipelineWrap::Impl
 // ============================================================================
 struct RayTracingPipelineWrap::Impl {
     // Device handles
     VkDevice         device         = VK_NULL_HANDLE;
     VkPhysicalDevice physical_device = VK_NULL_HANDLE;
-    VkQueue          queue          = VK_NULL_HANDLE;
-    uint32_t         queue_family   = 0;
     VkCommandPool    command_pool   = VK_NULL_HANDLE;
     VkCommandBuffer  cmd_buffer     = VK_NULL_HANDLE;
-    VkFence          fence          = VK_NULL_HANDLE;
+    std::unique_ptr<rockyenv::sensor::SensorSubmission> submission;
     uint32_t         width          = 0;
     uint32_t         height         = 0;
     std::string      shader_dir     = "shaders";
-    vsg::ref_ptr<vsg::Device> vsg_device;
-    vsg::ref_ptr<vsg::Node>   scene_node;
+    rockyenv::sensor::SensorDevicePtr sensorDevice;
+    std::shared_ptr<const render::VulkanRayScene> scene;
 
-    // Function pointers
-    RtFuncs          funcs;
-
-    // Cached external-memory handle for the scatter buffer.
-    // -1 means not yet exported; once exported the fd remains valid until the
-    // underlying VkDeviceMemory is destroyed.
-    int              scatter_fd_ = -1;
+    PFN_vkGetMemoryFdKHR getMemoryFd{};
+    std::shared_ptr<const void> bindingLease;
+    VkDescriptorBufferInfo camera{},sensorIds{};
+    VkImageView output{};
 
     // SSBOs
     SSBO geo_buf;
@@ -249,43 +149,35 @@ struct RayTracingPipelineWrap::Impl {
     SSBO scatter_buf;
     SSBO aperture_buf;
     SSBO route_buf;
-    SSBO sensor_buf;
     std::size_t      scatter_capacity = 0;
 
     // Ray-tracing pipeline
-    VkPipeline       rt_pipeline      = VK_NULL_HANDLE;
+    std::unique_ptr<render::VulkanRayKernel> kernel;
     VkPipelineLayout pipeline_layout  = VK_NULL_HANDLE;
     VkDescriptorSetLayout ds_layout   = VK_NULL_HANDLE;
     VkDescriptorSet  descriptor_set   = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool        = VK_NULL_HANDLE;
 
-    // Shader binding table
-    GpuBuffer        sbt_buffer;
-    VkStridedDeviceAddressRegionKHR raygen_sbt{};
-    VkStridedDeviceAddressRegionKHR miss_sbt{};
-    VkStridedDeviceAddressRegionKHR hit_sbt{};
-    VkStridedDeviceAddressRegionKHR call_sbt{};
-
-    // Acceleration structures (placeholder - real AS built from scene)
-    VkAccelerationStructureKHR tlas   = VK_NULL_HANDLE;
-    GpuBuffer                  tlas_buffer;
-    GpuBuffer                  scratch_buffer;
-    bool                       as_built = false;
-
-    // ------------------------------------------------------------------
     // Initialise Vulkan handles, create pipeline and SBT
     // ------------------------------------------------------------------
     bool init(const RTPipelineDescriptor& desc) {
-        device          = desc.device;
-        physical_device = desc.physical_device;
-        queue           = desc.queue;
-        queue_family    = desc.queue_family;
-        command_pool    = desc.command_pool;
+        if(bool(desc.sensorDevice)!=bool(desc.scene))return false;
+        if(desc.scene) {
+            if(desc.scene->device()!=desc.sensorDevice->vk()||!desc.sensorDevice->rayTracing())return false;
+            device=desc.sensorDevice->vk();
+            physical_device=desc.sensorDevice->physical();
+            if(!desc.bindingLease||!desc.camera.buffer||!desc.sensorIds.buffer||!desc.output||
+               !desc.camera.range||!desc.sensorIds.range||!desc.width||!desc.height)return false;
+            scene=desc.scene;
+            bindingLease=desc.bindingLease;
+            camera=desc.camera;
+            sensorIds=desc.sensorIds;
+            output=desc.output;
+        }
         width           = desc.width;
         height          = desc.height;
         shader_dir      = desc.shader_dir;
-        vsg_device      = desc.vsg_device;
-        scene_node      = desc.scene_node;
+        sensorDevice    = desc.sensorDevice;
 
         if (!device || !physical_device) {
             spdlog::warn("Layer2: no VkDevice; running CPU-stub mode");
@@ -296,19 +188,16 @@ struct RayTracingPipelineWrap::Impl {
 
         scatter_capacity = static_cast<std::size_t>(width) * height * 8;
 
-        // Load function pointers
-        if (!funcs.load(device)) {
-            spdlog::warn("Layer2: RT extensions unavailable; falling back to CPU-stub mode");
-            return true; // non-fatal
-        }
+        getMemoryFd=reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(device,"vkGetMemoryFdKHR"));
+        if(!allocateSSBO(device,physical_device,scatter_buf,scatter_capacity*sizeof(ScatterPoint),
+                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                         getMemoryFd!=nullptr))return false;
 
-        // Allocate scatter SSBO (exportable so CUDA can import it for zero-copy)
-        allocateSSBO(device, physical_device, scatter_buf,
-                     static_cast<VkDeviceSize>(scatter_capacity * sizeof(ScatterPoint)),
-                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                     /*exportable=*/ true);
-
-        // Create command buffer + fence for one-shot submits
+        submission=std::make_unique<rockyenv::sensor::SensorSubmission>(sensorDevice);
+        VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pool.queueFamilyIndex=sensorDevice->queueFamily();
+        pool.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        if(vkCreateCommandPool(device,&pool,nullptr,&command_pool)!=VK_SUCCESS)return false;
         VkCommandBufferAllocateInfo cbai{};
         cbai.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         cbai.commandPool        = command_pool;
@@ -319,25 +208,18 @@ struct RayTracingPipelineWrap::Impl {
             return false;
         }
 
-        VkFenceCreateInfo fci{};
-        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-        if (vkCreateFence(device, &fci, nullptr, &fence) != VK_SUCCESS) {
-            spdlog::error("Layer2: failed to create fence");
-            return false;
-        }
-
         // Create descriptor set layout
-        createDescriptorSetLayout();
-        createDescriptorSet();
+        if(!createDescriptorSetLayout()||!createDescriptorSet())return false;
 
-        // Create ray tracing pipeline and SBT
-        if (!createRayTracingPipeline()) {
-            spdlog::error("Layer2: failed to create ray tracing pipeline");
-            return false;
-        }
-        if (!createShaderBindingTable()) {
-            spdlog::error("Layer2: failed to create shader binding table");
+        if(!pipeline_layout||!descriptor_set)return false;
+        try {
+            const auto gen=loadSpirV(shader_dir+"/raygen.rgen.spv");
+            const auto miss=loadSpirV(shader_dir+"/miss.rmiss.spv");
+            const auto hit=loadSpirV(shader_dir+"/closesthit.rchit.spv");
+            const std::array<std::span<const uint32_t>,3> code{gen,miss,hit};
+            kernel=std::make_unique<render::VulkanRayKernel>(physical_device,device,pipeline_layout,code);
+        } catch(const std::exception& e) {
+            spdlog::error("Layer2: {}",e.what());
             return false;
         }
 
@@ -348,9 +230,9 @@ struct RayTracingPipelineWrap::Impl {
     }
 
     // ------------------------------------------------------------------
-    void createDescriptorSetLayout() {
+    bool createDescriptorSetLayout() {
         // Bindings:
-        // 0: CameraParams (uniform)
+        // 0: CameraParams (SSBO)
         // 1: AtmParamsBuf (SSBO)
         // 2: GeoPhysBuf (SSBO)
         // 3: BandParamMapBuf (SSBO)
@@ -373,7 +255,7 @@ struct RayTracingPipelineWrap::Impl {
                                       VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR |
                                       VK_SHADER_STAGE_MISS_BIT_KHR;
 
-        setupBind(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, rtStages);
+        setupBind(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, rtStages);
         setupBind(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, rtStages);
         setupBind(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, rtStages);
         setupBind(3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, rtStages);
@@ -388,7 +270,7 @@ struct RayTracingPipelineWrap::Impl {
         dslci.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         dslci.bindingCount = static_cast<uint32_t>(bindings.size());
         dslci.pBindings    = bindings.data();
-        vkCreateDescriptorSetLayout(device, &dslci, nullptr, &ds_layout);
+        if(vkCreateDescriptorSetLayout(device, &dslci, nullptr, &ds_layout)!=VK_SUCCESS)return false;
 
         // Pipeline layout with push constants
         VkPushConstantRange pcr{};
@@ -402,93 +284,30 @@ struct RayTracingPipelineWrap::Impl {
         plci.pSetLayouts            = &ds_layout;
         plci.pushConstantRangeCount = 1;
         plci.pPushConstantRanges    = &pcr;
-        vkCreatePipelineLayout(device, &plci, nullptr, &pipeline_layout);
+        return vkCreatePipelineLayout(device, &plci, nullptr, &pipeline_layout)==VK_SUCCESS;
     }
 
     // ------------------------------------------------------------------
-    void createDescriptorSet() {
-        VkDescriptorPoolSize pool_sizes[4] = {};
-        pool_sizes[0].type            = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        pool_sizes[0].descriptorCount = 1;
-        pool_sizes[1].type            = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        pool_sizes[1].descriptorCount = 7;
-        pool_sizes[2].type            = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        pool_sizes[2].descriptorCount = 1;
-        pool_sizes[3].type            = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-        pool_sizes[3].descriptorCount = 1;
+    bool createDescriptorSet() {
+        VkDescriptorPoolSize pool_sizes[]={
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,8},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,1},
+            {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,1}
+        };
 
         VkDescriptorPoolCreateInfo dpci{};
         dpci.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         dpci.maxSets       = 1;
-        dpci.poolSizeCount = 4;
+        dpci.poolSizeCount = 3;
         dpci.pPoolSizes    = pool_sizes;
-        vkCreateDescriptorPool(device, &dpci, nullptr, &desc_pool);
+        if(vkCreateDescriptorPool(device, &dpci, nullptr, &desc_pool)!=VK_SUCCESS)return false;
 
         VkDescriptorSetAllocateInfo dsai{};
         dsai.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         dsai.descriptorPool     = desc_pool;
         dsai.descriptorSetCount = 1;
         dsai.pSetLayouts        = &ds_layout;
-        vkAllocateDescriptorSets(device, &dsai, &descriptor_set);
-    }
-
-    // ------------------------------------------------------------------
-    // Build a stub TLAS with a single AABB so traceRayEXT can execute.
-    // In production this would walk the VSG scene graph.
-    void buildStubTLAS() {
-        if (tlas) return;
-        spdlog::info("Layer2: building stub TLAS (single AABB)");
-
-        // Create a single AABB geometry
-        VkAccelerationStructureGeometryKHR as_geom{};
-        as_geom.sType       = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
-        as_geom.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
-        as_geom.flags       = VK_GEOMETRY_OPAQUE_BIT_KHR;
-        as_geom.geometry.aabbs.sType =
-            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR;
-        // No actual AABB data - stub
-        as_geom.geometry.aabbs.data.deviceAddress = 0;
-        as_geom.geometry.aabbs.stride = sizeof(VkAabbPositionsKHR);
-
-        VkAccelerationStructureBuildGeometryInfoKHR build_info{};
-        build_info.sType       = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
-        build_info.type        = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-        build_info.flags       = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
-        build_info.geometryCount = 0; // empty TLAS
-        build_info.pGeometries  = &as_geom;
-        build_info.mode         = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-
-        VkAccelerationStructureBuildSizesInfoKHR sizes{};
-        sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
-        funcs.vkGetAccelerationStructureBuildSizesKHR(
-            device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
-            &build_info, nullptr, &sizes);
-
-        // Allocate TLAS buffer
-        createGpuBuffer(device, physical_device, tlas_buffer, sizes.accelerationStructureSize,
-                        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
-                        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-
-        VkAccelerationStructureCreateInfoKHR asci{};
-        asci.sType  = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
-        asci.buffer = tlas_buffer.buffer;
-        asci.size   = sizes.accelerationStructureSize;
-        asci.type   = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-        funcs.vkCreateAccelerationStructureKHR(device, &asci, nullptr, &tlas);
-
-        // Allocate scratch buffer if needed
-        if (sizes.buildScratchSize > 0) {
-            if (scratch_buffer.size < sizes.buildScratchSize) {
-                destroyGpuBuffer(device, scratch_buffer);
-                createGpuBuffer(device, physical_device, scratch_buffer,
-                                sizes.buildScratchSize,
-                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            }
-        }
-        spdlog::info("Layer2: stub TLAS created (empty)");
+        return vkAllocateDescriptorSets(device, &dsai, &descriptor_set)==VK_SUCCESS;
     }
 
     // ------------------------------------------------------------------
@@ -517,19 +336,22 @@ struct RayTracingPipelineWrap::Impl {
             writes.back().pBufferInfo      = &buf_infos[idx];
         };
 
-        // Binding 0: CameraParams (uniform) - borrow geo_buf as dummy
-        addBuf(0, geo_buf, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+        SSBO cameraBuffer{camera.buffer,{},camera.range};
+        SSBO sensorBuffer{sensorIds.buffer,{},sensorIds.range};
+        addBuf(0,cameraBuffer,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        buf_infos[0].offset=camera.offset;
         addBuf(1, atm_buf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
         addBuf(2, geo_buf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
         addBuf(3, band_map_buf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        addBuf(4, sensor_buf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        addBuf(4, sensorBuffer, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        buf_infos[4].offset=sensorIds.offset;
         addBuf(5, scatter_buf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
         addBuf(6, aperture_buf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
         addBuf(7, route_buf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
 
-        // Binding 8: output_image (storage image) - stub
+        // Binding 8: output_image (storage image)
         img_infos[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        img_infos[0].imageView   = VK_NULL_HANDLE;
+        img_infos[0].imageView   = output;
         writes.emplace_back();
         writes.back().sType            = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes.back().dstSet           = descriptor_set;
@@ -542,6 +364,7 @@ struct RayTracingPipelineWrap::Impl {
         VkWriteDescriptorSetAccelerationStructureKHR as_write{};
         as_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
         as_write.accelerationStructureCount = 1;
+        const auto tlas=scene->handle();
         as_write.pAccelerationStructures    = &tlas;
         writes.emplace_back();
         writes.back().sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -557,195 +380,19 @@ struct RayTracingPipelineWrap::Impl {
     }
 
     // ------------------------------------------------------------------
-    bool createRayTracingPipeline() {
-        // Load SPIR-V files
-        auto raygen_code  = loadSpirV(shader_dir + "/raygen.rgen.spv");
-        auto miss_code    = loadSpirV(shader_dir + "/miss.rmiss.spv");
-        auto closest_code = loadSpirV(shader_dir + "/closesthit.rchit.spv");
-
-        if (raygen_code.empty() || miss_code.empty() || closest_code.empty()) {
-            spdlog::error("Layer2: missing SPIR-V shaders in '{}'", shader_dir);
-            return false;
-        }
-
-        // Create shader modules
-        auto createModule = [&](const std::vector<char>& code) {
-            VkShaderModule mod;
-            VkShaderModuleCreateInfo smci{};
-            smci.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-            smci.codeSize = code.size();
-            smci.pCode    = reinterpret_cast<const uint32_t*>(code.data());
-            vkCreateShaderModule(device, &smci, nullptr, &mod);
-            return mod;
-        };
-        VkShaderModule raygen_sm  = createModule(raygen_code);
-        VkShaderModule miss_sm    = createModule(miss_code);
-        VkShaderModule closest_sm = createModule(closest_code);
-
-        // Shader stages
-        VkPipelineShaderStageCreateInfo stages[3] = {};
-        stages[0].sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        stages[0].stage  = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
-        stages[0].module = raygen_sm;
-        stages[0].pName  = "main";
-
-        stages[1].sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        stages[1].stage  = VK_SHADER_STAGE_MISS_BIT_KHR;
-        stages[1].module = miss_sm;
-        stages[1].pName  = "main";
-
-        stages[2].sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        stages[2].stage  = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
-        stages[2].module = closest_sm;
-        stages[2].pName  = "main";
-
-        // Shader groups: [0]=raygen, [1]=miss, [2]=closesthit
-        VkRayTracingShaderGroupCreateInfoKHR groups[3] = {};
-        for (int i = 0; i < 3; ++i) {
-            groups[i].sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
-            groups[i].type  = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR; // default
-        }
-        groups[0].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
-        groups[0].generalShader      = 0;
-        groups[0].closestHitShader   = VK_SHADER_UNUSED_KHR;
-        groups[0].anyHitShader       = VK_SHADER_UNUSED_KHR;
-        groups[0].intersectionShader = VK_SHADER_UNUSED_KHR;
-
-        groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
-        groups[1].generalShader      = 1;
-        groups[1].closestHitShader   = VK_SHADER_UNUSED_KHR;
-
-        groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
-        groups[2].generalShader      = VK_SHADER_UNUSED_KHR;
-        groups[2].closestHitShader   = 2;
-
-        VkRayTracingPipelineCreateInfoKHR rtpci{};
-        rtpci.sType                        = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR;
-        rtpci.stageCount                   = 3;
-        rtpci.pStages                      = stages;
-        rtpci.groupCount                   = 3;
-        rtpci.pGroups                      = groups;
-        rtpci.maxPipelineRayRecursionDepth = 1;
-        rtpci.layout                       = pipeline_layout;
-
-        VkResult res = funcs.vkCreateRayTracingPipelinesKHR(
-            device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &rtpci, nullptr, &rt_pipeline);
-
-        // Clean up shader modules
-        vkDestroyShaderModule(device, raygen_sm, nullptr);
-        vkDestroyShaderModule(device, miss_sm, nullptr);
-        vkDestroyShaderModule(device, closest_sm, nullptr);
-
-        if (res != VK_SUCCESS) {
-            spdlog::error("Layer2: failed to create ray tracing pipeline (res={})", static_cast<int>(res));
-            return false;
-        }
-        spdlog::info("Layer2: ray tracing pipeline created");
-        return true;
-    }
-
-    // ------------------------------------------------------------------
-    bool createShaderBindingTable() {
-        // Get shader group handles
-        const uint32_t handle_size = 32; // VK_SHADER_INDEX_UNUSED_KHR alignment
-        uint32_t handle_size_aligned = 32; // typically 32 bytes, aligned to 32
-
-        // Query handle size from device properties
-        VkPhysicalDeviceRayTracingPipelinePropertiesKHR rt_props{};
-        rt_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
-        VkPhysicalDeviceProperties2 props2{};
-        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-        props2.pNext = &rt_props;
-        vkGetPhysicalDeviceProperties2(physical_device, &props2);
-
-        handle_size_aligned = rt_props.shaderGroupHandleSize;
-        uint32_t handle_alignment = rt_props.shaderGroupHandleAlignment;
-        uint32_t sbt_base_alignment = rt_props.shaderGroupBaseAlignment;
-
-        std::vector<uint8_t> handles(handle_size_aligned * 3);
-        if (funcs.vkGetRayTracingShaderGroupHandlesKHR(
-                device, rt_pipeline, 0, 3, handles.size(), handles.data()) != VK_SUCCESS) {
-            spdlog::error("Layer2: failed to get shader group handles");
-            return false;
-        }
-
-        // SBT layout: each table uses handle_size_aligned stride.
-        // Ensure raygen start is aligned to sbt_base_alignment.
-        VkDeviceSize raygen_offset = 0;
-        VkDeviceSize raygen_stride = handle_size_aligned;
-        VkDeviceSize raygen_size   = raygen_stride; // 1 entry
-        // Align miss table start
-        VkDeviceSize miss_offset = ((raygen_offset + raygen_size + sbt_base_alignment - 1) /
-                                    sbt_base_alignment) * sbt_base_alignment;
-        VkDeviceSize miss_stride = handle_size_aligned;
-        VkDeviceSize miss_size   = miss_stride;
-        // Align hit table start
-        VkDeviceSize hit_offset = ((miss_offset + miss_size + sbt_base_alignment - 1) /
-                                   sbt_base_alignment) * sbt_base_alignment;
-        VkDeviceSize hit_stride = handle_size_aligned;
-        VkDeviceSize hit_size   = hit_stride;
-        VkDeviceSize sbt_total  = hit_offset + hit_size;
-
-        if (!createGpuBuffer(device, physical_device, sbt_buffer, sbt_total,
-                             VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR |
-                             VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                             VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
-            return false;
-        }
-
-        void* mapped = nullptr;
-        vkMapMemory(device, sbt_buffer.memory, 0, sbt_total, 0, &mapped);
-        std::memset(mapped, 0, static_cast<std::size_t>(sbt_total));
-
-        // Copy raygen handle at offset 0
-        std::memcpy(mapped, handles.data(), handle_size_aligned);
-        // Copy miss handle at miss_offset
-        std::memcpy(static_cast<uint8_t*>(mapped) + miss_offset,
-                    handles.data() + handle_size_aligned, handle_size_aligned);
-        // Copy hit handle at hit_offset
-        std::memcpy(static_cast<uint8_t*>(mapped) + hit_offset,
-                    handles.data() + 2 * handle_size_aligned, handle_size_aligned);
-        vkUnmapMemory(device, sbt_buffer.memory);
-
-        VkBufferDeviceAddressInfo bdai{};
-        bdai.sType  = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
-        bdai.buffer = sbt_buffer.buffer;
-        VkDeviceAddress sbt_addr = funcs.vkGetBufferDeviceAddressKHR(device, &bdai);
-
-        raygen_sbt = { sbt_addr + raygen_offset, raygen_stride, raygen_size };
-        miss_sbt   = { sbt_addr + miss_offset,   miss_stride,   miss_size };
-        hit_sbt    = { sbt_addr + hit_offset,    hit_stride,    hit_size };
-
-        spdlog::info("Layer2: SBT created ({} bytes, {} groups)", sbt_total, 3);
-        return true;
-    }
-
-    // ------------------------------------------------------------------
     void destroy() {
+        submission.reset();
         destroySSBO(device, geo_buf);
         destroySSBO(device, atm_buf);
         destroySSBO(device, band_map_buf);
         destroySSBO(device, scatter_buf);
         destroySSBO(device, aperture_buf);
         destroySSBO(device, route_buf);
-        destroySSBO(device, sensor_buf);
-
-        destroyGpuBuffer(device, sbt_buffer);
-        destroyGpuBuffer(device, tlas_buffer);
-        destroyGpuBuffer(device, scratch_buffer);
-
-        if (tlas) { funcs.vkDestroyAccelerationStructureKHR(device, tlas, nullptr); tlas = VK_NULL_HANDLE; }
-        if (rt_pipeline) { vkDestroyPipeline(device, rt_pipeline, nullptr); rt_pipeline = VK_NULL_HANDLE; }
+        kernel.reset();
         if (pipeline_layout) { vkDestroyPipelineLayout(device, pipeline_layout, nullptr); pipeline_layout = VK_NULL_HANDLE; }
         if (ds_layout) { vkDestroyDescriptorSetLayout(device, ds_layout, nullptr); ds_layout = VK_NULL_HANDLE; }
         if (desc_pool) { vkDestroyDescriptorPool(device, desc_pool, nullptr); desc_pool = VK_NULL_HANDLE; }
-        if (fence) { vkDestroyFence(device, fence, nullptr); fence = VK_NULL_HANDLE; }
-        if (cmd_buffer) {
-            vkFreeCommandBuffers(device, command_pool, 1, &cmd_buffer);
-            cmd_buffer = VK_NULL_HANDLE;
-        }
+        if(command_pool)vkDestroyCommandPool(device,command_pool,nullptr);
     }
 
     ~Impl() {
@@ -760,24 +407,19 @@ struct RayTracingPipelineWrap::Impl {
 RayTracingPipelineWrap::RayTracingPipelineWrap()
     : impl_(std::make_unique<Impl>()) {}
 
-RayTracingPipelineWrap::~RayTracingPipelineWrap() {
-    if (impl_ && impl_->device) vkDeviceWaitIdle(impl_->device);
-}
+RayTracingPipelineWrap::~RayTracingPipelineWrap() = default;
 
-bool RayTracingPipelineWrap::initialise(const RTPipelineDescriptor& desc,
-                                        vsg::ref_ptr<vsg::Node> scene) {
-    impl_->shader_dir = desc.shader_dir;
-    if (impl_->shader_dir.empty()) impl_->shader_dir = "shaders";
-    // Copy descriptor and attach the scene node so buildTLAS() can use it.
-    RTPipelineDescriptor desc_with_scene = desc;
-    if (!desc_with_scene.scene_node && scene) {
-        desc_with_scene.scene_node = scene;
-    }
-    return impl_->init(desc_with_scene);
+bool RayTracingPipelineWrap::initialise(const RTPipelineDescriptor& desc) {
+    auto next=std::make_unique<Impl>();
+    if(!next->init(desc))return false;
+    impl_=std::move(next);
+    return true;
 }
 
 void RayTracingPipelineWrap::uploadGeoPhys(const std::vector<GeoUnitPhysParams>& params, bool) {
     if (!impl_->device || params.empty()) return;
+    if(!impl_->submission)return;
+    impl_->submission->wait();
     VkDeviceSize sz = params.size() * sizeof(GeoUnitPhysParams);
     if (impl_->geo_buf.size < sz)
         allocateSSBO(impl_->device, impl_->physical_device, impl_->geo_buf, sz,
@@ -787,6 +429,8 @@ void RayTracingPipelineWrap::uploadGeoPhys(const std::vector<GeoUnitPhysParams>&
 
 void RayTracingPipelineWrap::uploadAtmosphere(const std::vector<AtmLayerParams>& layers) {
     if (!impl_->device || layers.empty()) return;
+    if(!impl_->submission)return;
+    impl_->submission->wait();
     VkDeviceSize sz = layers.size() * sizeof(AtmLayerParams);
     if (impl_->atm_buf.size < sz)
         allocateSSBO(impl_->device, impl_->physical_device, impl_->atm_buf, sz,
@@ -796,6 +440,8 @@ void RayTracingPipelineWrap::uploadAtmosphere(const std::vector<AtmLayerParams>&
 
 void RayTracingPipelineWrap::uploadBandMap(const std::vector<BandParamMap>& map) {
     if (!impl_->device || map.empty()) return;
+    if(!impl_->submission)return;
+    impl_->submission->wait();
     VkDeviceSize sz = map.size() * sizeof(BandParamMap);
     if (impl_->band_map_buf.size < sz)
         allocateSSBO(impl_->device, impl_->physical_device, impl_->band_map_buf, sz,
@@ -805,6 +451,8 @@ void RayTracingPipelineWrap::uploadBandMap(const std::vector<BandParamMap>& map)
 
 void RayTracingPipelineWrap::uploadApertures(const std::vector<ApertureDescGPU>& aps) {
     if (!impl_->device || aps.empty()) return;
+    if(!impl_->submission)return;
+    impl_->submission->wait();
     VkDeviceSize sz = aps.size() * sizeof(ApertureDescGPU);
     if (impl_->aperture_buf.size < sz)
         allocateSSBO(impl_->device, impl_->physical_device, impl_->aperture_buf, sz,
@@ -814,6 +462,8 @@ void RayTracingPipelineWrap::uploadApertures(const std::vector<ApertureDescGPU>&
 
 void RayTracingPipelineWrap::uploadRoutes(const std::vector<RouteDescGPU>& routes) {
     if (!impl_->device || routes.empty()) return;
+    if(!impl_->submission)return;
+    impl_->submission->wait();
     VkDeviceSize sz = routes.size() * sizeof(RouteDescGPU);
     if (impl_->route_buf.size < sz)
         allocateSSBO(impl_->device, impl_->physical_device, impl_->route_buf, sz,
@@ -826,32 +476,26 @@ void RayTracingPipelineWrap::trace(const TracePush& push) {
 }
 
 void RayTracingPipelineWrap::traceBatch(const std::vector<TracePush>& pushes) {
-    if (!impl_->device || !impl_->rt_pipeline) {
+    if (!impl_->device || !impl_->kernel) {
         spdlog::debug("Layer2: traceBatch() no-op (CPU stub mode)");
         return;
     }
     if (pushes.empty()) return;
+    for(const auto& push:pushes)
+        if(push.sensor_idx>=8||push.sensor_idx>=impl_->sensorIds.range/sizeof(uint32_t))
+            throw std::out_of_range("sensor index exceeds trace bindings");
 
-    // Ensure descriptor set points to current buffers
+    // The prior submission must retire before descriptor updates or pool reuse.
+    impl_->submission->wait();
+    if(!impl_->geo_buf.buffer||!impl_->atm_buf.buffer||!impl_->band_map_buf.buffer||
+       !impl_->aperture_buf.buffer||!impl_->route_buf.buffer)
+        throw std::logic_error("incomplete ray tracing storage bindings");
     impl_->updateDescriptorSet();
-
-    // Wait for previous submission before re-recording the one-shot CB.
-    vkWaitForFences(impl_->device, 1, &impl_->fence, VK_TRUE, UINT64_MAX);
-    vkResetFences(impl_->device, 1, &impl_->fence);
 
     VkCommandBufferBeginInfo cbbi{};
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(impl_->cmd_buffer, &cbbi);
-
-    // Build TLAS if not yet built (real scene TLAS or stub fallback)
-    if (!impl_->tlas) {
-        buildTLAS();
-    }
-
-    // Bind ray tracing pipeline
-    vkCmdBindPipeline(impl_->cmd_buffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
-                      impl_->rt_pipeline);
+    if(vkBeginCommandBuffer(impl_->cmd_buffer,&cbbi)!=VK_SUCCESS)throw std::runtime_error("begin trace commands");
 
     // Bind descriptor set
     vkCmdBindDescriptorSets(impl_->cmd_buffer,
@@ -866,38 +510,32 @@ void RayTracingPipelineWrap::traceBatch(const std::vector<TracePush>& pushes) {
                            VK_SHADER_STAGE_RAYGEN_BIT_KHR,
                            0, sizeof(TracePush), &push);
 
-        // Dispatch rays for this sensor
-        impl_->funcs.vkCmdTraceRaysKHR(
-            impl_->cmd_buffer,
-            &impl_->raygen_sbt,
-            &impl_->miss_sbt,
-            &impl_->hit_sbt,
-            &impl_->call_sbt,
-            impl_->width, impl_->height, 1);
+        impl_->kernel->trace(impl_->cmd_buffer,impl_->width,impl_->height);
     }
 
-    vkEndCommandBuffer(impl_->cmd_buffer);
+    if(vkEndCommandBuffer(impl_->cmd_buffer)!=VK_SUCCESS)throw std::runtime_error("end trace commands");
 
     VkSubmitInfo si{};
     si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers    = &impl_->cmd_buffer;
-    vkQueueSubmit(impl_->queue, 1, &si, impl_->fence);
+    impl_->submission->enqueue(si);
 
     // CPU no longer stalls here; caller can overlap CPU work before calling
     // waitForScatterPoints() / readbackScatterPoints().
 }
 
 bool RayTracingPipelineWrap::waitForScatterPoints(uint64_t timeout_ns) {
-    if (!impl_->device || !impl_->fence) return false;
-    return vkWaitForFences(impl_->device, 1, &impl_->fence, VK_TRUE, timeout_ns) == VK_SUCCESS;
+    if(!impl_->submission)return false;
+    try {impl_->submission->wait(timeout_ns);return true;}
+    catch(const std::exception& e){spdlog::error("Layer2: {}",e.what());return false;}
 }
 
 std::vector<ScatterPoint> RayTracingPipelineWrap::readbackScatterPoints() {
     if (!impl_->device || !impl_->scatter_buf.buffer) return {};
 
     // Ensure the GPU has finished writing before we read back.
-    waitForScatterPoints();
+    if(!waitForScatterPoints())return {};
 
     std::vector<ScatterPoint> out(impl_->scatter_capacity);
     void* mapped = nullptr;
@@ -916,7 +554,7 @@ void RayTracingPipelineWrap::writeScatterPoints(const std::vector<ScatterPoint>&
     if (!impl_->device || !impl_->scatter_buf.buffer) return;
     if (sps.empty()) return;
 
-    waitForScatterPoints();
+    if(!waitForScatterPoints())return;
 
     void* mapped = nullptr;
     if (vkMapMemory(impl_->device, impl_->scatter_buf.memory, 0,
@@ -926,19 +564,13 @@ void RayTracingPipelineWrap::writeScatterPoints(const std::vector<ScatterPoint>&
     std::memcpy(mapped, sps.data(),
                 std::min(sps.size() * sizeof(ScatterPoint),
                          static_cast<std::size_t>(impl_->scatter_buf.size)));
-    VkMappedMemoryRange range{};
-    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-    range.memory = impl_->scatter_buf.memory;
-    range.offset = 0;
-    range.size   = sps.size() * sizeof(ScatterPoint);
-    vkFlushMappedMemoryRanges(impl_->device, 1, &range);
     vkUnmapMemory(impl_->device, impl_->scatter_buf.memory);
 }
 
 int64_t RayTracingPipelineWrap::exportScatterSharedHandle() {
     if (!impl_->device || !impl_->scatter_buf.memory) return -1;
 
-    if (!impl_->funcs.vkGetMemoryFdKHR) {
+    if (!impl_->getMemoryFd) {
         spdlog::warn("Layer2: vkGetMemoryFdKHR unavailable - cannot export scatter buffer");
         return -1;
     }
@@ -952,12 +584,11 @@ int64_t RayTracingPipelineWrap::exportScatterSharedHandle() {
     get_fd_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
 
     int fd = -1;
-    VkResult res = impl_->funcs.vkGetMemoryFdKHR(impl_->device, &get_fd_info, &fd);
+    VkResult res = impl_->getMemoryFd(impl_->device, &get_fd_info, &fd);
     if (res != VK_SUCCESS || fd < 0) {
         spdlog::warn("Layer2: vkGetMemoryFdKHR failed (res={})", static_cast<int>(res));
         return -1;
     }
-    impl_->scatter_fd_ = fd;  // last exported fd (diagnostics only)
     return static_cast<int64_t>(fd);
 }
 
@@ -966,65 +597,7 @@ std::size_t RayTracingPipelineWrap::scatterCapacity() const {
 }
 
 bool RayTracingPipelineWrap::isRTAvailable() const {
-    return impl_->device && impl_->rt_pipeline != VK_NULL_HANDLE;
-}
-
-bool RayTracingPipelineWrap::buildBLAS(vsg::ref_ptr<vsg::Node> node) {
-    if (!impl_->device) return false;
-    if (!node) return false;
-    spdlog::info("Layer2: BLAS build requested ({})", node.valid() ? "node" : "null");
-    // VSG creates bottom-level acceleration structures during the
-    // BuildAccelerationStructureTraversal used by buildTLAS().
-    return true;
-}
-
-bool RayTracingPipelineWrap::buildTLAS() {
-    if (!impl_->device) return false;
-
-    if (impl_->tlas) return true;  // already built
-
-    // Prefer a real scene TLAS if a VSG device/scene are available.
-    if (impl_->vsg_device && impl_->scene_node) {
-        try {
-            vsg::BuildAccelerationStructureTraversal basTraversal(impl_->vsg_device);
-            impl_->scene_node->accept(basTraversal);
-
-            if (!basTraversal.tlas) {
-                spdlog::warn("Layer2: BuildAccelerationStructureTraversal produced no TLAS");
-            } else {
-                auto vsg_queue = impl_->vsg_device->getQueue(impl_->queue_family, 0);
-                if (!vsg_queue) {
-                    spdlog::warn("Layer2: VSG queue family {} unavailable for TLAS build", impl_->queue_family);
-                } else {
-                    vsg::Context context(impl_->vsg_device);
-                    context.commandPool = vsg::CommandPool::create(impl_->vsg_device, impl_->queue_family);
-                    context.graphicsQueue = vsg_queue;
-
-                    basTraversal.tlas->compile(context);
-
-                    if (!context.record()) {
-                        spdlog::warn("Layer2: failed to record TLAS build commands");
-                    } else {
-                        context.waitForCompletion();
-                        impl_->tlas = *basTraversal.tlas;
-                        spdlog::info("Layer2: scene TLAS built from VSG scene graph");
-                        impl_->as_built = true;
-                        return true;
-                    }
-                }
-            }
-        } catch (const std::exception& e) {
-            spdlog::warn("Layer2: exception building scene TLAS: {}", e.what());
-        } catch (...) {
-            spdlog::warn("Layer2: unknown exception building scene TLAS");
-        }
-    }
-
-    // Fallback to a minimal stub TLAS so the pipeline can still run.
-    spdlog::info("Layer2: falling back to stub TLAS");
-    impl_->buildStubTLAS();
-    impl_->as_built = true;
-    return true;
+    return impl_->device && bool(impl_->kernel);
 }
 
 } // namespace vsgraysim

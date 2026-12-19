@@ -8,11 +8,14 @@ type Action = { op: 'place' | 'add_target'; object?: string; id?: string; model?
 type Plan = { format: string; actions: Action[] };
 export type Layout = {
   project_id: string; revision: number; positions: Record<string, Coordinates>; objects: SceneObject[];
+  editable?: boolean;
   geo_anchor: Partial<Anchor>;
   model_bindings?: Record<string, { revision: number }>;
   environment?: {ocean: boolean};
   last_edit?: {author: string} | null;
 };
+type HistoryEntry = { revision: number; last_edit?: { author?: string } | null };
+type Publication = { snapshot_id: string; layout_revision: number };
 
 const child = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const localNames: Record<string, string> = {
@@ -34,6 +37,13 @@ export class DesignPanel {
   private readonly feedback = child('#design-feedback');
   private readonly deploymentFeedback = child('#deployment-feedback');
   private readonly launch = child<HTMLButtonElement>('#run-layout');
+  private readonly publish = child<HTMLButtonElement>('#publish-layout');
+  private readonly launchPublication = child<HTMLButtonElement>('#run-published-layout');
+  private readonly history = child<HTMLButtonElement>('#show-layout-history');
+  private readonly revisions = child<HTMLSelectElement>('#layout-history-revisions');
+  private readonly restore = child<HTMLButtonElement>('#restore-layout');
+  private publication?: Publication;
+  private historyBase?: number;
   private readonly bind = child<HTMLButtonElement>('#apply-model-profile');
   private readonly unbind = child<HTMLButtonElement>('#clear-model-profile');
 
@@ -48,6 +58,10 @@ export class DesignPanel {
     this.instruction.addEventListener('input', () => this.clearPlan());
     this.apply.addEventListener('click', () => void this.persist());
     this.launch.addEventListener('click', () => void this.start());
+    this.publish.addEventListener('click', () => void this.publishDraft());
+    this.launchPublication.addEventListener('click', () => void this.start(this.publication));
+    this.history.addEventListener('click', () => void this.showHistory());
+    this.restore.addEventListener('click', () => void this.restoreDraft());
     this.bind.addEventListener('click', () => void this.bindProfile(false));
     this.unbind.addEventListener('click', () => void this.bindProfile(true));
     child('#focus-object').addEventListener('click', () => {
@@ -59,6 +73,7 @@ export class DesignPanel {
   close() {
     this.project = undefined;
     this.layout = undefined;
+    this.clearHistory();
     this.selectObject(undefined);
   }
 
@@ -75,13 +90,15 @@ export class DesignPanel {
     this.instruction.focus();
   }
 
-  private path(project: Project) {
-    return '/projects/' + encodeURIComponent(project.project_id) + '/layout?revision=' + encodeURIComponent(project.published_revision_id);
+  private path(project: Project, action = 'layout') {
+    return '/projects/' + encodeURIComponent(project.project_id) + '/' + action +
+      '?revision=' + encodeURIComponent(project.published_revision_id);
   }
 
   async selectProject(project: Project) {
     this.project = project;
     this.layout = undefined;
+    this.clearHistory();
     this.selectObject(undefined);
     child('#workspace-name').textContent = project.name;
     child('#design-title').textContent = project.name;
@@ -97,10 +114,13 @@ export class DesignPanel {
         ? `WGS84 · ${lat.toFixed(4)}° N · ${lon.toFixed(4)}° E · 锚点 ${(alt ?? 0).toFixed(1)} m`
         : '场景地理视口';
       this.showPreview();
+      void this.loadPublications(project);
     } catch (error) {
       if (this.project === project) this.report(error);
     }
   }
+
+  selectedModel() { return this.selected?.model_id; }
 
   async refresh() {
     const project = this.project;
@@ -137,6 +157,7 @@ export class DesignPanel {
     this.unbind.hidden = !binding;
     child('#binding-note').textContent = binding ? `传感材质 · 模型档案 r${binding.revision}` : '传感材质 · 使用场景设置';
     this.launch.disabled = !this.layout || this.busy;
+    this.versionButtons();
     const position = child('#object-position');
     position.hidden = !object?.editable;
     position.replaceChildren();
@@ -230,13 +251,88 @@ export class DesignPanel {
     finally { this.setBusy(false); }
   }
 
-  private async start() {
+  private clearHistory() {
+    this.publication = undefined;
+    this.historyBase = undefined;
+    this.revisions.replaceChildren();
+    child('#layout-history').hidden = true;
+  }
+
+  private versionButtons() {
+    const available = !!this.layout && !this.busy;
+    this.publish.disabled = !available;
+    this.history.disabled = !available;
+    this.restore.disabled = !available || !this.layout?.editable || !this.revisions.options.length;
+    this.launchPublication.hidden = !this.publication;
+    this.launchPublication.disabled = !available || !this.publication;
+    if (this.publication) this.launchPublication.textContent = `运行发布版 r${this.publication.layout_revision}`;
+  }
+
+  private async loadPublications(project: Project) {
+    try {
+      const data = await this.api<{entries: Publication[]}>(this.path(project,'layout-publications'));
+      if (this.project !== project || this.publication) return;
+      this.publication = data.entries[0];
+      this.versionButtons();
+    } catch { /* Keep draft editing available on older backends. */ }
+  }
+
+  private async showHistory() {
+    const {project,layout} = this;
+    if (!project || !layout || this.busy) return;
+    this.setBusy(true);
+    try {
+      const data = await this.api<{entries: HistoryEntry[]}>(this.path(project,'layout-history'));
+      if (this.project !== project) return;
+      this.revisions.replaceChildren(...data.entries.filter(entry => entry.revision !== layout.revision).map(entry =>
+        new Option(`r${entry.revision}${entry.last_edit?.author ? ' · ' + entry.last_edit.author : ''}`, String(entry.revision))));
+      this.historyBase = layout.revision;
+      child('#layout-history').hidden = false;
+    } catch (error) { this.report(error); }
+    finally { this.setBusy(false); }
+  }
+
+  private async restoreDraft() {
+    const {project,layout,selected} = this;
+    if (!project || !layout || !this.revisions.value || this.historyBase === undefined || this.busy) return;
+    this.setBusy(true);
+    try {
+      const restored = await this.api<Layout>(this.path(project,'layout-restore'),'POST',{
+        expected_revision: this.historyBase, target_revision: Number(this.revisions.value)
+      });
+      if (this.project !== project) return;
+      this.layout = restored;
+      child('#layout-history').hidden = true;
+      this.selectObject(restored.objects.find(object => object.id === selected?.id));
+      this.feedback.textContent = `已恢复历史内容，新草稿为 r${restored.revision}`;
+      this.showPreview();
+    } catch (error) { this.report(error); }
+    finally { this.setBusy(false); }
+  }
+
+  private async publishDraft() {
+    const {project,layout} = this;
+    if (!project || !layout || this.busy) return;
+    this.setBusy(true);
+    try {
+      const published = await this.api<Publication>(this.path(project,'layout-publications'),'POST',{
+        expected_revision: layout.revision
+      });
+      if (this.project !== project) return;
+      this.publication = published;
+      this.feedback.textContent = `已发布 r${published.layout_revision} · ${published.snapshot_id.slice(0,12)}`;
+    } catch (error) { this.report(error); }
+    finally { this.setBusy(false); }
+  }
+
+  private async start(publication?: Publication) {
     const project = this.project, layout = this.layout;
     if (!project || !layout || this.busy) return;
     this.setBusy(true);
     try {
       const run = await this.api<{ run_id: string }>('/runs', 'POST', {
-        project_id: project.project_id, published_revision_id: project.published_revision_id, layout_revision: layout.revision
+        project_id: project.project_id, published_revision_id: project.published_revision_id,
+        ...(publication ? {layout_snapshot_id: publication.snapshot_id} : {layout_revision: layout.revision})
       });
       this.opened(run.run_id);
     } catch (error) { this.report(error); }
@@ -270,5 +366,6 @@ export class DesignPanel {
     const submit = this.form.querySelector<HTMLButtonElement>('button[type=submit]')!;
     submit.disabled = this.apply.disabled = this.bind.disabled = this.unbind.disabled = busy;
     this.launch.disabled = busy || !this.layout;
+    this.versionButtons();
   }
 }

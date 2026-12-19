@@ -3,13 +3,12 @@
  * @brief 进程管理器入口 — 启动/监控/管理所有子进程。
  *
  * 替代原来的 main_gui.cpp, 不再直接创建窗口实例,
- * 而是通过 QProcess 启动各个独立进程。
+ * 而是通过 ProcessRuntime 启动各个独立进程。
  */
 
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDir>
-#include <QProcess>
 #include <QSurfaceFormat>
 
 #include <spdlog/spdlog.h>

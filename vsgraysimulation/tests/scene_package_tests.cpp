@@ -1,3 +1,5 @@
+#include <vsgraysim/scene_adapter/GeoFrame.h>
+#include <vsgraysim/earth/VoxelSceneDisplay.h>
 #include "../src/earth/VoxelSensorMaterials.h"
 #include "../src/earth/VoxelTerrain.h"
 #include "voxel_earth_fixture.h"
@@ -125,13 +127,13 @@ int main() try {
                     .cast<vsg::StateGroup>()
                     ->children[0]
                     .cast<vsg::VertexIndexDraw>();
-    auto positions = draw->arrays[0]->data.cast<vsg::vec3Array>(),
-         measured = sensor.instances[0].geometry->arrays[0]->data.cast<vsg::vec3Array>();
+    auto positions = draw->arrays[0]->data.cast<vsg::vec3Array>();
+    const auto* measured=&sensor.instances[0].geometry->positions;
     require(positions->size() == measured->size() &&
-                draw->indexCount == sensor.instances[0].geometry->indexCount,
+                draw->indexCount == sensor.instances[0].geometry->indices.size(),
             "sculpt display/sensor topology mismatch");
     for (size_t i = 0; i < positions->size(); ++i)
-        require((*positions)[i] == (*measured)[i], "sculpt display/sensor geometry mismatch");
+        require(simcore::toBody((*positions)[i]) == (*measured)[i], "sculpt display/sensor geometry mismatch");
     auto before = scene->checkpoint();
     brush["amount_m"] = 100;
     rejects([&] {
@@ -249,7 +251,7 @@ int main() try {
         auto reference = VoxelScene::load(expected);
         auto compareRays = [&] {
             for (double dx : {-.75, -.25, .25, .75}) for (double dz : {-.75, -.25, .25, .75}) {
-                const vsg::dvec3 origin{x + dx * cell, 12, z + dz * cell}, down{0,-1,0};
+                const glm::dvec3 origin{x + dx * cell, 12, z + dz * cell}, down{0,-1,0};
                 const auto a = reference->raycast(origin, down, 20), b = restored->raycast(origin, down, 20);
                 const auto c = reference->rigidRaycast(origin, down, 20), d = restored->rigidRaycast(origin, down, 20);
                 require(bool(a) == bool(b) && bool(c) == bool(d) &&

@@ -1,0 +1,7 @@
+include("${CMAKE_CURRENT_SOURCE_DIR}/Dependencies.cmake")
+add_library(vsgraysim_geo_export STATIC raster/GeoTerrainExporter.cpp)
+add_library(vsgraysim::geo_export ALIAS vsgraysim_geo_export)
+target_compile_features(vsgraysim_geo_export PUBLIC cxx_std_17)
+target_include_directories(vsgraysim_geo_export PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
+target_link_libraries(vsgraysim_geo_export PUBLIC vsgraysim_simcore PRIVATE spdlog::spdlog nlohmann_json::nlohmann_json)
+voxel_use_adapter(vsgraysim_geo_export raster)

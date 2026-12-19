@@ -57,6 +57,14 @@
           },
           "grid_size": 501,
           "imagery_size": 2048,
+          "radar_x_params": {
+            "dielectric_real": 5.5,
+            "dielectric_imag": 0.15,
+            "surface_rough": 0.58
+          },
+          "sar_c_params": {
+            "sigma0_db": -17.0
+          },
           "strict": true
         },
         "cell_size_m": 80,
@@ -108,8 +116,9 @@
       ],
       "source": {
         "type": "mesh",
-        "path": "../../models/OceanDemo/test-vessel.vsgb",
-        "max_dimension": 128,
+        "path": "../../models/CG-57/cg57.vsgb",
+        "max_dimension": 384,
+        "units_to_metres": 1,
         "up_axis": "y",
         "fill_interior": true
       },
@@ -117,7 +126,7 @@
         "motion": "prescribed"
       },
       "material": {
-        "density_kg_m3": 400,
+        "density_kg_m3": 108.74694272395267,
         "temperature_k": 294,
         "color_rgba": [
           1,

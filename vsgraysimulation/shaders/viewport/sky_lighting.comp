@@ -1,0 +1,66 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "sky_lighting.glsl"
+
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0, binding=0) uniform sampler2D skyRadiance;
+layout(set=0, binding=1, rgba16f) uniform writeonly image2DArray lighting;
+
+vec4 radiance(vec3 direction) {
+    // Ground and local geometry can contribute in the later indirect pass.
+    // The final sky texel fades across its angular footprint at the horizon.
+    float coverage = clamp(.5 + direction.z * float(textureSize(skyRadiance, 0).y) * (2. / skyPi), 0., 1.);
+    return vec4(textureLod(skyRadiance, skyHemisphereUv(direction), 0.).rgb, 1.) * coverage;
+}
+
+void main() {
+    ivec3 pixel = ivec3(gl_GlobalInvocationID);
+    vec2 uv = (vec2(pixel.xy) + .5) / vec2(imageSize(lighting).xy);
+    float azimuth = uv.x * (2. * skyPi);
+    float elevation = (uv.y - .5) * skyPi;
+    vec3 n = vec3(vec2(cos(azimuth), sin(azimuth)) * cos(elevation), sin(elevation));
+    vec3 tangent = normalize(cross(abs(n.z) < .999 ? vec3(0., 0., 1.) : vec3(1., 0., 0.), n));
+    mat3 basis = mat3(tangent, cross(n, tangent), n);
+    bool diffuse = pixel.z == 0;
+    bool brdf = pixel.z == int(skySpecularLevels) + 1;
+    float roughness = brdf ? uv.y : float(pixel.z - 1) / (skySpecularLevels - 1.);
+    if(!brdf)roughness*=roughness;
+    if (pixel.z == 1) {
+        imageStore(lighting, pixel, radiance(n));
+        return;
+    }
+
+    const uint sampleCount = 96u;
+    vec4 result = vec4(0.);
+    float weight = 0.;
+    float ndotv = uv.x;
+    vec3 v = brdf ? vec3(sqrt(1. - ndotv * ndotv), 0., ndotv) : vec3(0., 0., 1.);
+    for (uint i = 0u; i < sampleCount; ++i) {
+        vec2 point = vec2((float(i) + .5) * ((2. * skyPi) / float(sampleCount)),
+                          float(bitfieldReverse(i)) * 2.3283064365386963e-10);
+        if (diffuse) {
+            float radius = sqrt(point.y);
+            vec3 l = vec3(vec2(cos(point.x), sin(point.x)) * radius, sqrt(1. - point.y));
+            result += radiance(basis * l);
+            weight += 1.;
+            continue;
+        }
+
+        vec3 h = ggxHalfVector(point, roughness);
+        float vdoth = max(dot(v, h), 0.);
+        vec3 l = 2. * vdoth * h - v;
+        if (l.z <= 0.) continue;
+        if (brdf) {
+            float alpha2 = pow(roughness, 4.);
+            float smith = l.z * sqrt(mix(ndotv * ndotv, 1., alpha2)) +
+                          ndotv * sqrt(mix(l.z * l.z, 1., alpha2));
+            float visibility = 2. * l.z * vdoth / max(h.z * smith, 1.e-6);
+            float fresnel = pow(1. - vdoth, 5.);
+            result.rg += vec2(1. - fresnel, fresnel) * visibility;
+        } else {
+            result += radiance(basis * l) * l.z;
+            weight += l.z;
+        }
+    }
+    imageStore(lighting, pixel, result / (brdf ? float(sampleCount) : max(weight, 1.e-6)));
+}

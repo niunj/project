@@ -13,7 +13,7 @@
  *
  * Data is pushed from any thread via `setFrame()` (it only copies the
  * complex RD map into dB float buffers); `render()` issues ImGui calls
- * and must run inside a vsgImGui::RenderImGui callback (UI thread).
+ * and must run inside a PreviewUiCommand callback (UI thread).
  */
 #ifndef VSGRAYSIM_LAYER5_VIS_RADAR_SCOPE_H
 #define VSGRAYSIM_LAYER5_VIS_RADAR_SCOPE_H
@@ -40,7 +40,7 @@ public:
     void setVisible(bool v) { visible_ = v; }
 
     /// Emit all ImGui / ImPlot draw calls for one frame.  Only call from
-    /// within a vsgImGui::RenderImGui callback.  Returns the panel's open
+    /// within a PreviewUiCommand callback.  Returns the panel's open
     /// state (false when the user closed the window via its X button).
     bool render();
 

@@ -26,7 +26,7 @@ public:
     /// A local damage window: ENU-aligned occupancy grid extracted around a
     /// geodetic focus. `occupied` is indexed (z*ny + y)*nx + x.
     struct DamageWindow {
-        vsg::dvec3 min{0,0,0}; double cell=1;
+        glm::dvec3 min{0,0,0}; double cell=1;
         int nx=0, ny=0, nz=0;
         std::vector<bool> occupied;
         /// Per column (nx*nz): original occupied [bottom,top) metre runs.

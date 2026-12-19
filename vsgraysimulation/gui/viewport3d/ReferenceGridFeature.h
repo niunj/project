@@ -35,6 +35,7 @@ public:
     nlohmann::json saveState() const override;
 
 private:
+    void mountCompatibility(ViewportContext&);
     /// 按步长/颜色重建网格线几何与原点轴 (容器保持挂载, 内容原地替换)。
     void rebuild(ViewportContext& ctx);
     /// 采样地形高度重铺网格顶点 (顶点数组原地改写 + dirty)。

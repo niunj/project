@@ -22,8 +22,8 @@ class VoxelTerrainDebris {
 public:
     struct Fragment {
         std::string id;
-        vsg::dvec3 centre;        ///< initial local position (metres)
-        vsg::dvec3 halfExtents;   ///< local AABB half-extents
+        glm::dvec3 centre;        ///< initial local position (metres)
+        glm::dvec3 halfExtents;   ///< local AABB half-extents
         double mass = 0;          ///< kg (volume * material density)
     };
 
@@ -41,7 +41,7 @@ public:
     void step(double dt) { physics_.step(dt); }
 
     /// Current world transform of each spawned fragment.
-    std::vector<vsg::dmat4> transforms() const;
+    std::vector<glm::dmat4> transforms() const;
 
     std::size_t count() const { return fragments_.size(); }
     std::size_t totalVoxels() const { return totalVoxels_; }

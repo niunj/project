@@ -2,11 +2,11 @@
 #include <vsgraysim/earth/VoxelScene.h>
 #include <memory>
 namespace vsgraysim::earth {
-vsg::dmat4 drivenVoxelRotorPose(const VoxelSceneSnapshot&,const VoxelSceneObject&,double leadSeconds=0.);
+glm::dmat4 drivenVoxelRotorPose(const VoxelSceneSnapshot&,const VoxelSceneObject&,double leadSeconds=0.);
 void synchronizeVoxelRotorPoses(VoxelSceneSnapshot&);
-vsg::dmat4 voxelTrackPose(const VoxelSceneSnapshot&,const VoxelSceneObject&,double seconds);
+glm::dmat4 voxelTrackPose(const VoxelSceneSnapshot&,const VoxelSceneObject&,double seconds);
 struct VoxelImpact {
-    vsg::dvec3 point, normal;
+    glm::dvec3 point, normal;
     double closingSpeed=0., impulse=0.;
 };
 struct TerrainCollisionUpdate {
@@ -25,8 +25,8 @@ public:
     void step(const VoxelSceneSnapshot& previous,VoxelSceneSnapshot& candidate);
     TerrainCollisionUpdate detect(VoxelSceneSnapshot& candidate,double maximumContactDistance=.001,
                                   const VoxelSceneSnapshot* previous=nullptr);
-    void impulse(VoxelSceneObject&,uint64_t tick,double step,const vsg::dvec3& point,const vsg::dvec3& impulse);
-    std::optional<VoxelSceneHit> raycast(const VoxelSceneSnapshot&,const vsg::dvec3&,const vsg::dvec3&,double);
+    void impulse(VoxelSceneObject&,uint64_t tick,double step,const glm::dvec3& point,const glm::dvec3& impulse);
+    std::optional<VoxelSceneHit> raycast(const VoxelSceneSnapshot&,const glm::dvec3&,const glm::dvec3&,double);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

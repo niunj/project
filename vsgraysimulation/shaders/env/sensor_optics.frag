@@ -14,18 +14,20 @@ void main() {
     // [判别实验] 恢复原始采样链: 输出=PSF(radColor)，检验 radColor 真实内容
     vec2 texel = 1.0 / ub.elec.zw;
     float sigma = ub.optics.z;
-    // separable 简化: 单 pass 十字 17-tap (水平/垂直各 8) + 中心, 各向同性 PSF
-    float wsum = 0.0;
-    vec3 acc = vec3(0.0);
-    for (int i = -8; i <= 8; ++i) {
-        for (int j = -8; j <= 8; j += 8) {   // 中心列 + 上下稀疏 (十字近似)
-            vec2 off = vec2(float(i), float(j)) * sigma * texel;
-            float w = exp(-dot(off, off) / (2.0 * sigma * sigma * texel.x * texel.y));
-            acc += texture(inTex, vUv + off).rgb * w;
-            wsum += w;
+    vec3 L = texture(inTex, vUv).rgb;
+    if (sigma > 0.0) {
+        float wsum = 0.0;
+        vec3 acc = vec3(0.0);
+        for (int i = -8; i <= 8; ++i) {
+            for (int j = -8; j <= 8; j += 8) {
+                vec2 off = vec2(float(i), float(j)) * sigma * texel;
+                float w = exp(-dot(off, off) / (2.0 * sigma * sigma * texel.x * texel.y));
+                acc += texture(inTex, vUv + off).rgb * w;
+                wsum += w;
+            }
         }
+        L = acc / wsum;
     }
-    vec3 L = acc / wsum;
 
     // cos⁴ 渐晕: 离轴角 θ = atan(r·tanHalfFov), r∈[0,1] 对角归一
     vec2 c = vUv - 0.5;

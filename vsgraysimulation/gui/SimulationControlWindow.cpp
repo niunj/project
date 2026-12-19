@@ -1,5 +1,6 @@
-#include "viewport3d/VoxelSceneFeature.h"
-#include "viewport3d/PlatformMotionFeature.h"
+#include <vsgraysim/earth/VoxelEquipmentRuntime.h>
+#include <vsgraysim/world/WorldRuntime.h>
+#include "native_earth/ProductViewport.h"
 /// @file SimulationControlWindow.cpp
 /// @brief Simulation control implementation (8 个分类 Dock).
 #include "SimulationControlWindow.h"
@@ -15,29 +16,14 @@
 #include "base/ProductWorkflow.h"
 #include "base/PropertySchema.h"
 #include "base/PropertyTreeWidget.h"
-#include "viewport3d/Viewport3DView.h"
-#include "viewport3d/VsgQtWidget.h"
-#include "viewport3d/EnvFeatures.h"   // W2: SkyFeature/CloudFeature/OceanFeature setAtmosphereParams
-#include "viewport3d/EarthView.h"
 #include <vsgraysim/earth/EarthDataService.h>
-#include <simcore/Orientation.h>
 #pragma push_macro("slots")
 #undef slots
-#include <rocky_env/SceneSource.h>
+#include <rocky_env/SensorDesc.h>
 #pragma pop_macro("slots")
-#include <vsg/app/Window.h>
-#include "viewport3d/ViewportConfig.h"
-#include "viewport3d/SceneAudioFeature.h"
-#include "viewport3d/SimulationDisplayFacade.h"
-#include "viewport3d/SceneEntities.h"
-#include "viewport3d/DetectionEffectFeature.h"
-#include "viewport3d/RelationshipVisualFeature.h"
-#include "viewport3d/SensorFovFeature.h"
-#include "viewport3d/ViewportKit.h"
 #include "vsgraysim/broker/SimDataBroker.h"
 #include "vsgraysim/broker/BrokerNet.h"
 
-#include <vsg/maths/vec3.h>
 
 #include <QAction>
 #include <QApplication>
@@ -107,6 +93,8 @@ SimulationControlWindow::SimulationControlWindow(QWidget* parent)
 
     // 中央: 3D 场景预览视口 (雷达回波显示已移除, 由显控软件负责显示)
     preview_viewport_ = new viewport3d::Viewport3DView(this);
+    // Playback and service controls are Qt widgets. This preview has no ImGui producers.
+    preview_viewport_->widget()->setImGuiEnabled(false);
     viewport3d::ViewportConfig initialView;initialView.add("lights");initialView.add("camera_guard");
     preview_viewport_->applyConfig(initialView);
     preview_viewport_->setAutoFrame(true, target_fps_);
@@ -133,17 +121,21 @@ SimulationControlWindow::SimulationControlWindow(QWidget* parent)
             next=std::move(pending_earth_view_);voxel=std::move(pending_voxel_view_);
             time=pending_earth_time_;
         }
-        if(!engine_worker_&&voxel_source_&&voxel_source_->hasPresentationControls()) {
-            for(const auto& sample:voxel_source_->platforms())
+        // Read one completed physics step and its business state atomically.
+        // A queued Qt notification can be older than the simulation owner.
+        const auto local=(!engine_worker_&&voxel_source_)?voxel_source_->worldRuntime()->read():nullptr;
+        if(local&&voxel_source_->hasPresentationControls()) {
+            for(const auto& sample:local->frame->platforms)
                 if(sample.contains("presentation"))presentation.push_back(sample);
             if(!voxel)if(auto* feature=preview_viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene"))
-                if(feature->presentation()!=presentation)voxel=voxel_source_->snapshot();
+                if(feature->presentation()!=presentation)voxel=local->frame->scene;
         }
         if(voxel) {
-            if(!engine_worker_&&voxel_source_){
-                equipmentVisuals=voxel_source_->equipmentVisuals(*voxel);
+            if(local) {
+                voxel=local->frame->scene;
+                equipmentVisuals=local->equipment;
                 if(auto* audio=preview_viewport_->featureAs<viewport3d::SceneAudioFeature>(viewport3d::SceneAudioFeature::kId))
-                    audio->publishLocalBrokerState(voxel_source_->presentationState(*voxel));
+                    audio->publishLocalBrokerState(local->frame->presentation);
             }
             try{if(auto* feature=preview_viewport_->featureAs<viewport3d::VoxelSceneFeature>("voxel_scene"))feature->bindSnapshot(voxel,std::move(presentation),std::move(equipmentVisuals));preview_viewport_->context().setSimulationTime(voxel->timeSeconds());}
             catch(const std::exception& error){spdlog::warn("Published voxel viewport: {}",error.what());playing_=false;statusBar()->showMessage(tr("体素视图同步失败：%1").arg(QString::fromUtf8(error.what())));}
@@ -179,11 +171,18 @@ SimulationControlWindow::SimulationControlWindow(QWidget* parent)
     splitter->addWidget(playback_host_);
     splitter->setStretchFactor(0, 2);
     setCentralWidget(splitter);
+    viewport3d::installNativeVoxelOutput(*preview_viewport_);
+    connect(preview_viewport_,&viewport3d::Viewport3DView::outputStatusChanged,this,
+        [this](const QString& backend,const QString& detail) {
+            if(!detail.isEmpty())statusBar()->showMessage(
+                backend==QStringLiteral("native_vulkan")?tr("全球瓦片加载异常 · %1").arg(detail):
+                    tr("已切换兼容视口 · %1").arg(detail),5000);
+        });
 
-    connect(preview_viewport_, &viewport3d::Viewport3DView::vsgReady, this, [this]() {
+    connect(preview_viewport_, &viewport3d::Viewport3DView::viewportReady, this, [this]() {
         statusBar()->showMessage(tr("3D 预览视口就绪"), 2000);
         // W2: 视口就绪后还原场景里的细粒度大气参数到 rocky_env 模块
-        // (loadScenarioFile 可能在 vsgReady 前调用, 特性未挂载时跳过; 此处确保下发)。
+        // (loadScenarioFile 可能在 viewportReady 前调用, 特性未挂载时跳过; 此处确保下发)。
         applyAtmosphereFromScenario();
         if(pending_voxel_initialization_)QTimer::singleShot(0,this,&SimulationControlWindow::onInitSimulation);
     });
@@ -240,7 +239,7 @@ SimulationControlWindow::SimulationControlWindow(QWidget* parent)
             statusBar()->showMessage(tr("请输入运行会话 ID，例如 r1"), 5000);
             return;
         }
-        connectSimulationService(QUrl("http://127.0.0.1:8765"), run);
+        connectSimulationService(QUrl(qEnvironmentVariable("VSGRAYSIM_SERVICE_URL", "http://127.0.0.1:8765")), run);
     });
     if (log_panel_) log_panel_->info(tr("仿真控制软件启动"));
     spdlog::info("SimulationControlWindow: built ({}x{})", width(), height());
@@ -278,12 +277,12 @@ void SimulationControlWindow::startVoxelWorker(const QString& path) {
 }
 void SimulationControlWindow::connectSimulationService(const QUrl& endpoint, const QString& run) {
     if (engine_worker_) return;
-    auto* dock = new QDockWidget(tr("在线平台与装备"), this);
+    auto* dock = new QDockWidget(tr("在线平台与控制"), this);
     service_dock_ = dock;
     dock->setObjectName("simulation_service_console");
     engine_worker_ = std::make_unique<SimulationWorkerClient>(this);
     engine_worker_->setObjectName("simulation_engine_supervisor");
-    auto* devices = new SimulationServicePanel(*engine_worker_, dock);
+    auto* devices = new SimulationServicePanel(*engine_worker_, endpoint, run, dock);
     dock->setWidget(devices);
     addDockWidget(Qt::LeftDockWidgetArea, dock);
     engine_worker_->changed = [this, devices](const auto& status) {
@@ -316,7 +315,8 @@ void SimulationControlWindow::acceptWorkerStatus(const nlohmann::json& s) {
             const auto& a=earth.at("geo_anchor");
             config.add("rocky_map",{{"map_json",earth.at("earth").at("map")},{"lat",a.at("lat")},{"lon",a.at("lon")},{"alt",a.at("alt")},{"scene_context",true},{"cloud_objects",true},{"background_loading",true}});
             auto sky=earth.value("atmosphere",nlohmann::json::object());sky.update(earth.value("utc_origin",nlohmann::json::object()));sky["cover"]=0;sky["cumulus_count"]=0;sky["time_scale"]=1;
-            config.add("rocky_sky",sky);config.add("rocky_cloud",sky);
+            config.add("rocky_sky",sky);
+            config.add("rocky_cloud",earth.value("clouds",sky));
             nlohmann::json p={{"external_only",true},{"terrain_display_paging",earth.value("terrain_display_paging",false)}};if(earth.contains("voxel_camera"))p["camera_local"]=earth.at("voxel_camera");config.add("voxel_scene",p);config.add(viewport3d::ScenePlatformMotion::kId);
             config.add("engagement_visual");
             config.add("trail");
@@ -840,6 +840,13 @@ void SimulationControlWindow::buildProductDocks()
 void SimulationControlWindow::buildProductMenuItems(QMenuBar* mb)
 {
     auto* mSim = mb->addMenu(tr("&仿真"));
+    if(preview_viewport_->hasOutput()) {
+        auto* native=mSim->addAction(tr("原生 Vulkan 体素视口"));
+        native->setCheckable(true);
+        native->setChecked(true);
+        native->setStatusTip(tr("关闭时在兼容视口显示既有的装备专用图层"));
+        connect(native,&QAction::toggled,preview_viewport_,&viewport3d::Viewport3DView::setOutputEnabled);
+    }
     auto* audio=mSim->addAction(tr("场景音效"));
     audio->setCheckable(true);
     connect(audio,&QAction::toggled,this,[this](bool on){
@@ -962,21 +969,21 @@ void SimulationControlWindow::updateSim3DVisuals()
                                    : nlohmann::json::array();
 
     // 构建 name → 世界位置/速度方向的索引 (仅存活平台参与交战/轨迹)。
-    std::map<std::string, vsg::vec3> plat_pos;
-    std::map<std::string, vsg::dvec3> plat_vel;
-    std::map<std::string, vsg::dquat> plat_rotation;
+    std::map<std::string, glm::vec3> plat_pos;
+    std::map<std::string, glm::dvec3> plat_vel;
+    std::map<std::string, glm::dquat> plat_rotation;
     for (const auto& p : platforms) {
         if (!p.value("alive", true)) continue;
         const auto& pp = p["position"];
         if (pp.size() < 3) continue;
         const std::string nm = p.value("name", std::string());
-        plat_pos[nm] = vsg::vec3(
+        plat_pos[nm] = glm::vec3(
             float(pp[0].get<double>()), float(pp[1].get<double>()),
             float(pp[2].get<double>()));
         const auto qr=p.value("rotation",nlohmann::json::array());
-        plat_rotation[nm]=qr.size()==4 ? simcore::normalized(vsg::dquat(
-            qr[0].get<double>(),qr[1].get<double>(),qr[2].get<double>(),qr[3].get<double>())) :
-            simcore::headingRotation(p.value("yaw",0.0),p.value("pitch",0.0),p.value("roll",0.0));
+
+        plat_rotation[nm]=qr.size()==4 ? simcore::unitBodyQuat(glm::dquat(qr[3].get<double>(),qr[0].get<double>(),qr[1].get<double>(),qr[2].get<double>())) :
+            simcore::bodyHeading(p.value("yaw",0.0),p.value("pitch",0.0),p.value("roll",0.0));
         if (p.contains("velocity") && p["velocity"].is_array() &&
             p["velocity"].size() >= 3) {
             const auto& vv = p["velocity"];
@@ -1003,7 +1010,7 @@ void SimulationControlWindow::updateSim3DVisuals()
                 o.value("name", std::string()) == pname ||
                 o.value("id", std::string()) == pname) { jo = o; break; }
         const auto& pos = p["position"];
-        const vsg::dvec3 wpos(pos[0].get<double>(), pos[1].get<double>(),
+        const glm::dvec3 wpos(pos[0].get<double>(), pos[1].get<double>(),
                               pos[2].get<double>());
         const int fi = facInt(jo.value("faction", std::string("")));
         const std::string cat = p.value("category", std::string());
@@ -1011,7 +1018,7 @@ void SimulationControlWindow::updateSim3DVisuals()
         // 平台标注 (红方导弹 / 蓝方坦克 / 蓝方飞机 ...)。
         viewport3d::RelationshipVisualFeature::Marker m;
         m.id = pname;
-        m.pos = vsg::vec3(float(wpos.x), float(wpos.y), float(wpos.z));
+        m.pos = glm::vec3(float(wpos.x), float(wpos.y), float(wpos.z));
         m.faction = fi;
         m.label = facText(fi) + catText(cat);
         markers.push_back(m);
@@ -1019,7 +1026,9 @@ void SimulationControlWindow::updateSim3DVisuals()
         // 探测特效: 范围随健康状态动态缩放 (性能衰减 → 探测距离缩短)。
         const double health = std::max(0.0, p.value("health", 1.0));
         const double range_scale = 0.5 + 0.5 * health;
-        const double yaw0=simcore::headingAngles(plat_rotation[pname]).x;
+
+        const double yaw0=simcore::bodyHeadingAngles(plat_rotation[pname]).x;
+
         for (const auto& js : sensors) {
             if (js.value("platform_object", std::string()) != pname) continue;
             const auto ap = js.value("aperture", nlohmann::json::object());
@@ -1156,18 +1165,18 @@ void SimulationControlWindow::updateSim3DVisuals()
             const auto pp = plat_pos.find(plat);
             if (pp == plat_pos.end()) continue;   // 平台不在场/被摧毁: 视锥消失
             const auto ap = js.value("aperture", nlohmann::json::object());
-            vsg::dvec3 off(0, 2.0, 0), dir(0, 0, 1);
+            glm::dvec3 off(0, 2.0, 0), dir(0, 0, 1);
             const auto po = ap.value("position_offset", nlohmann::json::array());
             if (po.is_array() && po.size() == 3)
-                off = vsg::dvec3(po[0].get<double>(), po[1].get<double>(),
+                off = glm::dvec3(po[0].get<double>(), po[1].get<double>(),
                                  po[2].get<double>());
             const auto dr = ap.value("direction", nlohmann::json::array());
             if (dr.is_array() && dr.size() == 3)
-                dir = vsg::dvec3(dr[0].get<double>(), dr[1].get<double>(),
+                dir = glm::dvec3(dr[0].get<double>(), dr[1].get<double>(),
                                  dr[2].get<double>());
             const auto rotation=plat_rotation[plat];
             viewport3d::SensorFovFeature::WorldFov f;
-            f.origin = vsg::dvec3(pp->second) + rotation*off;
+            f.origin = glm::dvec3(pp->second) + rotation*off;
             f.fwd = rotation*dir;
             f.fov_h = ap.value("fov_horizontal", 60.0);
             f.fov_v = ap.value("fov_vertical", 30.0);
@@ -1222,8 +1231,8 @@ void SimulationControlWindow::updateSim3DVisuals()
         const auto throttle=inputs.value("throttle",0.);
         if(throttle<=.73)continue;
         const auto attitude=plat_rotation[name];
-        plumes.push_back({"jet:"+name,pos->second+vsg::vec3(attitude*vsg::dvec3(offset[0].get<double>(),offset[1].get<double>(),offset[2].get<double>())),
-            vsg::vec3(attitude*vsg::dvec3(0,0,-1)),factionOf(name),true,
+        plumes.push_back({"jet:"+name,pos->second+glm::vec3(attitude*glm::dvec3(offset[0].get<double>(),offset[1].get<double>(),offset[2].get<double>())),
+            glm::vec3(attitude*glm::dvec3(0,0,-1)),factionOf(name),true,
             float(std::clamp((throttle-.73)/.27,0.,1.)),.54f});
     }
     // 损伤冒烟: 健康度 < 0.6 的存活平台持续冒烟 (损伤越重烟越大)。
@@ -1272,17 +1281,17 @@ void SimulationControlWindow::updateSim3DVisuals()
             pl.id      = iname;
             pl.pos     = ip->second;
             auto vd    = plat_vel.find(iname);
-            if (vd!=plat_vel.end() && vsg::length(vd->second)>1e-3)
-                pl.dir=vsg::vec3(vsg::normalize(vd->second));
+            if (vd!=plat_vel.end() && glm::length(vd->second)>1e-3)
+                pl.dir=glm::vec3(glm::normalize(vd->second));
             pl.faction = factionOf(iname);
             plumes.push_back(pl);
         }
         // 命中: 一次性爆炸 (幂等), 爆炸点取拦击弹命中位置。
         if (impacted && (ip != plat_pos.end() || tp != plat_pos.end()) && !impact_handled_.count(iname)) {
             impact_handled_.insert(iname);
-            const vsg::vec3 pos = (ip != plat_pos.end()) ? ip->second
+            const glm::vec3 pos = (ip != plat_pos.end()) ? ip->second
                                  : (tp != plat_pos.end()) ? tp->second
-                                                          : vsg::vec3(0, 0, 0);
+                                                          : glm::vec3(0, 0, 0);
             sim_facade_->addImpact(pos, factionOf(iname));
             // 命中但未摧毁 → 脱靶标注 (落点 X 标记)。
             if (!tdestroyed && !miss_handled_.count(iname)) {
@@ -1308,7 +1317,7 @@ void SimulationControlWindow::updateSim3DVisuals()
         const auto id=p.value("platform_id",uint32_t(0));
         const auto velocity=plat_vel.find(name);
         sim_facade_->addTrailPoint(id?std::to_string(id):name,{point[0].get<double>(),point[1].get<double>(),point[2].get<double>()},
-            factionOf(name),trailTime,velocity==plat_vel.end()?std::nullopt:std::optional<vsg::dvec3>(velocity->second));
+            factionOf(name),trailTime,velocity==plat_vel.end()?std::nullopt:std::optional<glm::dvec3>(velocity->second));
     }
 
     // ---- 位姿桥接: 平台快照位姿 → 3D 实体节点 (playback 外部驱动口) ----
@@ -1331,7 +1340,9 @@ void SimulationControlWindow::updateSim3DVisuals()
             const auto& q=p["rotation"];
             sim_facade_->updateEntityPose(QString::fromStdString(oid),
                 {pp[0].get<double>(),pp[1].get<double>(),pp[2].get<double>()},
-                vsg::dquat(q[0].get<double>(),q[1].get<double>(),q[2].get<double>(),q[3].get<double>()));
+
+                glm::dquat(q[3].get<double>(),q[0].get<double>(),q[1].get<double>(),q[2].get<double>()));
+
         } else sim_facade_->updateEntityPose(QString::fromStdString(oid),
             pp[0].get<double>(),pp[1].get<double>(),pp[2].get<double>(),p.value("yaw",0.0));
     }
@@ -1384,8 +1395,8 @@ void SimulationControlWindow::onInitSimulation() try
     bus_.reset(); data_source_.reset(); platform_mgr_.reset();voxel_source_.reset();
     sim_.stop();
     setServiceOnline(false);
-    if(preview_viewport_ && preview_viewport_->context().window())
-        sim_.setSensorDevice(preview_viewport_->context().window()->getOrCreateDevice());
+    if(preview_viewport_ && preview_viewport_->isReady())
+        sim_.setSensorDevice(preview_viewport_->context().sensorDevice());
 
     // 重新初始化: 清空装备注册表 (新场景的装备在首帧后重新注册)
     EquipmentRegistry::instance().clear();
@@ -1399,14 +1410,21 @@ void SimulationControlWindow::onInitSimulation() try
     const std::string obj_path = resolveConfigPath(obj_path_q);
 
     if(scenario_data_.value("format",std::string())=="earth-scene-topic-v1") {
-        voxel_source_=std::make_shared<VoxelEquipmentSource>(VoxelSceneProject::open(obj_path),preview_viewport_->context().window()->getDevice());
-        buildTimingBus();sim_inited_=true;playing_=false;
+        auto project=engine::projects().open(obj_path);
+        // Establish the new broker epoch before the initial geometry is published.
+        const auto name=QFileInfo(scenario_path_).fileName().toStdString();
+        BrokerNet::instance().setSimMeta(name,0,0,false);
+        voxel_source_=engine::createRun(std::move(project),nlohmann::json::object(),{},preview_viewport_->context().sensorDevice());
+        simulation_step_=voxel_source_->fixedStep();
+        BrokerNet::instance().setSimMeta(name,voxel_source_->snapshot()->timeSeconds(),0,false);
+        BrokerNet::instance().setFlightControlAvailable(voxel_source_->hasPresentationControls());
+        sim_inited_=true;playing_=false;
         const auto initial=voxel_source_->snapshot();sim_time_=initial->timeSeconds();frames_=0;
         {std::lock_guard lock(earth_view_mutex_);pending_voxel_view_=initial;}
         backend_description_=tr("GPU 体素多装备 · 正式仿真源");equipment_registered_=true;
         setPlaybackEnabled(true);setFlowStage(1);setServiceOnline(true);
         if(act_record_)act_record_->setEnabled(false);if(act_replay_)act_replay_->setEnabled(false);
-        if(sb_earth_)sb_earth_->setText(tr("台北新数据 · 体素真值"));
+        if(sb_earth_)sb_earth_->setText(tr("当前工程 · 体素真值"));
         updateStatusLabels();updateEquipmentTable();
         statusBar()->showMessage(tr("体素场景和装备已上线；在原显控中发现并链接后播放"),6000);return;
     }
@@ -1481,7 +1499,7 @@ void SimulationControlWindow::onInitSimulation() try
     if (preview_viewport_) preview_viewport_->context().setSimulationTime(0.0);
     frames_ = 0;
 
-    if (sim_.init(cfg)) {
+    if (sim_.initHeadless(cfg)) {
         sim_inited_ = true;
         backend_description_ = sim_.gpuSensorBackendActive() ? tr("GPU 测量") : tr("CPU 参考");
         setPlaybackEnabled(true);
@@ -1505,6 +1523,7 @@ void SimulationControlWindow::onInitSimulation() try
     backend_description_.clear();
     setServiceOnline(false);
     if (bus_) bus_->stop();
+    if (voxel_source_) voxel_source_->stop();
     setPlaybackEnabled(false);
     if (log_panel_) log_panel_->error(tr("初始化失败: %1").arg(e.what()));
     statusBar()->showMessage(tr("初始化失败: %1").arg(e.what()),5000);
@@ -1534,7 +1553,7 @@ void SimulationControlWindow::loadScenarioFile(const QString& path)
     if(candidate.value("format",std::string())=="earth-scene-topic-v1"||candidate.value("format",std::string())=="vsgraysim-scene-package-v1") {
         if(!std::getenv("VSGRAYSIM_INPROCESS_REFERENCE")){scenario_path_=QFileInfo(path).absoluteFilePath();scenario_data_={{"format","earth-scene-topic-v1"}};startVoxelWorker(scenario_path_);return;}
         try {
-            const auto project=VoxelSceneProject::open(path.toStdString());project.equipmentConfig();
+            const auto project=engine::projects().open(path.toStdString());project.equipmentConfig();
             auto config=viewport3d::ViewportConfig::fromTopicFile(project.path,"earth_display");
             config.remove("voxel_scene");nlohmann::json external={{"external_only",true}};
             if(project.packageManifest.contains("terrain_pages"))external["terrain_display_paging"]=true;
@@ -1557,7 +1576,7 @@ void SimulationControlWindow::loadScenarioFile(const QString& path)
     updateSceneProperties();
     if (preview_viewport_) updateSim3DVisuals();   // 首次装载即刷新 3D 探测特效 + 平台标注
     // 3D 预览: 门面内部构建 (实体+地形+视锥; geo_anchor 重锚在门面装载路径);
-    // vsgReady 前自动排队。
+    // viewportReady 前自动排队。
     if (sim_facade_) {
         sim_facade_->clearEngagements();   // 重置交战/爆炸/残骸
         sim_facade_->clearTrails();        // 重置轨迹拖尾
@@ -1572,7 +1591,7 @@ void SimulationControlWindow::loadScenarioFile(const QString& path)
 
 // W2: 把场景 JSON 里的细粒度大气参数还原下发到 preview_viewport_ 的 rocky_env 模块。
 // 场景设计软件导出的 atmosphere JSON 含 cloud_cover/cloud_base/rain/snow/visibility/
-// wind_speed/wind_az/sun_el/sun_az/wave_height; 此处在视口就绪后经 vsgReady 一次性下发。
+// wind_speed/wind_az/sun_el/sun_az/wave_height; 此处在视口就绪后经 viewportReady 一次性下发。
 // 视口特性未挂载时各 featureAs 返回 nullptr, setAtmosphereParams 为空操作, 安全跳过。
 void SimulationControlWindow::applyAtmosphereFromScenario()
 {
@@ -1597,15 +1616,7 @@ void SimulationControlWindow::applyAtmosphereFromScenario()
     p["wave_height"] = atm.value("wave_height", 0.0);
     p["cover"]       = atm.value("cloud_cover", 0.5);
 
-    if (auto* sky = preview_viewport_->featureAs<viewport3d::SkyFeature>(viewport3d::SkyFeature::kId))
-        sky->setAtmosphereParams(p);
-    if (auto* cloud = preview_viewport_->featureAs<viewport3d::CloudFeature>(viewport3d::CloudFeature::kId))
-        cloud->setAtmosphereParams(p);
-    if (auto* ocean = preview_viewport_->featureAs<viewport3d::OceanFeature>(viewport3d::OceanFeature::kId))
-    {
-        auto sea=p;sea.update(scenario_data_.value("ocean",nlohmann::json::object()));
-        ocean->setAtmosphereParams(sea);
-    }
+    preview_viewport_->updateEnvironment(p,scenario_data_.value("ocean",nlohmann::json::object()));
 }
 
 // ---------------------------------------------------------------------------
@@ -1615,19 +1626,6 @@ void SimulationControlWindow::buildTimingBus()
 {
     // 时序子系统: 固定步长主循环, 装备数据源作为其子系统被调度
     bus_ = std::make_unique<TimingBus>();
-    if(voxel_source_) {
-        // Naming/resetting a run clears BrokerNet's previous Earth context.
-        // Do that before the source publishes its initial canonical geometry.
-        BrokerNet::instance().setSimMeta(QFileInfo(scenario_path_).fileName().toStdString(),0,0,false);
-        if(!voxel_source_->initialize(nlohmann::json::object()))throw std::runtime_error(voxel_source_->diagnostics().value("error",std::string("voxel equipment initialization failed")));
-        simulation_step_=voxel_source_->fixedStep();bus_->configureFixedStep(simulation_step_.load(),1);
-        bus_->registerSubsystem(voxel_source_,0);
-        if(!bus_->initialize())throw std::runtime_error("voxel timing source initialization failed");
-        bus_->start();bus_->setPaused(true);
-        BrokerNet::instance().setSimMeta(QFileInfo(scenario_path_).fileName().toStdString(),voxel_source_->snapshot()->timeSeconds(),0,false);
-        BrokerNet::instance().setFlightControlAvailable(voxel_source_->hasPresentationControls());return;
-    }
-    simulation_step_.store(sim_.config().frame_dt);
     bus_->configureFixedStep(sim_.config().frame_dt,1);
     bus_->setMaxFrames(sim_.config().max_frames);
     bus_->setMaxSimTime(sim_.config().total_duration);
@@ -1793,7 +1791,7 @@ void SimulationControlWindow::setPlaybackEnabled(bool running)
 void SimulationControlWindow::onPlayPause()
 {
     if(engine_worker_){if(sim_inited_)engine_worker_->command(engine_worker_->status().value("run_requested",playing_.load())?"pause":"play");return;}
-    if (!sim_inited_ || !bus_) return;
+    if (!sim_inited_ || (!bus_&&!voxel_source_)) return;
     if (replay_active_) {               // 回放期间禁止实时播放
         statusBar()->showMessage(tr("回放进行中，请先停止回放"), 3000);
         if (log_panel_) log_panel_->warn(tr("回放进行中, 无法播放实时仿真"));
@@ -1803,11 +1801,12 @@ void SimulationControlWindow::onPlayPause()
     btn_play_->setText(playing_ ? tr("⏸ 暂停") : tr("▶ 播放"));
     {
         std::lock_guard<std::mutex> lk(sim_mtx_);   // 与工作线程的推进互斥
-        if (!bus_->isRunning()) {           // 停止后重新启动
+        if (bus_&&!bus_->isRunning()) {           // 停止后重新启动
             bus_->start();
         }
         setServiceOnline(true);            // 回放结束后总线可能仍在暂停，但服务已下线
-        bus_->setPaused(!playing_.load());  // 时序子系统控制播放/暂停
+        if(voxel_source_)voxel_source_->setPaused(!playing_.load());
+        else bus_->setPaused(!playing_.load());  // 时序子系统控制播放/暂停
     }
     if (playing_) {
         setFlowStage(2);
@@ -1822,7 +1821,7 @@ void SimulationControlWindow::onPlayPause()
 void SimulationControlWindow::onStepOnce()
 {
     if(engine_worker_){if(sim_inited_)engine_worker_->command("step");return;}
-    if (!sim_inited_ || !bus_) return;
+    if (!sim_inited_ || (!bus_&&!voxel_source_)) return;
     if (replay_active_) {
         if (log_panel_) log_panel_->warn(tr("回放进行中, 单步不可用"));
         return;
@@ -1831,12 +1830,14 @@ void SimulationControlWindow::onStepOnce()
     btn_play_->setText(tr("▶ 播放"));
     {
         std::lock_guard<std::mutex> lk(sim_mtx_);   // 与工作线程互斥后手动推进一步
-        if (!bus_->isRunning()) bus_->start();
+        if (bus_&&!bus_->isRunning()) bus_->start();
         setServiceOnline(true);
-        bus_->setPaused(false);             // tick() 在暂停时直接返回
+        if(voxel_source_)voxel_source_->setPaused(false);
+        else bus_->setPaused(false);             // tick() 在暂停时直接返回
         pollControlCommandsWorker();       // 单步也先装订请求，避免与工作线程时序不同
         advanceOneFrame();
-        bus_->setPaused(true);
+        if(voxel_source_)voxel_source_->setPaused(true);
+        else bus_->setPaused(true);
     }
     if (log_panel_) log_panel_->info(tr("单步推进一帧"));
 }
@@ -1849,7 +1850,8 @@ void SimulationControlWindow::onStop()
     btn_play_->setText(tr("▶ 播放"));
     {
         std::lock_guard<std::mutex> lk(sim_mtx_);   // 等待在途推进结束后停止
-        if (bus_) bus_->stop();             // -> 数据服务下线
+        if(voxel_source_)voxel_source_->stop();
+        else if (bus_) bus_->stop();             // -> 数据服务下线
         if (platform_mgr_) platform_mgr_->resetFlightControls();
         BrokerNet::instance().setFlightControlAvailable(false);
     }
@@ -1862,15 +1864,15 @@ void SimulationControlWindow::onStop()
 
 void SimulationControlWindow::advanceOneFrame()
 {
-    if (!bus_) return;
+    if (!bus_&&!voxel_source_) return;
     // 定步长 (已去倍速): 步长终身恒为 1/target_fps (与 buildTimingBus 初始配置一致),
     // 仿真时间 = 帧数 × dt, 严格确定, 不受墙钟抖动影响。
     // 调用方须持 sim_mtx_ (仿真工作线程或 UI 单步)。
     const auto t0 = std::chrono::steady_clock::now();
-    const bool keepRunning=bus_->tick();
+    const bool keepRunning=voxel_source_?voxel_source_->tick(playing_.load()):bus_->tick();
     pushFrameMs(std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count());
-    if(voxel_source_&&voxel_source_->isHealthy()) {
+    if(voxel_source_&&keepRunning) {
         auto state=voxel_source_->snapshot();sim_time_=state->timeSeconds();frames_.fetch_add(1);
         std::lock_guard lock(earth_view_mutex_);pending_voxel_view_=std::move(state);
     }
@@ -1884,9 +1886,10 @@ void SimulationControlWindow::advanceOneFrame()
         frames_.fetch_add(1);
         pending_register_ = true;       // 首帧后把装备注册到注册表 (UI 线程执行)
     }
-    if (!keepRunning || (data_source_ && !data_source_->lastTickOk()) || (voxel_source_&&!voxel_source_->isHealthy())) {
+    if (!keepRunning || (data_source_ && !data_source_->lastTickOk())) {
         playing_=false;
-        bus_->stop();
+        if(voxel_source_)voxel_source_->stop();
+        else bus_->stop();
         if (platform_mgr_) platform_mgr_->resetFlightControls();
         BrokerNet::instance().setFlightControlAvailable(false);
     }
@@ -2266,7 +2269,7 @@ void SimulationControlWindow::updateEngagementLoopWorker()
     EngagementRequest req;
     while (broker.pollEngagement(&req)) {
         if (!req.fire) continue;
-        const vsg::dvec3 pos{req.target_x, req.target_y, req.target_z};
+        const glm::dvec3 pos{req.target_x, req.target_y, req.target_z};
         const uint32_t target = platform_mgr_->requestEngagement(pos, req.gate_m, sim_time_);
         std::lock_guard<std::mutex> lk(log_mtx_);
         log_queue_.push_back({0, target != 0
@@ -2330,7 +2333,7 @@ void SimulationControlWindow::startSimWorker()
                 // 与原单线程同序: 先消费命令, 再交战闭环, 最后定步长推进。
                 // 持锁与重新初始化/单步/停止互斥。
                 std::lock_guard<std::mutex> lk(sim_mtx_);
-                if (sim_inited_ && bus_ && !replay_active_) {
+                if (sim_inited_ && (bus_||voxel_source_) && !replay_active_) {
                     pollControlCommandsWorker();
                     updateEngagementLoopWorker();
                     if (playing_) advanceOneFrame();
@@ -2476,7 +2479,8 @@ void SimulationControlWindow::startReplay()
         btn_play_->setText(tr("▶ 播放"));
         {
             std::lock_guard<std::mutex> lk(sim_mtx_);
-            bus_->setPaused(true);
+            if(voxel_source_)voxel_source_->setPaused(true);
+            else if(bus_)bus_->setPaused(true);
         }
         if (log_panel_)
             log_panel_->warn(tr("实时仿真已暂停 (回放接管数据分发)"));

@@ -470,6 +470,15 @@ void ImageDisplayPanel::tick(EquipmentSession* session) {
     input.isarDynamicRangeDb=d_->isarSpan->value();
     if(d_->type==SensorType::IR){input.ir=session->irSnapshot();if(!input.ir&&session->ir())input.ir=std::make_shared<IrFrame>(*session->ir());}
     if(d_->type==SensorType::VIS){input.vis=session->visSnapshot();if(!input.vis&&session->vis())input.vis=std::make_shared<VisFrame>(*session->vis());}
+    const auto vis=input.vis;
+    const bool cameraRgb=vis&&vis->camera&&!vis->camera->srgb.empty();
+    const bool colorPreview=vis&&(vis->hasLinearRgb()||cameraRgb);
+    if(d_->type==SensorType::VIS){
+        d_->palette->setEnabled(!colorPreview);
+        d_->contrast->setEnabled(!colorPreview);
+        d_->palette->setToolTip(cameraRgb?tr("相机 ISP 的 sRGB 产品"):
+                                colorPreview?tr("RGB 三通道共用显示曝光"):QString());
+    }
     if(d_->type==SensorType::SAR){
         input.sar=session->sarSnapshot();if(!input.sar&&session->sar())input.sar=std::make_shared<SarFrame>(*session->sar());
         if(input.focusedIsarOnly&&(!input.sar||!input.sar->hasFocusedIsar())){
@@ -507,12 +516,24 @@ void ImageDisplayPanel::tick(EquipmentSession* session) {
                 "background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 black,stop:1 white);":
                 "background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 black,stop:0.333 red,stop:0.667 yellow,stop:1 white);");
         }else if(d_->type==SensorType::SAR){kind=out.localSpectrum?tr("SAR 距离–多普勒预览（未聚焦）"):out.stage==0?tr("SAR 原始回波 · 快时间 × 脉冲（未聚焦）"):out.stage==1?tr("SAR 距离压缩（未聚焦）"):out.stage==2?tr("SAR 距离-多普勒（未聚焦）"):tr("SAR 复数产品（未声明聚焦）");d_->units=tr("|IQ| 相对幅度");}
-        else {kind=d_->type==SensorType::IR?tr("红外"):tr("可见光");d_->units=out.stage<=2?tr("W/m²/sr"):out.stage==3?tr("满阱比例"):tr("归一化 DN");}
+        else {
+            kind=d_->type==SensorType::IR?tr("红外"):colorPreview?tr("可见光 RGB"):tr("可见光");
+            d_->units=out.stage<=2?tr("W/m²/sr"):out.stage==3?tr("满阱比例"):tr("归一化 DN");
+            if(vis&&vis->camera) {
+                if(out.stage==2)d_->units=tr("W/m²");
+                if(out.stage==3)d_->units=tr("DN");
+                if(out.stage==4)d_->units=tr("sRGB");
+            }
+        }
         d_->summary=tr("%1 · P%2 · 帧 %3 · t=%4 s · %5×%6 · [%7, %8] %9 · 后台 %10 ms").arg(kind).arg(out.stage).arg(out.frame).arg(out.time,0,'f',3).arg(out.width).arg(out.height).arg(out.minimum,0,'g',5).arg(out.maximum,0,'g',5).arg(d_->units).arg(out.processingMs,0,'f',2);
         if(out.fovRadians>0&&out.exposureSeconds>0)
             d_->summary+=tr(" · 水平视场 %1° · 积分 %2 ms").arg(out.fovRadians*180/3.141592653589793,0,'f',1).arg(out.exposureSeconds*1000,0,'f',1);
         if(out.bandMaxMicrons>out.bandMinMicrons&&out.bandMinMicrons>0)
             d_->summary+=tr(" · %1–%2 μm").arg(out.bandMinMicrons,0,'g',3).arg(out.bandMaxMicrons,0,'g',3);
+        if(vis&&vis->camera)
+            d_->summary+=tr(" · %1 位 · 增益 %2× · 曝光 %3 点采样")
+                .arg(unsigned(vis->camera->adc_bits)).arg(vis->camera->analog_gain,0,'g',3)
+                .arg(vis->camera->exposure_samples);
         metrics(this,out,d_->processor.coalesced());
     }
     d_->status->setText(stateText(session)+" · "+d_->summary);

@@ -2,7 +2,7 @@
 # Qt6 GUI front-end for vsgraysim
 #
 # Module windows GUI:
-#   - Qt6 Widgets (dark theme) instead of the old vsgImGui front-end
+#   - Qt6 Widgets (dark theme) instead of the old ImGui front-end
 #   - Launcher (start page) -> 6 process executables (defined in app/)
 #
 # This CMakeLists.txt builds 2 shared components:
@@ -17,6 +17,7 @@
 # -----------------------------------------------------------------------------
 # gui/base: 三软件共用基础 UI 库 (主题/控件工厂/Dock 构建/窗口基类)
 # -----------------------------------------------------------------------------
+add_subdirectory(native_earth)
 set(BASE_UI_SOURCES
     base/ThemeManager.cpp
     base/WidgetFactory.cpp
@@ -26,8 +27,7 @@ set(BASE_UI_SOURCES
 )
 
 set(GUI_SOURCES
-    LauncherWindow.cpp
-    HealthPanel.cpp
+    base/DesktopApplication.cpp
     SceneDesignerWindow.cpp
     voxel/SmartDeploymentPanel.cpp
     voxel/ModelLibraryDialog.cpp
@@ -75,60 +75,7 @@ set(GUI_SOURCES
 )
 
 # -----------------------------------------------------------------------------
-# viewport3d: 三软件共用 3D 视口库 (可配置特性组装, 见 gui/viewport3d/)
-#
-# 用 OBJECT 库而非 STATIC: 特性的静态注册器 (VSGVP_REGISTER_FEATURE 全局对象)
-# 若打进归档可能被链接器当未引用符号剥离, OBJECT 库目标文件直接链入可执行体。
-# -----------------------------------------------------------------------------
-set(VIEWPORT3D_SOURCES
-    viewport3d/VsgQtWidget.cpp
-    viewport3d/ViewportKit.cpp
-    viewport3d/ViewportContext.cpp
-    viewport3d/FeatureRegistry.cpp
-    viewport3d/ViewportConfig.cpp
-    viewport3d/Viewport3DView.cpp
-    viewport3d/OcclusionQueryService.cpp
-    viewport3d/CommonFeatures.cpp
-    viewport3d/TerrainLayerFeature.cpp
-    viewport3d/ReferenceGridFeature.cpp
-    viewport3d/BrushEditFeature.cpp
-    viewport3d/AnalysisOverlayFeature.cpp
-    viewport3d/TerrainEditFacade.cpp
-    viewport3d/TrajectoryFeature.cpp
-    viewport3d/SensorFovFeature.cpp
-    viewport3d/DetectionEffectFeature.cpp
-    viewport3d/ScenarioPreviewFeature.cpp
-    viewport3d/VoxelSceneFeature.cpp
-    viewport3d/TerrainDisplayPages.cpp
-    viewport3d/AircraftCockpitFeature.cpp
-    viewport3d/CockpitInterior.cpp
-    viewport3d/CockpitSpatial.cpp
-    viewport3d/CockpitPhotoPanel.cpp
-    viewport3d/AircraftExterior.cpp
-    viewport3d/PlaybackFeature.cpp
-    viewport3d/SceneDesignFacade.cpp
-    viewport3d/SimulationDisplayFacade.cpp
-    viewport3d/RelationshipVisualFeature.cpp
-    viewport3d/EngagementVisualFeature.cpp
-    viewport3d/AviationParticles.cpp
-    viewport3d/PlatformMotionFeature.cpp
-    viewport3d/PlatformAnimationEffects.cpp
-    viewport3d/SceneEffectsAdapter.cpp
-    viewport3d/SceneAudioFeature.cpp
-    audio/SceneAudioMixer.cpp
-    audio/SceneAudioOutput.cpp
-    viewport3d/TrailFeature.cpp
-    viewport3d/ImGuiToolbarFeature.cpp
-)
-
-# Rocky geo-globe + 环境特性 (rocky 为硬依赖, 恒编译)。
-list(APPEND VIEWPORT3D_SOURCES
-    viewport3d/EarthViewFeature.cpp
-    viewport3d/RockyGlobeBackend.cpp
-    viewport3d/GeoTerrainExporter.cpp
-    viewport3d/EnvFeatures.cpp
-    viewport3d/EnvLabWindow.cpp)   # 环境模块验证台主窗口 (依赖 rocky_env)
-
+# Qt applications share a native viewport host and the Vulkan presentation library.
 add_library(vsgraysim_platform_animation STATIC
     platform_animation/PlatformAnimation.cpp
     platform_animation/M1A2Animation.cpp
@@ -138,16 +85,34 @@ add_library(vsgraysim_platform_animation STATIC
 target_include_directories(vsgraysim_platform_animation PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/include")
 
+add_library(vsgraysim_view_environment STATIC viewport3d/ViewportConfig.cpp viewport3d/NativeViewEnvironment.cpp)
+target_include_directories(vsgraysim_view_environment PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(vsgraysim_view_environment PUBLIC vsgraysim_engine_view PRIVATE vsgraysim_engine_sdk Qt6::Core)
+
+add_library(vsgraysim_qt_spectral STATIC viewport3d/NativeSpectralOutput.cpp)
+target_link_libraries(vsgraysim_qt_spectral PUBLIC vsgraysim_view_environment Qt6::Widgets PRIVATE vsgraysim_native_receiver vsgraysim_runtime)
+set(VIEWPORT3D_SOURCES
+        native_earth/ProductViewport.h native_earth/ProductViewport.cpp
+        native_earth/ProductFeatures.cpp native_earth/ProductMotion.cpp native_earth/ProductScene.cpp native_earth/ProductTerrain.cpp
+        viewport3d/CockpitHud.cpp viewport3d/SceneAudioFeature.cpp
+        viewport3d/CockpitPhotoPanel.cpp viewport3d/CockpitInterior.cpp
+        viewport3d/CockpitSpatial.cpp native_earth/ProductCockpit.cpp
+        viewport3d/SceneSpectralOutput.cpp
+        viewport3d/TerrainEditFacade.cpp
+        audio/SceneAudioMixer.cpp audio/SceneAudioOutput.cpp)
 add_library(vsgraysim_viewport3d OBJECT ${VIEWPORT3D_SOURCES})
+target_link_libraries(vsgraysim_viewport3d PUBLIC
+    vsgraysim_qt_spectral vsgraysim_view_environment vsgraysim::geo_export)
 set_target_properties(vsgraysim_viewport3d PROPERTIES AUTOMOC ON)
 target_include_directories(vsgraysim_viewport3d PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     # qpa/qplatformnativeinterface.h lives in the versioned private include dir.
     "${QT6_PREFIX}/include/QtGui/6.12.0/QtGui"
 )
+target_link_libraries(vsgraysim_viewport3d PUBLIC vsgraysim_engine_sdk vsgraysim_qt_voxel_output vsgraysim_imgui)
 target_link_libraries(vsgraysim_viewport3d PUBLIC
     vsgraysim_platform_animation
-    vsgraysim_core
+    vsgraysim_runtime
     vsgraysim_common
     Qt6::Widgets
 )
@@ -156,16 +121,17 @@ if(TARGET Qt6::Multimedia)
     target_compile_definitions(vsgraysim_viewport3d PUBLIC VSG_HAS_SCENE_AUDIO=1)
 endif()
 target_include_directories(vsgraysim_viewport3d PRIVATE
-    "${ROCKY_EARTH3P_DIR}/include")
-target_link_libraries(vsgraysim_viewport3d PUBLIC
-    vsgraysim_voxel_earth vsgraysim_rocky_env
-    ${VSGRAYSIM_ROCKY_TARGET}
-    GDAL::GDAL)
+    "${VSGRAYSIM_BASE_ROOT}/include")
+
 
 # -----------------------------------------------------------------------------
 # vsgraysim_gui_lib: 所有窗口代码的静态库
 # 各进程可执行体 (app/ 中定义) 链接此库 + 各自需要的 viewport3d 特性
 # -----------------------------------------------------------------------------
+add_library(vsgraysim_qt_imgui STATIC viewport3d/NativeImGuiLayer.cpp)
+target_link_libraries(vsgraysim_qt_imgui PRIVATE vsgraysim_imgui Qt6::Gui vsgraysim_voxel_vulkan)
+add_library(vsgraysim_qt_voxel_output STATIC viewport3d/NativeViewportOutput.cpp)
+target_link_libraries(vsgraysim_qt_voxel_output PUBLIC vsgraysim_qt_earth_execution vsgraysim_view_environment Qt6::Widgets PRIVATE vsgraysim_qt_imgui spdlog::spdlog)
 add_library(vsgraysim_gui_lib STATIC ${GUI_SOURCES})
 set_target_properties(vsgraysim_gui_lib PROPERTIES
     AUTOMOC ON
@@ -174,13 +140,13 @@ set_target_properties(vsgraysim_gui_lib PROPERTIES
 target_link_libraries(vsgraysim_gui_lib PUBLIC
     vsgraysim_viewport3d
     vsgraysim_algo
-    vsgraysim_core
+    vsgraysim_runtime
     vsgraysim_common
     vsgraysim_ipc
     vsgraysim_telemetry
     vsgraysim_platform
     Qt6::Widgets
-    PRIVATE Qt6::Network vsgraysim_deployment_adapter
+    PRIVATE vsgraysim::process_runtime vsgraysim_qt_voxel_output vsgraysim_qt_imgui vsgraysim_qt_earth_execution Qt6::Network vsgraysim_deployment_adapter vsgraysim_native_publication
 )
 target_include_directories(vsgraysim_gui_lib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -213,10 +179,37 @@ if(BUILD_TESTING)
         add_test(NAME ${test_name} COMMAND ${test_target})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     endforeach()
+    voxel_use_adapter(sim_earth_gui_tests raster)
+    if(TARGET ZLIB::ZLIB AND UNIX AND NOT APPLE)
+        target_link_libraries(sim_flight_ui_tests PRIVATE "-Wl,--push-state,--no-as-needed" ZLIB::ZLIB "-Wl,--pop-state")
+    endif()
+    if(VSG_SUPPORTS_ShaderCompiler)
+        add_test(NAME voxel_atlas_normals COMMAND sim_earth_gui_tests --atlas-normals)
+        set_tests_properties(voxel_atlas_normals PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endif()
     add_dependencies(sim_earth_gui_tests voxel_scene)
+    target_link_libraries(sim_earth_gui_tests PRIVATE vsgraysim_native_earth_capture vsgraysim_sensor_reference)
+    target_link_libraries(sim_earth_gui_tests PRIVATE vsgraysim_earth_window)
     target_sources(sim_earth_gui_tests PRIVATE "${CMAKE_SOURCE_DIR}/tests/earth_unified_capture.cpp" "${CMAKE_SOURCE_DIR}/tests/earth_detail_capture.cpp" "${CMAKE_SOURCE_DIR}/tests/earth_ocean_capture.cpp")
     target_sources(sim_earth_gui_tests PRIVATE "${CMAKE_SOURCE_DIR}/tests/earth_aviation_capture.cpp" "${CMAKE_SOURCE_DIR}/tests/earth_aircraft_debris_capture.cpp")
     target_sources(sim_earth_gui_tests PRIVATE "${CMAKE_SOURCE_DIR}/tests/earth_ah64_rotor_capture.cpp")
     target_sources(sim_earth_gui_tests PRIVATE "${CMAKE_SOURCE_DIR}/tests/earth_platform_motion_capture.cpp")
     target_sources(sim_aircraft_cockpit_tests PRIVATE "${CMAKE_SOURCE_DIR}/tests/cockpit_exterior_capture.cpp")
+endif()
+
+if(BUILD_TESTING)
+    add_executable(sim_native_spectral_output_tests ../tests/native_spectral_output_tests.cpp)
+    target_link_libraries(sim_native_spectral_output_tests PRIVATE vsgraysim_qt_spectral vsgraysim_qt_voxel_output vsgraysim_runtime)
+    set_target_properties(sim_native_spectral_output_tests PROPERTIES BUILD_RPATH "${VSGRAYSIM_GUI_RPATH_DIRS}")
+    target_link_options(sim_native_spectral_output_tests PRIVATE "-Wl,--disable-new-dtags")
+endif()
+
+if(BUILD_TESTING)
+    add_executable(sim_native_product_viewport_tests ../tests/native_product_viewport_tests.cpp)
+    target_link_libraries(sim_native_product_viewport_tests PRIVATE vsgraysim_gui_lib vsgraysim_core vsgraysim_viewport3d)
+    set_target_properties(sim_native_product_viewport_tests PROPERTIES BUILD_RPATH "${VSGRAYSIM_GUI_RPATH_DIRS}")
+    target_link_options(sim_native_product_viewport_tests PRIVATE "-Wl,--disable-new-dtags")
+    add_test(NAME native_product_viewport COMMAND sim_native_product_viewport_tests)
+    set_tests_properties(native_product_viewport PROPERTIES TIMEOUT 90 ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 endif()

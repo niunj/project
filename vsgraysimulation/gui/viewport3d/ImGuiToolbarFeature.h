@@ -13,6 +13,7 @@
 
 #include "IViewportFeature.h"
 
+#include <QRectF>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,14 +34,16 @@ public:
     /// 声明工具项 (每个软件不同 id/标签)。
     void configure(const nlohmann::json& params) override;
 
+    QRectF draw();
+    QRectF gridControl() const {return gridControl_;}
 private:
-    void draw();                       ///< 每帧 ImGui 绘制
+    QRectF gridControl_;                       ///< 每帧 ImGui 绘制
     ViewportContext* ctx_ = nullptr;
     std::string title_ = "显示控制";
     std::vector<Toggle> toggles_;
     bool open_ = true;                 ///< ImGui 窗口展开态 (本实例私有)
     bool placed_ = false;              ///< 首帧定位标志 (之后允许用户拖动)
-    // 存活哨兵: vsgImGui::RenderImGui 只提供 add 无移除接口, 本对象析构后
+    // 存活哨兵: PreviewUiCommand 只提供 add 无移除接口, 本对象析构后
     // 残留回调不得再触碰 this —— 由该共享标志守护 (onDetach 置 false)。
     std::shared_ptr<bool> imgui_alive_ = std::make_shared<bool>(true);
 };

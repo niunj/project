@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#0d1a25">
-  <title>VSG 仿真控制</title>
+  <title>VSG 仿真主控</title>
   <script type="module" src="/src/simulation.ts"></script>
 </head>
 <body data-mode="simulation">
@@ -13,15 +13,16 @@
   <div id="earth-message" class="glass earth-message" role="status">正在准备三维视口</div>
 
   <header class="glass topbar">
-    <div class="brand"><span class="brand-mark" aria-hidden="true">V</span><div><strong>VSG 仿真控制</strong><small>运行会话与在线装备</small></div></div>
-    <nav aria-label="工作模式">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">V</span><div><strong>VSG 仿真主控</strong><small>运行会话与在线装备</small></div></div>
+    <nav aria-label="应用入口">
       <a id="tab-design" href="/design">场景设计</a>
-      <a aria-current="page" href="/simulation">仿真控制</a>
+      <a id="tab-simulation" aria-current="page" href="/simulation">仿真主控</a>
+      <a id="tab-display" href="/display">显控</a>
     </nav>
     <div class="top-actions"><span id="connection">连接中</span><button id="toggle-panels" type="button" aria-pressed="false">隐藏面板</button></div>
   </header>
 
-  <main id="simulation" class="workspace" aria-label="仿真控制">
+  <main id="simulation" class="workspace" aria-label="仿真主控">
     <aside class="glass dock dock-left">
       <div class="panel-section"><h2>场景工程</h2><div id="projects" class="choices"></div></div>
       <div class="panel-section"><h2>运行会话</h2><div id="runs" class="choices"></div></div>
@@ -40,10 +41,14 @@
         </form>
       </section>
       <section class="panel-section">
-        <h2>装备数据</h2>
-        <label class="sr-only" for="equipment">在线装备</label><select id="equipment"><option value="">选择在线装备</option></select>
-        <div id="readings" class="rows" role="status"></div>
-        <canvas id="product" aria-label="传感器图像预览" hidden></canvas>
+        <h2>在线装备</h2>
+        <div id="equipment-status" class="rows"></div>
+        <a id="open-display" class="workspace-link" href="/display">打开本会话显控 <span aria-hidden="true">↗</span></a>
+      </section>
+      <section class="panel-section" id="radio-validation-controls" hidden>
+        <label for="radio-validation-mode">传播校验</label>
+        <select id="radio-validation-mode"></select>
+        <button type="button" id="radio-validation-apply">切换传播模型</button>
       </section>
     </aside>
     <section class="glass scene-title run-title" aria-label="当前运行会话">

@@ -4,11 +4,6 @@
 // The host build supplies its selected resource roots. Standalone consumers
 // may leave them empty and use the dependency's normal discovery/environment.
 namespace rockyenv::runtime {
-#ifdef VSGRAYSIM_ROCKY_FILE_PATH
-inline constexpr const char* rocky_files=VSGRAYSIM_ROCKY_FILE_PATH;
-#else
-inline constexpr const char* rocky_files="";
-#endif
 #ifdef VSGRAYSIM_PROJ_DATA_PATH
 inline constexpr const char* proj_data=VSGRAYSIM_PROJ_DATA_PATH;
 #else
@@ -28,9 +23,6 @@ inline void setDefault(const char* name,const char* value) {
 #endif
 }
 inline void configureDefaults() {
-#if VSGRAYSIM_WITH_ROCKY
-    setDefault("ROCKY_FILE_PATH",rocky_files);
-#endif
     setDefault("PROJ_DATA",proj_data);
     setDefault("PROJ_LIB",proj_data);
     setDefault("GDAL_DATA",gdal_data);

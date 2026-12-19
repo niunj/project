@@ -1,0 +1,18 @@
+add_library(vsgraysim_native_cloud_solver STATIC NativeCloudSolver.cpp)
+target_link_libraries(vsgraysim_native_cloud_solver PRIVATE vsgraysim_vulkan_backend)
+target_compile_features(vsgraysim_native_cloud_solver PUBLIC cxx_std_20)
+target_include_directories(vsgraysim_native_cloud_solver PUBLIC "${vsgraysim_public_include}"
+    PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(vsgraysim_native_cloud_solver SYSTEM PUBLIC "${PROJECT_SOURCE_DIR}/third_party/support/glm")
+foreach(kernel seed advect advect_reverse advect_correct microphysics rain divergence pressure project copy)
+    set(src "${PROJECT_SOURCE_DIR}/shaders/env/cloud_voxel_${kernel}.comp")
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/cloud_voxel_${kernel}.h")
+    add_custom_command(OUTPUT "${header}" COMMAND "${native_voxel_glslang}" -V --vn "cloud_voxel_${kernel}"
+        -o "${header}" "${src}" DEPENDS "${src}" VERBATIM)
+    target_sources(vsgraysim_native_cloud_solver PRIVATE "${header}")
+endforeach()
+if(BUILD_TESTING)
+    add_executable(vsgraysim_native_cloud_test ../../tests/native_cloud_solver.cpp)
+    target_link_libraries(vsgraysim_native_cloud_test PRIVATE vsgraysim_native_cloud_solver)
+    add_test(NAME native_cloud_solver COMMAND vsgraysim_native_cloud_test)
+endif()

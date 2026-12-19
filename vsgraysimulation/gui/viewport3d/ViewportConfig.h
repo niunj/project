@@ -36,6 +36,7 @@ public:
     /// 追加特性条目 (保持顺序; 重复 id 则更新参数)。
     void add(const std::string& id,
              const nlohmann::json& params = nlohmann::json::object());
+    void setEnabled(const std::string& id,bool enabled);
     bool remove(const std::string& id);
 
     const std::vector<FeatureEntry>& entries() const { return entries_; }

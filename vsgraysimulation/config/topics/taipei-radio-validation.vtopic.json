@@ -1,0 +1,152 @@
+{
+  "format": "earth-scene-topic-v1",
+  "name": "台北 · 电波传播校核",
+  "scene": "../earth/taipei-80km.vscene.json",
+  "earth_map": "../earth/default.map.json",
+  "paused": true,
+  "camera": {
+    "eye_m": [
+      1750,
+      2700,
+      4140
+    ],
+    "target_m": [
+      0,
+      570,
+      1400
+    ]
+  },
+  "sky": {
+    "show_atmosphere": true,
+    "time_scale": 1
+  },
+  "clouds": {
+    "cover": 0,
+    "cumulus_count": 0
+  },
+  "equipment": {
+    "format": "voxel-equipment-v1",
+    "visual_only": true,
+    "equipment": []
+  },
+  "radio_validation": {
+    "format": "radio-study-v1",
+    "links": [
+      {
+        "id": "ridge",
+        "name": "山脊遮挡链路",
+        "from_m": [
+          -1400,
+          550,
+          1400
+        ],
+        "to_m": [
+          1400,
+          550,
+          1400
+        ],
+        "frequency_hz": 24000000000,
+        "step_m": 30
+      },
+      {
+        "id": "air-ridge",
+        "name": "空地链路 · 台北山坡遮挡",
+        "from_m": [-1400, 735, 1400],
+        "to_m": [1400, 550, 1400],
+        "frequency_hz": 24000000000,
+        "step_m": 30
+      },
+      {
+        "id": "cloud",
+        "name": "通视天气链路",
+        "from_m": [
+          -1400,
+          760,
+          1400
+        ],
+        "to_m": [
+          1400,
+          850,
+          1400
+        ],
+        "frequency_hz": 24000000000,
+        "step_m": 30,
+        "weather_source": "验证用液态水层、雨带与均匀大气，气象输入均为设定值",
+        "liquid_layers": [
+          {
+            "base_y_m": 782,
+            "top_y_m": 828,
+            "temperature_k": 273.75,
+            "liquid_water_g_m3": 1.2
+          }
+        ],
+        "rain_layers": [
+          {
+            "base_y_m": 790,
+            "top_y_m": 833,
+            "rain_rate_mm_h": 30,
+            "tilt_deg": 0
+          }
+        ],
+        "gas_layers": [
+          {
+            "base_y_m": 700,
+            "top_y_m": 900,
+            "temperature_k": 284,
+            "dry_pressure_hpa": 914,
+            "vapour_pressure_hpa": 7
+          }
+        ]
+      },
+      {
+        "from_m": [
+          -1400,
+          550,
+          1400
+        ],
+        "frequency_hz": 2400000000,
+        "step_m": 30,
+        "id": "air-ground",
+        "name": "台北空地通信校核",
+        "to_m": [
+          1400,
+          1000,
+          1400
+        ],
+        "air_ground": {
+          "geoid_separation_m": 20.15,
+          "time_percent": 50,
+          "polarization": 0
+        }
+      },
+      {
+        "from_m": [
+          -1400,
+          550,
+          1400
+        ],
+        "frequency_hz": 2400000000,
+        "step_m": 30,
+        "id": "terrestrial",
+        "name": "台北山脊地面链路",
+        "to_m": [
+          1400,
+          550,
+          1400
+        ],
+        "terrestrial": {
+          "geoid_separation_m": 20.15,
+          "uniform_climate_zone": 3,
+          "delta_n_per_km": 47.7131,
+          "sea_level_refractivity": 360.626,
+          "time_percent": 50,
+          "location_percent": 50,
+          "polarization": 0,
+          "tx_coast_km": 500,
+          "rx_coast_km": 500,
+          "outdoor_sigma_db": 0
+        }
+      }
+    ]
+  }
+}

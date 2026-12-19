@@ -1,0 +1,7 @@
+execute_process(COMMAND "${NM}" -C "${BINARY}" OUTPUT_VARIABLE symbols RESULT_VARIABLE status)
+if(NOT status EQUAL 0 OR symbols STREQUAL "")
+    message(FATAL_ERROR "Unable to inspect unstripped native executable ${BINARY}")
+endif()
+if(symbols MATCHES "(^|[^a-zA-Z0-9_])(vsg|vsgImGui|vsgXchange|rocky)::")
+    message(FATAL_ERROR "Legacy scene graph symbols in ${BINARY}")
+endif()

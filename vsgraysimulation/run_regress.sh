@@ -6,7 +6,7 @@
 #   1) CTest 数值/调度/内核生命周期与 Vulkan compute 回归 (无窗口)
 #   2) 三套 headless smoke (数值断言, 不依赖 X11/GPU):
 #        env_smoke_sky / env_smoke_cloud / env_smoke_ocean
-#   3) env_viewer 视觉回归矩阵 (X11 抓帧; 需 DISPLAY, 无则跳过并标记 SKIP):
+#   3) 原生地球测试程序视觉回归 (使用 Qt xcb 时需 DISPLAY):
 #        env_modules/tools/env_regress.sh
 #
 # 用法: ./run_regress.sh [--skip-visual] [输出目录]
@@ -60,14 +60,10 @@ echo ""
 echo "===== 阶段 3/3: 视觉回归矩阵 ====="
 if [ "$SKIP_VISUAL" -eq 1 ]; then
     echo "[SKIP] 已指定 --skip-visual"
-elif [ -z "${DISPLAY:-}" ]; then
+elif [ -z "${DISPLAY:-}" ] && [ "${QT_QPA_PLATFORM:-xcb}" = xcb ]; then
     echo "[SKIP] 无 DISPLAY (X11 抓帧不可用); 手动补跑: DISPLAY=:1 $SCRIPT_DIR/env_modules/tools/env_regress.sh"
-elif grep -qx 'VSGRAYSIM_WITH_ROCKY:BOOL=OFF' "$BUILD_DIR/CMakeCache.txt"; then
-    mkdir -p "$OUT"
-    env -u LD_LIBRARY_PATH QT_QPA_PLATFORM=xcb "$BUILD_DIR/gui/sim_earth_gui_tests" --native-volume-capture "$OUT/voxel-earth.png" || FAIL=1
 else
-    env -u LD_LIBRARY_PATH ENV_VIEWER="${ENV_VIEWER:-$BUILD_DIR/env_modules/env_viewer}" DISPLAY="$DISPLAY" \
-        "$SCRIPT_DIR/env_modules/tools/env_regress.sh" "$OUT" || FAIL=1
+    BUILD_DIR="$BUILD_DIR" "$SCRIPT_DIR/env_modules/tools/env_regress.sh" "$OUT" || FAIL=1
 fi
 
 echo ""

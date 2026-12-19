@@ -1,7 +1,7 @@
 /// @file PlaybackFeature.cpp
 /// @brief 回放特性实现 (见 PlaybackFeature.h)。
 #include "PlaybackFeature.h"
-#include <simcore/Orientation.h>
+#include <vsgraysim/scene_adapter/Orientation.h>
 
 #include "FeatureRegistry.h"
 #include "ViewportContext.h"

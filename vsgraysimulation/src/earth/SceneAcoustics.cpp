@@ -1,5 +1,6 @@
 #include <vsgraysim/earth/SceneAcoustics.h>
 #include <vsgraysim/earth/VoxelOcean.h>
+#include <vsgraysim/weather/StormLightning.h>
 
 #include <algorithm>
 #include <cmath>
@@ -7,6 +8,7 @@
 #include <set>
 
 namespace vsgraysim::earth {
+using vsgraysim::earth::operator*;
 namespace {
 using Json=nlohmann::json;
 constexpr AcousticBands weighting{-26.2,-16.1,-8.6,-3.2,0.,1.2,1.,-1.1};
@@ -17,10 +19,10 @@ double decibels(double energy) {
     return energy>0.?10.*std::log10(energy):-INFINITY;
 }
 
-vsg::dvec3 vector(const Json& value) {
+glm::dvec3 vector(const Json& value) {
     const auto xyz=value.get<std::array<double,3>>();
-    const vsg::dvec3 result(xyz[0],xyz[1],xyz[2]);
-    if(!std::isfinite(vsg::length(result)))throw std::invalid_argument("nonfinite acoustic vector");
+    const glm::dvec3 result(xyz[0],xyz[1],xyz[2]);
+    if(!std::isfinite(glm::length(result)))throw std::invalid_argument("nonfinite acoustic vector");
     return result;
 }
 
@@ -33,8 +35,8 @@ AcousticBands spectrum(const Json& row) {
 
 bool bounded(double v,double low,double high) {return std::isfinite(v)&&v>=low&&v<=high;}
 
-std::optional<VoxelSceneHit> environmentHit(const VoxelSceneSnapshot& scene,const vsg::dvec3& origin,
-    const vsg::dvec3& direction,double limit) {
+std::optional<VoxelSceneHit> environmentHit(const VoxelSceneSnapshot& scene,const glm::dvec3& origin,
+    const glm::dvec3& direction,double limit) {
     std::optional<VoxelSceneHit> nearest;
     for(const auto& [id,object]:scene.objects){
         if(object.role!="terrain"&&object.role!="structure")continue;
@@ -44,15 +46,15 @@ std::optional<VoxelSceneHit> environmentHit(const VoxelSceneSnapshot& scene,cons
     return nearest;
 }
 
-bool blocked(const VoxelSceneSnapshot& scene,const vsg::dvec3& from,const vsg::dvec3& to) {
+bool blocked(const VoxelSceneSnapshot& scene,const glm::dvec3& from,const glm::dvec3& to) {
     const auto direction=to-from;
-    const auto distance=vsg::length(direction);
+    const auto distance=glm::length(direction);
     constexpr double endTolerance=.05;
     return distance>2*endTolerance&&bool(environmentHit(scene,
         from+direction*(endTolerance/distance),direction,distance-2*endTolerance));
 }
 
-bool inWater(const VoxelSceneSnapshot& scene,const vsg::dvec3& p) {
+bool inWater(const VoxelSceneSnapshot& scene,const glm::dvec3& p) {
     return scene.ocean&&scene.ocean->contains(p.x,p.z)&&p.y>scene.ocean->bottom&&
         p.y<scene.ocean->surface(p.x,p.z,scene.timeSeconds()).height;
 }
@@ -75,7 +77,7 @@ AcousticBands atmosphericLoss(double temperature,double humidity,double height) 
     return loss;
 }
 
-std::optional<double> reflector(const VoxelSceneSnapshot& scene,const vsg::dvec3& a,const vsg::dvec3& b) {
+std::optional<double> reflector(const VoxelSceneSnapshot& scene,const glm::dvec3& a,const glm::dvec3& b) {
     auto centre=(a+b)*.5;
     centre.y=std::min(a.y,b.y)+.05;
     const auto hit=environmentHit(scene,centre,{0.,-1.,0.},500.);
@@ -85,7 +87,7 @@ std::optional<double> reflector(const VoxelSceneSnapshot& scene,const vsg::dvec3
 
 // Spectra use the mixer's common pressure-energy scale, (Pa / 20 µPa)^2.
 // The displayed datum is chosen independently for the receiving medium.
-void addOceanPath(AcousticReading& reading,AcousticPath path,const AcousticBands& spectrum,double gainDb) {
+void addEnvironmentPath(AcousticReading& reading,AcousticPath path,const AcousticBands& spectrum,double gainDb) {
     for(size_t i=0;i<spectrum.size();++i){
         path.bandEnergy[i]=std::pow(10.,(spectrum[i]+gainDb)/10.);
         reading.bandEnergy[i]+=path.bandEnergy[i];
@@ -93,7 +95,7 @@ void addOceanPath(AcousticReading& reading,AcousticPath path,const AcousticBands
     reading.paths.push_back(std::move(path));
 }
 
-void oceanAmbience(const VoxelSceneSnapshot& scene,const vsg::dvec3& receiver,AcousticReading& reading,
+void oceanAmbience(const VoxelSceneSnapshot& scene,const glm::dvec3& receiver,AcousticReading& reading,
                   bool wet,double weight) {
     if(!scene.ocean||weight<1.e-5||receiver.y<scene.ocean->bottom)return;
     const auto& water=*scene.ocean;
@@ -108,18 +110,18 @@ void oceanAmbience(const VoxelSceneSnapshot& scene,const vsg::dvec3& receiver,Ac
     const double soundSpeed=wet?1480.:331.3*std::sqrt(weather.temperature/273.15);
     const AcousticBands surfaceBands{38.,44.,48.,50.,50.,46.,40.,32.};
     const AcousticBands submergedBands{49.,49.,46.,42.,35.,27.,19.,10.};
-    const vsg::dvec3 directions[]={{1,0,0},{0,0,1},{-1,0,0},{0,0,-1}};
+    const glm::dvec3 directions[]={{1,0,0},{0,0,1},{-1,0,0},{0,0,-1}};
     for(unsigned i=0;i<4;++i){
         for(double radius:{14.,42.}){
             const auto horizontal=receiver+directions[i]*radius;
             if(!water.contains(horizontal.x,horizontal.z))continue;
             const auto surface=water.surface(horizontal.x,horizontal.z,now);
-            vsg::dvec3 point{horizontal.x,surface.height+(wet?-.32:.17),horizontal.z};
+            glm::dvec3 point{horizontal.x,surface.height+(wet?-.32:.17),horizontal.z};
             auto sky=point;
             sky.y=std::max(surface.height+100.,receiver.y+3.);
             if(environmentHit(scene,sky,{0,-1,0},sky.y-surface.height-.04))continue;
             const auto offset=point-receiver;
-            const double distance=vsg::length(offset),delay=distance/soundSpeed;
+            const double distance=glm::length(offset),delay=distance/soundSpeed;
             if(now+1.e-8<delay)continue;
             double gain=seaGain-5.-10.*std::log10(1.+distance*distance/320.);
             if(blocked(scene,point,receiver))gain-=wet?28.:18.;
@@ -134,16 +136,16 @@ void oceanAmbience(const VoxelSceneSnapshot& scene,const vsg::dvec3& receiver,Ac
             path.pitch=.89+.073*i;
             path.underwater=wet;
             path.highBandLoss=wet?9.:std::clamp((distance-15.)*.055,0.,14.)+12.*reading.submergedMix;
-            addOceanPath(reading,std::move(path),wet?submergedBands:surfaceBands,gain+mixing);
+            addEnvironmentPath(reading,std::move(path),wet?submergedBands:surfaceBands,gain+mixing);
             break;
         }
     }
     const AcousticBands splashBands{43.,50.,57.,62.,62.,57.,51.,43.};
     const AcousticBands wetSplashBands{55.,56.,52.,48.,40.,27.,20.,13.};
     for(const auto& splash:water.splashes){
-        const vsg::dvec3 point{splash.x,splash.height+(wet?-.32:.17),splash.z};
+        const glm::dvec3 point{splash.x,splash.height+(wet?-.32:.17),splash.z};
         const auto offset=point-receiver;
-        const double distance=vsg::length(offset),delay=distance/soundSpeed;
+        const double distance=glm::length(offset),delay=distance/soundSpeed;
         const double age=now-splash.birth-delay;
         if(distance>80.||age<0.||age>=.42)continue;
         const bool screened=!wet&&blocked(scene,point,receiver);
@@ -160,7 +162,63 @@ void oceanAmbience(const VoxelSceneSnapshot& scene,const vsg::dvec3& receiver,Ac
         path.highBandLoss=wet?16.:screened?14.:0.;
         const double gain=14.*std::log10(std::max(.5,splash.speed)/2.)-
             20.*std::log10(std::max(2.,distance)/5.)-(screened?18.:0.);
-        addOceanPath(reading,std::move(path),wet?wetSplashBands:splashBands,gain+mixing);
+        addEnvironmentPath(reading,std::move(path),wet?wetSplashBands:splashBands,gain+mixing);
+    }
+}
+
+void thunderAmbience(const VoxelSceneSnapshot& scene,const glm::dvec3& receiver,AcousticReading& reading) {
+    const auto& timeline=scene.weather;
+    const double air=1.-reading.submergedMix;
+    if(!timeline.enabled||air<1.e-5)return;
+    if(timeline.initial.lightningActivity<=0.&&std::none_of(timeline.keys.begin(),timeline.keys.end(),[](const auto& key) {
+        return key.state.lightningActivity>0.;
+    }))return;
+    const double now=scene.timeSeconds();
+    const auto& anchor=scene.anchor;
+    constexpr double horizon=65.,clipDuration=5.2;
+    const auto latest=weather::stormFlashSlot(now);
+    const auto earliest=std::max(int64_t(0),weather::stormFlashSlot(now-horizon-clipDuration));
+    const double heading=anchor.heading_deg*3.141592653589793/180.;
+    const double sine=std::sin(heading),cosine=std::cos(heading);
+    for(auto slot=earliest;slot<=latest;++slot) {
+        const auto candidate=weather::stormLightningCandidate(slot,anchor.lat_deg,anchor.lon_deg,0.);
+        if(candidate.seconds>now)continue;
+        const auto conditions=timeline.sample(candidate.seconds);
+        const auto event=weather::stormLightning(slot,anchor.lat_deg,anchor.lon_deg,
+            conditions.lightningActivity,conditions.cloudBase);
+        if(!event)continue;
+        const double height=event->baseM+.20*(conditions.cloudTop-event->baseM)-anchor.alt_m;
+        const glm::dvec3 point{cosine*event->eastM-sine*event->northM,height,
+            -sine*event->eastM-cosine*event->northM};
+        const auto offset=point-receiver;
+        const double distance=glm::length(offset);
+        const double speed=331.3*std::sqrt(conditions.temperature/273.15);
+        const double delay=distance/speed;
+        const double elapsed=now-event->seconds-delay;
+        const double pitch=.89+.19*weather::stormRandom(event->seed+9u);
+        if(delay>horizon||elapsed<0.||elapsed*pitch>=clipDuration)continue;
+        const bool screened=blocked(scene,point,receiver);
+        const auto absorption=atmosphericLoss(conditions.temperature,conditions.humidity,(point.y+receiver.y)*.5);
+        // Estimated octave levels at 1 km for the authored thunder sound.
+        AcousticBands bands{96,94,88,81,76,70,64,55};
+        for(size_t band=0;band<bands.size();++band)
+            bands[band]-=absorption[band]*distance+(screened?obstacleLoss[band]:0.);
+        AcousticPath path;
+        path.key="weather:thunder:"+std::to_string(slot);
+        path.cue="weather_thunder";
+        path.oneShot=true;
+        path.screened=screened;
+        path.sourcePosition=point;
+        path.emissionTime=event->seconds;
+        path.delay=delay;
+        path.distance=distance;
+        path.playbackOffset=elapsed;
+        path.pitch=pitch;
+        path.highBandLoss=std::clamp(absorption[4]*distance*.8,0.,20.)+(screened?7.:0.);
+        if(distance>.001)path.arrivalDirection=offset/distance;
+        const double gain=10.*std::log10(air*std::max(.001f,event->strength))-
+            20.*std::log10(std::max(70.,distance)/1000.);
+        addEnvironmentPath(reading,std::move(path),bands,gain);
     }
 }
 }
@@ -271,8 +329,8 @@ void SceneAcoustics::ingest(const VoxelSceneSnapshot& scene,const Json& data,std
     }
 }
 
-AcousticReading SceneAcoustics::listen(const VoxelSceneSnapshot& scene,const vsg::dvec3& receiver,
-    const vsg::dvec3& receiverVelocity,bool reflections)const {
+AcousticReading SceneAcoustics::listen(const VoxelSceneSnapshot& scene,const glm::dvec3& receiver,
+    const glm::dvec3& receiverVelocity,bool reflections)const {
     AcousticReading result;
     result.underwater=inWater(scene,receiver);
     const double now=scene.timeSeconds();
@@ -284,13 +342,14 @@ AcousticReading SceneAcoustics::listen(const VoxelSceneSnapshot& scene,const vsg
     }
     oceanAmbience(scene,receiver,result,false,1.-result.submergedMix);
     oceanAmbience(scene,receiver,result,true,result.submergedMix);
+    thunderAmbience(scene,receiver,result);
     for(const auto& [key,track]:tracks_){
         const auto& samples=track.samples;
         const auto& last=samples.back();
         const double weight=last.underwater?result.submergedMix:1.-result.submergedMix;
         if(weight<1.e-5)continue;
         const double c=last.underwater?1480.:331.3*std::sqrt(weather.temperature/273.15);
-        if(vsg::length(last.position-receiver)>c*maxPathSeconds*2.)continue;
+        if(glm::length(last.position-receiver)>c*maxPathSeconds*2.)continue;
         const auto positionAt=[&](double t){
             auto after=std::upper_bound(samples.begin(),samples.end(),t,[](double time,const Emission& s){return time<s.time;});
             if(after==samples.begin())return std::pair{&samples.front(),samples.front().position};
@@ -300,8 +359,8 @@ AcousticReading SceneAcoustics::listen(const VoxelSceneSnapshot& scene,const vsg
             return std::pair{&before,before.position+(after->position-before.position)*alpha};
         };
         const auto trace=[&](std::optional<double> plane) {
-            auto image=[&](vsg::dvec3 p){if(plane)p.y=2.*(*plane)-p.y;return p;};
-            const auto distanceAt=[&](double t){return vsg::length(image(positionAt(t).second)-receiver);};
+            auto image=[&](glm::dvec3 p){if(plane)p.y=2.*(*plane)-p.y;return p;};
+            const auto distanceAt=[&](double t){return glm::length(image(positionAt(t).second)-receiver);};
             double emitted=last.time;
             if(last.oneShot){
                 const auto lag=distanceAt(emitted)/c;
@@ -319,16 +378,16 @@ AcousticReading SceneAcoustics::listen(const VoxelSceneSnapshot& scene,const vsg
             auto [source,p]=positionAt(emitted);
             const auto imagePoint=image(p);
             const auto fullRay=imagePoint-receiver;
-            const auto length=vsg::length(fullRay);
+            const auto length=glm::length(fullRay);
             if(!source->enabled||source->underwater!=last.underwater||length/c>maxPathSeconds)return;
-            vsg::dvec3 firstDirection=receiver-p;
+            glm::dvec3 firstDirection=receiver-p;
             bool screened=false;
             if(plane){
                 if(p.y<=*plane+.05||receiver.y<=*plane+.05)return;
                 const auto bounce=receiver+fullRay*((*plane-receiver.y)/fullRay.y);
-                const auto hit=environmentHit(scene,bounce+vsg::dvec3{0.,.25,0.},{0.,-1.,0.},.5);
-                if(!hit||hit->normal.y<=.95||blocked(scene,p,hit->position+vsg::dvec3{0.,.05,0.})||
-                    blocked(scene,hit->position+vsg::dvec3{0.,.05,0.},receiver))return;
+                const auto hit=environmentHit(scene,bounce+glm::dvec3{0.,.25,0.},{0.,-1.,0.},.5);
+                if(!hit||hit->normal.y<=.95||blocked(scene,p,hit->position+glm::dvec3{0.,.05,0.})||
+                    blocked(scene,hit->position+glm::dvec3{0.,.05,0.},receiver))return;
                 firstDirection=bounce-p;
             }else screened=blocked(scene,p,receiver);
             AcousticPath path;
@@ -341,15 +400,15 @@ AcousticReading SceneAcoustics::listen(const VoxelSceneSnapshot& scene,const vsg
             path.playbackOffset=std::max(0.,source->oneShot?now-emitted-path.delay:emitted-samples.front().time);
             if(length>.001){
                 path.arrivalDirection=fullRay/length;
-                auto sourceVelocity=source->oneShot?vsg::dvec3{}:source->velocity;
+                auto sourceVelocity=source->oneShot?glm::dvec3{}:source->velocity;
                 if(plane)sourceVelocity.y=-sourceVelocity.y;
-                const auto radial=vsg::dot(sourceVelocity,path.arrivalDirection);
-                if(vsg::length(sourceVelocity)<.90*c&&vsg::length(receiverVelocity)<.90*c)
-                    path.doppler=std::clamp((c+vsg::dot(receiverVelocity,path.arrivalDirection))/(c+radial),.5,2.);
+                const auto radial=glm::dot(sourceVelocity,path.arrivalDirection);
+                if(glm::length(sourceVelocity)<.90*c&&glm::length(receiverVelocity)<.90*c)
+                    path.doppler=std::clamp((c+glm::dot(receiverVelocity,path.arrivalDirection))/(c+radial),.5,2.);
             }
             double directivity=0.;
-            if(vsg::length(source->forward)>.001&&vsg::length(firstDirection)>.001)
-                directivity=.5*source->directivity*(1.-vsg::dot(vsg::normalize(source->forward),vsg::normalize(firstDirection)));
+            if(glm::length(source->forward)>.001&&glm::length(firstDirection)>.001)
+                directivity=.5*source->directivity*(1.-glm::dot(glm::normalize(source->forward),glm::normalize(firstDirection)));
             const double effectiveLength=std::max(source->minimumDistance,length);
             const double spreading=20.*std::log10(effectiveLength/source->reference);
             const auto air=atmosphericLoss(weather.temperature,weather.humidity,scene.anchor.alt_m+(p.y+receiver.y)*.5);
@@ -441,10 +500,10 @@ void appendAcousticSources(const Json& config,const VoxelSceneSnapshot& scene,Js
             const auto pose=object.pose(scene.tick,scene.fixedStep);
             p=pose*p;
             if(source.contains("forward")){
-                const auto v=pose*vsg::dvec4(vector(source.at("forward")),0.);
+                const auto v=pose*glm::dvec4(vector(source.at("forward")),0.);
                 source["forward"]={v.x,v.y,v.z};
             }
-            const auto v=object.velocity+vsg::cross(object.angularVelocity,p-pose*vsg::dvec3{});
+            const auto v=object.velocity+glm::cross(object.angularVelocity,p-pose*glm::dvec3{});
             source["velocity_mps"]={v.x,v.y,v.z};
         }
         source["key"]="acoustic:"+source.at("id").get<std::string>();

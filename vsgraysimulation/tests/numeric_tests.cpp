@@ -4,7 +4,7 @@
 #include <rocky_env/StateRingBuffer.h>
 #include <product_dispatch/ProductDispatch.h>
 #include <simcore/Time.h>
-#include <simcore/GeoFrame.h>
+#include <simcore/NativeGeodesy.h>
 #include "vsgraysim/broker/RadarFrameCodec.h"
 
 #include <cmath>
@@ -172,17 +172,18 @@ void clocks() {
 }
 
 void geodesy() {
-    using namespace simcore::geo;
+    using simcore::geo::GeoAnchor;
+    using namespace simcore::geo::nativegeo;
     for (double lat : {-90.0, -89.999, -45.0, 0.0, 25.078, 89.999, 90.0})
         for (double lon : {-180.0, -90.0, 0.0, 121.772, 180.0})
             for (double height : {-500.0, 0.0, 1000.0, 1000000.0}) {
                 const auto ecef = geodeticToECEF(lat, lon, height);
                 const auto geo = ecefToGeodetic(ecef.x, ecef.y, ecef.z);
                 const auto roundtrip = geodeticToECEF(geo.x, geo.y, geo.z);
-                check(vsg::length(roundtrip - ecef) < 1e-3, "WGS84 roundtrip exceeds 1mm");
+                check(glm::length(roundtrip - ecef) < 1e-3, "WGS84 roundtrip exceeds 1mm");
                 check(std::abs(geo.z - height) < 1e-3, "ellipsoid height unstable at poles");
             }
-    vsg::dvec3 hit;
+    glm::dvec3 hit;
     check(rayIntersectEllipsoid({GeoAnchor::kEarthA + 1000, 0, 0}, {-1, 0, 0}, hit),
           "normalized earth ray incorrectly rejected");
     check(std::abs(hit.x - GeoAnchor::kEarthA) < 1e-6, "earth ray intersection distance");
@@ -192,12 +193,12 @@ void geodesy() {
     GeoAnchor anchor; anchor.lat_deg = 0; anchor.lon_deg = 0;
     anchor.heading_deg = 90;
     const auto rotated = makeEnuToWorldMatrix(anchor);
-    const auto north = rotated * vsg::dvec4(0, 0, -1, 0);
-    check(vsg::length(vsg::dvec3(north.x, north.y, north.z) - geoEast(0, 0)) < 1e-12,
+    const auto north = rotated * glm::dvec4(0, 0, -1, 0);
+    check(glm::length(glm::dvec3(north.x, north.y, north.z) - geoEast(0, 0)) < 1e-12,
           "grid heading does not rotate clockwise from north");
-    const vsg::dvec3 point(1200, 45, -900);
+    const glm::dvec3 point(1200, 45, -900);
     const auto restored = ecefToLocal(anchor, localToECEF(anchor, point));
-    check(vsg::length(restored - point) < 1e-6,
+    check(glm::length(restored - point) < 1e-6,
           "local frame loses precision");
 }
 

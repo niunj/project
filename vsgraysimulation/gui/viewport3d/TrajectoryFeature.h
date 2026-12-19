@@ -8,6 +8,7 @@
 #include "IViewportFeature.h"
 #include "SceneEntities.h"
 
+#include <vsgraysim/render/NativeVoxelOverlay.h>
 #include <vsg/core/ref_ptr.h>
 
 #include <vector>
@@ -21,8 +22,9 @@ class TrajectoryFeature : public IViewportFeature {
 public:
     static constexpr const char* kId = "trajectory";
     const char* id() const override { return kId; }
-    void onAttach(ViewportContext& ctx) override;
+    void onAttach(ViewportContext&) override { compatibilityChanged_=true; }
     void onDetach(ViewportContext& ctx) override;
+    void onFrame(ViewportContext& ctx,const FrameTick&) override;
 
     /// 一条航迹: >= 2 个航路点 + 着色 (通常为阵营色)。
     struct Track {
@@ -33,10 +35,15 @@ public:
     /// 全量替换航迹线 (< 2 点的航迹忽略)。
     void setTracks(const std::vector<Track>& tracks);
     void clear();
+    uint64_t nativeRevision() const {return nativeRevision_;}
+    void appendNativeLines(std::vector<render::NativeVoxelOverlayLine>&) const;
 
 private:
     vsg::ref_ptr<vsg::Group> root_;
-    ViewportContext* ctx_ = nullptr;
+    std::vector<Track> authoredTracks_;
+    std::vector<render::NativeVoxelOverlayLine> nativeLines_;
+    uint64_t nativeRevision_=0;
+    bool compatibilityChanged_=true;
 };
 
 }} // namespace vsgraysim::viewport3d

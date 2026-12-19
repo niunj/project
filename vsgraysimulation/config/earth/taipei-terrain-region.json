@@ -1,0 +1,22 @@
+{
+  "format": "vsgraysim-terrain-region-v1",
+  "name": "台北南港",
+  "center_lon_lat": [121.608, 25.043],
+  "span_m": 1200,
+  "authoring_bounds_xz_m": [-500, -500, 500, 500],
+  "cell_size_m": 30,
+  "utc": "2026-12-08T04:00:00Z",
+  "water": "none",
+  "source_receipt": "provenance.json",
+  "elevation": {
+    "type": "dsm",
+    "spacing_m": 30,
+    "vertical_reference": "ellipsoidal",
+    "files": ["taipei-dsm30-ellipsoid.tif"]
+  },
+  "imagery": {
+    "acquisition": "2024-02-14",
+    "spacing_m": 10,
+    "files": ["taipei-sentinel2-20240214-rgb10.tif"]
+  }
+}

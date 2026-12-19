@@ -3,6 +3,7 @@
 
 #include <vsg/state/ShaderStage.h>
 #include "EarthShader.h"
+#include "VsgGraphicsPipelineBinding.h"
 #include <vsg/state/GraphicsPipeline.h>
 #include <vsg/state/VertexInputState.h>
 #include <vsg/state/InputAssemblyState.h>
@@ -135,14 +136,13 @@ vsg::ref_ptr<vsg::StateGroup> buildEnvPipeline(const std::string& vert_name,
     auto layout = vsg::PipelineLayout::create(layouts, vsg::PushConstantRanges{{VK_SHADER_STAGE_VERTEX_BIT,0,128}});
 
     vsg::GraphicsPipelineStates gp_states{vis, ias, rs, bs, ds, vs};
-    auto gp = vsg::GraphicsPipeline::create(layout.get(), vsg::ShaderStages{vert_stage, frag_stage}, gp_states);
-
     auto bind_desc = vsg::BindDescriptorSet::create(
         VK_PIPELINE_BIND_POINT_GRAPHICS, layout.get(), 0,
         vsg::Descriptors{vsg::DescriptorBuffer::create(ub, 0)});
 
     auto sg = vsg::StateGroup::create();
-    sg->add(vsg::BindGraphicsPipeline::create(gp));
+    sg->add(vsgraysim::render::VsgGraphicsPipelineBinding::create(
+        vsg::GraphicsPipeline::create(layout,vsg::ShaderStages{vert_stage,frag_stage},gp_states)));
     sg->add(bind_desc);
 
     // P3 扩展: set=1 采样纹理组 (FFT 位移/法线泡沫)。out_bind_set1 回传供

@@ -1,11 +1,18 @@
+#include <vsgraysim/scene_adapter/GeoFrame.h>
+#include "../src/earth/LegacyModelInput.h"
 #include "../src/earth/VoxelModelVoxelizer.h"
+#include "../src/earth/VoxelDisplayGlassMap.h"
 #include "../src/earth/VoxelTerrain.h"
+#include "../lib/voxel_assets/AssetStream.h"
+#include <vsgraysim/core/ObjLoader.h>
 #include <vsg/all.h>
 #include <vsgraysim/earth/VoxelScene.h>
 #include <vsgraysim/earth/VoxelSceneSensors.h>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <chrono>
+#include <limits>
 using namespace vsgraysim::earth;
 namespace {
 void require(bool value,const char* message){if(!value)throw std::runtime_error(message);}
@@ -40,6 +47,132 @@ int main()try{
     require(voxelizeMesh(group,config).terrain->encodeVolume()==voxelizeMesh(list,config).terrain->encodeVolume(),"native VSG triangle strip topology was treated as a list");
     std::cout<<"PASS: native VSG strip assembly and VSG finest external PagedLOD\n";
     std::filesystem::copy_file(root/"cube.vsgt",root/"cube.vsg");require(voxelizeFile((root/"cube.vsg").string(),config).terrain->encodeVolume()==expected,".vsg native-header alias did not load");
+    {
+        const auto obj=(root/"direct.obj").string();
+        std::ofstream(obj)<<"mtllib direct.mtl\nv 0 0 0\nv 2 0 0\nv 0 2 0\n"
+                            "vt 0 0\nvt 1 0\nvt 0 1\nusemtl paint\nf 1/1 2/2 3/3\n";
+        std::ofstream(root/"direct.mtl")<<"newmtl paint\nKd .8 .4 .2\nmap_Kd direct.ppm\n";
+        const std::array<uint8_t,12> pixels={240,15,30, 10,20,200, 80,120,0, 200,150,120};
+        std::ofstream texture(root/"direct.ppm",std::ios::binary);
+        texture<<"P6\n2 2\n255\n";
+        texture.write(reinterpret_cast<const char*>(pixels.data()),pixels.size());
+        texture.close();
+
+        auto direct=config;
+        direct.sourceSurface=true;
+        direct.fillInterior=false;
+        const auto native=voxelizeFile(obj,direct).terrain;
+        require(!std::filesystem::exists(obj+".vsgb"),"direct OBJ baking produced a VSG cache");
+        std::vector<vsgraysim::ObjMaterialSlot> slots;
+        auto old=vsgraysim::loadObjNode(obj,vsg::Options::create(),&slots).cast<vsg::Group>();
+        require(old&&slots.size()==1&&old->children.size()==1,"cannot build compatibility OBJ for comparison");
+        const auto group=old->children.front().cast<vsg::StateGroup>();
+        auto draw=group->children.front().cast<vsg::VertexIndexDraw>();
+        auto data=vsgraysim::assets::readImage((root/slots.front().map_kd).string(),vsgraysim::assets::TextureEncoding::Srgb);
+        require(bool(data),"OBJ fixture texture could not be decoded");
+        auto image=vsg::ubvec4Array2D::create(data->width,data->height);
+        std::memcpy(image->data(),data->rgba.data(),data->rgba.size());
+        require(bool(image),"OBJ fixture texture could not be decoded");
+        draw->setValue("voxel.import.diffuse",slots.front().diffuse);
+        draw->setValue("voxel.import.appearance",true);
+        draw->setObject("voxel.import.image",image);
+        require(native->encodeVolume()==voxelizeMesh(old,direct).terrain->encodeVolume(),
+                "direct OBJ baking changed collision cells, source patches or material atlas");
+        std::cout<<"PASS: direct OBJ CPU bake matches compatibility import byte for byte\n";
+
+        // MCM2 2x2 ID + temperature mask. Only the upper-left texel is glass.
+        const uint8_t mask[]={
+            0x4d,0x43,0x4d,0x32,0x01,0x00,0x02,0x00,0x00,0x00,0x02,0x00,
+            0x00,0x00,0x02,0x00,0x00,0x00,0x0d,0x00,0x00,0x00,0x20,0x00,
+            0x00,0x00,0x19,0x00,0x00,0x00,0x78,0x9c,0x63,0x08,0x60,0x74,
+            0x65,0x68,0x58,0xed,0xcc,0xe0,0xf0,0xd7,0x85,0x81,0x61,0x2a,
+            0x06,0x0d,0x00,0x8e,0xcd,0x09,0x10,
+        };
+        const auto maskPath=root/"direct.mcm";
+        std::ofstream(maskPath,std::ios::binary).write(reinterpret_cast<const char*>(mask),sizeof(mask));
+        auto optical=direct;
+        optical.displayGlass=VoxelDisplayGlassConfig{maskPath.string(),2069,.88f,.16f};
+        const detail::VoxelDisplayGlassMap glass(*optical.displayGlass);
+        const float below= -std::numeric_limits<float>::denorm_min();
+        require(glass.covers({.25f,.75f})&&glass.covers({.25f,below})&&
+                !glass.covers({.25f,.25f})&&!glass.covers({below,.75f}),"MCM row order or UV edge wrapping is wrong");
+        const auto glazed=voxelizeFile(obj,optical).terrain;
+        auto before= native->encodeVolume(),after=glazed->encodeVolume();
+        after["surface_appearance"]["mr_runs"]=before["surface_appearance"]["mr_runs"];
+        require(before==after,"display glass altered the original geometry, occupancy or base atlas");
+        size_t glassTexels=0;
+        for(size_t i=0;i<glazed->mr_rgba.size();i+=4) {
+            if (glazed->mr_rgba[i+3]!=224) continue;
+            require(glazed->mr_rgba[i+1]==41&&glazed->mr_rgba[i+2]==0,"MCM glass finish used incorrect linear encoding");
+            ++glassTexels;
+        }
+        require(glassTexels>0&&glassTexels<glazed->mr_rgba.size()/4,"display mask did not isolate the tagged region");
+        std::cout<<"PASS: explicit MCM mask classifies OBJ glazing without changing occupancy or sensor atlas\n";
+
+        const auto verifyFinish=[&](const char* finish,int roughness,int metallic) {
+            std::ofstream(root/"direct.mtl")<<"newmtl paint\nKd .8 .4 .2\nmap_Kd direct.ppm\n"<<finish;
+            const auto baked=voxelizeFile(obj,direct).terrain;
+            require(baked->occupancy()==native->occupancy()&&baked->vertices()==native->vertices()&&
+                baked->imagery_rgba==native->imagery_rgba,"OBJ finish changed collision occupancy, vertices or base color");
+            bool found=false;
+            for(size_t texel=0;texel<baked->mr_rgba.size();texel+=4) {
+                found|=std::abs(int(baked->mr_rgba[texel+1])-roughness)<=1&&
+                       std::abs(int(baked->mr_rgba[texel+2])-metallic)<=1;
+            }
+            require(found,"OBJ authored finish was lost in the linear roughness and metallic atlas");
+        };
+        verifyFinish("Ns 90\nPr .68\nPm .3\n",173,77);
+        verifyFinish("Ns 18\n",81,0);
+        verifyFinish("Ks 0 0 0\nNs 8\n",114,0);
+        const auto diffuseOnly=voxelizeFile(obj,direct).terrain;
+        bool specularDisabled=false;
+        for(size_t texel=3;texel<diffuseOnly->normal_rgba.size();texel+=4)
+            specularDisabled|=diffuseOnly->normal_rgba[texel]==0;
+        require(specularDisabled,"diffuse-only OBJ lost its explicit zero specular response");
+    }
+    {
+        const auto gltf=root/"dielectric.gltf";
+        const std::array<float,9> vertices{0,0,0, 2,0,0, 0,2,0};
+        {
+            std::ofstream data(root/"dielectric.bin",std::ios::binary);
+            data.write(reinterpret_cast<const char*>(vertices.data()),sizeof(vertices));
+        }
+        auto fixture=nlohmann::json::parse(R"({
+            "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0]}],
+            "extensionsUsed":["KHR_materials_specular"],
+            "nodes":[{"mesh":0}], "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],
+            "materials":[{}],
+            "buffers":[{"uri":"dielectric.bin","byteLength":36}],
+            "bufferViews":[{"buffer":0,"byteLength":36,"target":34962}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[2,2,0]}]
+        })");
+        const auto import=[&](const VoxelModelConfig& settings) {
+            {std::ofstream json(gltf);json<<fixture;}
+            return voxelizeFile(gltf.string(),settings).terrain;
+        };
+        for(bool clippedSurface:{false,true}) {
+            auto settings=config;
+            settings.sourceSurface=clippedSurface;
+            fixture["materials"][0]=nlohmann::json::object();
+            const auto original=import(settings);
+            fixture["materials"][0]["extensions"]["KHR_materials_specular"]={{"specularFactor",.25}};
+            const auto authored=import(settings);
+            require(original->normal_rgba.empty()&&authored->normal_rgba.size()==authored->imagery_rgba.size(),
+                "dielectric strength atlas default or allocation changed");
+            bool strength=false;
+            for(size_t i=0;i<authored->normal_rgba.size();i+=4) {
+                const auto& texels=authored->normal_rgba;
+                strength|=texels[i+3]==64;
+                require(texels[i]==128&&texels[i+1]==128&&texels[i+2]==255,
+                    "specular strength created an unintended normal detail");
+            }
+            require(strength&&original->occupancy()==authored->occupancy()&&
+                original->vertices()==authored->vertices()&&original->imagery_rgba==authored->imagery_rgba,
+                "authored glTF dielectric strength altered geometry or was lost");
+            require(VoxelTerrain::decodeVolume(authored->encodeVolume())->normal_rgba==authored->normal_rgba,
+                "dielectric specular strength did not survive the volume codec");
+        }
+    }
     // Actual UV checker texture must survive import, damage, cropping and archive restore.
     auto painted = vsg::VertexIndexDraw::create();
     painted->assignArrays({vsg::vec3Array::create({{0,0,0},{4,0,0},{4,4,0},{0,4,0}})});
@@ -132,7 +265,7 @@ int main()try{
     auto sheets=vsg::VertexIndexDraw::create();sheets->assignArrays({vsg::vec3Array::create({{0,0,.1f},{4,0,.1f},{4,4,.1f},{0,4,.1f},{0,0,.2f},{4,0,.2f},{4,4,.2f},{0,4,.2f}})});sheets->assignIndices(vsg::uintArray::create({0,1,2,0,2,3,4,5,6,4,6,7}));sheets->indexCount=12;sheets->instanceCount=1;clippedConfig.voxelSize=.5;
     auto separate=voxelizeMesh(sheets,clippedConfig).terrain;
     auto sourceScene=VoxelScene::load({{"format","voxel-scene-v1"},{"objects",{{{"id","sheets"},{"source",{{"type","volume"},{"volume",separate->encodeVolume()}}},{"physics",{{"motion","static"},{"fracture",true},{"support","none"}}}}}}});
-    for(const auto direction:{vsg::dvec3(0,0,1),vsg::dvec3(0,0,-1)}){auto a=sourceScene->raycast({1.3,1.7,.15},direction,1),b=sourceScene->rigidRaycast({1.3,1.7,.15},direction,1);require(a&&b&&std::abs(a->distance-.05)<1e-6&&std::abs(a->distance-b->distance)<.001,"two thin structures in one cell were merged or disagreed with Bullet");}
+    for(const auto direction:{glm::dvec3(0,0,1),glm::dvec3(0,0,-1)}){auto a=sourceScene->raycast({1.3,1.7,.15},direction,1),b=sourceScene->rigidRaycast({1.3,1.7,.15},direction,1);require(a&&b&&std::abs(a->distance-.05)<1e-6&&std::abs(a->distance-b->distance)<.001,"two thin structures in one cell were merged or disagreed with Bullet");}
     sourceScene->schedule({{"kind","damage"},{"object","sheets"},{"tick",1},{"point_m",{2,2,.15}},{"radius_m",1.1}});sourceScene->setPaused(false);sourceScene->advanceTo(.02);
     require(!sourceScene->raycast({2,2,1},{0,0,-1},2)&&!sourceScene->rigidRaycast({2,2,1},{0,0,-1},2),"source patches survived a deleted owner cell");
     sourceScene->schedule({{"kind","fracture"},{"object","sheets"},{"tick",2},{"point_m",{2,2,.15}},{"normal",{1,0,0}},{"radius_m",10},{"energy_j",1e9}});sourceScene->advanceTo(.04);auto sourceResume=VoxelScene::load(sourceScene->checkpoint());require(sourceResume->checkpoint()==sourceScene->checkpoint(),"source-clipped fragments did not roundtrip");
@@ -147,6 +280,14 @@ int main()try{
         largeAppearance->normal_rgba[i]=uint8_t(i%251);
     auto archiveFixture=VoxelTerrain::fromOccupancy({0,0,0},1,1,1,1,{true},false);
     archiveFixture->setAppearance(largeAppearance);
+    auto facade=*largeAppearance;
+    facade.width=facade.height=256;
+    facade.rgba.resize(256*256*4);
+    facade.normal_rgba.clear();
+    const auto facadeArchive=encodeVoxelSurfaceAppearance(facade);
+    require(facadeArchive.contains("rgba_zlib_hex")&&
+        decodeVoxelSurfaceAppearance(facadeArchive,facade.cellSize)->rgba==facade.rgba,
+        "small facade atlas did not survive lossless publication");
     const auto compact=archiveFixture->encodeVolume();
     require(compact["surface_appearance"].contains("rgba_zlib_hex")&&
         compact["surface_appearance"].contains("normal_zlib_hex"),"large atlases were not losslessly compressed");
@@ -189,6 +330,6 @@ int main()try{
     contactModel->addChild(contactDraw);
     const auto contactPath = (root/"contact.vsgb").string();
     require(vsg::write(contactModel,contactPath),"contact mesh fixture write failed");
-    auto contactScene=VoxelScene::load({{"format","voxel-scene-v1"},{"objects",nlohmann::json::array({{{"id","model"},{"position_m",{-10,-18,-30}},{"source",{{"type","mesh"},{"path",contactPath},{"max_dimension",16}}},{"physics",{{"motion","dynamic"},{"support","none"}}}},{{"id","floor"},{"position_m",{-10,-.5,-10}},{"source",{{"type","box"},{"dimensions",{80,2,80}},{"cell_size_m",.25}}},{"physics",{{"motion","static"}}}}})}});contactScene->setPaused(false);contactScene->advanceTo(2,128);const auto cs=contactScene->snapshot();const auto& dynamic=cs->objects.at("model");const auto centre=dynamic.pose(cs->tick,cs->fixedStep)*dynamic.localCentreOfMass();require(!cs->contacts.empty()&&std::abs(centre.y-1)<.04&&vsg::length(dynamic.velocity)<.1,"canonical dynamic triangle skin did not settle on the solid floor");auto contactRestart=VoxelScene::load(contactScene->checkpoint());contactRestart->setPaused(false);contactScene->advanceTo(2.2,16);contactRestart->advanceTo(2.2,16);require(contactScene->checkpoint()==contactRestart->checkpoint(),"canonical contact mesh depends on unsaved contact caches");std::cout<<"PASS: canonical dynamic triangle contact skin, settling and deterministic restart\n";
+    auto contactScene=VoxelScene::load({{"format","voxel-scene-v1"},{"objects",nlohmann::json::array({{{"id","model"},{"position_m",{-10,-18,-30}},{"source",{{"type","mesh"},{"path",contactPath},{"max_dimension",16}}},{"physics",{{"motion","dynamic"},{"support","none"}}}},{{"id","floor"},{"position_m",{-10,-.5,-10}},{"source",{{"type","box"},{"dimensions",{80,2,80}},{"cell_size_m",.25}}},{"physics",{{"motion","static"}}}}})}});contactScene->setPaused(false);contactScene->advanceTo(2,128);const auto cs=contactScene->snapshot();const auto& dynamic=cs->objects.at("model");const auto centre=dynamic.pose(cs->tick,cs->fixedStep)*dynamic.localCentreOfMass();require(!cs->contacts.empty()&&std::abs(centre.y-1)<.04&&glm::length(dynamic.velocity)<.1,"canonical dynamic triangle skin did not settle on the solid floor");auto contactRestart=VoxelScene::load(contactScene->checkpoint());contactRestart->setPaused(false);contactScene->advanceTo(2.2,16);contactRestart->advanceTo(2.2,16);require(contactScene->checkpoint()==contactRestart->checkpoint(),"canonical contact mesh depends on unsaved contact caches");std::cout<<"PASS: canonical dynamic triangle contact skin, settling and deterministic restart\n";
     std::cout<<"PASS: explicit unit conversion and Z-up to east/up/south\n";return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}

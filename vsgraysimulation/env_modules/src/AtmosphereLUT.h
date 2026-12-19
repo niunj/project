@@ -29,8 +29,11 @@
 #include <vsg/state/Image.h>
 #include <vsg/state/Sampler.h>
 #include <vsg/state/DescriptorSet.h>
+#include <memory>
 
 namespace rockyenv {
+class AtmosphereLUT;
+std::shared_ptr<const AtmosphereLUT> createReferenceAtmosphereLut();
 
 /// LUT 尺寸常量
 namespace AtmosphereLUTConfig {

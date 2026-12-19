@@ -24,6 +24,7 @@
 #include <rocky_env/SensorApi.h>      // BandRadianceLut, EnvAnswer
 #include <rocky_env/SceneSource.h>    // RadarMaterial
 #include <rocky_env/DynamicScene.h>
+#include <rocky_env/SensorDevice.h>
 #include <rocky_env/VoxelWeather.h>
 
 #include <vsg/core/ref_ptr.h>
@@ -31,7 +32,7 @@
 #include <vsg/state/BufferInfo.h>
 #include <vsg/state/Sampler.h>
 #include <vsg/nodes/Node.h>
-#include <vsg/raytracing/TopLevelAccelerationStructure.h>
+namespace vsgraysim::render { class VulkanRayScene; }
 
 #include <string>
 #include <vector>
@@ -61,13 +62,9 @@ public:
     ///             加载失败的槽由工具侧填 Kd 色占位层, 保证 层=槽-1 恒成立)
     ///   slotData  每槽 (Kd.rgb, hasTex); 槽 0 = 无贴图缺省; hasTex=0 → shader
     ///             走 Kd 纯色分支 (不采样数组)
-    struct TexArraySpec {
-        std::vector<vsg::ref_ptr<vsg::Data>> layers;
-        std::vector<vsg::vec4> slotData;
-    };
+    using TexArraySpec=SensorTextures;
 
-    /// 一次性抽取场景几何 + 建立共享资源 (BLAS/TLAS 实际构建发生在
-    /// viewer->compile(), 由描述符 compile 触发, 幂等)。
+    /// 提交前构建本版 TLAS。仅内容变化的局部几何需要新建 BLAS。
     ///   window     用于取 device (BLAS/TLAS 构造需要)
     ///   scene      热场景图 (单 VertexIndexDraw 契约, 与 BandRT/RadarChain 同)
     ///   materials  RT 材质表 (空 → 单一缺省地形材质, 同 RadarChain 现行为)
@@ -80,10 +77,10 @@ public:
                  vsg::ref_ptr<vsg::Node> scene,
                  const std::vector<RadarMaterial>* materials,
                  const TexArraySpec* texSpec = nullptr);
-    Result buildInstances(vsg::Device& device,const std::vector<SceneInstance>& instances,
+    Result buildInstances(SensorDevicePtr device,const std::vector<SceneInstance>& instances,
                           const std::vector<RadarMaterial>& materials,const TexArraySpec* textures=nullptr,
                           const SharedSceneResources* previous=nullptr);
-    void setTransforms(const std::vector<vsg::dmat4>& transforms,const std::vector<bool>& visible);
+    void setTransforms(const std::vector<glm::dmat4>& transforms,const std::vector<bool>& visible);
     vsg::ref_ptr<vsg::VertexIndexDraw> sceneGeometry() const { return sceneGeometry_; }
     vsg::ref_ptr<vsg::Commands> sceneUpdates;
     vsg::ref_ptr<vsg::BufferInfo> bvhInfo,primitiveInfo,instanceInfo;
@@ -109,8 +106,7 @@ public:
     uint32_t triangleCount = 0;
     uint32_t materialCount = 0;
 
-    // ---- P0.1 加速结构 (单 BLAS + 单实例 TLAS, 恒等变换) ----
-    vsg::ref_ptr<vsg::TopLevelAccelerationStructure> tlas;
+    std::shared_ptr<vsgraysim::render::VulkanRayScene> tlas;
 
     // ---- P0.2 sampler / LUT 缓存 ----
     vsg::ref_ptr<vsg::Sampler> sampler;           ///< clamp + linear (全链共享)
@@ -127,31 +123,20 @@ public:
     // ---- 状态 / 验收统计 ----
     bool ready() const { return ready_; }
     const std::string& error() const { return error_; }
-    struct Stats {
-        uint32_t geometryBuilds = 0;   ///< 池 build 次数 (验收: =1)
-        uint64_t envSetCalls = 0;      ///< setEnv 转发次数 (含去重前)
-        uint64_t envDirtyCount = 0;    ///< 实际触发上传次数 (验收: ≈帧数, 非帧数×链数)
-        uint32_t lutTextures = 0;      ///< LUT 纹理构建数 (按波段去重后)
-        uint32_t accelerationBuilt=0,accelerationReused=0;
-        uint64_t accelerationTrianglesBuilt=0;
-        double accelerationHostMs=0;
-        bool textureArrayReused=false;
-    };
+    using Stats=SceneResourceStats;
     const Stats& stats() const { return stats_; }
     void printStats() const;
 
 private:
-    Result buildResources(vsg::Device&,vsg::ref_ptr<vsg::Node>,const std::vector<RadarMaterial>*,const TexArraySpec*,
+    Result buildResources(SensorDevicePtr,vsg::ref_ptr<vsg::Node>,const std::vector<RadarMaterial>*,const TexArraySpec*,
                           const std::vector<SceneInstance>*,const SharedSceneResources*);
-    void installInstances(vsg::Device&,const std::vector<SceneInstance>&,const SharedSceneResources*);
-    struct MeshAcceleration;
-    using MeshKey=std::pair<std::string,uint32_t>;
-    std::map<MeshKey,std::shared_ptr<const MeshAcceleration>> meshAccelerations_;
-    vsg::ref_ptr<vsg::Device> resourceDevice_;
-    std::vector<vsg::vec4> textureSlots_;
-    std::vector<std::pair<size_t,size_t>> computeInstanceSpans_;
+    void installInstances(const SensorDevicePtr&,const std::vector<SceneInstance>&,const SharedSceneResources*);
+    std::shared_ptr<class SensorAcceleration> acceleration_;
+    std::vector<GpuSceneInstance> computeInstances_;
+    SensorDevicePtr resourceDevice_;
+    std::vector<glm::vec4> textureSlots_;
     vsg::ref_ptr<vsg::ubyteArray> instanceData_;
-    vsg::ref_ptr<DynamicTlas> dynamicTlas_;
+
     vsg::ref_ptr<vsg::VertexIndexDraw> sceneGeometry_;
     bool ready_ = false;
     std::string error_;

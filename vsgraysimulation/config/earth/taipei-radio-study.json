@@ -1,0 +1,31 @@
+{
+  "format": "radio-study-v1",
+  "links": [
+    {
+      "id": "ridge",
+      "name": "山脊遮挡链路",
+      "from_m": [-1400, 550, 1400],
+      "to_m": [1400, 550, 1400],
+      "frequency_hz": 24000000000,
+      "step_m": 30
+    },
+    {
+      "id": "cloud",
+      "name": "通视天气链路",
+      "from_m": [-1400, 760, 1400],
+      "to_m": [1400, 850, 1400],
+      "frequency_hz": 24000000000,
+      "step_m": 30,
+      "weather_source": "验证用液态水层、雨带与均匀大气，气象输入均为设定值",
+      "liquid_layers": [
+        {"base_y_m": 782, "top_y_m": 828, "temperature_k": 273.75, "liquid_water_g_m3": 1.2}
+      ],
+      "rain_layers": [
+        {"base_y_m": 790, "top_y_m": 833, "rain_rate_mm_h": 30, "tilt_deg": 0}
+      ],
+      "gas_layers": [
+        {"base_y_m": 700, "top_y_m": 900, "temperature_k": 284, "dry_pressure_hpa": 914, "vapour_pressure_hpa": 7}
+      ]
+    }
+  ]
+}

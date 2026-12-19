@@ -3,7 +3,7 @@ export function element<T extends HTMLElement = HTMLElement>(id: string) {
 }
 
 export class ApiError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
+  constructor(readonly status: number, message: string, readonly code?: string) { super(message); }
 }
 
 export class BrowserSession {
@@ -31,7 +31,7 @@ export class BrowserSession {
     const res = await fetch('/api/v1' + path, {method, headers,
       body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(4500)});
     const result = res.status === 204 ? undefined : await res.json();
-    if (!res.ok) throw new ApiError(res.status, result?.message || '服务请求失败');
+    if (!res.ok) throw new ApiError(res.status, result?.message || '服务请求失败', result?.code);
     return result;
   };
 

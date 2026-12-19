@@ -1,22 +1,21 @@
 #pragma once
+#include <rocky_env/SensorDevice.h>
 #include <vsg/core/ref_ptr.h>
 #include <memory>
 #include <string>
 #include <vector>
 #include <vulkan/vulkan.h>
-#include <vsg/core/ref_ptr.h>
-namespace vsg { class Device; class PhysicalDevice; class DeviceFeatures; class Node; class CommandGraph; class Buffer; class ImageView; }
+namespace vsg { class CommandGraph; class Buffer; class ImageView; }
 namespace rockyenv::sensor {
 /// One synchronous, window/surface/swapchain-free Vulkan execution domain.
-/// Submission waits for its fence before buffers or scene instances are reused.
+/// The batch retires its timeline value before buffers or scene instances are reused.
 class GpuContext {
 public:
     GpuContext();
     ~GpuContext();
-    void initialize(bool validation=false,vsg::Device* shared_device=nullptr);
-    /// Call before host device creation to enable supported sensor features.
-    static void configureDevice(vsg::PhysicalDevice&,std::vector<const char*>& extensions,vsg::ref_ptr<vsg::DeviceFeatures>& features);
-    vsg::Device* device() const;
+    void initialize(bool validation=false,SensorDevicePtr shared_device=nullptr);
+    SensorDevicePtr session() const;
+    uint32_t queueFamily() const;
     bool rayTracing() const;
     bool radarSupported() const;
     const std::string& deviceName() const;

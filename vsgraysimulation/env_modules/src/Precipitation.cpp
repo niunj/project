@@ -1,5 +1,7 @@
 #include "Precipitation.h"
 #include "EarthShader.h"
+#include "VsgGraphicsPipelineBinding.h"
+#include "VsgVoxelDraw.h"
 #include <vsg/all.h>
 #include <algorithm>
 #include <cmath>
@@ -31,7 +33,8 @@ Precipitation::Precipitation() {
     }
     shader->variants.emplace(cfg->shaderHints,shader->stages);cfg->init();
     auto draw=vsg::StateGroup::create();cfg->copyTo(draw);
-    draw_=vsg::Draw::create(6,2*particlesPerType,0,0);draw->addChild(draw_);node->addChild(false,draw);
+    vsgraysim::render::bindNativeVoxelGraphics(*draw);
+    draw_=vsgraysim::render::VsgVoxelDraw::create(6,2*particlesPerType,0,0);draw->addChild(draw_);node->addChild(false,draw);
 }
 void Precipitation::update(const VoxelWeatherFrame& f) {
     const char* toggle=std::getenv("VSGRAYSIM_PRECIPITATION");

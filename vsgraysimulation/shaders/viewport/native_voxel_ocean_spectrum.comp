@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_voxel.glsl"
+// Two nested, world-snapped grids. Three planes store displacement + gradient
+// + curvature, advected crest history, and horizontal compression respectively.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=2,binding=9,rgba16f) writeonly uniform image2D field;
+void main(){
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    int level=p.x/256;
+    float pitch=level==0?.3125:1.25;
+    vec2 x=(floor(voxelFrame.eye.xz/pitch)+vec2(p.x%256,p.y)-128.)*pitch;
+    int n=int(voxelFrame.ocean.phases[5+level].z);
+    vec4 wave=vec4(0.),foam=vec4(0.),strain=vec4(0.);
+    for(int i=0;i<n;i++){
+        vec4 w=voxelFrame.ocean.spectrum[i];
+        float a=w.y*dot(w.zw,x)+voxelFrame.ocean.phases[i].x;
+        float c=cos(a),s=sin(a),k=w.x*w.y,b=k*w.y;
+        wave+=vec4(w.x*c,-k*s*w.zw,b*c);
+        vec4 age=voxelFrame.ocean.foamPhaseRotation[i];
+        foam.xyz+=vec3(b*(c*age.xz-s*age.yw),.5*b*b);
+        strain.xyz+=k*c*vec3(w.z*w.z,w.w*w.w,w.z*w.w);
+    }
+    imageStore(field,p,wave);
+    imageStore(field,p+ivec2(0,256),foam);
+    imageStore(field,p+ivec2(0,512),strain);
+}

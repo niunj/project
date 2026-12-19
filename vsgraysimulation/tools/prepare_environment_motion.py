@@ -30,8 +30,8 @@ def build(output):
     scene["ocean"]["reference_surface"]["map"] = str(earth / "taipei-sea-level.map.json")
     scene["ocean"].update(wave_height_m=.88, swell_height_m=.32)
     scene["weather"] = {"initial": {"preset": "fair_clouds", "wind_speed_mps": 14., "wind_azimuth_deg": 70.}}
-    vessel["source"].update(path=str(ROOT / "models/SurveyTrawler/Trawler.obj"),
-                            max_dimension=224, surface_detail="source_clipped")
+    vessel["source"].update(path=str(ROOT / "models/CG-57/cg57.vsgb"),
+                            surface_detail="source_clipped")
     vessel["pose_track"] = track([0., 0., 2.], [0., 0., -3.4], (0, 1, 0, 0))
     aircraft = {
         "id": "aircraft", "role": "target", "physics": {"motion": "prescribed"},

@@ -1,0 +1,39 @@
+{
+  "format": "taipei-visible-camera-profiles-v1",
+  "provenance": "Engineering parameters for a civil optics reference. No measured camera calibration is supplied.",
+  "base": {
+    "band": "TV",
+    "width": 320,
+    "height": 200,
+    "fov_deg": 36,
+    "period_seconds": 0.2,
+    "optics": {"f_number": 4, "transmission": 0.84, "psf_sigma_px": 0.45, "vignetting": 0.65},
+    "detector": {
+      "integration_ms": 0.12, "pixel_pitch_um": 4.8, "qe": 0.62,
+      "well_ke": 54, "read_noise_e": 3.8, "bits": 12
+    },
+    "camera_model": {
+      "profile_id": "reference-rgb-320",
+      "revision": 1,
+      "channels": "rgb",
+      "lens": {
+        "principal_offset_px": [0.3, -0.2],
+        "distortion": [-0.045, 0.005, 0.0003, 0.0004],
+        "edge_psf_sigma_px": 0.9,
+        "thin_lens_defocus": true,
+        "focus_distance_m": 10
+      },
+      "readout": {
+        "analog_gain": 1, "black_level_dn": 64, "dark_electrons_per_second": 35,
+        "prnu_stddev": 0.006, "dark_offset_stddev_e": 1.8,
+        "defective_pixel_fraction": 0.00015, "fixed_pattern_seed": 31001,
+        "qe_rgb": [0.60, 0.66, 0.51]
+      },
+      "isp": {
+        "white_balance_rgb": [1.01, 1.0, 1.12],
+        "color_matrix_rgb": [1.04, -0.04, 0.0, -0.02, 1.04, -0.02, 0.0, -0.06, 1.06],
+        "display_gain": 3.2
+      }
+    }
+  }
+}

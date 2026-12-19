@@ -24,6 +24,11 @@ __pycache__/
 /terrain_shot.xwd
 
 # Large local terrain package. Keep its small configuration and location records.
+/models/.archive/
+/models/.profiles/
+/models/Imports/
+/models/Terrain/Regions/*/
+/models/CG-57/RadarRig/*.obj.vsgb*
 /models/JLG/*
 !/models/JLG/materials.json
 !/models/JLG/模型中心点经纬度.txt

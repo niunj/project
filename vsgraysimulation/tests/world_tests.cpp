@@ -1,4 +1,4 @@
-#include <simcore/Orientation.h>
+#include <simcore/WorldState.h>
 #include <vsgraysim/layer0_phys/PhysicsEngine.h>
 #include <vsgraysim/layer4_sched/SensorScheduler.h>
 #include <vsgraysim/core/ScenarioClockConfig.h>
@@ -12,7 +12,6 @@
 #include "PlatformManager.h"
 #include "PlatformMotionFactory.h"
 #include <btBulletDynamicsCommon.h>
-#include <vsg/nodes/VertexIndexDraw.h>
 #include <iostream>
 #include <stdexcept>
 #include <filesystem>
@@ -24,41 +23,39 @@ namespace {
 void check(bool ok,const char* text) { if (!ok) throw std::runtime_error(text); }
 void rotationsAndHistory() {
     using namespace simcore;
-    check(vsg::length(headingRotation(90)*vsg::dvec3(0,0,-1)-vsg::dvec3(1,0,0))<1e-12,"heading points opposite to motion");
+    check(glm::length(bodyHeading(90,0,0)*glm::dvec3(0,0,-1)-glm::dvec3(1,0,0))<1e-12,"heading points opposite to motion");
     for (double yaw:{0.,25.,90.,181.,359.}) for (double pitch:{-70.,0.,40.}) for (double roll:{-50.,0.,35.}) {
-        const auto q=headingRotation(yaw,pitch,roll);
-        const auto a=headingAngles(q);
-        const auto r=headingRotation(a.x,a.y,a.z);
-        check(vsg::length(q*vsg::dvec3(1,2,3)-r*vsg::dvec3(1,2,3))<1e-10,"attitude roundtrip");
+        const auto q=bodyHeading(yaw,pitch,roll);
+        const auto a=bodyHeadingAngles(q);
+        const auto r=bodyHeading(a.x,a.y,a.z);
+        check(glm::length(q*glm::dvec3(1,2,3)-r*glm::dvec3(1,2,3))<1e-10,"attitude roundtrip");
     }
     RigidStateHistory history;
     RigidState a,b,out; a.time=0; b.time=nanosecondsPerSecond;
-    b.position={1,0,0}; b.velocity={2,0,0}; b.orientation=headingRotation(90);
+    b.position={1,0,0}; b.velocity={2,0,0}; b.orientation=simcore::bodyHeading(90,0,0);
     a.angular_velocity=b.angular_velocity={0,-3.141592653589793/2,0};
     check(history.push(a)&&history.push(b)&&history.sample(nanosecondsPerSecond/2,out),"rigid history sampling");
     check(std::abs(out.position.x-.25)<1e-12 && std::abs(out.velocity.x-1)<1e-12,"accelerating trajectory");
-    check(vsg::length(out.orientation*vsg::dvec3(0,0,-1)-headingRotation(45)*vsg::dvec3(0,0,-1))<1e-10,"attitude not interpolated");
+    check(glm::length(out.orientation*glm::dvec3(0,0,-1)-bodyHeading(45,0,0)*glm::dvec3(0,0,-1))<1e-10,"attitude not interpolated");
     const auto v=out.pointVelocity({2,0,0})-out.velocity;
-    check(std::abs(vsg::length(v)-3.141592653589793)<1e-10,"rotating mount lever-arm velocity");
+    check(std::abs(glm::length(v)-3.141592653589793)<1e-10,"rotating mount lever-arm velocity");
     check(!history.sample(2*nanosecondsPerSecond,out),"stale world truth extrapolated");
 }
-vsg::ref_ptr<vsg::VertexIndexDraw> cube() {
-    auto draw=vsg::VertexIndexDraw::create();
-    auto vertices=vsg::vec3Array::create({{0,0,0},{2,0,0},{2,4,0},{0,4,0},{0,0,6},{2,0,6},{2,4,6},{0,4,6}});
-    auto indices=vsg::ushortArray::create({0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,3,7,6,3,6,2,0,4,7,0,7,3,1,2,6,1,6,5});
-    draw->assignArrays({vertices}); draw->assignIndices(indices); draw->indexCount=indices->size(); draw->instanceCount=1;
-    return draw;
+vsgraysim::PhysicsEngine::CollisionMesh cube() {
+    const std::vector<glm::dvec3> vertices={{0,0,0},{2,0,0},{2,4,0},{0,4,0},{0,0,6},{2,0,6},{2,4,6},{0,4,6}};
+    const std::vector<uint16_t> indices={0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,3,7,6,3,6,2,0,4,7,0,7,3,1,2,6,1,6,5};
+    return vsgraysim::PhysicsEngine::indexedMesh(vertices,indices);
 }
 void physics() {
     using namespace vsgraysim;
     PhysicsEngine physics; physics.setGravity({0,0,0});
     RigidBodyDef def; def.object_id="vehicle"; def.start_position={20000,10,30000};
     def.start_rotation_deg={20,90,10}; def.mass=1000; def.use_convex_hull_shape=true;
-    auto node=physics.createRigidBodyFromMesh(cube(),def);
-    check(bool(node)&&physics.bodyLocalTriangles(0).size()==36,"indexed collision triangles lost");
-    check(vsg::length(physics.position("vehicle")-def.start_position)<1e-4,"model origin confused with COM");
-    const auto direction=physics.rotation("vehicle")*vsg::dvec3(0,0,-1);
-    check(vsg::length(direction-simcore::headingRotation(90,20,10)*vsg::dvec3(0,0,-1))<1e-6,"initial body attitude");
+    const bool created=physics.createRigidBodyFromMesh(cube(),def);
+    check(created&&physics.bodyLocalTriangles(0).size()==36,"indexed collision triangles lost");
+    check(glm::length(physics.position("vehicle")-def.start_position)<1e-4,"model origin confused with COM");
+    const auto direction=physics.rotation("vehicle")*glm::dvec3(0,0,-1);
+    check(glm::length(direction-simcore::bodyHeading(90,20,10)*glm::dvec3(0,0,-1))<1e-6,"initial body attitude");
     const auto old=physics.snapshot();
     physics.setVelocity("vehicle",{1,0,0});
     physics.step(.2);
@@ -68,18 +65,19 @@ void physics() {
     check(physics.sampleBody("vehicle",.125,state)&&std::abs(state.position.x-20000.125)<1e-4,"physics substep truth unavailable");
     const auto prior=physics.position("vehicle");
     physics.shiftOrigin({19000,0,29000});
-    check(vsg::length(physics.position("vehicle")-prior)<1e-4,"rebase changed canonical world pose");
+    check(glm::length(physics.position("vehicle")-prior)<1e-4,"rebase changed canonical world pose");
     auto* body=physics.nativeBody("vehicle");
     platform::PlatformManager manager; manager.initialize({}); manager.setPhysicsEngine(&physics);
     platform::MotionState initial; initial.position=def.start_position;
+    const auto poseBefore=physics.transform("vehicle");
     auto pid=manager.createPlatform("vehicle",platform::PlatformCategory::GROUND_VEHICLE,{{"motion_authority","dynamic"}},initial);
-    check(pid>0 && physics.nativeBody("vehicle")==body && physics.transformNode("vehicle")==node,
+    check(pid>0 && physics.nativeBody("vehicle")==body && physics.transform("vehicle")==poseBefore,
           "platform replaced the scene collider or visual transform");
-    check(physics.world()->getDynamicsWorld()->getNumCollisionObjects()==1,"duplicate collider after platform attachment");
+    check(physics.world()->getNumCollisionObjects()==1,"duplicate collider after platform attachment");
     manager.shutdown();
     check(physics.bodyExists("vehicle"),"platform teardown destroyed the scene body's ownership");
     physics.addGroundPlane(0);
-    double height; vsg::dvec3 normal;
+    double height; glm::dvec3 normal;
     check(physics.groundAt(20000,30000,height,normal)&&std::abs(height)<1e-3 && normal.y>.99,
           "ground query after floating-origin rebase hit a moving platform or misplaced plane");
     simcore::RigidState load; load.position={20020,20,30000};
@@ -95,10 +93,10 @@ void physics() {
     PhysicsEngine kinematic; kinematic.setGravity({0,0,0});
     simcore::RigidState start,target; start.position={0,5,0};
     kinematic.createBoxBody("drone",{1,1,1},start,10); kinematic.setKinematic("drone",true);
-    target=start; target.time=simcore::nanosecondsPerSecond; target.position={10,5,0}; target.orientation=simcore::headingRotation(90);
+    target=start; target.time=simcore::nanosecondsPerSecond; target.position={10,5,0}; target.orientation=simcore::bodyHeading(90,0,0);
     kinematic.setKinematicTarget("drone",target); kinematic.step(1);
     check(kinematic.sampleBody("drone",.5,state)&&std::abs(state.position.x-5)<1e-5,"prescribed motion not sampled on physics substeps");
-    check(vsg::length(state.orientation*vsg::dvec3(0,0,-1)-simcore::headingRotation(45)*vsg::dvec3(0,0,-1))<1e-5,"kinematic attitude history");
+    check(glm::length(state.orientation*glm::dvec3(0,0,-1)-simcore::bodyHeading(45,0,0)*glm::dvec3(0,0,-1))<1e-5,"kinematic attitude history");
     kinematic.removeBody("drone");
     check(!kinematic.bodyExists("drone") && !kinematic.sampleBody("drone",.5,state),"removed body's truth remains accessible");
 }
@@ -250,13 +248,13 @@ void headlessWiring() {
     Simulation sim;
     check(sim.initFromScenario(scene.string()),"headless scenario did not initialize");
     Simulation::SensorPose pose;
-    check(sim.sampleSensorPose(7,0,pose)&&vsg::length(pose.position-vsg::dvec3(100,10,2))<1e-5,
+    check(sim.sampleSensorPose(7,0,pose)&&glm::length(pose.position-glm::dvec3(100,10,2))<1e-5,
           "headless engine did not mount sensor in the platform frame");
-    check(vsg::length(pose.direction-vsg::dvec3(1,0,0))<1e-6,"headless boresight ignored platform attitude");
+    check(glm::length(pose.direction-glm::dvec3(1,0,0))<1e-6,"headless boresight ignored platform attitude");
     sim.physics()->setGravity({0,0,0}); sim.physics()->setAngularVelocity("vehicle",{0,-1,0});
     sim.physics()->setVelocity("vehicle",{1,0,0});
     check(sim.step(.1,.1)&&sim.sampleSensorPose(7,.05,pose),"engine sensor history unavailable inside a frame");
-    check(vsg::length(pose.direction-simcore::headingRotation(90+.05*180/3.141592653589793)*vsg::dvec3(0,0,-1))<1e-4,
+    check(glm::length(pose.direction-simcore::bodyHeading(90+.05*180/3.141592653589793,0,0)*glm::dvec3(0,0,-1))<1e-4,
           "sensor used frame-end attitude for historical measurement");
     check(!sim.sampleSensorPose(7,.2,pose),"engine extrapolated future measurement truth");
     check(sim.physics()->snapshot()->epoch_utc=="2024-02-29T23:59:59Z","world snapshot lost the scenario epoch");

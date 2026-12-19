@@ -1,0 +1,73 @@
+{
+  "format": "taipei-eoir-reference-profiles-v1",
+  "provenance": "Synthetic engineering profiles. Values describe the simulation input and are not calibrated camera specifications.",
+  "profiles": [
+    {
+      "id": 7601,
+      "name": "可见光 · 彩色场景辐亮度",
+      "band": "TV",
+      "output": "P0",
+      "visible_rgb": true,
+      "width": 320,
+      "height": 200,
+      "fov_deg": 36,
+      "period_seconds": 0.1
+    },
+    {
+      "id": 7602,
+      "name": "可见光 · 窄视场单色相机",
+      "band": "TV",
+      "output": "P4",
+      "width": 240,
+      "height": 160,
+      "fov_deg": 23,
+      "period_seconds": 0.2,
+      "optics": {"f_number": 3.5, "transmission": 0.84, "psf_sigma_px": 0.85, "vignetting": 0.1},
+      "detector": {"integration_ms": 0.075, "pixel_pitch_um": 4.8, "qe": 0.62, "well_ke": 28, "read_noise_e": 6, "bits": 12},
+      "electronics": {"agc_low_pct": 0.01, "agc_high_pct": 0.99, "gamma": 1}
+    },
+    {
+      "id": 7603,
+      "name": "短波红外 · 场景辐亮度",
+      "band": "SWIR",
+      "output": "P0",
+      "width": 320,
+      "height": 200,
+      "fov_deg": 36,
+      "period_seconds": 0.2
+    },
+    {
+      "id": 7604,
+      "name": "中波红外 · 场景辐亮度",
+      "band": "MWIR",
+      "output": "P0",
+      "width": 320,
+      "height": 200,
+      "fov_deg": 36,
+      "period_seconds": 0.2
+    },
+    {
+      "id": 7605,
+      "name": "长波红外 · 场景辐亮度",
+      "band": "LWIR",
+      "output": "P0",
+      "width": 320,
+      "height": 200,
+      "fov_deg": 36,
+      "period_seconds": 0.2
+    },
+    {
+      "id": 7606,
+      "name": "长波红外 · 探测器图像",
+      "band": "LWIR",
+      "output": "P4",
+      "width": 320,
+      "height": 200,
+      "fov_deg": 36,
+      "period_seconds": 0.2,
+      "optics": {"f_number": 2.8, "transmission": 0.81, "psf_sigma_px": 0.95, "vignetting": 0.14},
+      "detector": {"integration_ms": 0.085, "pixel_pitch_um": 12, "qe": 0.64, "netd_mk": 50, "well_ke": 6000, "bits": 14},
+      "electronics": {"agc_low_pct": 0.02, "agc_high_pct": 0.98, "gamma": 1}
+    }
+  ]
+}

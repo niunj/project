@@ -46,7 +46,7 @@ public:
     /// Create new terrain project
     TerrainProductPtr newTerrainProject(const std::string& name,
                                         const std::string& crs = "EPSG:4978",
-                                        const vsg::dbox& bounds = {{-5000, -100, -5000}, {5000, 5000, 5000}},
+                                        const TerrainBounds& bounds = {{-5000, -100, -5000}, {5000, 5000, 5000}},
                                         double resolution = 1.0);
 
     /// Create new scene project

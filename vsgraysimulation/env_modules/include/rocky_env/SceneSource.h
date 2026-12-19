@@ -1,4 +1,7 @@
+#include <rocky_env/SensorScenario.h>
 #pragma once
+#include <rocky_env/SensorMaterial.h>
+#include <rocky_env/SensorDesc.h>
 #include <array>
 /// @file SceneSource.h —— 多传感器仿真渲染: 场景数据源抽象 (设计文档 §3/§14)。
 ///
@@ -44,216 +47,6 @@ class Node;
 
 namespace rockyenv {
 namespace sensor {
-
-// ===========================================================================
-// 场景描述结构 (场景 JSON → 传感器渲染投影)
-// ===========================================================================
-
-/// WGS84 锚点 (场景 geo_anchor 同名字段)。
-/// 公共头不引入 GeoFrame.h (gui 侧共享头), ENU 换算在 SceneSource.cpp 内完成。
-struct GeoAnchorSpec {
-    double lat_deg = 0.0;
-    double lon_deg = 0.0;
-    double alt_m = 0.0;
-    double heading_deg = 0.0;
-    bool valid = false;
-};
-
-/// 雷达 X 波段材质 (objects[].face_groups[].radar_x_params 同名映射;
-/// B2 进 RT 材质表随场景下发, B6 回波链散射体材质消费)。
-/// 谱批次扩展 (光谱缺口补齐 2026-09): 谱属性字段追加在尾部 —— 雷达 SSBO
-/// 打包为 3 vec4/材质 (批次4 含介电模型), 追加字段不破坏既有索引语义。
-struct RadarMaterial {
-    int rcs_lut_id = -1;        ///< RCS 查找表编号 (无雷达参数 = -1)
-    float dielectric_real = 0.0f;   ///< 复介电常数实部 (锚点值; 模型 1/3 为参考点值)
-    float dielectric_imag = 0.0f;   ///< 复介电常数虚部
-    float sigma0_db = -20.0f;   ///< 面元后向散射系数 (dB, 地形类面组)
-    float surface_rough = 0.5f; ///< 表面粗糙度 [0,1]
-    // ---- 批次4: 介电模型 (雷达多频段材质) ----
-    /// 0=固定 (JSON 值原样) / 1=海水 Debye 弛豫 (εr(f) 物理式, 锚点值忽略) /
-    /// 2=金属 (|Γ|²=1, 反相) / 3=陆地频变锚点 (f_ref=10GHz 幂律缩放)
-    int dielectric_model = 0;
-    // ---- 谱材质 (批次1): 0/负 = 未指定 → 谱 SSBO 打包时推导 ----
-    float emissivity = 0.0f;    ///< 单值发射率镜像 (由 ThermalGroup/Ground 同步;
-                                ///< Kirchhoff 推导 ρ_band=1-ε 的基准)
-    float rho_tv = -1.0f;       ///< TV 反照率; negative means unspecified, zero is physical
-    float rho_swir = -1.0f;
-    float eps_mwir = -1.0f;
-    float eps_lwir = -1.0f;
-    float spec_strength = 0.0f; ///< 镜面强度 (0=朗伯; 水面 1.0 → 太阳耀斑)
-    float spec_roughness = 0.5f;///< GGX 粗糙度 (spec_strength>0 时生效)
-    bool terrain = false;      ///< Scene ground, independent of scattering material overrides
-    // [enabled, solar response K, time constant hours, wet cooling K]
-    std::array<float,4> thermal_surface{};
-    // [steady temperature rise K, start s, run time s, time constant s]
-    std::array<float,4> thermal_source{};
-};
-
-/// 热面组 (objects[].face_groups[].lwir_params + radar_x_params 同名映射)。
-struct ThermalGroup {
-    std::string group_id;
-    uint32_t face_begin = 0;    ///< face_range 起点 (面索引, 0 基)
-    uint32_t face_end = 0;      ///< face_range 终点 (闭区间)
-    float temp_k = 300.0f;      ///< base_temp / base_temp_k (K); part 命中时为 part 值
-    float emissivity = 0.90f;   ///< lwir_params.emissivity
-    RadarMaterial radar;        ///< radar_x_params (缺省 rcs_lut_id=-1)
-    bool part_override = false; ///< P4: 被 thermal.parts[] 按名覆盖 (part_override 标记)
-};
-
-/// 场景对象描述 (objects[] 元素的传感器渲染投影)。
-struct SceneObjectDesc {
-    std::string object_id;
-    std::string faction;                 ///< red|blue|neutral (显控阵营色数据源)
-    std::string type;                    ///< missile|uav|tank|... (程序化盒体尺寸推断)
-    std::string mesh_path;               ///< 已解析绝对路径 (空 = 程序化几何)
-    uint32_t face_count = 0;             ///< 声称面数 (face_range 归一化基准)
-    vsg::dvec3 position_enu{0.0, 0.0, 0.0};  ///< ENU 米 (X=East, Y=Up, Z=-North)
-    vsg::dvec3 rotation_deg{0.0, 0.0, 0.0};  ///< pitch/heading/roll degrees
-    double scale = 1.0;
-    bool from_geo = false;               ///< 位置来自 WGS84 position_geo 换算
-    std::vector<ThermalGroup> thermal_groups;
-    /// P4 工况温度倍率表 (objects[].thermal.states, JSON 对象 {"名": 系数})。
-    /// --thermal-state 命中 → 该对象全部温度 (面组+兜底) × 系数。
-    std::map<std::string, float> thermal_states;
-    float fallback_temp_k = 300.0f;      ///< 无面组命中时的对象温度 (thermal.base_temp_k)
-    float fallback_emissivity = 0.90f;
-    RadarMaterial fallback_radar;        ///< 无面组命中时的雷达材质兜底
-
-    /// 地形对象判定: 新 schema 以 type=="terrain" 为准; 兼容旧场景
-    /// (terrain_ref=OBJ 时代) 的 mesh_path == terrain_ref 匹配。
-    bool isTerrain(const std::string& terrain_ref) const {
-        return type == "terrain" ||
-               (!terrain_ref.empty() && mesh_path == terrain_ref);
-    }
-};
-
-/// 地面材质描述 (传感器地面语义: 温度/发射率/雷达散射; 取 terrain 对象首面组)。
-/// 几何由地形链提供: TerrainProvider (.vsgterrain) > rocky 地表高程网格
-/// (GeoElevationQuery 桥) > 常高平面兜底 (范围随对象分布自适应)。
-struct GroundDesc {
-    double height = 0.0;         ///< 平面兜底高度 (m, ENU)
-    float temp_k = 290.0f;       ///< terrain 对象面组温度, 缺省 290K
-    float emissivity = 0.92f;
-    RadarMaterial radar;         ///< terrain 面组 radar_x_params (sigma0_db/surface_rough)
-};
-
-/// 扫描机构配置 (sensors.sensor_list[].scan, §7.2 指向时序;
-/// B1 只解析存档, GimbalModel 消费见 B7)。
-struct ScanSpec {
-    std::string mode = "fixed";          ///< fixed|raster|sector|circular|rosette|conical|spiral|slaved
-    double az_center = 0.0;              ///< 扫描中心方位 (°, 机体系)
-    double el_center = 0.0;              ///< 扫描中心俯仰 (°)
-    double az_extent = 0.0;              ///< 方位扫描范围 (°)
-    double el_extent = 0.0;              ///< 俯仰扫描范围 (°)
-    double az_rate = 0.0;                ///< 方位扫描速率 (°/s; circular 为 rpm)
-    double el_rate = 0.0;                ///< 俯仰扫描速率 (°/s)
-    std::string target_ref;              ///< slaved 指向目标 (objects[].object_id)
-};
-
-/// 传感器描述 (sensors.sensor_list[] 元素的渲染投影, §14.3)。
-/// 新 schema (frame/profile/stages/scan) 与旧字段 (type/band/tx_params/
-/// aperture/signal_params) 双兼容: 新字段缺省时按 A1 同规则推导。
-struct SensorDesc {
-    int sensor_id = 0;
-    std::string name;                    ///< 显式名; 缺省 "sensor_<id>"
-    std::string type;                    ///< 原始类型: radar|sar|ir|vis|laser
-    std::string band;                    ///< 原始波段: X / MWIR / ...
-    std::string role;                    ///< search | guidance
-    std::string platform;                ///< platform_object → objects[].object_id
-    std::string faction;                 ///< 随平台归属解析 (未绑定则空)
-    // ---- frame (§14.3) ----
-    std::string frame_kind;              ///< VIS|SWIR|MWIR|LWIR|RADAR (空=未映射, 如 laser)
-    double lambda_min = 0.0;             ///< (m); 0 = 按 kind 推导
-    double lambda_max = 0.0;
-    uint32_t res_w = 640, res_h = 512;
-    double fov_deg = 0.0;                ///< 水平视场; 0 = 回退 aperture.fov_horizontal
-    double rate_hz = 0.0;                ///< 成像帧率 / 雷达 PRF; 0 = 按 kind 推导
-    // ---- profile.optics / detector / electronics (SensorApi.h 同名映射) ----
-    double f_number = 4.0, transmission = 0.85, psf_sigma_px = 0.9, vignetting = 0.15;
-    double pixel_pitch_um = 15.0, qe = 0.7, integration_ms = 8.0;
-    double netd_mk = 50.0, well_ke = 20000.0, read_noise_e = 80.0;
-    uint32_t bits = 14;
-    double agc_low_pct = 0.002, agc_high_pct = 0.998, gamma = 1.0;
-    // ---- aperture (指向初值, 机体系; §7.2 scan 的起始中心) ----
-    vsg::dvec3 aperture_offset{0.0, 0.0, 0.0}; ///< 平台机体系安装偏移 (m)
-    vsg::dvec3 direction{0.0, 0.0, -1.0};      ///< 初始指向 (机体系)
-    double fov_h = 0.0, fov_v = 0.0;           ///< 旧 aperture FOV (°)
-    double az_deg = 0.0, el_deg = 0.0;         ///< 角度形式初值 (°)
-    double range_m = 8000.0;
-    // ---- tx_params / 雷达参数 (B6 回波链) ----
-    double power = 1000.0;
-    double beam_width = 0.05;            ///< (rad)
-    double wavelength = 0.03;            ///< (m)
-    double pulse_rate = 1000.0;          ///< PRF (Hz)
-    double duty_cycle = 0.05;
-    uint32_t cpi_pulses = 128;           ///< 一帧 CPI 脉冲数 (B4 相干帧节拍)
-    // ---- 发布级 (B5 分发时序) ----
-    std::vector<std::string> stages;     ///< scene/pupil/focal/raw/image 或雷达五段
-    ScanSpec scan;                       ///< §7.2 扫描机构
-};
-
-/// Parse the same sensor contract used by the viewer, without loading geometry.
-std::vector<SensorDesc> parseSensorDescriptions(const std::string& scenario_json);
-
-/// 海面场景描述 (顶层 ocean 段; 批次3 海面进 RT + 海洋真值)。
-struct OceanDesc {
-    bool enabled = false;
-    float sea_temp_k = 291.0f;   ///< 海表温度 (K; EnvAnswer.sea_surface_temp_k 同源)
-    float sea_level = 0.0f;      ///< 海平面 ENU 高度 (m)
-    float extent = 0.0f;         ///< 海面网格边长 (m); 0 = 随场景对象分布自适应
-    float fft_patch_size = 3200.0f; ///< 周期波场边长 (m, 有限正数；与 extent 独立)
-};
-
-/// 已解析场景 (SceneDataSource 输出)。
-struct SceneData {
-    GeoAnchorSpec anchor;        ///< ENU 锚点 (WGS84); 无 geo_anchor 时 valid=false
-    /// 场景地形引用 (原始值): 地形工程 (.ter/.vsgterrain) | rocky 地形包
-    /// (.map.json) | 空 = 仅 rocky 粗底图。OBJ 地表模型走 objects[] (type=terrain)。
-    std::string terrain_ref;
-    std::string scene_name;
-    std::vector<SceneObjectDesc> objects;
-    std::vector<SensorDesc> sensors;  ///< 场景驱动传感器注册表 (B1)
-    GroundDesc ground;
-    OceanDesc ocean;             ///< 批次3: 海面场景声明 (enabled=false = 无海洋)
-    /// P4: 顶层缺省工况名 (JSON "thermal_state"; CLI --thermal-state 优先于此)
-    std::string default_thermal_state;
-    /// 统计 (日志/验证)
-    uint32_t mesh_count = 0;         ///< 声明网格的对象数
-    uint32_t geo_count = 0;          ///< 位置来自 position_geo 换算的对象数
-    /// 首个非地形对象 (传感器瞄准目标; 无则 nullptr)
-    const SceneObjectDesc* primaryTarget(const std::string& terrain_ref) const;
-    /// 按 object_id 查找对象 (传感器平台绑定; 无则 nullptr)
-    const SceneObjectDesc* findObject(const std::string& object_id) const;
-};
-
-/// 场景数据源抽象 (设计文档 §3 SceneGeometry "数据源唯一")。
-/// 实现一: JsonSceneDataSource (scenario.json 静态驱动);
-/// 未来: 仿真运行态源 (StateRingBuffer 实时位姿/温度场)。
-class SceneDataSource {
-public:
-    virtual ~SceneDataSource() = default;
-    struct Result {
-        bool ok = false;
-        std::string error;
-    };
-    /// 解析场景 (纯 CPU, 无 GPU/窗口依赖)
-    virtual Result load() = 0;
-    virtual const SceneData& data() const = 0;
-};
-
-/// JSON 场景数据源 (workspace/scenes/*.scenario.json, §14.3 schema)。
-/// mesh_path 按 依次解析: 原样(CWD) / 场景文件目录 / 其上级 / 上两级。
-class JsonSceneDataSource : public SceneDataSource {
-public:
-    explicit JsonSceneDataSource(std::string path);
-    Result load() override;
-    const SceneData& data() const override { return data_; }
-    SceneData& data_mut() { return data_; }   ///< 宿主覆盖 (工况/锚点等) 用可变访问
-
-private:
-    std::string path_;
-    SceneData data_;
-};
 
 // ===========================================================================
 // 几何构建 (描述 → VSG 图)
@@ -316,19 +109,10 @@ struct OceanMeshData {
 using OceanProvider = std::function<bool(OceanMeshData&)>;
 
 /// rocky 地表高程查询桥 (WGS84 度/米): (lat_deg, lon_deg) → 椭球高 elev_m。
-/// 宿主注入 (gui 侧 RockyMapFeature::IGeoTerrainQuery::groundElevation 的
+/// 宿主注入 (gui 侧地球地表查询的
 /// lambda 包装; env_modules 不依赖 gui 头)。未注入/不可用 → 地面回退常高平面。
 using GeoElevationQuery = std::function<bool(double lat_deg, double lon_deg,
                                              double& elev_m)>;
-
-/// 从 VSG 场景图抽取三角形汤 (应用 MatrixTransform 链; 逐三角形 3 顶点)。
-/// 供 MeshLoader 实现复用 (vsg 内建/vsgXchange/loadObjNode 产物 → 三角形汤)。
-/// out_uv: 与 out_tri_vertices 同序的逐顶点 uv (VID 数组中的 vec2Array, 可空);
-/// out_tri_slot: 逐三角形 VID 槽号 (objloader 材质桶序, 可空)。
-bool flattenMeshToTriangles(vsg::ref_ptr<vsg::Node> node,
-                            std::vector<vsg::vec3>& out_tri_vertices,
-                            std::vector<vsg::vec2>* out_uv = nullptr,
-                            std::vector<uint32_t>* out_tri_slot = nullptr);
 
 /// 构建结果: 场景图 + ENU 包围盒 (相机自适应) + RT 材质表 (B2)。
 struct ThermalScene {

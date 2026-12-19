@@ -59,8 +59,8 @@ def build(output, diesel=False, marine_audio=False):
     coast, bed, ship, submersible = scene["objects"]
     for body in (bed, submersible):
         body["source"]["path"] = str((earth / body["source"]["path"]).resolve())
-    ship["source"].update(path=str(ROOT / "models/SurveyTrawler/Trawler.obj"),
-                          max_dimension=384, surface_detail="source_clipped")
+    ship["source"].update(path=str(ROOT / "models/CG-57/cg57.vsgb"),
+                          surface_detail="source_clipped")
     ship["velocity_mps"] = [0., 0., .32]
     coast["source"]["map"] = str(earth / "taipei-region.map.json")
     coast["source"]["sea_surface_mask"]["map"] = str(earth / "taipei-sea-level.map.json")
@@ -82,16 +82,16 @@ def build(output, diesel=False, marine_audio=False):
     # World velocities put Alvin across the vertical beam once during the pass.
     # The OBJ's bow is -Z. Orient it along the crossing towards +X.
     submersible.pop("pose_track")
-    submersible.update(position_m=[-5.5, -7.6, 2.], rotation_deg=[0., 90., 0.],
+    submersible.update(position_m=[-5.5, -11.0, 2.], rotation_deg=[0., 90., 0.],
                        velocity_mps=[.92, 0., .32])
     submersible["source"]["model_reference"] = "Alvin DSV-2 exterior visualization based on WHOI public dimensions"
 
     topic = json.loads((CONFIG / "topics" / "taipei-underwater-survey.vtopic.json").read_text())
     name = "taipei-sonar-crossing"
     topic.update(name="台北近海 · Alvin 穿越船载声呐波束", paused=False, earth_map="taipei-sonar-context.map.json",
-                 camera={"eye_m": [42, 13, 36], "target_m": [0, 5.7, 2]})
+                 camera={"eye_m": [120, 72, 138], "target_m": [0, 14, 2]})
     topic["equipment"]["depth_sounders"][0].update(
-        name="近岸测量船单波束声呐", mount_position_m=[0., -3., 0.],
+        name="CG-57 单波束声呐", mount_position_m=[0., -8.1, 0.],
         period_seconds=.32, water_column_returns=True,
     )
     if diesel:
@@ -114,7 +114,6 @@ def build(output, diesel=False, marine_audio=False):
         # Extend the synthetic test site's depth for the taller asset.
         bed["position_m"] = [0., -23.5, 0.]
         bed["source"]["max_dimension"] = 112
-        ship["source"]["max_dimension"] = 160
         scene["ocean"].update(absorption_rgb_per_m=[.065, .021, .009], scattering_rgb_per_m=[.0025, .005, .007])
         scene["ocean"]["provenance"]["optics"] = "Assumed clear-water optical coefficients for the demonstration."
         topic["name"] = "台北近海 · 65 米级柴电潜艇"
