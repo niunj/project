@@ -1,0 +1,251 @@
+{
+  "asset": {
+    "version": "2.0",
+    "generator": "VSGRaySim Nangang render study"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "mesh": 0
+    }
+  ],
+  "meshes": [
+    {
+      "primitives": [
+        {
+          "material": 0,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "indices": 3
+        },
+        {
+          "material": 1,
+          "attributes": {
+            "POSITION": 4,
+            "NORMAL": 5,
+            "TEXCOORD_0": 6
+          },
+          "indices": 7
+        }
+      ]
+    }
+  ],
+  "images": [
+    {
+      "uri": "asphalt.jpg"
+    }
+  ],
+  "textures": [
+    {
+      "source": 0
+    }
+  ],
+  "materials": [
+    {
+      "name": "Dry asphalt",
+      "doubleSided": true,
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 0
+        },
+        "baseColorFactor": [
+          0.65,
+          0.65,
+          0.65,
+          1.0
+        ],
+        "metallicFactor": 0,
+        "roughnessFactor": 0.95
+      }
+    },
+    {
+      "name": "Road paint",
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.62,
+          0.49,
+          0.28,
+          1
+        ],
+        "metallicFactor": 0,
+        "roughnessFactor": 0.9
+      }
+    }
+  ],
+  "buffers": [
+    {
+      "byteLength": 1540,
+      "uri": "data:application/octet-stream;base64,AADgwdejsEAAADDBAADgwdejsEAAAIBBAADgQdejsEAAAIBBAADgQdejsEAAADDBAADgQQAAoEAAADDBAADgQQAAoEAAAIBBAADgQdejsEAAAIBBAADgQdejsEAAADDBAADgwQAAoEAAADDBAADgwdejsEAAADDBAADgwdejsEAAAIBBAADgwQAAoEAAAIBBAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAACAvwAAAAAAAAAAAACAvwAAAAAAAAAAAACAvwAAAAAAAAAAAACAvwAAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAFhBAAAAAAAAWEEAAOBBAAAAAAAA4EEAAAAAAAAAAAAAWEEAAAAAAABYQbgehT4AAAAAuB6FPgAAAAAAAAAAAABYQQAAAAAAAFhBuB6FPgAAAAC4HoU+AAABAAIAAAACAAMABAAFAAYABAAGAAcACAAJAAoACAAKAAsAAADAwc3MsECPwjVAAADAwc3MsEAAAEBAZmaqwc3MsEAAAEBAZmaqwc3MsECPwjVAAACQwc3MsECPwjVAAACQwc3MsEAAAEBAzcx0wc3MsEAAAEBAzcx0wc3MsECPwjVAAABAwc3MsECPwjVAAABAwc3MsEAAAEBAzcwUwc3MsEAAAEBAzcwUwc3MsECPwjVAAADAwM3MsECPwjVAAADAwM3MsEAAAEBAMzNTwM3MsEAAAEBAMzNTwM3MsECPwjVAAAAAAM3MsECPwjVAAAAAAM3MsEAAAEBAzcwsQM3MsEAAAEBAzcwsQM3MsECPwjVAAADAQM3MsECPwjVAAADAQM3MsEAAAEBAMzMLQc3MsEAAAEBAMzMLQc3MsECPwjVAAABAQc3MsECPwjVAAABAQc3MsEAAAEBAMzNrQc3MsEAAAEBAMzNrQc3MsECPwjVAAACQQc3MsECPwjVAAACQQc3MsEAAAEBAmpmlQc3MsEAAAEBAmpmlQc3MsECPwjVAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAgD8AAIA/AAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAACAPwAAgD8AAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAIA/AACAPwAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAgD8AAIA/AAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAACAPwAAgD8AAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAIA/AACAPwAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAgD8AAIA/AAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAACAPwAAgD8AAAAAAACAPwAAAQACAAAAAgADAAQABQAGAAQABgAHAAgACQAKAAgACgALAAwADQAOAAwADgAPABAAEQASABAAEgATABQAFQAWABQAFgAXABgAGQAaABgAGgAbABwAHQAeABwAHgAfAA=="
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 144
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 144,
+      "byteLength": 144
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 288,
+      "byteLength": 96
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 384,
+      "byteLength": 36
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 420,
+      "byteLength": 384
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 804,
+      "byteLength": 384
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 1188,
+      "byteLength": 256
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 1444,
+      "byteLength": 96
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 12,
+      "type": "VEC3",
+      "min": [
+        -28,
+        5,
+        -11
+      ],
+      "max": [
+        28,
+        5.52,
+        16
+      ]
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5126,
+      "count": 12,
+      "type": "VEC3",
+      "min": [
+        -1,
+        0,
+        0
+      ],
+      "max": [
+        1,
+        1,
+        0
+      ]
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5126,
+      "count": 12,
+      "type": "VEC2",
+      "min": [
+        0,
+        0
+      ],
+      "max": [
+        13.5,
+        28
+      ]
+    },
+    {
+      "bufferView": 3,
+      "componentType": 5123,
+      "count": 18,
+      "type": "SCALAR",
+      "min": [
+        0
+      ],
+      "max": [
+        11
+      ]
+    },
+    {
+      "bufferView": 4,
+      "componentType": 5126,
+      "count": 32,
+      "type": "VEC3",
+      "min": [
+        -24,
+        5.525,
+        2.84
+      ],
+      "max": [
+        20.7,
+        5.525,
+        3.0
+      ]
+    },
+    {
+      "bufferView": 5,
+      "componentType": 5126,
+      "count": 32,
+      "type": "VEC3",
+      "min": [
+        0,
+        1,
+        0
+      ],
+      "max": [
+        0,
+        1,
+        0
+      ]
+    },
+    {
+      "bufferView": 6,
+      "componentType": 5126,
+      "count": 32,
+      "type": "VEC2",
+      "min": [
+        0,
+        0
+      ],
+      "max": [
+        1,
+        1
+      ]
+    },
+    {
+      "bufferView": 7,
+      "componentType": 5123,
+      "count": 48,
+      "type": "SCALAR",
+      "min": [
+        0
+      ],
+      "max": [
+        31
+      ]
+    }
+  ]
+}

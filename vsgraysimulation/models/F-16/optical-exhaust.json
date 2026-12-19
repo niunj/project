@@ -1,0 +1,11 @@
+{
+  "nozzle_local_m": [0.0343, -0.0829, -5.92],
+  "axis_local": [0, 0, -1],
+  "radius_m": 0.38,
+  "length_m": 4.5,
+  "temperature_k": 1900,
+  "speed_mps": 220,
+  "power": 1,
+  "extinction_per_m": [0.055, 0.025, 0.06, 0.025],
+  "provenance": "Synthetic afterburning grey-gas LTE demonstration, not measured F-16 spectral or flow data. Coefficients in TV/SWIR/MWIR/LWIR order. Nozzle follows source mesh; not CFD or line-by-line gas spectroscopy."
+}

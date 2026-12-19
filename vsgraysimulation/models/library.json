@@ -1,0 +1,88 @@
+{
+  "models": [
+    {
+      "id": "g63",
+      "name": "奔驰 AMG G 63",
+      "category": "地面车辆",
+      "description": "带材质的整车 GLB · 台北南港 2.46 cm 体素档案",
+      "asset": "Mercedes-AMG-G63/mercedes-amg-g63.glb",
+      "up_axis": "y",
+      "voxel_scene": "config/earth/taipei-nangang-g63-render.vscene.json",
+      "voxel_object": "g63-body",
+      "thumbnail": ".thumbnails/g63.jpg"
+    },
+    {
+      "id": "skywalker-x8",
+      "name": "Skywalker X8",
+      "category": "固定翼无人机",
+      "description": "台北近海巡查平台 · 2.1 cm 体素设置",
+      "asset": "RealPlatforms/SkywalkerX8/x8_body.dae",
+      "up_axis": "y",
+      "voxel_scene": "config/earth/taipei-service-coast.vscene.json",
+      "voxel_object": "survey-wing",
+      "thumbnail": ".thumbnails/skywalker-x8.jpg"
+    },
+    {
+      "id": "survey-vessel",
+      "name": "CG-57 Lake Champlain 巡洋舰",
+      "category": "水面船舶",
+      "description": "本地高细节巡洋舰 · 台北近海",
+      "asset": "CG-57/cg57.vsgb",
+      "up_axis": "y",
+      "voxel_scene": "config/earth/taipei-service-coast.vscene.json",
+      "voxel_object": "survey-vessel",
+      "thumbnail": ".thumbnails/cg57.jpg",
+      "package": true
+    },
+    {
+      "id": "m1a2",
+      "name": "M1A2 Abrams",
+      "category": "装甲车辆",
+      "description": "本地带贴图网格及原模型拆件",
+      "asset": "M1A2/M1A2.obj",
+      "up_axis": "y",
+      "package": true
+    },
+    {
+      "id": "f16",
+      "name": "F-16",
+      "category": "固定翼飞机",
+      "description": "台北陆地场景平台 · 原始蒙皮和体素表面对照",
+      "asset": "F-16/F-16.obj",
+      "up_axis": "y",
+      "voxel_scene": "config/earth/taipei-equipment.vscene.json",
+      "voxel_object": "aircraft",
+      "thumbnail": ".thumbnails/f16.jpg"
+    },
+    {
+      "id": "poly-haven-urban-apartment",
+      "name": "模块化城市公寓样板",
+      "category": "环境资产",
+      "description": "Poly Haven 城市立面组合 · 2K PBR · 米制示范建筑",
+      "asset": "Environment/ModularUrbanApartments/urban_apartment_sample.gltf",
+      "up_axis": "y",
+      "thumbnail": "Environment/ModularUrbanApartments/preview.jpg",
+      "package": true
+    },
+    {
+      "id": "poly-haven-namaqualand-cliff-02",
+      "name": "Namaqualand 岩壁 02",
+      "category": "环境资产",
+      "description": "Poly Haven 摄影测量岩壁 · 4K PBR · 米制",
+      "asset": "Environment/NamaqualandCliff02/namaqualand_cliff_02_engine.gltf",
+      "up_axis": "y",
+      "thumbnail": "Environment/NamaqualandCliff02/preview.jpg",
+      "package": true
+    },
+    {
+      "id": "kaikoura-terrain",
+      "name": "凯库拉精细地形（分块预览）",
+      "category": "地形",
+      "description": "唯一地区样板：5 cm 影像、1 m DTM；此卡片预览一个体素分块。完整场景入口 models/Terrain/Regions/kaikoura/semantic/roam.json。",
+      "terrain": true,
+      "up_axis": "y",
+      "voxel_scene": "models/Terrain/Regions/kaikoura/semantic/detail.vscene.json",
+      "voxel_object": "coast-r03-c02"
+    }
+  ]
+}

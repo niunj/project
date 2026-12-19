@@ -1,0 +1,263 @@
+newmtl material_18
+       Ka 1 1 1 1
+       Kd 1 0 0 1
+       Ks 1 1 1 1
+       Ns 156.25
+
+newmtl material_36
+       Ka 0.047 0.047 0.047 0.388
+       Kd 0.047 0.047 0.047 0.388
+       Ks 0.286 0.443 0.259 0.388
+       Ns 328.125
+
+newmtl material_37
+       Ka 0.047 0.047 0.047 0.388
+       Kd 0.047 0.047 0.047 0.388
+       Ks 0.286 0.443 0.259 0.388
+       Ns 328.125
+
+newmtl material_15
+       Ka 0.518 0.518 0.518 1
+       Kd 1 1 1 1
+       Ks 0.518 0.518 0.518 1
+       Ns 640.625
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_11
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 0
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_9
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 0
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_7
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 156.25
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_5
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 156.25
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_17
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 0
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_3
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 1 1 1 1
+       Ns 156.25
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_1
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 1 1 1 1
+       Ns 156.25
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_27
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 0
+map_Kd ../source/deck-gray.png
+
+newmtl material_25
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 156.25
+map_Kd ../source/deck-gray.png
+
+newmtl material_23
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 156.25
+map_Kd ../source/deck-gray.png
+
+newmtl material_20
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 1 1 1 1
+       Ns 156.25
+map_Kd ../source/deck-gray.png
+
+newmtl material_32
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 0
+map_Kd ../source/deck-white.png
+
+newmtl material_19
+       Ka 0.651 0.651 0.651 1
+       Kd 0.651 0.651 0.651 1
+       Ks 1 1 1 1
+       Ns 23.4375
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_16
+       Ka 0.808 0.78 0.69 1
+       Kd 0.808 0.78 0.69 1
+       Ks 0 0 0 1
+       Ns 179.688
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_12
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 0
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_10
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 0
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_14
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 23.4375
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_13
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 23.4375
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_8
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 156.25
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_6
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 156.25
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_4
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 1 1 1 1
+       Ns 156.25
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_2
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 1 1 1 1
+       Ns 156.25
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_30
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 156.25
+map_Kd ../source/deck-gray-large.png
+
+newmtl material_29
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 156.25
+map_Kd ../source/RSD-rails.png
+
+newmtl material_28
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 0
+map_Kd ../source/deck-gray.png
+
+newmtl material_26
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 156.25
+map_Kd ../source/deck-gray.png
+
+newmtl material_24
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 156.25
+map_Kd ../source/deck-gray.png
+
+newmtl material_22
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 1 1 1 1
+       Ns 156.25
+map_Kd ../source/deck-gray.png
+
+newmtl material_21
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 1 1 1 1
+       Ns 156.25
+map_Kd ../source/deck-gray.png
+
+newmtl material_34
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 0
+map_Kd ../source/deck-white.png
+
+newmtl material_33
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 0
+map_Kd ../source/deck-white.png
+
+newmtl material_31
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 156.25
+map_Kd ../source/deck-white.png
+
+newmtl material_35
+       Ka 0.047 0.047 0.047 0.388
+       Kd 0.047 0.047 0.047 0.388
+       Ks 0.286 0.443 0.259 0.388
+       Ns 328.125
+map_Kd ../source/CG-57-texture.png
+
+newmtl material_38
+       Ka 1 1 1 1
+       Kd 1 1 1 1
+       Ks 0 0 0 1
+       Ns 156.25
+map_Kd ../source/nets.png
+

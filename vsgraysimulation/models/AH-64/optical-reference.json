@@ -1,0 +1,412 @@
+{
+  "provenance": "Synthetic engineering reference, not measured aircraft signatures. Opaque equivalent surfaces; no MCM dependency. Temperatures are prescribed in-flight initial conditions, not a solved conjugate heat-transfer model.",
+  "coordinate_system": "Original OBJ, metres, +Y up, +Z nose. Regions assign occupied cells only.",
+  "model": "AH-64",
+  "source": "AH-64.obj",
+  "reference_url": "https://www.boeing.com/content/theboeingcompany/us/en/defense/military-rotorcraft/ah-64-apache.html",
+  "palette": [
+    {
+      "name": "coated fuselage",
+      "temperature_k": 292,
+      "rho_tv": 1,
+      "rho_swir": 0.22,
+      "eps_mwir": 0.88,
+      "eps_lwir": 0.94,
+      "thermal_response": {
+        "solar_gain_k": 7,
+        "inertia_h": 1.4
+      }
+    },
+    {
+      "name": "canopy equivalent surface",
+      "temperature_k": 295,
+      "rho_tv": 1,
+      "rho_swir": 0.12,
+      "eps_mwir": 0.78,
+      "eps_lwir": 0.9,
+      "thermal_response": {
+        "solar_gain_k": 3,
+        "inertia_h": 0.8
+      }
+    },
+    {
+      "name": "engine nacelle",
+      "temperature_k": 325,
+      "rho_tv": 1,
+      "rho_swir": 0.25,
+      "eps_mwir": 0.8,
+      "eps_lwir": 0.9,
+      "thermal_response": {
+        "solar_gain_k": 3,
+        "inertia_h": 0.5
+      }
+    },
+    {
+      "name": "transmission housing",
+      "temperature_k": 332,
+      "rho_tv": 1,
+      "rho_swir": 0.28,
+      "eps_mwir": 0.72,
+      "eps_lwir": 0.84,
+      "thermal_response": {
+        "solar_gain_k": 2,
+        "inertia_h": 0.7
+      }
+    },
+    {
+      "name": "tail boom coating",
+      "temperature_k": 289,
+      "rho_tv": 1,
+      "rho_swir": 0.24,
+      "eps_mwir": 0.88,
+      "eps_lwir": 0.94,
+      "thermal_response": {
+        "solar_gain_k": 5,
+        "inertia_h": 0.8
+      }
+    },
+    {
+      "name": "exhaust shroud -1.6 zone 0",
+      "temperature_k": 470,
+      "rho_tv": 1,
+      "rho_swir": 0.25,
+      "eps_mwir": 0.8,
+      "eps_lwir": 0.87,
+      "thermal_response": {
+        "solar_gain_k": 1,
+        "inertia_h": 0.2
+      }
+    },
+    {
+      "name": "exhaust shroud -1.6 zone 1",
+      "temperature_k": 447,
+      "rho_tv": 1,
+      "rho_swir": 0.25,
+      "eps_mwir": 0.8,
+      "eps_lwir": 0.87,
+      "thermal_response": {
+        "solar_gain_k": 1,
+        "inertia_h": 0.2
+      }
+    },
+    {
+      "name": "exhaust shroud -1.6 zone 2",
+      "temperature_k": 424,
+      "rho_tv": 1,
+      "rho_swir": 0.25,
+      "eps_mwir": 0.8,
+      "eps_lwir": 0.87,
+      "thermal_response": {
+        "solar_gain_k": 1,
+        "inertia_h": 0.2
+      }
+    },
+    {
+      "name": "exhaust shroud -1.6 zone 3",
+      "temperature_k": 401,
+      "rho_tv": 1,
+      "rho_swir": 0.25,
+      "eps_mwir": 0.8,
+      "eps_lwir": 0.87,
+      "thermal_response": {
+        "solar_gain_k": 1,
+        "inertia_h": 0.2
+      }
+    },
+    {
+      "name": "exhaust shroud -1.6 zone 4",
+      "temperature_k": 378,
+      "rho_tv": 1,
+      "rho_swir": 0.25,
+      "eps_mwir": 0.8,
+      "eps_lwir": 0.87,
+      "thermal_response": {
+        "solar_gain_k": 1,
+        "inertia_h": 0.2
+      }
+    },
+    {
+      "name": "exhaust shroud 0.45 zone 0",
+      "temperature_k": 470,
+      "rho_tv": 1,
+      "rho_swir": 0.25,
+      "eps_mwir": 0.8,
+      "eps_lwir": 0.87,
+      "thermal_response": {
+        "solar_gain_k": 1,
+        "inertia_h": 0.2
+      }
+    },
+    {
+      "name": "exhaust shroud 0.45 zone 1",
+      "temperature_k": 447,
+      "rho_tv": 1,
+      "rho_swir": 0.25,
+      "eps_mwir": 0.8,
+      "eps_lwir": 0.87,
+      "thermal_response": {
+        "solar_gain_k": 1,
+        "inertia_h": 0.2
+      }
+    },
+    {
+      "name": "exhaust shroud 0.45 zone 2",
+      "temperature_k": 424,
+      "rho_tv": 1,
+      "rho_swir": 0.25,
+      "eps_mwir": 0.8,
+      "eps_lwir": 0.87,
+      "thermal_response": {
+        "solar_gain_k": 1,
+        "inertia_h": 0.2
+      }
+    },
+    {
+      "name": "exhaust shroud 0.45 zone 3",
+      "temperature_k": 401,
+      "rho_tv": 1,
+      "rho_swir": 0.25,
+      "eps_mwir": 0.8,
+      "eps_lwir": 0.87,
+      "thermal_response": {
+        "solar_gain_k": 1,
+        "inertia_h": 0.2
+      }
+    },
+    {
+      "name": "exhaust shroud 0.45 zone 4",
+      "temperature_k": 378,
+      "rho_tv": 1,
+      "rho_swir": 0.25,
+      "eps_mwir": 0.8,
+      "eps_lwir": 0.87,
+      "thermal_response": {
+        "solar_gain_k": 1,
+        "inertia_h": 0.2
+      }
+    }
+  ],
+  "regions": [
+    {
+      "min_m": [
+        -0.85,
+        1.35,
+        2.1
+      ],
+      "max_m": [
+        0.85,
+        3.5,
+        5.2
+      ],
+      "material": 1
+    },
+    {
+      "min_m": [
+        -0.6,
+        2.85,
+        0.05
+      ],
+      "max_m": [
+        0.6,
+        4.05,
+        1.8
+      ],
+      "material": 3
+    },
+    {
+      "min_m": [
+        -0.6,
+        1.25,
+        -8.6
+      ],
+      "max_m": [
+        0.6,
+        3.35,
+        -2.8
+      ],
+      "material": 4
+    },
+    {
+      "min_m": [
+        -1.6,
+        2.15,
+        -2.8
+      ],
+      "max_m": [
+        -0.45,
+        3.55,
+        1.65
+      ],
+      "material": 2
+    },
+    {
+      "min_m": [
+        -1.6,
+        2.3,
+        -2.5
+      ],
+      "max_m": [
+        -0.45,
+        3.5,
+        -2.249
+      ],
+      "material": 5
+    },
+    {
+      "min_m": [
+        -1.6,
+        2.3,
+        -2.25
+      ],
+      "max_m": [
+        -0.45,
+        3.5,
+        -1.999
+      ],
+      "material": 6
+    },
+    {
+      "min_m": [
+        -1.6,
+        2.3,
+        -2.0
+      ],
+      "max_m": [
+        -0.45,
+        3.5,
+        -1.749
+      ],
+      "material": 7
+    },
+    {
+      "min_m": [
+        -1.6,
+        2.3,
+        -1.75
+      ],
+      "max_m": [
+        -0.45,
+        3.5,
+        -1.499
+      ],
+      "material": 8
+    },
+    {
+      "min_m": [
+        -1.6,
+        2.3,
+        -1.5
+      ],
+      "max_m": [
+        -0.45,
+        3.5,
+        -1.249
+      ],
+      "material": 9
+    },
+    {
+      "min_m": [
+        0.45,
+        2.15,
+        -2.8
+      ],
+      "max_m": [
+        1.6,
+        3.55,
+        1.65
+      ],
+      "material": 2
+    },
+    {
+      "min_m": [
+        0.45,
+        2.3,
+        -2.5
+      ],
+      "max_m": [
+        1.6,
+        3.5,
+        -2.249
+      ],
+      "material": 10
+    },
+    {
+      "min_m": [
+        0.45,
+        2.3,
+        -2.25
+      ],
+      "max_m": [
+        1.6,
+        3.5,
+        -1.999
+      ],
+      "material": 11
+    },
+    {
+      "min_m": [
+        0.45,
+        2.3,
+        -2.0
+      ],
+      "max_m": [
+        1.6,
+        3.5,
+        -1.749
+      ],
+      "material": 12
+    },
+    {
+      "min_m": [
+        0.45,
+        2.3,
+        -1.75
+      ],
+      "max_m": [
+        1.6,
+        3.5,
+        -1.499
+      ],
+      "material": 13
+    },
+    {
+      "min_m": [
+        0.45,
+        2.3,
+        -1.5
+      ],
+      "max_m": [
+        1.6,
+        3.5,
+        -1.249
+      ],
+      "material": 14
+    }
+  ],
+  "rotors": {
+    "main-rotor": {
+      "name": "ventilated rotor coating",
+      "temperature_k": 289,
+      "rho_tv": 1,
+      "rho_swir": 0.19,
+      "eps_mwir": 0.87,
+      "eps_lwir": 0.94,
+      "thermal_response": {
+        "solar_gain_k": 2,
+        "inertia_h": 0.3
+      }
+    },
+    "tail-rotor": {
+      "name": "tail rotor coating",
+      "temperature_k": 290,
+      "rho_tv": 1,
+      "rho_swir": 0.19,
+      "eps_mwir": 0.87,
+      "eps_lwir": 0.94,
+      "thermal_response": {
+        "solar_gain_k": 2,
+        "inertia_h": 0.3
+      }
+    }
+  }
+}
