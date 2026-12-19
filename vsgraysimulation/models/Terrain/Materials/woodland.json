@@ -1,0 +1,413 @@
+{
+  "license": "CC0-1.0",
+  "reference": "https://polyhaven.com/license",
+  "packer": "tools/earth/bake_woodland.cpp",
+  "color": "woodland-color.png",
+  "material": "woodland-material.png",
+  "channels": [
+    "normal X",
+    "normal Y (chart space)",
+    "roughness",
+    "relative transmission proxy"
+  ],
+  "charts": [
+    {
+      "name": "bark_willow",
+      "source": "https://polyhaven.com/a/bark_willow",
+      "authors": {
+        "Dario Barresi": "Processing",
+        "Dimitrios Savva": "Photography"
+      },
+      "inputs": [
+        {
+          "file": "bark_willow-Diffuse.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/bark_willow/bark_willow_diff_1k.jpg",
+          "sha256": "c7de3072c2320934a3d9f5bc6c9cb58819952c0b3bd04f4e71b24cf89dbb6ad6"
+        },
+        {
+          "file": "bark_willow-nor_gl.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/bark_willow/bark_willow_nor_gl_1k.jpg",
+          "sha256": "9d5a771315a85c2d890526af9826843e7967ed3330da49bef7e86c3e5a6c0b6a"
+        },
+        {
+          "file": "bark_willow-Rough.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/bark_willow/bark_willow_rough_1k.jpg",
+          "sha256": "4de7f44cbd2c787555a8504ca35fe2f036a33e4d180d0ee9b17d3c20380ac965"
+        }
+      ]
+    },
+    {
+      "name": "eucalyptus_bark",
+      "source": "https://polyhaven.com/a/eucalyptus_bark",
+      "authors": {
+        "Charlotte Baglioni": "All"
+      },
+      "inputs": [
+        {
+          "file": "eucalyptus_bark-Diffuse.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/eucalyptus_bark/eucalyptus_bark_diff_1k.jpg",
+          "sha256": "f7edbe3c523b59c027c41fd354e56bcacd52161aaeae09997146c459ff154964"
+        },
+        {
+          "file": "eucalyptus_bark-nor_gl.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/eucalyptus_bark/eucalyptus_bark_nor_gl_1k.jpg",
+          "sha256": "08d966ab3e5849fa35191ebd33f7dba2f706631cc69c0b365aff07528822663b"
+        },
+        {
+          "file": "eucalyptus_bark-Rough.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/eucalyptus_bark/eucalyptus_bark_rough_1k.jpg",
+          "sha256": "412ee939ae93c0cb0569ca5ff3d1f3e4f90f4571155d7066beaf8962a461ec3b"
+        }
+      ]
+    },
+    {
+      "name": "pine_bark",
+      "source": "https://polyhaven.com/a/pine_bark",
+      "authors": {
+        "Dimitrios Savva": "All"
+      },
+      "inputs": [
+        {
+          "file": "pine_bark-Diffuse.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/pine_bark/pine_bark_diff_1k.jpg",
+          "sha256": "89ddfbff0388d30caff902ba600cdf75eb1e651ca71ece6594b5a9b27abb47ab"
+        },
+        {
+          "file": "pine_bark-nor_gl.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/pine_bark/pine_bark_nor_gl_1k.jpg",
+          "sha256": "666e5f175a010f12577687dd8029125bff99110e6a97958afb295b34266437db"
+        },
+        {
+          "file": "pine_bark-Rough.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/pine_bark/pine_bark_rough_1k.jpg",
+          "sha256": "04f466447098d0b6d3d4abdc69ce5766d5da67eedfa076e4a3f22fe6996a60a8"
+        }
+      ]
+    },
+    {
+      "name": "forest_leaves_03",
+      "source": "https://polyhaven.com/a/forest_leaves_03",
+      "authors": {
+        "Rob Tuytel": "Processing",
+        "Dimitrios Savva": "Photography"
+      },
+      "inputs": [
+        {
+          "file": "forest_leaves_03-Diffuse.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/forest_leaves_03/forest_leaves_03_diff_1k.jpg",
+          "sha256": "9e6604b5958dfa46a6353a8358774e0d35dc0b8dd4c926570eef3134d7d9d92c"
+        },
+        {
+          "file": "forest_leaves_03-nor_gl.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/forest_leaves_03/forest_leaves_03_nor_gl_1k.jpg",
+          "sha256": "b3055048b1f1ef26cd2b42ce7abea1e17f875e8fd31e449fe132546ab102f9d9"
+        },
+        {
+          "file": "forest_leaves_03-Rough.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/forest_leaves_03/forest_leaves_03_rough_1k.jpg",
+          "sha256": "cfb813d68cceff30343356592b54e54920318ad08c395b7b22af1fbd0f9f1707"
+        }
+      ]
+    },
+    {
+      "name": "shrub_01",
+      "source": "https://polyhaven.com/a/shrub_01",
+      "authors": {
+        "Rico Cilliers": "All"
+      },
+      "inputs": [
+        {
+          "file": "shrub_01-Diffuse.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Models/jpg/1k/shrub_01/shrub_01_diff_1k.jpg",
+          "sha256": "fe60e639d694e1807c0a3ae97dd1d5a7e7b3f84e5fc32d0610b868ce48f36331"
+        },
+        {
+          "file": "shrub_01-nor_gl.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Models/jpg/1k/shrub_01/shrub_01_nor_gl_1k.jpg",
+          "sha256": "076870a39a4e21a364cf94566e6dd1852a29045fdf1f23393637235b19d1c2e8"
+        },
+        {
+          "file": "shrub_01-Rough.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Models/jpg/1k/shrub_01/shrub_01_rough_1k.jpg",
+          "sha256": "1791ae6c13530805c3fbeb2ab352272697f0a1cfe98f4fdd65560381c5389ee5"
+        }
+      ]
+    },
+    {
+      "name": "shrub_03",
+      "source": "https://polyhaven.com/a/shrub_03",
+      "authors": {
+        "Rico Cilliers": "All"
+      },
+      "inputs": [
+        {
+          "file": "shrub_03-Diffuse.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Models/jpg/1k/shrub_03/shrub_03_diff_1k.jpg",
+          "sha256": "3cadc7aba46d3aabbd7d6d2b1d04aa32e2a7da0bc87c2d38ef3cb1ee42cb03ec"
+        },
+        {
+          "file": "shrub_03-nor_gl.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Models/jpg/1k/shrub_03/shrub_03_nor_gl_1k.jpg",
+          "sha256": "ff856bacfce859b8a7555dd9a3b92fbd36b2e775d486be71df485afb4235d6c9"
+        },
+        {
+          "file": "shrub_03-Rough.jpg",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Models/jpg/1k/shrub_03/shrub_03_rough_1k.jpg",
+          "sha256": "1dc13afd3eb6d44fcecc4222278697e7e2e6ac44b050f1afdf95f7c173ea780f"
+        }
+      ]
+    }
+  ],
+  "nearTrees": [
+    {
+      "source": "https://polyhaven.com/a/tree_small_02",
+      "authors": {
+        "Rico Cilliers": "All"
+      },
+      "profile": "broadleaf",
+      "parts": [
+        {
+          "geometry": "trees/tree_small_02-0.tree",
+          "map": "trees/tree_small_02-branch",
+          "foliage": false
+        },
+        {
+          "geometry": "trees/tree_small_02-1.tree",
+          "map": "trees/tree_small_02-leaves",
+          "foliage": true
+        },
+        {
+          "geometry": "trees/tree_small_02-2.tree",
+          "map": "trees/tree_small_02-trunk",
+          "foliage": false
+        }
+      ],
+      "slices": [
+        {
+          "geometry": "trees/broadleaf-layers.tree",
+          "map": "trees/broadleaf-layers",
+          "foliage": true
+        }
+      ]
+    },
+    {
+      "source": "https://polyhaven.com/a/island_tree_02",
+      "authors": {
+        "Rob Tuytel": "scanning, processing",
+        "Rico Cilliers": "cleanup, processing"
+      },
+      "profile": "willow",
+      "parts": [
+        {
+          "geometry": "trees/island_tree_02-0.tree",
+          "map": "trees/island_tree_02-trunk",
+          "foliage": false
+        },
+        {
+          "geometry": "trees/island_tree_02-1.tree",
+          "map": "trees/island_tree_02-leaves",
+          "foliage": true
+        },
+        {
+          "geometry": "trees/island_tree_02-2.tree",
+          "map": "trees/island_tree_02-branches",
+          "foliage": false
+        }
+      ],
+      "slices": [
+        {
+          "geometry": "trees/willow-layers.tree",
+          "map": "trees/willow-layers",
+          "foliage": true
+        }
+      ]
+    },
+    {
+      "source": "https://polyhaven.com/a/pine_tree_01",
+      "authors": {
+        "Rob Tuytel": "photography",
+        "Rico Cilliers": "modeling"
+      },
+      "profile": "pine",
+      "parts": [
+        {
+          "geometry": "trees/pine_tree_01-0.tree",
+          "map": "trees/pine_tree_01-bark",
+          "foliage": false,
+          "secondary": true
+        },
+        {
+          "geometry": "trees/pine_tree_01-1.tree",
+          "map": "trees/pine_tree_01-trunk_a",
+          "foliage": false
+        },
+        {
+          "geometry": "trees/pine_tree_01-2.tree",
+          "map": "trees/pine_tree_01-twig",
+          "foliage": true,
+          "secondary": true
+        },
+        {
+          "geometry": "trees/pine_tree_01-3.tree",
+          "map": "trees/pine_tree_01-bark",
+          "foliage": false
+        }
+      ],
+      "slices": [
+        {
+          "geometry": "trees/pine-layers.tree",
+          "map": "trees/pine-layers",
+          "foliage": true
+        }
+      ]
+    },
+    {
+      "profile": "scrub",
+      "source": "https://polyhaven.com/a/shrub_02",
+      "parts": [
+        {
+          "geometry": "flora/shrub_02-0.tree",
+          "map": "flora/shrub_02-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/shrub_02-1.tree",
+          "map": "flora/shrub_02-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/shrub_02-3.tree",
+          "map": "flora/shrub_02-trunk",
+          "foliage": true
+        }
+      ]
+    }
+  ],
+  "nearTreeNotes": "CC0 glTF mesh 0, simplified visual proxies for growth classes. No local species survey. Cook with tools/earth/bake_tree_parts.py and bake_tree_maps.cpp.",
+  "understory": [
+    {
+      "profile": "meadow",
+      "source": "https://polyhaven.com/a/grass_medium_01",
+      "parts": [
+        {
+          "geometry": "flora/grass_medium_01-0.tree",
+          "map": "flora/grass_medium_01-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/grass_medium_01-2.tree",
+          "map": "flora/grass_medium_01-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/grass_medium_01-3.tree",
+          "map": "flora/grass_medium_01-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/grass_medium_01-4.tree",
+          "map": "flora/grass_medium_01-trunk",
+          "foliage": true
+        }
+      ]
+    },
+    {
+      "profile": "pasture",
+      "source": "https://polyhaven.com/a/grass_medium_02",
+      "parts": [
+        {
+          "geometry": "flora/grass_medium_02-0.tree",
+          "map": "flora/grass_medium_02-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/grass_medium_02-2.tree",
+          "map": "flora/grass_medium_02-trunk",
+          "foliage": true
+        }
+      ]
+    },
+    {
+      "profile": "fern",
+      "source": "https://polyhaven.com/a/fern_02",
+      "parts": [
+        {
+          "geometry": "flora/fern_02-2.tree",
+          "map": "flora/fern_02-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/fern_02-3.tree",
+          "map": "flora/fern_02-trunk",
+          "foliage": true
+        }
+      ]
+    },
+    {
+      "profile": "sward",
+      "source": "https://polyhaven.com/a/grass_bermuda_01",
+      "parts": [
+        {
+          "geometry": "flora/grass_bermuda_01-0.tree",
+          "map": "flora/grass_bermuda_01-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/grass_bermuda_01-1.tree",
+          "map": "flora/grass_bermuda_01-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/grass_bermuda_01-2.tree",
+          "map": "flora/grass_bermuda_01-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/grass_bermuda_01-3.tree",
+          "map": "flora/grass_bermuda_01-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/grass_bermuda_01-5.tree",
+          "map": "flora/grass_bermuda_01-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/grass_bermuda_01-6.tree",
+          "map": "flora/grass_bermuda_01-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/grass_bermuda_01-7.tree",
+          "map": "flora/grass_bermuda_01-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/grass_bermuda_01-9.tree",
+          "map": "flora/grass_bermuda_01-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/grass_bermuda_01-12.tree",
+          "map": "flora/grass_bermuda_01-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/grass_bermuda_01-14.tree",
+          "map": "flora/grass_bermuda_01-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/grass_bermuda_01-17.tree",
+          "map": "flora/grass_bermuda_01-trunk",
+          "foliage": true
+        },
+        {
+          "geometry": "flora/grass_bermuda_01-19.tree",
+          "map": "flora/grass_bermuda_01-trunk",
+          "foliage": true
+        }
+      ]
+    }
+  ]
+}

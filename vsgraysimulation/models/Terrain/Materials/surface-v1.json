@@ -1,0 +1,115 @@
+{
+  "license": "CC0-1.0",
+  "reference": "https://polyhaven.com/license",
+  "packer": "tools/earth/bake_surface_detail.cpp",
+  "channels": [
+    "orthophoto luminance residual, neutral 128",
+    "normal u",
+    "normal v down",
+    "roughness"
+  ],
+  "charts": [
+    {
+      "name": "rock_face_03",
+      "authors": {
+        "Dario Barresi": "Photography",
+        "Rico Cilliers": "Processing"
+      },
+      "size_m": 2.7,
+      "source": "https://polyhaven.com/a/rock_face_03",
+      "inputs": [
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_face_03/rock_face_03_diff_1k.jpg",
+          "sha256": "ea48e0e47ad42c8bd312476178b1248ec66f0eb19156a26a1c222f2a40caaf2d",
+          "file": "rock_face_03-Diffuse.jpg"
+        },
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_face_03/rock_face_03_nor_gl_1k.jpg",
+          "sha256": "c6423169583f31715cf0636954bad524e806848a5f2861fcea6794275f726ff0",
+          "file": "rock_face_03-nor_gl.jpg"
+        },
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_face_03/rock_face_03_rough_1k.jpg",
+          "sha256": "9e3d9a2fd75244892e7acb6bab2eaed1279299510a7970672c0ee27ff1c19fea",
+          "file": "rock_face_03-Rough.jpg"
+        }
+      ]
+    },
+    {
+      "name": "brown_mud_dry",
+      "authors": {
+        "Rob Tuytel": "All"
+      },
+      "size_m": 1.3,
+      "source": "https://polyhaven.com/a/brown_mud_dry",
+      "inputs": [
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/brown_mud_dry/brown_mud_dry_diff_1k.jpg",
+          "sha256": "a56281b644de614787340f3db45e28d2f72ec32fc19a442f99002bae0ab11398",
+          "file": "brown_mud_dry-Diffuse.jpg"
+        },
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/brown_mud_dry/brown_mud_dry_nor_gl_1k.jpg",
+          "sha256": "4dd82ecb3e810d4de49d34c7d6cc30152129434a58b3bd786bc9952bc8874877",
+          "file": "brown_mud_dry-nor_gl.jpg"
+        },
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/brown_mud_dry/brown_mud_dry_rough_1k.jpg",
+          "sha256": "31fb99629f533924b1150a7dac8d9432de85450bb45cda5033e3eb723f8dda04",
+          "file": "brown_mud_dry-Rough.jpg"
+        }
+      ]
+    },
+    {
+      "name": "asphalt_02",
+      "authors": {
+        "Rob Tuytel": "All"
+      },
+      "size_m": 3.0,
+      "source": "https://polyhaven.com/a/asphalt_02",
+      "inputs": [
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/asphalt_02/asphalt_02_diff_1k.jpg",
+          "sha256": "1aa5ce99f58a625c71d48cfc3e68b65ca85ccb00f39e045c0a928608a0ea25ed",
+          "file": "asphalt_02-Diffuse.jpg"
+        },
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/asphalt_02/asphalt_02_nor_gl_1k.jpg",
+          "sha256": "42a1c381b53204e83a982db2864479a30bc127bbdeebb1006f8ee51bff099df3",
+          "file": "asphalt_02-nor_gl.jpg"
+        },
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/asphalt_02/asphalt_02_rough_1k.jpg",
+          "sha256": "70ba3edc65525eb4dc366cf010ca7ae0bd34e0251ff0225c2dad627a873d0712",
+          "file": "asphalt_02-Rough.jpg"
+        }
+      ]
+    },
+    {
+      "name": "concrete_floor_02",
+      "authors": {
+        "Rob Tuytel": "All"
+      },
+      "size_m": 2.0,
+      "source": "https://polyhaven.com/a/concrete_floor_02",
+      "inputs": [
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_floor_02/concrete_floor_02_diff_1k.jpg",
+          "sha256": "6db84a6d87dc50508b9d134d6fbd2b7e876b8081a5f43a118a249ca18de73af5",
+          "file": "concrete_floor_02-Diffuse.jpg"
+        },
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_floor_02/concrete_floor_02_nor_gl_1k.jpg",
+          "sha256": "fcda391b57a816d646ae15544688be53790478da5cd48dbe514b3c6901415e61",
+          "file": "concrete_floor_02-nor_gl.jpg"
+        },
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_floor_02/concrete_floor_02_rough_1k.jpg",
+          "sha256": "c7f026a611b7859903c61ec7fd4574944157223e9e7796413dd6e2a66eaeac7a",
+          "file": "concrete_floor_02-Rough.jpg"
+        }
+      ]
+    }
+  ],
+  "sha256": "62b0c66d259f1b4345d0815b01031145f784d7c45df999928048c8017f660e96"
+}
