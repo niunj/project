@@ -1,0 +1,2050 @@
+{
+  "method": {
+    "timing": "GPU timestamps and synchronous renderer + display readback wall time. Fixed native resolution 1920x1080. Exclude first published frame per run. Per-frame sum of cloud field updates, guides and primary tracing before percentile; never sum pass percentiles.",
+    "quality": "Pillow display luma (BT.601 weights for 8-bit RGB). Fixed region at the lower cloud fringe. Report strong-gradient RMS ratio after masking with reference energy. Central 32px-block local standard deviation examines contrast inside cloud. Temporal error uses second differences after subtracting reference motion. Pixel P99 per frame captures local changes hidden in a global mean."
+  },
+  "runs": {
+    "cloud": {
+      "frames": 61,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "size": "1920 1080",
+      "route_sha256": "3d8feb4e7eb119fba5362690ee0eeabe10c72b4da91a142af9cb7d2cc16538d4",
+      "binary_sha256": {
+        "before": "dc769bd2b701f7ce2ba71f03d33b9cf82420d31ff87c9cadca9f3952d08ef30f",
+        "after": "5aba13ff8eddf8ba6d8ead9c3709ba84dd4fb7892907d14dd02eea3d4bc3ce03"
+      },
+      "timing": {
+        "before": {
+          "display-ready-wall-ms": {
+            "p50": 148.8065,
+            "p95": 213.67089999999996,
+            "max": 226.923
+          },
+          "gpu-ms": {
+            "p50": 146.5045,
+            "p95": 211.66849999999997,
+            "max": 225.104
+          },
+          "gpu-pass-copy-displayed-sRGB8-color-ms": {
+            "p50": 0.9344,
+            "p95": 1.6479231999999995,
+            "max": 1.917952
+          },
+          "gpu-pass-integrate-cloud-guide-rays-ms": {
+            "p50": 10.3336,
+            "p95": 13.6685056,
+            "max": 14.08512
+          },
+          "gpu-pass-integrate-directional-cloud-transmittance-ms": {
+            "p50": 0.017424000000000002,
+            "p95": 0.018422399999999995,
+            "max": 0.024256
+          },
+          "gpu-pass-integrate-object-space-cloud-light-transport-ms": {
+            "p50": 0.06144,
+            "p95": 0.0625664,
+            "max": 0.067584
+          },
+          "gpu-pass-opaque-voxel-surfaces-and-sky-ms": {
+            "p50": 1.455104,
+            "p95": 1.6097792,
+            "max": 1.938432
+          },
+          "gpu-pass-publish-host-pixels-ms": {
+            "p50": 0.001472,
+            "p95": 0.004249599999999991,
+            "max": 1.3768
+          },
+          "gpu-pass-publish-voxel-pages-ms": {
+            "p50": 0.001504,
+            "p95": 0.001728,
+            "max": 0.014144
+          },
+          "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+            "p50": 133.645312,
+            "p95": 194.54033919999998,
+            "max": 207.5136
+          },
+          "gpu-pass-resolve-advected-cloud-history-and-composite-HDR-ms": {
+            "p50": 0.42598400000000003,
+            "p95": 0.461824,
+            "max": 0.467968
+          },
+          "gpu-pass-tone-map-display-color-on-GPU-ms": {
+            "p50": 0.049839999999999995,
+            "p95": 0.0523296,
+            "max": 0.053248
+          },
+          "render-readback-wall-ms": {
+            "p50": 148.8065,
+            "p95": 213.67084999999997,
+            "max": 226.923
+          },
+          "cloud-guides-cache-and-ray-integration-ms": {
+            "p50": 143.651328,
+            "p95": 208.31231999999997,
+            "max": 221.05599999999998
+          },
+          "texture-upload-MiB": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "wall-minus-gpu-ms": {
+            "p50": 2.0985000000000014,
+            "p95": 2.6441000000000012,
+            "max": 4.108000000000004
+          },
+          "frames-within-33.3ms": {
+            "gpu-ms": 0,
+            "render-readback-wall-ms": 0
+          },
+          "measured-frames": 60
+        },
+        "after": {
+          "cpu-fence-wait-ms": {
+            "p50": 13.841302500000001,
+            "p95": 16.4267783,
+            "max": 16.958615
+          },
+          "cpu-geometry-plan-ms": {
+            "p50": 0.0015955000000000001,
+            "p95": 0.00244185,
+            "max": 0.002866
+          },
+          "cpu-history-ms": {
+            "p50": 0.0034905,
+            "p95": 0.00477045,
+            "max": 0.005637
+          },
+          "cpu-lighting-ms": {
+            "p50": 0.002856,
+            "p95": 0.0039083,
+            "max": 0.00648
+          },
+          "cpu-page-index-ms": {
+            "p50": 0.000242,
+            "p95": 0.0005966999999999999,
+            "max": 0.000701
+          },
+          "cpu-prepare-ms": {
+            "p50": 0.029387999999999997,
+            "p95": 0.04386815,
+            "max": 0.048159
+          },
+          "cpu-readback-ms": {
+            "p50": 1.048309,
+            "p95": 1.25296285,
+            "max": 1.328427
+          },
+          "cpu-record-ms": {
+            "p50": 0.0743855,
+            "p95": 0.10980494999999998,
+            "max": 0.131345
+          },
+          "cpu-retire-ms": {
+            "p50": 0.013551500000000001,
+            "p95": 0.016275399999999995,
+            "max": 0.030508
+          },
+          "cpu-schedule-ms": {
+            "p50": 0.0467715,
+            "p95": 0.07813244999999999,
+            "max": 0.097079
+          },
+          "cpu-setup-ms": {
+            "p50": 0.5803050000000001,
+            "p95": 0.7375497,
+            "max": 0.79345
+          },
+          "cpu-shadow-plan-ms": {
+            "p50": 0.006155,
+            "p95": 0.009365749999999999,
+            "max": 0.010971
+          },
+          "cpu-solid-demand-ms": {
+            "p50": 0.0005765,
+            "p95": 0.0009481999999999998,
+            "max": 0.001443
+          },
+          "cpu-solid-trace-ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "cpu-submit-ms": {
+            "p50": 0.018944,
+            "p95": 0.027123449999999993,
+            "max": 0.038955
+          },
+          "cpu-uploads-ms": {
+            "p50": 6.3e-05,
+            "p95": 0.0001481,
+            "max": 0.000198
+          },
+          "display-ready-wall-ms": {
+            "p50": 15.668500000000002,
+            "p95": 18.509610000000002,
+            "max": 19.008
+          },
+          "gpu-ms": {
+            "p50": 13.5152,
+            "p95": 16.138650000000002,
+            "max": 16.7402
+          },
+          "gpu-pass-copy-displayed-sRGB8-color-ms": {
+            "p50": 0.7439359999999999,
+            "p95": 1.0366335999999996,
+            "max": 1.31952
+          },
+          "gpu-pass-integrate-cloud-guide-rays-ms": {
+            "p50": 4.361216000000001,
+            "p95": 5.0177968,
+            "max": 5.147648
+          },
+          "gpu-pass-integrate-directional-cloud-transmittance-ms": {
+            "p50": 0.017472,
+            "p95": 0.018056000000000003,
+            "max": 0.020128
+          },
+          "gpu-pass-integrate-object-space-cloud-light-transport-ms": {
+            "p50": 0.065536,
+            "p95": 0.06973439999999999,
+            "max": 0.075776
+          },
+          "gpu-pass-opaque-voxel-surfaces-and-sky-ms": {
+            "p50": 1.456464,
+            "p95": 1.7316352,
+            "max": 2.174976
+          },
+          "gpu-pass-publish-host-pixels-ms": {
+            "p50": 0.00144,
+            "p95": 0.002048,
+            "max": 0.002048
+          },
+          "gpu-pass-publish-voxel-pages-ms": {
+            "p50": 0.001536,
+            "p95": 0.0016975999999999998,
+            "max": 0.002816
+          },
+          "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+            "p50": 6.1824,
+            "p95": 8.350566399999998,
+            "max": 8.803328
+          },
+          "gpu-pass-resolve-advected-cloud-history-and-composite-HDR-ms": {
+            "p50": 0.595968,
+            "p95": 0.644096,
+            "max": 0.799936
+          },
+          "gpu-pass-tone-map-display-color-on-GPU-ms": {
+            "p50": 0.054272,
+            "p95": 0.0594016,
+            "max": 0.196608
+          },
+          "render-readback-wall-ms": {
+            "p50": 15.66835,
+            "p95": 18.509510000000002,
+            "max": 19.0079
+          },
+          "cloud-guides-cache-and-ray-integration-ms": {
+            "p50": 10.652671999999999,
+            "p95": 13.1009536,
+            "max": 13.25568
+          },
+          "texture-upload-MiB": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "wall-minus-gpu-ms": {
+            "p50": 2.0567,
+            "p95": 2.4120649999999992,
+            "max": 2.4703000000000017
+          },
+          "frames-within-33.3ms": {
+            "gpu-ms": 60,
+            "render-readback-wall-ms": 60
+          },
+          "measured-frames": 60
+        }
+      },
+      "quality-relative-to-previous-shipping-render": {
+        "frame_mean_abs_error": {
+          "p50": 0.03511188179254532,
+          "p95": 0.03990789130330086,
+          "max": 0.04107397794723511
+        },
+        "frame_pixel_p99_abs_error": {
+          "p50": 1.0,
+          "p95": 1.0,
+          "max": 1.0
+        },
+        "thin_fringe_rms_gradient_ratio": {
+          "p50": 0.9448379874229431,
+          "p95": 0.9510685205459595,
+          "max": 0.9518787860870361
+        },
+        "sampling_error_second_time_difference": {
+          "p50": 0.13309220969676971,
+          "p95": 0.1494820088148117,
+          "max": 0.15156443417072296
+        },
+        "interior_reference_contrast_code": {
+          "p50": 0.6887171566486359,
+          "p95": 0.7347850292921067,
+          "max": 0.7442930340766907
+        },
+        "interior_candidate_contrast_code": {
+          "p50": 0.6897483468055725,
+          "p95": 0.735649386048317,
+          "max": 0.7449880838394165
+        },
+        "interior_local_rms_contrast_ratio": {
+          "p50": 1.000979327732881,
+          "p95": 1.0016686007480078,
+          "max": 1.0018280268752782
+        },
+        "interior_average_bias": {
+          "p50": -0.011323852930217981,
+          "p95": -0.009417297085747123,
+          "max": -0.009370117448270321
+        }
+      },
+      "full-trace-reference-binary": "dc769bd2b701f7ce2ba71f03d33b9cf82420d31ff87c9cadca9f3952d08ef30f",
+      "quality-relative-to-full-trace": {
+        "before": {
+          "frame_mean_abs_error": {
+            "p50": 0.05027729645371437,
+            "p95": 0.15297839045524597,
+            "max": 0.19358651340007782
+          },
+          "frame_pixel_p99_abs_error": {
+            "p50": 1.0,
+            "p95": 1.0,
+            "max": 1.0
+          },
+          "thin_fringe_rms_gradient_ratio": {
+            "p50": 0.9174989461898804,
+            "p95": 0.9338698387145996,
+            "max": 0.9344815015792847
+          },
+          "sampling_error_second_time_difference": {
+            "p50": 0.1742679327726364,
+            "p95": 0.4731278061866757,
+            "max": 0.5574045181274414
+          },
+          "interior_reference_contrast_code": {
+            "p50": 0.69183149933815,
+            "p95": 0.7375107377767562,
+            "max": 0.7483435869216919
+          },
+          "interior_candidate_contrast_code": {
+            "p50": 0.6887171566486359,
+            "p95": 0.7347850292921067,
+            "max": 0.7442930340766907
+          },
+          "interior_local_rms_contrast_ratio": {
+            "p50": 0.9959301813184882,
+            "p95": 0.9986377278571229,
+            "max": 0.9989732757912871
+          },
+          "interior_average_bias": {
+            "p50": 0.018468627706170082,
+            "p95": 0.17429498136043545,
+            "max": 0.17780029773712158
+          }
+        },
+        "after": {
+          "frame_mean_abs_error": {
+            "p50": 0.05804205313324928,
+            "p95": 0.13773436844348907,
+            "max": 0.17642313241958618
+          },
+          "frame_pixel_p99_abs_error": {
+            "p50": 1.0,
+            "p95": 1.0,
+            "max": 1.0
+          },
+          "thin_fringe_rms_gradient_ratio": {
+            "p50": 0.9073107242584229,
+            "p95": 0.9126597046852112,
+            "max": 0.9130499958992004
+          },
+          "sampling_error_second_time_difference": {
+            "p50": 0.2022516429424286,
+            "p95": 0.4395312398672101,
+            "max": 0.5231158137321472
+          },
+          "interior_reference_contrast_code": {
+            "p50": 0.69183149933815,
+            "p95": 0.7375107377767562,
+            "max": 0.7483435869216919
+          },
+          "interior_candidate_contrast_code": {
+            "p50": 0.6897483468055725,
+            "p95": 0.735649386048317,
+            "max": 0.7449880838394165
+          },
+          "interior_local_rms_contrast_ratio": {
+            "p50": 0.9966297601344489,
+            "p95": 0.9992135507733793,
+            "max": 0.9997391188299083
+          },
+          "interior_average_bias": {
+            "p50": 0.008568725548684597,
+            "p95": 0.1626551494002342,
+            "max": 0.16757813096046448
+          }
+        }
+      }
+    },
+    "rain": {
+      "frames": 91,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "size": "1920 1080",
+      "route_sha256": "ab4796ac04403a6483c7fd1bcab8800bf4270f968a7c0e3755a594e5f83dd829",
+      "binary_sha256": {
+        "before": "dc769bd2b701f7ce2ba71f03d33b9cf82420d31ff87c9cadca9f3952d08ef30f",
+        "after": "5aba13ff8eddf8ba6d8ead9c3709ba84dd4fb7892907d14dd02eea3d4bc3ce03"
+      },
+      "timing": {
+        "before": {
+          "display-ready-wall-ms": {
+            "p50": 36.731899999999996,
+            "p95": 259.48584999999997,
+            "max": 276.894
+          },
+          "gpu-ms": {
+            "p50": 33.64035,
+            "p95": 257.55215,
+            "max": 274.137
+          },
+          "gpu-pass-GPU-cluster-cull-and-resident-LOD-selection-ms": {
+            "p50": 0.006144,
+            "p95": 0.007168,
+            "max": 0.008192
+          },
+          "gpu-pass-build-native-screen-depth-mip-0-ms": {
+            "p50": 0.05632,
+            "p95": 0.057344,
+            "max": 0.059392
+          },
+          "gpu-pass-build-native-screen-depth-mip-1-ms": {
+            "p50": 0.01864,
+            "p95": 0.019456,
+            "max": 0.043008
+          },
+          "gpu-pass-build-native-screen-depth-mip-10-ms": {
+            "p50": 0.003264,
+            "p95": 0.004096,
+            "max": 0.027648
+          },
+          "gpu-pass-build-native-screen-depth-mip-2-ms": {
+            "p50": 0.007168,
+            "p95": 0.0073456,
+            "max": 0.008192
+          },
+          "gpu-pass-build-native-screen-depth-mip-3-ms": {
+            "p50": 0.004096,
+            "p95": 0.00512,
+            "max": 0.016384
+          },
+          "gpu-pass-build-native-screen-depth-mip-4-ms": {
+            "p50": 0.003856,
+            "p95": 0.004096,
+            "max": 0.007168
+          },
+          "gpu-pass-build-native-screen-depth-mip-5-ms": {
+            "p50": 0.004096,
+            "p95": 0.004096,
+            "max": 0.014336
+          },
+          "gpu-pass-build-native-screen-depth-mip-6-ms": {
+            "p50": 0.004096,
+            "p95": 0.004096,
+            "max": 0.007168
+          },
+          "gpu-pass-build-native-screen-depth-mip-7-ms": {
+            "p50": 0.003072,
+            "p95": 0.004096,
+            "max": 0.004096
+          },
+          "gpu-pass-build-native-screen-depth-mip-8-ms": {
+            "p50": 0.003824,
+            "p95": 0.004096,
+            "max": 0.026336
+          },
+          "gpu-pass-build-native-screen-depth-mip-9-ms": {
+            "p50": 0.003968,
+            "p95": 0.004096,
+            "max": 0.014336
+          },
+          "gpu-pass-copy-displayed-sRGB8-color-ms": {
+            "p50": 0.61528,
+            "p95": 0.7212319999999994,
+            "max": 1.324032
+          },
+          "gpu-pass-depth-aware-world-space-rain-and-snow-ms": {
+            "p50": 0.018432,
+            "p95": 0.024576,
+            "max": 0.024864
+          },
+          "gpu-pass-hybrid-opaque-screen-lighting-ms": {
+            "p50": 0.124224,
+            "p95": 0.1732608,
+            "max": 0.361632
+          },
+          "gpu-pass-integrate-cloud-guide-rays-ms": {
+            "p50": 2.238464,
+            "p95": 15.3011872,
+            "max": 17.191936
+          },
+          "gpu-pass-integrate-directional-cloud-transmittance-ms": {
+            "p50": 0.13824,
+            "p95": 0.16948480000000002,
+            "max": 0.174848
+          },
+          "gpu-pass-integrate-object-space-cloud-light-transport-ms": {
+            "p50": 0.30420800000000003,
+            "p95": 0.520192,
+            "max": 0.775168
+          },
+          "gpu-pass-integrate-water-reflection-sky-and-cloud-field-ms": {
+            "p50": 0.139264,
+            "p95": 0.17259519999999998,
+            "max": 0.256
+          },
+          "gpu-pass-ocean-surface-and-water-path-ms": {
+            "p50": 2.286416,
+            "p95": 3.5411968,
+            "max": 4.451328
+          },
+          "gpu-pass-opaque-scene-snapshot-for-ocean-ms": {
+            "p50": 0.08192,
+            "p95": 0.0896512,
+            "max": 0.22528
+          },
+          "gpu-pass-opaque-voxel-surfaces-and-sky-ms": {
+            "p50": 2.294784,
+            "p95": 2.6233344,
+            "max": 2.812928
+          },
+          "gpu-pass-publish-host-pixels-ms": {
+            "p50": 0.001472,
+            "p95": 0.002048,
+            "max": 0.002048
+          },
+          "gpu-pass-publish-native-screen-lighting-ms": {
+            "p50": 0.054272,
+            "p95": 0.05632,
+            "max": 0.058368
+          },
+          "gpu-pass-publish-opaque-temporal-color-ms": {
+            "p50": 0.044,
+            "p95": 0.04608,
+            "max": 0.048032
+          },
+          "gpu-pass-publish-voxel-pages-ms": {
+            "p50": 0.0008,
+            "p95": 0.004236799999999999,
+            "max": 16.869536
+          },
+          "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+            "p50": 24.366592,
+            "p95": 235.186688,
+            "max": 250.431488
+          },
+          "gpu-pass-refresh-dirty-virtual-shadow-pages-ms": {
+            "p50": 0.0,
+            "p95": 0.10330399999999965,
+            "max": 0.518816
+          },
+          "gpu-pass-resolve-advected-cloud-history-and-composite-HDR-ms": {
+            "p50": 0.149808,
+            "p95": 0.42022879999999996,
+            "max": 0.447488
+          },
+          "gpu-pass-temporal-resolve-of-opaque-HDR-ms": {
+            "p50": 0.102912,
+            "p95": 0.121856,
+            "max": 0.124928
+          },
+          "gpu-pass-tone-map-display-color-on-GPU-ms": {
+            "p50": 0.058256,
+            "p95": 0.062464,
+            "max": 0.063488
+          },
+          "render-readback-wall-ms": {
+            "p50": 36.731700000000004,
+            "p95": 259.48584999999997,
+            "max": 276.894
+          },
+          "cloud-guides-cache-and-ray-integration-ms": {
+            "p50": 27.113984000000002,
+            "p95": 251.6699648,
+            "max": 267.982848
+          },
+          "texture-upload-MiB": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 183.563232421875
+          },
+          "wall-minus-gpu-ms": {
+            "p50": 2.9190999999999985,
+            "p95": 4.685544999999999,
+            "max": 92.9774
+          },
+          "frames-within-33.3ms": {
+            "gpu-ms": 43,
+            "render-readback-wall-ms": 34
+          },
+          "measured-frames": 90
+        },
+        "after": {
+          "cpu-fence-wait-ms": {
+            "p50": 17.869500000000002,
+            "p95": 39.78681069999999,
+            "max": 84.015348
+          },
+          "cpu-geometry-plan-ms": {
+            "p50": 0.025621,
+            "p95": 0.053418799999999995,
+            "max": 0.099264
+          },
+          "cpu-history-ms": {
+            "p50": 0.0041695,
+            "p95": 0.007403399999999999,
+            "max": 0.009677
+          },
+          "cpu-lighting-ms": {
+            "p50": 0.012296000000000001,
+            "p95": 0.0220938,
+            "max": 86.44915
+          },
+          "cpu-page-index-ms": {
+            "p50": 0.003981,
+            "p95": 0.0066838,
+            "max": 0.008138
+          },
+          "cpu-prepare-ms": {
+            "p50": 0.174491,
+            "p95": 1.4991501499999997,
+            "max": 86.596365
+          },
+          "cpu-readback-ms": {
+            "p50": 0.490649,
+            "p95": 1.2096343,
+            "max": 1.456407
+          },
+          "cpu-record-ms": {
+            "p50": 0.0988,
+            "p95": 0.1626974,
+            "max": 0.259484
+          },
+          "cpu-retire-ms": {
+            "p50": 0.020292,
+            "p95": 0.04027395,
+            "max": 2.317777
+          },
+          "cpu-schedule-ms": {
+            "p50": 0.0793855,
+            "p95": 0.1628588,
+            "max": 0.194766
+          },
+          "cpu-setup-ms": {
+            "p50": 0.571573,
+            "p95": 0.7770128000000001,
+            "max": 1.554878
+          },
+          "cpu-shadow-plan-ms": {
+            "p50": 0.0501055,
+            "p95": 0.0675696,
+            "max": 0.146147
+          },
+          "cpu-solid-demand-ms": {
+            "p50": 0.0005945,
+            "p95": 0.00087055,
+            "max": 0.001329
+          },
+          "cpu-solid-trace-ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "cpu-submit-ms": {
+            "p50": 0.018646000000000003,
+            "p95": 0.028628349999999997,
+            "max": 0.045632
+          },
+          "cpu-uploads-ms": {
+            "p50": 7.4e-05,
+            "p95": 0.0006814499999999973,
+            "max": 8.653647
+          },
+          "display-ready-wall-ms": {
+            "p50": 19.68395,
+            "p95": 47.54364999999999,
+            "max": 104.923
+          },
+          "gpu-ms": {
+            "p50": 17.7427,
+            "p95": 39.62103999999999,
+            "max": 83.8288
+          },
+          "gpu-pass-GPU-cluster-cull-and-resident-LOD-selection-ms": {
+            "p50": 0.006144,
+            "p95": 0.006692799999999999,
+            "max": 0.01024
+          },
+          "gpu-pass-build-native-screen-depth-mip-0-ms": {
+            "p50": 0.05632,
+            "p95": 0.057344,
+            "max": 0.07168
+          },
+          "gpu-pass-build-native-screen-depth-mip-1-ms": {
+            "p50": 0.018432,
+            "p95": 0.019456,
+            "max": 0.019456
+          },
+          "gpu-pass-build-native-screen-depth-mip-10-ms": {
+            "p50": 0.003296,
+            "p95": 0.004096,
+            "max": 0.01024
+          },
+          "gpu-pass-build-native-screen-depth-mip-2-ms": {
+            "p50": 0.007168,
+            "p95": 0.007328,
+            "max": 0.016384
+          },
+          "gpu-pass-build-native-screen-depth-mip-3-ms": {
+            "p50": 0.004096,
+            "p95": 0.004961599999999999,
+            "max": 0.729088
+          },
+          "gpu-pass-build-native-screen-depth-mip-4-ms": {
+            "p50": 0.003936,
+            "p95": 0.004096,
+            "max": 0.004096
+          },
+          "gpu-pass-build-native-screen-depth-mip-5-ms": {
+            "p50": 0.0033439999999999998,
+            "p95": 0.004096,
+            "max": 0.006144
+          },
+          "gpu-pass-build-native-screen-depth-mip-6-ms": {
+            "p50": 0.004064,
+            "p95": 0.004096,
+            "max": 0.006144
+          },
+          "gpu-pass-build-native-screen-depth-mip-7-ms": {
+            "p50": 0.003072,
+            "p95": 0.004096,
+            "max": 0.01536
+          },
+          "gpu-pass-build-native-screen-depth-mip-8-ms": {
+            "p50": 0.003072,
+            "p95": 0.004096,
+            "max": 0.007168
+          },
+          "gpu-pass-build-native-screen-depth-mip-9-ms": {
+            "p50": 0.004096,
+            "p95": 0.004659199999999997,
+            "max": 0.006144
+          },
+          "gpu-pass-copy-displayed-sRGB8-color-ms": {
+            "p50": 0.619232,
+            "p95": 1.1162111999999997,
+            "max": 1.323008
+          },
+          "gpu-pass-depth-aware-world-space-rain-and-snow-ms": {
+            "p50": 0.019119999999999998,
+            "p95": 0.024576,
+            "max": 0.03664
+          },
+          "gpu-pass-hybrid-opaque-screen-lighting-ms": {
+            "p50": 0.127472,
+            "p95": 0.19376159999999998,
+            "max": 0.362784
+          },
+          "gpu-pass-integrate-cloud-guide-rays-ms": {
+            "p50": 2.469888,
+            "p95": 5.9741168,
+            "max": 10.7008
+          },
+          "gpu-pass-integrate-directional-cloud-transmittance-ms": {
+            "p50": 0.13663999999999998,
+            "p95": 0.1677728,
+            "max": 0.173504
+          },
+          "gpu-pass-integrate-object-space-cloud-light-transport-ms": {
+            "p50": 0.403968,
+            "p95": 1.000448,
+            "max": 1.225728
+          },
+          "gpu-pass-integrate-water-reflection-sky-and-cloud-field-ms": {
+            "p50": 0.142336,
+            "p95": 0.177152,
+            "max": 0.959488
+          },
+          "gpu-pass-ocean-surface-and-water-path-ms": {
+            "p50": 2.274736,
+            "p95": 3.5500543999999996,
+            "max": 4.5056
+          },
+          "gpu-pass-opaque-scene-snapshot-for-ocean-ms": {
+            "p50": 0.081344,
+            "p95": 0.10188799999999996,
+            "max": 0.13312
+          },
+          "gpu-pass-opaque-voxel-surfaces-and-sky-ms": {
+            "p50": 2.287424,
+            "p95": 2.7561472,
+            "max": 3.241984
+          },
+          "gpu-pass-publish-host-pixels-ms": {
+            "p50": 0.001392,
+            "p95": 0.002048,
+            "max": 0.41472
+          },
+          "gpu-pass-publish-native-screen-lighting-ms": {
+            "p50": 0.052464,
+            "p95": 0.055296,
+            "max": 0.674816
+          },
+          "gpu-pass-publish-opaque-temporal-color-ms": {
+            "p50": 0.044032,
+            "p95": 0.0460976,
+            "max": 0.780288
+          },
+          "gpu-pass-publish-voxel-pages-ms": {
+            "p50": 0.0008,
+            "p95": 0.0030623999999999933,
+            "max": 17.172224
+          },
+          "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+            "p50": 7.613951999999999,
+            "p95": 25.92814079999999,
+            "max": 70.836224
+          },
+          "gpu-pass-refresh-dirty-virtual-shadow-pages-ms": {
+            "p50": 0.0,
+            "p95": 0.10502239999999965,
+            "max": 0.52848
+          },
+          "gpu-pass-resolve-advected-cloud-history-and-composite-HDR-ms": {
+            "p50": 0.245504,
+            "p95": 0.593216,
+            "max": 0.614784
+          },
+          "gpu-pass-temporal-resolve-of-opaque-HDR-ms": {
+            "p50": 0.100272,
+            "p95": 0.12128,
+            "max": 0.256416
+          },
+          "gpu-pass-tone-map-display-color-on-GPU-ms": {
+            "p50": 0.039760000000000004,
+            "p95": 0.059392,
+            "max": 0.1848
+          },
+          "render-readback-wall-ms": {
+            "p50": 19.6839,
+            "p95": 47.543594999999996,
+            "max": 104.923
+          },
+          "cloud-guides-cache-and-ray-integration-ms": {
+            "p50": 10.678784,
+            "p95": 33.31937279999999,
+            "max": 78.081024
+          },
+          "texture-upload-MiB": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 183.563232421875
+          },
+          "wall-minus-gpu-ms": {
+            "p50": 1.6702999999999992,
+            "p95": 4.139239999999998,
+            "max": 88.0416
+          },
+          "frames-within-33.3ms": {
+            "gpu-ms": 70,
+            "render-readback-wall-ms": 65
+          },
+          "measured-frames": 90
+        }
+      },
+      "timing-by-weather": {
+        "before": {
+          "clear and partial cloud to overcast": {
+            "frames": 22,
+            "frame_time_ms": {
+              "gpu-ms": {
+                "p50": 229.857,
+                "p95": 269.06855,
+                "max": 274.137
+              },
+              "render-readback-wall-ms": {
+                "p50": 232.436,
+                "p95": 273.91495,
+                "max": 276.894
+              }
+            }
+          },
+          "overcast before rain": {
+            "frames": 8,
+            "frame_time_ms": {
+              "gpu-ms": {
+                "p50": 30.38975,
+                "p95": 53.78723499999998,
+                "max": 65.3659
+              },
+              "render-readback-wall-ms": {
+                "p50": 33.0437,
+                "p95": 56.839284999999975,
+                "max": 68.4113
+              }
+            }
+          },
+          "rain": {
+            "frames": 60,
+            "frame_time_ms": {
+              "gpu-ms": {
+                "p50": 30.12605,
+                "p95": 73.31263999999999,
+                "max": 85.4535
+              },
+              "render-readback-wall-ms": {
+                "p50": 33.696600000000004,
+                "p95": 78.80047999999998,
+                "max": 114.113
+              }
+            }
+          }
+        },
+        "after": {
+          "clear and partial cloud to overcast": {
+            "frames": 22,
+            "frame_time_ms": {
+              "gpu-ms": {
+                "p50": 35.288250000000005,
+                "p95": 79.16166499999999,
+                "max": 83.8288
+              },
+              "render-readback-wall-ms": {
+                "p50": 38.073899999999995,
+                "p95": 80.74029999999999,
+                "max": 85.7006
+              }
+            }
+          },
+          "overcast before rain": {
+            "frames": 8,
+            "frame_time_ms": {
+              "gpu-ms": {
+                "p50": 14.88365,
+                "p95": 35.65496499999999,
+                "max": 44.3889
+              },
+              "render-readback-wall-ms": {
+                "p50": 16.4845,
+                "p95": 37.30890499999999,
+                "max": 46.0504
+              }
+            }
+          },
+          "rain": {
+            "frames": 60,
+            "frame_time_ms": {
+              "gpu-ms": {
+                "p50": 15.16505,
+                "p95": 24.745674999999995,
+                "max": 35.0871
+              },
+              "render-readback-wall-ms": {
+                "p50": 16.8911,
+                "p95": 28.799114999999986,
+                "max": 104.923
+              }
+            }
+          }
+        }
+      },
+      "quality-relative-to-previous-shipping-render": {
+        "frame_mean_abs_error": {
+          "p50": 0.03593364357948303,
+          "p95": 0.09903766214847565,
+          "max": 0.10999180376529694
+        },
+        "frame_pixel_p99_abs_error": {
+          "p50": 1.0,
+          "p95": 2.0,
+          "max": 2.0
+        },
+        "pre_rain_thin_fringe_rms_gradient_ratio": {
+          "p50": 0.9264402091503143,
+          "p95": 0.9602081030607224,
+          "max": 0.965171754360199
+        },
+        "pre_rain_thin_fringe_mean_abs_error": {
+          "p50": 0.1967225968837738,
+          "p95": 0.23275084793567657,
+          "max": 0.2379968911409378
+        },
+        "sampling_error_second_time_difference": {
+          "p50": 0.12786024808883667,
+          "p95": 0.3203363239765167,
+          "max": 0.3515012562274933
+        },
+        "overcast_sky_mean_abs_error": {
+          "p50": 0.07736818492412567,
+          "p95": 0.3299933522939682,
+          "max": 0.3482498824596405
+        },
+        "overcast_sky_rms_gradient_ratio": {
+          "p50": 0.8724815249443054,
+          "p95": 0.9876962900161743,
+          "max": 1.0150742530822754
+        }
+      },
+      "full-trace-reference-binary": "dc769bd2b701f7ce2ba71f03d33b9cf82420d31ff87c9cadca9f3952d08ef30f",
+      "quality-relative-to-full-trace": {
+        "before": {
+          "frame_mean_abs_error": {
+            "p50": 0.09003327786922455,
+            "p95": 0.21855203807353973,
+            "max": 0.8669912219047546
+          },
+          "frame_pixel_p99_abs_error": {
+            "p50": 1.0,
+            "p95": 2.0,
+            "max": 3.0
+          },
+          "pre_rain_thin_fringe_rms_gradient_ratio": {
+            "p50": 0.9778828322887421,
+            "p95": 0.9858153164386749,
+            "max": 0.9881478548049927
+          },
+          "pre_rain_thin_fringe_mean_abs_error": {
+            "p50": 0.12778830155730247,
+            "p95": 0.17422311007976532,
+            "max": 0.18191438913345337
+          },
+          "sampling_error_second_time_difference": {
+            "p50": 0.2287871390581131,
+            "p95": 0.39256152510642994,
+            "max": 1.3043653964996338
+          },
+          "overcast_sky_mean_abs_error": {
+            "p50": 0.2927846610546112,
+            "p95": 0.6328068375587463,
+            "max": 0.6645059585571289
+          },
+          "overcast_sky_rms_gradient_ratio": {
+            "p50": 0.9624339938163757,
+            "p95": 0.9944866001605988,
+            "max": 0.9983686208724976
+          }
+        },
+        "after": {
+          "frame_mean_abs_error": {
+            "p50": 0.13147859275341034,
+            "p95": 0.2861752510070801,
+            "max": 0.8680150508880615
+          },
+          "frame_pixel_p99_abs_error": {
+            "p50": 1.0,
+            "p95": 3.0,
+            "max": 4.0
+          },
+          "pre_rain_thin_fringe_rms_gradient_ratio": {
+            "p50": 0.9129311144351959,
+            "p95": 0.951723724603653,
+            "max": 0.9576411247253418
+          },
+          "pre_rain_thin_fringe_mean_abs_error": {
+            "p50": 0.30105213820934296,
+            "p95": 0.33517223596572876,
+            "max": 0.33553701639175415
+          },
+          "sampling_error_second_time_difference": {
+            "p50": 0.328990638256073,
+            "p95": 0.4934414565563201,
+            "max": 1.2999942302703857
+          },
+          "overcast_sky_mean_abs_error": {
+            "p50": 0.3629397451877594,
+            "p95": 0.876654863357544,
+            "max": 0.903092622756958
+          },
+          "overcast_sky_rms_gradient_ratio": {
+            "p50": 0.8591204285621643,
+            "p95": 0.9705557227134705,
+            "max": 1.005530595779419
+          }
+        }
+      }
+    },
+    "cadence": {
+      "frames": 49,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "size": "1920 1080",
+      "route_sha256": "38b2a2ff5416756ca64c2a4ad76e4bbad63dff7323cbb63adcf7985f2c8e22c9",
+      "binary_sha256": {
+        "before": "dc769bd2b701f7ce2ba71f03d33b9cf82420d31ff87c9cadca9f3952d08ef30f",
+        "after": "5aba13ff8eddf8ba6d8ead9c3709ba84dd4fb7892907d14dd02eea3d4bc3ce03"
+      },
+      "timing": {
+        "before": {
+          "display-ready-wall-ms": {
+            "p50": 123.1645,
+            "p95": 132.5263,
+            "max": 133.596
+          },
+          "gpu-ms": {
+            "p50": 120.8465,
+            "p95": 131.11875,
+            "max": 132.173
+          },
+          "gpu-pass-copy-displayed-sRGB8-color-ms": {
+            "p50": 0.616448,
+            "p95": 1.8243568,
+            "max": 1.916928
+          },
+          "gpu-pass-integrate-cloud-guide-rays-ms": {
+            "p50": 13.354783999999999,
+            "p95": 13.9631616,
+            "max": 14.253056
+          },
+          "gpu-pass-integrate-directional-cloud-transmittance-ms": {
+            "p50": 0.017152,
+            "p95": 0.0179712,
+            "max": 0.026624
+          },
+          "gpu-pass-integrate-object-space-cloud-light-transport-ms": {
+            "p50": 0.060768,
+            "p95": 0.0641536,
+            "max": 0.08192
+          },
+          "gpu-pass-opaque-voxel-surfaces-and-sky-ms": {
+            "p50": 1.457152,
+            "p95": 1.7429503999999998,
+            "max": 1.969152
+          },
+          "gpu-pass-publish-host-pixels-ms": {
+            "p50": 0.001376,
+            "p95": 0.001824,
+            "max": 0.002048
+          },
+          "gpu-pass-publish-voxel-pages-ms": {
+            "p50": 0.001568,
+            "p95": 0.00176,
+            "max": 0.005216
+          },
+          "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+            "p50": 104.388608,
+            "p95": 113.4411264,
+            "max": 114.46272
+          },
+          "gpu-pass-resolve-advected-cloud-history-and-composite-HDR-ms": {
+            "p50": 0.636592,
+            "p95": 0.6519647999999999,
+            "max": 0.652288
+          },
+          "gpu-pass-tone-map-display-color-on-GPU-ms": {
+            "p50": 0.055568,
+            "p95": 0.057288,
+            "max": 0.10592
+          },
+          "render-readback-wall-ms": {
+            "p50": 123.164,
+            "p95": 132.52595,
+            "max": 133.596
+          },
+          "cloud-guides-cache-and-ray-integration-ms": {
+            "p50": 118.061568,
+            "p95": 127.341312,
+            "max": 128.52736000000002
+          },
+          "texture-upload-MiB": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "wall-minus-gpu-ms": {
+            "p50": 2.0874999999999986,
+            "p95": 2.5166500000000007,
+            "max": 2.7730000000000103
+          },
+          "frames-within-33.3ms": {
+            "gpu-ms": 0,
+            "render-readback-wall-ms": 0
+          },
+          "measured-frames": 48
+        },
+        "after": {
+          "cpu-fence-wait-ms": {
+            "p50": 15.520168,
+            "p95": 17.2801796,
+            "max": 18.151558
+          },
+          "cpu-geometry-plan-ms": {
+            "p50": 0.0018335,
+            "p95": 0.0025998499999999995,
+            "max": 0.00286
+          },
+          "cpu-history-ms": {
+            "p50": 0.002789,
+            "p95": 0.0050744499999999994,
+            "max": 0.008919
+          },
+          "cpu-lighting-ms": {
+            "p50": 0.002856,
+            "p95": 0.004260099999999999,
+            "max": 0.007339
+          },
+          "cpu-page-index-ms": {
+            "p50": 0.000198,
+            "p95": 0.00046569999999999994,
+            "max": 0.000656
+          },
+          "cpu-prepare-ms": {
+            "p50": 0.028489,
+            "p95": 0.04318929999999999,
+            "max": 0.051595
+          },
+          "cpu-readback-ms": {
+            "p50": 0.5125885,
+            "p95": 0.7754772499999998,
+            "max": 1.327091
+          },
+          "cpu-record-ms": {
+            "p50": 0.0609305,
+            "p95": 0.08462339999999997,
+            "max": 0.098114
+          },
+          "cpu-retire-ms": {
+            "p50": 0.007365,
+            "p95": 0.011588,
+            "max": 0.02776
+          },
+          "cpu-schedule-ms": {
+            "p50": 0.0347045,
+            "p95": 0.04742135,
+            "max": 0.057259
+          },
+          "cpu-setup-ms": {
+            "p50": 0.5597535,
+            "p95": 0.6453732,
+            "max": 1.086462
+          },
+          "cpu-shadow-plan-ms": {
+            "p50": 0.0051205,
+            "p95": 0.006941699999999999,
+            "max": 0.007984
+          },
+          "cpu-solid-demand-ms": {
+            "p50": 0.000781,
+            "p95": 0.00100215,
+            "max": 0.004645
+          },
+          "cpu-solid-trace-ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "cpu-submit-ms": {
+            "p50": 0.0182285,
+            "p95": 0.02367725,
+            "max": 0.033169
+          },
+          "cpu-uploads-ms": {
+            "p50": 3.95e-05,
+            "p95": 0.00018955,
+            "max": 0.000236
+          },
+          "display-ready-wall-ms": {
+            "p50": 16.741300000000003,
+            "p95": 18.710375,
+            "max": 19.7852
+          },
+          "gpu-ms": {
+            "p50": 15.2753,
+            "p95": 17.065369999999998,
+            "max": 18.0587
+          },
+          "gpu-pass-copy-displayed-sRGB8-color-ms": {
+            "p50": 0.771584,
+            "p95": 1.227776,
+            "max": 1.364992
+          },
+          "gpu-pass-integrate-cloud-guide-rays-ms": {
+            "p50": 4.212736,
+            "p95": 4.7214592,
+            "max": 5.1456
+          },
+          "gpu-pass-integrate-directional-cloud-transmittance-ms": {
+            "p50": 0.017696,
+            "p95": 0.018792,
+            "max": 0.026624
+          },
+          "gpu-pass-integrate-object-space-cloud-light-transport-ms": {
+            "p50": 0.065536,
+            "p95": 0.068608,
+            "max": 0.069632
+          },
+          "gpu-pass-opaque-voxel-surfaces-and-sky-ms": {
+            "p50": 1.457152,
+            "p95": 1.726976,
+            "max": 1.782784
+          },
+          "gpu-pass-publish-host-pixels-ms": {
+            "p50": 0.0014399999999999999,
+            "p95": 0.0023855999999999994,
+            "max": 0.009216
+          },
+          "gpu-pass-publish-voxel-pages-ms": {
+            "p50": 0.001504,
+            "p95": 0.0016415999999999998,
+            "max": 0.001728
+          },
+          "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+            "p50": 7.87456,
+            "p95": 9.271142399999999,
+            "max": 10.363904
+          },
+          "gpu-pass-resolve-advected-cloud-history-and-composite-HDR-ms": {
+            "p50": 0.636816,
+            "p95": 0.7469567999999999,
+            "max": 1.414144
+          },
+          "gpu-pass-tone-map-display-color-on-GPU-ms": {
+            "p50": 0.054048,
+            "p95": 0.0590336,
+            "max": 0.082944
+          },
+          "render-readback-wall-ms": {
+            "p50": 16.74125,
+            "p95": 18.710375,
+            "max": 19.7852
+          },
+          "cloud-guides-cache-and-ray-integration-ms": {
+            "p50": 12.158463999999999,
+            "p95": 14.031411199999999,
+            "max": 14.723072
+          },
+          "texture-upload-MiB": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "wall-minus-gpu-ms": {
+            "p50": 1.4295999999999998,
+            "p95": 1.7230349999999985,
+            "max": 2.7951000000000015
+          },
+          "frames-within-33.3ms": {
+            "gpu-ms": 48,
+            "render-readback-wall-ms": 48
+          },
+          "measured-frames": 48
+        }
+      },
+      "quality-relative-to-previous-shipping-render": {
+        "frame_mean_abs_error": {
+          "p50": 0.036541763693094254,
+          "p95": 0.03786419853568077,
+          "max": 0.04107397794723511
+        },
+        "frame_pixel_p99_abs_error": {
+          "p50": 1.0,
+          "p95": 1.0,
+          "max": 1.0
+        },
+        "thin_fringe_rms_gradient_ratio": {
+          "p50": 0.9485244154930115,
+          "p95": 0.95417400598526,
+          "max": 0.9555670022964478
+        },
+        "sampling_error_second_time_difference": {
+          "p50": 0.1306900978088379,
+          "p95": 0.13283261209726333,
+          "max": 0.13613860309123993
+        }
+      },
+      "full-trace-reference-binary": "dc769bd2b701f7ce2ba71f03d33b9cf82420d31ff87c9cadca9f3952d08ef30f",
+      "quality-relative-to-full-trace": {
+        "before": {
+          "frame_mean_abs_error": {
+            "p50": 0.05070987716317177,
+            "p95": 0.05520592182874679,
+            "max": 0.056578412652015686
+          },
+          "frame_pixel_p99_abs_error": {
+            "p50": 1.0,
+            "p95": 1.0,
+            "max": 1.0
+          },
+          "thin_fringe_rms_gradient_ratio": {
+            "p50": 0.9179041385650635,
+            "p95": 0.9344400763511658,
+            "max": 0.9354630708694458
+          },
+          "sampling_error_second_time_difference": {
+            "p50": 0.1520756185054779,
+            "p95": 0.1634576067328453,
+            "max": 0.16722559928894043
+          }
+        },
+        "after": {
+          "frame_mean_abs_error": {
+            "p50": 0.06342930346727371,
+            "p95": 0.06566203683614731,
+            "max": 0.07187451422214508
+          },
+          "frame_pixel_p99_abs_error": {
+            "p50": 1.0,
+            "p95": 1.0,
+            "max": 1.0
+          },
+          "thin_fringe_rms_gradient_ratio": {
+            "p50": 0.9104126691818237,
+            "p95": 0.9156180262565613,
+            "max": 0.9167529344558716
+          },
+          "sampling_error_second_time_difference": {
+            "p50": 0.1936328113079071,
+            "p95": 0.19761453866958617,
+            "max": 0.20143567025661469
+          }
+        }
+      }
+    },
+    "edge": {
+      "frames": 60,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "size": "1920 1080",
+      "route_sha256": "c3bfd7bc6c23c51a89a3fb3f4de12bf6023b2414f1a92b41255694e4bdfffbe0",
+      "binary_sha256": {
+        "before": "dc769bd2b701f7ce2ba71f03d33b9cf82420d31ff87c9cadca9f3952d08ef30f",
+        "after": "5aba13ff8eddf8ba6d8ead9c3709ba84dd4fb7892907d14dd02eea3d4bc3ce03"
+      },
+      "timing": {
+        "before": {
+          "display-ready-wall-ms": {
+            "p50": 55.8073,
+            "p95": 66.29888999999997,
+            "max": 83.2815
+          },
+          "gpu-ms": {
+            "p50": 16.2219,
+            "p95": 19.350749999999998,
+            "max": 20.173
+          },
+          "gpu-pass-GPU-cluster-cull-and-resident-LOD-selection-ms": {
+            "p50": 0.009216,
+            "p95": 0.011264,
+            "max": 0.155648
+          },
+          "gpu-pass-build-native-screen-depth-mip-0-ms": {
+            "p50": 0.075808,
+            "p95": 0.09021439999999999,
+            "max": 0.09216
+          },
+          "gpu-pass-build-native-screen-depth-mip-1-ms": {
+            "p50": 0.025536,
+            "p95": 0.029884799999999993,
+            "max": 0.03072
+          },
+          "gpu-pass-build-native-screen-depth-mip-10-ms": {
+            "p50": 0.004096,
+            "p95": 0.00512,
+            "max": 0.019456
+          },
+          "gpu-pass-build-native-screen-depth-mip-2-ms": {
+            "p50": 0.009216,
+            "p95": 0.011174400000000001,
+            "max": 0.011264
+          },
+          "gpu-pass-build-native-screen-depth-mip-3-ms": {
+            "p50": 0.00512,
+            "p95": 0.006144,
+            "max": 0.006144
+          },
+          "gpu-pass-build-native-screen-depth-mip-4-ms": {
+            "p50": 0.004096,
+            "p95": 0.00512,
+            "max": 0.00512
+          },
+          "gpu-pass-build-native-screen-depth-mip-5-ms": {
+            "p50": 0.004096,
+            "p95": 0.00512,
+            "max": 0.00512
+          },
+          "gpu-pass-build-native-screen-depth-mip-6-ms": {
+            "p50": 0.004096,
+            "p95": 0.00512,
+            "max": 0.009216
+          },
+          "gpu-pass-build-native-screen-depth-mip-7-ms": {
+            "p50": 0.004096,
+            "p95": 0.00512,
+            "max": 0.006144
+          },
+          "gpu-pass-build-native-screen-depth-mip-8-ms": {
+            "p50": 0.004096,
+            "p95": 0.00512,
+            "max": 0.01024
+          },
+          "gpu-pass-build-native-screen-depth-mip-9-ms": {
+            "p50": 0.004096,
+            "p95": 0.00512,
+            "max": 0.013312
+          },
+          "gpu-pass-copy-displayed-sRGB8-color-ms": {
+            "p50": 0.620544,
+            "p95": 1.1356159999999997,
+            "max": 1.395712
+          },
+          "gpu-pass-hybrid-opaque-screen-lighting-ms": {
+            "p50": 0.347136,
+            "p95": 0.8799872,
+            "max": 1.014784
+          },
+          "gpu-pass-integrate-cloud-guide-rays-ms": {
+            "p50": 0.687104,
+            "p95": 1.3157375999999987,
+            "max": 1.65376
+          },
+          "gpu-pass-integrate-directional-cloud-transmittance-ms": {
+            "p50": 0.032384,
+            "p95": 0.0381856,
+            "max": 0.223232
+          },
+          "gpu-pass-integrate-object-space-cloud-light-transport-ms": {
+            "p50": 0.70656,
+            "p95": 1.5172288,
+            "max": 1.661056
+          },
+          "gpu-pass-integrate-water-reflection-sky-and-cloud-field-ms": {
+            "p50": 0.120832,
+            "p95": 0.32103679999999996,
+            "max": 0.372736
+          },
+          "gpu-pass-ocean-surface-and-water-path-ms": {
+            "p50": 1.9496,
+            "p95": 3.0463872,
+            "max": 3.1744
+          },
+          "gpu-pass-opaque-scene-snapshot-for-ocean-ms": {
+            "p50": 0.120704,
+            "p95": 0.27740159999999986,
+            "max": 0.438272
+          },
+          "gpu-pass-opaque-voxel-surfaces-and-sky-ms": {
+            "p50": 3.227648,
+            "p95": 4.8935936,
+            "max": 6.351552
+          },
+          "gpu-pass-publish-host-pixels-ms": {
+            "p50": 0.001568,
+            "p95": 0.002112,
+            "max": 0.002176
+          },
+          "gpu-pass-publish-native-screen-lighting-ms": {
+            "p50": 0.050176,
+            "p95": 0.061558399999999756,
+            "max": 0.384
+          },
+          "gpu-pass-publish-opaque-temporal-color-ms": {
+            "p50": 0.059552,
+            "p95": 0.08304639999999999,
+            "max": 0.36352
+          },
+          "gpu-pass-publish-voxel-pages-ms": {
+            "p50": 0.001504,
+            "p95": 0.4932383999999945,
+            "max": 5.825664
+          },
+          "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+            "p50": 5.569536,
+            "p95": 6.905446399999999,
+            "max": 7.451648
+          },
+          "gpu-pass-refresh-dirty-solid-voxel-probes-ms": {
+            "p50": 0.01024,
+            "p95": 0.013030400000000001,
+            "max": 0.013312
+          },
+          "gpu-pass-refresh-dirty-virtual-shadow-pages-ms": {
+            "p50": 0.014336,
+            "p95": 0.5350431999999999,
+            "max": 2.863488
+          },
+          "gpu-pass-resolve-advected-cloud-history-and-composite-HDR-ms": {
+            "p50": 0.096256,
+            "p95": 0.11954879999999996,
+            "max": 0.127456
+          },
+          "gpu-pass-snapshot-target-edge-radiance-ms": {
+            "p50": 0.0,
+            "p95": 0.017711999999999995,
+            "max": 0.022976
+          },
+          "gpu-pass-target-edge-subpixel-coverage-ms": {
+            "p50": 0.0,
+            "p95": 0.5428223999999995,
+            "max": 0.68256
+          },
+          "gpu-pass-temporal-resolve-of-opaque-HDR-ms": {
+            "p50": 0.49152,
+            "p95": 0.9332735999999986,
+            "max": 1.483776
+          },
+          "gpu-pass-tone-map-display-color-on-GPU-ms": {
+            "p50": 0.068608,
+            "p95": 0.07580479999999999,
+            "max": 0.076864
+          },
+          "gpu-pass-trace-sparse-solid-voxels-ms": {
+            "p50": 0.545792,
+            "p95": 1.1842559999999993,
+            "max": 1.763328
+          },
+          "imagery-prepare-ms": {
+            "p50": 0.071929,
+            "p95": 0.1094009,
+            "max": 0.133671
+          },
+          "render-readback-wall-ms": {
+            "p50": 55.8071,
+            "p95": 66.29877999999998,
+            "max": 83.2814
+          },
+          "cloud-guides-cache-and-ray-integration-ms": {
+            "p50": 6.879232,
+            "p95": 9.034547199999999,
+            "max": 9.463808
+          },
+          "texture-upload-MiB": {
+            "p50": 0.0,
+            "p95": 4.0,
+            "max": 61.03515625
+          },
+          "wall-minus-gpu-ms": {
+            "p50": 39.3669,
+            "p95": 49.3971,
+            "max": 67.33200000000001
+          },
+          "frames-within-33.3ms": {
+            "gpu-ms": 59,
+            "render-readback-wall-ms": 0
+          },
+          "measured-frames": 59
+        },
+        "after": {
+          "cpu-fence-wait-ms": {
+            "p50": 10.094684,
+            "p95": 13.924833799999998,
+            "max": 15.758266
+          },
+          "cpu-geometry-plan-ms": {
+            "p50": 2.080133,
+            "p95": 2.2153218999999997,
+            "max": 2.39128
+          },
+          "cpu-history-ms": {
+            "p50": 0.01687,
+            "p95": 0.030143999999999997,
+            "max": 0.3941
+          },
+          "cpu-lighting-ms": {
+            "p50": 1.376233,
+            "p95": 3.3636599999999994,
+            "max": 5.093242
+          },
+          "cpu-page-index-ms": {
+            "p50": 0.26405,
+            "p95": 0.43249349999999886,
+            "max": 1.113967
+          },
+          "cpu-prepare-ms": {
+            "p50": 8.797611,
+            "p95": 12.085376199999995,
+            "max": 40.731446
+          },
+          "cpu-readback-ms": {
+            "p50": 0.494784,
+            "p95": 0.5948576999999997,
+            "max": 1.221687
+          },
+          "cpu-record-ms": {
+            "p50": 0.147786,
+            "p95": 0.3359056999999997,
+            "max": 0.911798
+          },
+          "cpu-retire-ms": {
+            "p50": 0.76028,
+            "p95": 1.6718883999999994,
+            "max": 2.000877
+          },
+          "cpu-schedule-ms": {
+            "p50": 1.866696,
+            "p95": 2.2967485,
+            "max": 2.868434
+          },
+          "cpu-setup-ms": {
+            "p50": 0.618741,
+            "p95": 0.688959,
+            "max": 0.749129
+          },
+          "cpu-shadow-plan-ms": {
+            "p50": 0.885515,
+            "p95": 1.0187776999999998,
+            "max": 1.093235
+          },
+          "cpu-solid-demand-ms": {
+            "p50": 0.740696,
+            "p95": 0.8562411,
+            "max": 1.571742
+          },
+          "cpu-solid-trace-ms": {
+            "p50": 0.851599,
+            "p95": 0.9566781999999999,
+            "max": 2.613423
+          },
+          "cpu-submit-ms": {
+            "p50": 0.022565,
+            "p95": 0.0293,
+            "max": 0.031747
+          },
+          "cpu-uploads-ms": {
+            "p50": 6.5e-05,
+            "p95": 0.3433864999999967,
+            "max": 3.322492
+          },
+          "display-ready-wall-ms": {
+            "p50": 22.9774,
+            "p95": 32.9742,
+            "max": 58.9881
+          },
+          "gpu-ms": {
+            "p50": 9.89059,
+            "p95": 13.616189999999998,
+            "max": 15.6576
+          },
+          "gpu-pass-GPU-cluster-cull-and-resident-LOD-selection-ms": {
+            "p50": 0.00816,
+            "p95": 0.010601599999999996,
+            "max": 0.014336
+          },
+          "gpu-pass-build-native-screen-depth-mip-0-ms": {
+            "p50": 0.057344,
+            "p95": 0.058368,
+            "max": 0.075776
+          },
+          "gpu-pass-build-native-screen-depth-mip-1-ms": {
+            "p50": 0.019136,
+            "p95": 0.019456,
+            "max": 0.027648
+          },
+          "gpu-pass-build-native-screen-depth-mip-10-ms": {
+            "p50": 0.003424,
+            "p95": 0.004096,
+            "max": 0.007168
+          },
+          "gpu-pass-build-native-screen-depth-mip-2-ms": {
+            "p50": 0.007168,
+            "p95": 0.0073696,
+            "max": 0.008192
+          },
+          "gpu-pass-build-native-screen-depth-mip-3-ms": {
+            "p50": 0.004096,
+            "p95": 0.004255999999999994,
+            "max": 0.00512
+          },
+          "gpu-pass-build-native-screen-depth-mip-4-ms": {
+            "p50": 0.004096,
+            "p95": 0.004096,
+            "max": 0.004096
+          },
+          "gpu-pass-build-native-screen-depth-mip-5-ms": {
+            "p50": 0.003136,
+            "p95": 0.004096,
+            "max": 0.004096
+          },
+          "gpu-pass-build-native-screen-depth-mip-6-ms": {
+            "p50": 0.004032,
+            "p95": 0.004096,
+            "max": 0.004096
+          },
+          "gpu-pass-build-native-screen-depth-mip-7-ms": {
+            "p50": 0.003168,
+            "p95": 0.004096,
+            "max": 0.00512
+          },
+          "gpu-pass-build-native-screen-depth-mip-8-ms": {
+            "p50": 0.004,
+            "p95": 0.004096,
+            "max": 0.00512
+          },
+          "gpu-pass-build-native-screen-depth-mip-9-ms": {
+            "p50": 0.003232,
+            "p95": 0.004096,
+            "max": 0.004096
+          },
+          "gpu-pass-copy-displayed-sRGB8-color-ms": {
+            "p50": 0.615424,
+            "p95": 0.6298623999999999,
+            "max": 0.78336
+          },
+          "gpu-pass-hybrid-opaque-screen-lighting-ms": {
+            "p50": 0.2904,
+            "p95": 0.6796287999999994,
+            "max": 1.005568
+          },
+          "gpu-pass-integrate-cloud-guide-rays-ms": {
+            "p50": 0.59904,
+            "p95": 1.1473919999999995,
+            "max": 1.36192
+          },
+          "gpu-pass-integrate-directional-cloud-transmittance-ms": {
+            "p50": 0.026624,
+            "p95": 0.027648,
+            "max": 0.028672
+          },
+          "gpu-pass-integrate-object-space-cloud-light-transport-ms": {
+            "p50": 0.488448,
+            "p95": 0.9810943999999991,
+            "max": 1.342464
+          },
+          "gpu-pass-integrate-water-reflection-sky-and-cloud-field-ms": {
+            "p50": 0.094208,
+            "p95": 0.0983456,
+            "max": 0.100352
+          },
+          "gpu-pass-ocean-surface-and-water-path-ms": {
+            "p50": 1.421312,
+            "p95": 1.8945023999999997,
+            "max": 1.97632
+          },
+          "gpu-pass-opaque-scene-snapshot-for-ocean-ms": {
+            "p50": 0.111616,
+            "p95": 0.1321984,
+            "max": 0.1536
+          },
+          "gpu-pass-opaque-voxel-surfaces-and-sky-ms": {
+            "p50": 2.39616,
+            "p95": 4.327983999999999,
+            "max": 5.660672
+          },
+          "gpu-pass-publish-host-pixels-ms": {
+            "p50": 0.001472,
+            "p95": 0.002048,
+            "max": 0.151872
+          },
+          "gpu-pass-publish-native-screen-lighting-ms": {
+            "p50": 0.043008,
+            "p95": 0.20131839999999968,
+            "max": 0.576512
+          },
+          "gpu-pass-publish-opaque-temporal-color-ms": {
+            "p50": 0.05232,
+            "p95": 0.0651392,
+            "max": 0.065536
+          },
+          "gpu-pass-publish-voxel-pages-ms": {
+            "p50": 0.001408,
+            "p95": 0.47334719999999564,
+            "max": 5.671968
+          },
+          "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+            "p50": 2.000896,
+            "p95": 2.3764991999999987,
+            "max": 2.735104
+          },
+          "gpu-pass-refresh-dirty-solid-voxel-probes-ms": {
+            "p50": 0.009216,
+            "p95": 0.010336,
+            "max": 0.012192
+          },
+          "gpu-pass-refresh-dirty-virtual-shadow-pages-ms": {
+            "p50": 0.011936,
+            "p95": 0.4991839999999999,
+            "max": 2.382368
+          },
+          "gpu-pass-resolve-advected-cloud-history-and-composite-HDR-ms": {
+            "p50": 0.142432,
+            "p95": 0.1557504,
+            "max": 0.15952
+          },
+          "gpu-pass-snapshot-target-edge-radiance-ms": {
+            "p50": 0.0,
+            "p95": 0.0110336,
+            "max": 0.012288
+          },
+          "gpu-pass-target-edge-subpixel-coverage-ms": {
+            "p50": 0.0,
+            "p95": 0.5525567999999993,
+            "max": 1.010688
+          },
+          "gpu-pass-temporal-resolve-of-opaque-HDR-ms": {
+            "p50": 0.412672,
+            "p95": 0.5822463999999995,
+            "max": 1.156096
+          },
+          "gpu-pass-tone-map-display-color-on-GPU-ms": {
+            "p50": 0.035808,
+            "p95": 0.055398399999999993,
+            "max": 0.068608
+          },
+          "gpu-pass-trace-sparse-solid-voxels-ms": {
+            "p50": 0.37552,
+            "p95": 1.0902527999999985,
+            "max": 1.473536
+          },
+          "imagery-prepare-ms": {
+            "p50": 0.070727,
+            "p95": 0.09694569999999993,
+            "max": 0.128597
+          },
+          "render-readback-wall-ms": {
+            "p50": 22.9774,
+            "p95": 32.9742,
+            "max": 58.988
+          },
+          "cloud-guides-cache-and-ray-integration-ms": {
+            "p50": 3.147776,
+            "p95": 4.2896384,
+            "max": 4.663296000000001
+          },
+          "texture-upload-MiB": {
+            "p50": 0.0,
+            "p95": 4.0,
+            "max": 61.03515625
+          },
+          "wall-minus-gpu-ms": {
+            "p50": 13.339649999999999,
+            "p95": 17.75565,
+            "max": 46.9793
+          },
+          "frames-within-33.3ms": {
+            "gpu-ms": 59,
+            "render-readback-wall-ms": 57
+          },
+          "measured-frames": 59
+        }
+      },
+      "timing-by-camera-region": {
+        "before": {
+          "inside survey patch": {
+            "frames": 26,
+            "frame_time_ms": {
+              "gpu-ms": {
+                "p50": 13.1163,
+                "p95": 17.537425000000002,
+                "max": 18.2079
+              },
+              "render-readback-wall-ms": {
+                "p50": 52.328199999999995,
+                "p95": 64.853425,
+                "max": 82.813
+              }
+            }
+          },
+          "outside survey patch": {
+            "frames": 33,
+            "frame_time_ms": {
+              "gpu-ms": {
+                "p50": 17.1222,
+                "p95": 19.60692,
+                "max": 20.173
+              },
+              "render-readback-wall-ms": {
+                "p50": 56.4852,
+                "p95": 65.92432,
+                "max": 83.2814
+              }
+            }
+          }
+        },
+        "after": {
+          "inside survey patch": {
+            "frames": 26,
+            "frame_time_ms": {
+              "gpu-ms": {
+                "p50": 10.21045,
+                "p95": 14.988150000000001,
+                "max": 15.6576
+              },
+              "render-readback-wall-ms": {
+                "p50": 24.562350000000002,
+                "p95": 33.03595,
+                "max": 33.6167
+              }
+            }
+          },
+          "outside survey patch": {
+            "frames": 33,
+            "frame_time_ms": {
+              "gpu-ms": {
+                "p50": 9.59696,
+                "p95": 11.236999999999998,
+                "max": 12.0087
+              },
+              "render-readback-wall-ms": {
+                "p50": 22.7353,
+                "p95": 27.101899999999993,
+                "max": 58.988
+              }
+            }
+          }
+        }
+      },
+      "sampled-image-pixel-differences": {
+        "000.png": {
+          "mae_8bit": 2.0897633744855967e-05,
+          "p99_8bit": 0.0,
+          "max_8bit": 1,
+          "exact_pixel_fraction": 0.9999392361111111
+        },
+        "009.png": {
+          "mae_8bit": 0.00021733539094650206,
+          "p99_8bit": 0.0,
+          "max_8bit": 1,
+          "exact_pixel_fraction": 0.999404899691358
+        },
+        "019.png": {
+          "mae_8bit": 0.003931005658436214,
+          "p99_8bit": 0.0,
+          "max_8bit": 1,
+          "exact_pixel_fraction": 0.989479648919753
+        },
+        "030.png": {
+          "mae_8bit": 0.00021749614197530865,
+          "p99_8bit": 0.0,
+          "max_8bit": 2,
+          "exact_pixel_fraction": 0.999408275462963
+        },
+        "039.png": {
+          "mae_8bit": 0.0002557548868312757,
+          "p99_8bit": 0.0,
+          "max_8bit": 2,
+          "exact_pixel_fraction": 0.9993253279320987
+        },
+        "049.png": {
+          "mae_8bit": 0.0002395190329218107,
+          "p99_8bit": 0.0,
+          "max_8bit": 1,
+          "exact_pixel_fraction": 0.999332561728395
+        },
+        "059.png": {
+          "mae_8bit": 0.00022601594650205762,
+          "p99_8bit": 0.0,
+          "max_8bit": 1,
+          "exact_pixel_fraction": 0.9993711419753086
+        }
+      }
+    }
+  }
+}

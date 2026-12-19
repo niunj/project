@@ -1,0 +1,827 @@
+{
+  "method": {
+    "size": [
+      1920,
+      1080
+    ],
+    "test": "sim_earth_gui_tests --native-flight",
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "statistic": "linear percentile of records[1:] per separate warmed run; GPU timestamps and wall through synchronous display readback, excludes PNG encoding. Different component filters, viewpoints and fixed exposures are recorded per route. No end-to-end simulation, presentation or streaming/encoding latency is implied.",
+    "units": "ms; upload bytes where named",
+    "frame_budget_ms": 33.333333333333336
+  },
+  "runs": {
+    "12-12_sky-stars": {
+      "capture": "build/cloud-edge-latency/environment-review-dec12/sky-stars/capture.json",
+      "receipts": "build/cloud-edge-latency/environment-review-dec12/sky-stars/frames.json",
+      "receipts_sha256": "55c3fadec8ac16ac3ae7eb35b5c2e7cb2aeaa1ae9eeac0c6b913cf3f0b1ea205",
+      "binary_sha256": "ba3b0d600589eb88fcf016c22e7b39c187d95e418027839071f0e254a8eac85c",
+      "route_sha256": "ddb88ff8155cd8dfd5eae2d6fe78209987ee6d15fb0b33ee39bc8d56489af278",
+      "archive": "build/native-visual-modules/scenes/taipei-80km-ocean.vxdraw",
+      "component": "atmosphere",
+      "exposure": "4",
+      "first_utc": "2026 9 10 16.5",
+      "last_utc": "2026 9 10 16.5",
+      "retained_frames": 48,
+      "statistics": {
+        "gpu-ms": {
+          "p50": 1.98667,
+          "p95": 2.31152,
+          "p99": 2.34226,
+          "max": 2.34685
+        },
+        "render-readback-wall-ms": {
+          "p50": 3.27691,
+          "p95": 3.56563,
+          "p99": 3.68329,
+          "max": 3.73307
+        },
+        "cpu-prepare-ms": {
+          "p50": 0.01146,
+          "p95": 0.01605,
+          "p99": 0.01928,
+          "max": 0.01946
+        },
+        "cpu-lighting-ms": {
+          "p50": 0.00098,
+          "p95": 0.00161,
+          "p99": 0.00378,
+          "max": 0.00517
+        },
+        "cpu-readback-ms": {
+          "p50": 0.45646,
+          "p95": 0.52906,
+          "p99": 0.54434,
+          "max": 0.55231
+        }
+      },
+      "within_30hz": {
+        "gpu-ms": 48,
+        "render-readback-wall-ms": 48
+      }
+    },
+    "12-12_sky-dusk": {
+      "capture": "build/cloud-edge-latency/environment-review-dec12/sky-dusk/capture.json",
+      "receipts": "build/cloud-edge-latency/environment-review-dec12/sky-dusk/frames.json",
+      "receipts_sha256": "148339ea9f7614b43ba49b5196156fd7ff41f14d908407eaf172144d7bc08cd6",
+      "binary_sha256": "ba3b0d600589eb88fcf016c22e7b39c187d95e418027839071f0e254a8eac85c",
+      "route_sha256": "1af3da5a492176b57b6fb03b18c05ed0bb1d1dc394f5b81004b116ca9b569861",
+      "archive": "build/native-visual-modules/scenes/taipei-80km-ocean.vxdraw",
+      "component": "atmosphere",
+      "exposure": "1",
+      "first_utc": "2026 9 10 9.7",
+      "last_utc": "2026 9 10 9.7",
+      "retained_frames": 48,
+      "statistics": {
+        "gpu-ms": {
+          "p50": 2.11463,
+          "p95": 2.60405,
+          "p99": 2.66081,
+          "max": 2.66176
+        },
+        "render-readback-wall-ms": {
+          "p50": 3.39173,
+          "p95": 3.93597,
+          "p99": 4.01494,
+          "max": 4.06944
+        },
+        "cpu-prepare-ms": {
+          "p50": 0.01308,
+          "p95": 0.01942,
+          "p99": 0.02016,
+          "max": 0.02052
+        },
+        "cpu-lighting-ms": {
+          "p50": 0.00122,
+          "p95": 0.00217,
+          "p99": 0.0024,
+          "max": 0.0024
+        },
+        "cpu-readback-ms": {
+          "p50": 0.45822,
+          "p95": 0.52438,
+          "p99": 0.56083,
+          "max": 0.58722
+        }
+      },
+      "within_30hz": {
+        "gpu-ms": 48,
+        "render-readback-wall-ms": 48
+      }
+    },
+    "12-12_ocean-near-b8": {
+      "capture": "build/cloud-edge-latency/environment-review-dec12/ocean-near-b8/capture.json",
+      "receipts": "build/cloud-edge-latency/environment-review-dec12/ocean-near-b8/frames.json",
+      "receipts_sha256": "113dbed0e7481434f0b8a95ff8a5252cda89db34b9db2bb46242f446e1610fe6",
+      "binary_sha256": "ba3b0d600589eb88fcf016c22e7b39c187d95e418027839071f0e254a8eac85c",
+      "route_sha256": "0e58cf13c884bd44f3171bbad4ecb8b011e6fb9045c1a2247c6f8b0ab4baeb59",
+      "archive": "build/taipei-sea-state-comparison/b8.vxdraw",
+      "component": "combined",
+      "exposure": "1",
+      "first_utc": "2026 9 10 4.00055555556",
+      "last_utc": "2026 9 10 4.00111111111",
+      "retained_frames": 48,
+      "statistics": {
+        "gpu-ms": {
+          "p50": 11.1013,
+          "p95": 11.85073,
+          "p99": 12.63487,
+          "max": 13.1726
+        },
+        "render-readback-wall-ms": {
+          "p50": 12.665,
+          "p95": 13.54358,
+          "p99": 14.36193,
+          "max": 14.8606
+        },
+        "cpu-prepare-ms": {
+          "p50": 0.0809,
+          "p95": 0.11,
+          "p99": 0.11799,
+          "max": 0.12179
+        },
+        "cpu-lighting-ms": {
+          "p50": 0.00847,
+          "p95": 0.01159,
+          "p99": 0.01227,
+          "max": 0.01252
+        },
+        "cpu-readback-ms": {
+          "p50": 0.4859,
+          "p95": 0.74364,
+          "p99": 0.78855,
+          "max": 0.79009
+        },
+        "gpu-pass-integrate-cloud-guide-rays-ms": {
+          "p50": 0.5719,
+          "p95": 1.00951,
+          "p99": 1.36007,
+          "max": 1.46195
+        },
+        "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+          "p50": 1.74387,
+          "p95": 2.25956,
+          "p99": 2.33547,
+          "max": 2.3552
+        }
+      },
+      "within_30hz": {
+        "gpu-ms": 48,
+        "render-readback-wall-ms": 48
+      }
+    },
+    "12-12_ocean-sunset": {
+      "capture": "build/cloud-edge-latency/environment-review-dec12/ocean-sunset/capture.json",
+      "receipts": "build/cloud-edge-latency/environment-review-dec12/ocean-sunset/frames.json",
+      "receipts_sha256": "925ca77f4eec1339ba682e22f0916f1d1255b8f6cf58f1d73babf3ec6b57f9f9",
+      "binary_sha256": "ba3b0d600589eb88fcf016c22e7b39c187d95e418027839071f0e254a8eac85c",
+      "route_sha256": "b523754eb5d2e12035eb878cc2cfb5517c46ae4f9c0a50f7a2e4369db8160e1b",
+      "archive": "build/native-visual-modules/scenes/taipei-coast-ocean.vxdraw",
+      "component": "combined",
+      "exposure": "1",
+      "first_utc": "2026 9 10 9.05",
+      "last_utc": "2026 9 10 9.05",
+      "retained_frames": 23,
+      "statistics": {
+        "gpu-ms": {
+          "p50": 11.8362,
+          "p95": 12.50628,
+          "p99": 12.56179,
+          "max": 12.5758
+        },
+        "render-readback-wall-ms": {
+          "p50": 13.4407,
+          "p95": 13.99324,
+          "p99": 13.99968,
+          "max": 14.001
+        },
+        "cpu-prepare-ms": {
+          "p50": 0.12816,
+          "p95": 0.13614,
+          "p99": 0.13716,
+          "max": 0.13744
+        },
+        "cpu-lighting-ms": {
+          "p50": 0.01138,
+          "p95": 0.01268,
+          "p99": 0.01449,
+          "max": 0.01498
+        },
+        "cpu-readback-ms": {
+          "p50": 0.47365,
+          "p95": 0.55464,
+          "p99": 0.56152,
+          "max": 0.56257
+        },
+        "gpu-pass-integrate-cloud-guide-rays-ms": {
+          "p50": 0.86323,
+          "p95": 1.35127,
+          "p99": 1.40884,
+          "max": 1.42438
+        },
+        "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+          "p50": 2.42688,
+          "p95": 2.58949,
+          "p99": 2.59596,
+          "max": 2.59686
+        }
+      },
+      "within_30hz": {
+        "gpu-ms": 23,
+        "render-readback-wall-ms": 23
+      }
+    },
+    "12-12_rain": {
+      "capture": "build/cloud-edge-latency/environment-review-dec12/rain/capture.json",
+      "receipts": "build/cloud-edge-latency/environment-review-dec12/rain/frames.json",
+      "receipts_sha256": "3b50f0abb187a3fe9576654f2dfba0e7354452ee1d392601dd9e3681efb3cfc7",
+      "binary_sha256": "ba3b0d600589eb88fcf016c22e7b39c187d95e418027839071f0e254a8eac85c",
+      "route_sha256": "ab4796ac04403a6483c7fd1bcab8800bf4270f968a7c0e3755a594e5f83dd829",
+      "archive": "build/native-visual-modules/scenes/taipei-coast-ocean.vxdraw",
+      "component": "combined",
+      "exposure": "1",
+      "first_utc": "2026 9 10 4.00069444444",
+      "last_utc": "2026 9 10 4.00486111111",
+      "retained_frames": 90,
+      "statistics": {
+        "gpu-ms": {
+          "p50": 21.4417,
+          "p95": 40.53846,
+          "p99": 48.1031,
+          "max": 48.6298
+        },
+        "render-readback-wall-ms": {
+          "p50": 23.8842,
+          "p95": 44.24138,
+          "p99": 56.84502,
+          "max": 108.576
+        },
+        "cpu-prepare-ms": {
+          "p50": 0.16404,
+          "p95": 1.44496,
+          "p99": 12.45282,
+          "max": 88.81856
+        },
+        "cpu-lighting-ms": {
+          "p50": 0.01204,
+          "p95": 0.01578,
+          "p99": 9.77056,
+          "max": 88.67888
+        },
+        "cpu-readback-ms": {
+          "p50": 0.4931,
+          "p95": 1.12373,
+          "p99": 1.29612,
+          "max": 1.42809
+        },
+        "gpu-pass-integrate-cloud-guide-rays-ms": {
+          "p50": 3.89581,
+          "p95": 10.07529,
+          "p99": 12.06954,
+          "max": 18.44621
+        },
+        "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+          "p50": 9.57133,
+          "p95": 24.62003,
+          "p99": 31.66841,
+          "max": 32.43213
+        },
+        "gpu-pass-depth-aware-world-space-rain-and-snow-ms": {
+          "p50": 0.02264,
+          "p95": 0.02564,
+          "p99": 0.03123,
+          "max": 0.03786
+        }
+      },
+      "within_30hz": {
+        "gpu-ms": 77,
+        "render-readback-wall-ms": 72
+      },
+      "selected_frames": {
+        "18": {
+          "gpu-ms": 48.6298,
+          "render-readback-wall-ms": 50.4513,
+          "cpu-prepare-ms": 0.444825,
+          "cpu-lighting-ms": 0.012137,
+          "cpu-fence-wait-ms": 48.784797,
+          "cpu-readback-ms": 0.465557,
+          "uploaded-geometry-pages": 0.0,
+          "uploaded-texture-bytes": 0.0,
+          "refreshed-lighting-probes": 0.0,
+          "solid-probe-refreshed": 0.0,
+          "rain-mm-hour": 0.0,
+          "snow-mm-hour": 0.0,
+          "gpu-pass-integrate-cloud-guide-rays-ms": 10.871776,
+          "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": 31.574016
+        },
+        "90": {
+          "gpu-ms": 18.2487,
+          "render-readback-wall-ms": 108.576,
+          "cpu-prepare-ms": 88.818558,
+          "cpu-lighting-ms": 88.678877,
+          "cpu-fence-wait-ms": 18.532702,
+          "cpu-readback-ms": 0.451579,
+          "uploaded-geometry-pages": 0.0,
+          "uploaded-texture-bytes": 0.0,
+          "refreshed-lighting-probes": 0.0,
+          "solid-probe-refreshed": 0.0,
+          "rain-mm-hour": 32.0,
+          "snow-mm-hour": 0.0,
+          "gpu-pass-integrate-cloud-guide-rays-ms": 1.933984,
+          "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": 7.303168
+        }
+      }
+    },
+    "12-12_snow": {
+      "capture": "build/cloud-edge-latency/environment-review-dec12/snow/capture.json",
+      "receipts": "build/cloud-edge-latency/environment-review-dec12/snow/frames.json",
+      "receipts_sha256": "71d905bf1bfc1490982d4e7e3305cf5db290ddee63fd39837519592348d8b732",
+      "binary_sha256": "ba3b0d600589eb88fcf016c22e7b39c187d95e418027839071f0e254a8eac85c",
+      "route_sha256": "ab4796ac04403a6483c7fd1bcab8800bf4270f968a7c0e3755a594e5f83dd829",
+      "archive": "build/native-visual-modules/scenes/taipei-coast-ocean.vxdraw",
+      "component": "combined",
+      "exposure": "1",
+      "first_utc": "2026 9 10 4.00069444444",
+      "last_utc": "2026 9 10 4.00486111111",
+      "retained_frames": 90,
+      "statistics": {
+        "gpu-ms": {
+          "p50": 14.54745,
+          "p95": 17.94801,
+          "p99": 20.88308,
+          "max": 33.8114
+        },
+        "render-readback-wall-ms": {
+          "p50": 17.28105,
+          "p95": 21.74169,
+          "p99": 58.80932,
+          "max": 106.524
+        },
+        "cpu-prepare-ms": {
+          "p50": 0.24663,
+          "p95": 1.38407,
+          "p99": 13.69799,
+          "max": 86.27165
+        },
+        "cpu-lighting-ms": {
+          "p50": 0.01623,
+          "p95": 0.0239,
+          "p99": 9.50304,
+          "max": 86.10704
+        },
+        "cpu-readback-ms": {
+          "p50": 1.01946,
+          "p95": 1.24094,
+          "p99": 2.34404,
+          "max": 2.54002
+        },
+        "gpu-pass-integrate-cloud-guide-rays-ms": {
+          "p50": 4.80102,
+          "p95": 7.03124,
+          "p99": 7.26826,
+          "max": 7.43322
+        },
+        "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+          "p50": 3.1191,
+          "p95": 4.32973,
+          "p99": 4.56968,
+          "max": 4.64077
+        },
+        "gpu-pass-depth-aware-world-space-rain-and-snow-ms": {
+          "p50": 0.01843,
+          "p95": 0.02389,
+          "p99": 0.02458,
+          "max": 0.02458
+        }
+      },
+      "within_30hz": {
+        "gpu-ms": 89,
+        "render-readback-wall-ms": 88
+      },
+      "selected_frames": {
+        "89": {
+          "gpu-ms": 33.8114,
+          "render-readback-wall-ms": 52.912,
+          "cpu-prepare-ms": 4.72821,
+          "cpu-lighting-ms": 0.023112,
+          "cpu-fence-wait-ms": 34.086067,
+          "cpu-readback-ms": 1.212538,
+          "uploaded-geometry-pages": 0.0,
+          "uploaded-texture-bytes": 192480000.0,
+          "refreshed-lighting-probes": 0.0,
+          "solid-probe-refreshed": 0.0,
+          "rain-mm-hour": 0.0,
+          "snow-mm-hour": 6.30000019073,
+          "gpu-pass-integrate-cloud-guide-rays-ms": 3.463168,
+          "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": 2.927616
+        },
+        "90": {
+          "gpu-ms": 18.4291,
+          "render-readback-wall-ms": 106.524,
+          "cpu-prepare-ms": 86.27165,
+          "cpu-lighting-ms": 86.107045,
+          "cpu-fence-wait-ms": 18.713091,
+          "cpu-readback-ms": 0.495495,
+          "uploaded-geometry-pages": 0.0,
+          "uploaded-texture-bytes": 0.0,
+          "refreshed-lighting-probes": 0.0,
+          "solid-probe-refreshed": 0.0,
+          "rain-mm-hour": 0.0,
+          "snow-mm-hour": 6.30000019073,
+          "gpu-pass-integrate-cloud-guide-rays-ms": 4.030464,
+          "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": 4.640768
+        }
+      }
+    },
+    "12-12_terrain": {
+      "capture": "build/cloud-edge-latency/environment-review-dec12/terrain/capture.json",
+      "receipts": "build/cloud-edge-latency/environment-review-dec12/terrain/frames.json",
+      "receipts_sha256": "5f31da0b84771f959e55da8ce84c8ecdf79c56cb269692fa125ea22469a77d5b",
+      "binary_sha256": "ba3b0d600589eb88fcf016c22e7b39c187d95e418027839071f0e254a8eac85c",
+      "route_sha256": "436bac2bc58c88e18af4bd48b6b02ee052a2d4911a8d766331068271f6c8b1e9",
+      "archive": "models/Terrain/Regions/kaikoura/semantic/vegetation-slope/with-ground-detail.vxdraw",
+      "component": "combined",
+      "exposure": "1",
+      "first_utc": "2026 12 8 0",
+      "last_utc": "2026 12 8 0",
+      "retained_frames": 89,
+      "statistics": {
+        "gpu-ms": {
+          "p50": 17.2852,
+          "p95": 23.01792,
+          "p99": 24.79832,
+          "max": 25.9234
+        },
+        "render-readback-wall-ms": {
+          "p50": 36.2389,
+          "p95": 57.03244,
+          "p99": 68.47326,
+          "max": 87.1275
+        },
+        "cpu-prepare-ms": {
+          "p50": 12.98333,
+          "p95": 25.63509,
+          "p99": 29.81611,
+          "max": 41.62777
+        },
+        "cpu-lighting-ms": {
+          "p50": 3.01542,
+          "p95": 7.41785,
+          "p99": 8.15331,
+          "max": 8.26306
+        },
+        "cpu-readback-ms": {
+          "p50": 0.57971,
+          "p95": 1.17564,
+          "p99": 1.6854,
+          "max": 2.34802
+        },
+        "gpu-pass-integrate-cloud-guide-rays-ms": {
+          "p50": 0.46592,
+          "p95": 1.12819,
+          "p99": 1.43271,
+          "max": 1.52269
+        },
+        "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+          "p50": 2.41357,
+          "p95": 5.08324,
+          "p99": 5.60098,
+          "max": 5.74976
+        }
+      },
+      "within_30hz": {
+        "gpu-ms": 89,
+        "render-readback-wall-ms": 30
+      },
+      "selected_frames": {
+        "50": {
+          "gpu-ms": 22.5092,
+          "render-readback-wall-ms": 87.1275,
+          "cpu-prepare-ms": 41.627775,
+          "cpu-lighting-ms": 7.113422,
+          "cpu-fence-wait-ms": 22.911262,
+          "cpu-readback-ms": 1.345195,
+          "uploaded-geometry-pages": 87.0,
+          "uploaded-texture-bytes": 14001104.0,
+          "refreshed-lighting-probes": 66.0,
+          "solid-probe-refreshed": 48.0,
+          "rain-mm-hour": 0.0,
+          "snow-mm-hour": 0.0,
+          "gpu-pass-integrate-cloud-guide-rays-ms": 0.461824,
+          "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": 2.202624
+        }
+      }
+    },
+    "12-12_driver": {
+      "capture": "build/cloud-edge-latency/environment-review-dec12/driver/capture.json",
+      "receipts": "build/cloud-edge-latency/environment-review-dec12/driver/frames.json",
+      "receipts_sha256": "ce817860d1e3f4ad230752b553e8e0a9a129585d78c97ced024fa3f1a51a0efd",
+      "binary_sha256": "ba3b0d600589eb88fcf016c22e7b39c187d95e418027839071f0e254a8eac85c",
+      "route_sha256": "d23af48b99a2c4949111fee0e4bcef0b31fa57dd4bb1cb71184add27646164b0",
+      "archive": "models/Terrain/Regions/kaikoura/semantic/vegetation-slope/with-ground-detail.vxdraw",
+      "component": "combined",
+      "exposure": "1",
+      "first_utc": "2026 12 8 0",
+      "last_utc": "2026 12 8 0",
+      "retained_frames": 47,
+      "statistics": {
+        "gpu-ms": {
+          "p50": 20.1841,
+          "p95": 20.89524,
+          "p99": 20.98774,
+          "max": 21.0135
+        },
+        "render-readback-wall-ms": {
+          "p50": 33.3051,
+          "p95": 35.84945,
+          "p99": 40.41624,
+          "max": 40.5811
+        },
+        "cpu-prepare-ms": {
+          "p50": 8.68223,
+          "p95": 11.19301,
+          "p99": 15.00887,
+          "max": 15.38236
+        },
+        "cpu-lighting-ms": {
+          "p50": 1.50498,
+          "p95": 2.62289,
+          "p99": 3.05567,
+          "max": 3.13884
+        },
+        "cpu-readback-ms": {
+          "p50": 0.80483,
+          "p95": 1.04462,
+          "p99": 1.48613,
+          "max": 1.84251
+        },
+        "gpu-pass-integrate-cloud-guide-rays-ms": {
+          "p50": 0.2007,
+          "p95": 0.33085,
+          "p99": 0.39827,
+          "max": 0.45056
+        },
+        "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+          "p50": 1.04141,
+          "p95": 1.31574,
+          "p99": 1.50661,
+          "max": 1.59846
+        }
+      },
+      "within_30hz": {
+        "gpu-ms": 47,
+        "render-readback-wall-ms": 25
+      }
+    },
+    "12-10_cloud": {
+      "capture": "build/cloud-edge-latency/fine/cloud/capture.json",
+      "receipts": "build/cloud-edge-latency/fine/cloud/frames.json",
+      "receipts_sha256": "7a83560bef8eca6c3e9e72f226d4507348e069dbeece7db809d3d52259fe8a96",
+      "binary_sha256": "ba3b0d600589eb88fcf016c22e7b39c187d95e418027839071f0e254a8eac85c",
+      "route_sha256": "3d8feb4e7eb119fba5362690ee0eeabe10c72b4da91a142af9cb7d2cc16538d4",
+      "archive": "build/taipei-wind-sea/forward-snapshots/tick-0000000125.vxdraw",
+      "component": "cloud",
+      "exposure": "1",
+      "first_utc": "2026 9 10 4.00083333333",
+      "last_utc": "2026 9 10 4.0035",
+      "retained_frames": 60,
+      "statistics": {
+        "gpu-ms": {
+          "p50": 16.38375,
+          "p95": 22.04324,
+          "p99": 22.97803,
+          "max": 23.4659
+        },
+        "render-readback-wall-ms": {
+          "p50": 17.73875,
+          "p95": 23.52825,
+          "p99": 25.04203,
+          "max": 26.2861
+        },
+        "cpu-prepare-ms": {
+          "p50": 0.02614,
+          "p95": 0.03698,
+          "p99": 0.04186,
+          "max": 0.04321
+        },
+        "cpu-lighting-ms": {
+          "p50": 0.00274,
+          "p95": 0.00361,
+          "p99": 0.00557,
+          "max": 0.00698
+        },
+        "cpu-readback-ms": {
+          "p50": 0.50829,
+          "p95": 0.74827,
+          "p99": 0.96671,
+          "max": 1.04886
+        },
+        "gpu-pass-integrate-cloud-guide-rays-ms": {
+          "p50": 8.74957,
+          "p95": 10.4726,
+          "p99": 11.03099,
+          "max": 11.36026
+        },
+        "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+          "p50": 4.54963,
+          "p95": 6.21983,
+          "p99": 7.32515,
+          "max": 8.09062
+        }
+      },
+      "within_30hz": {
+        "gpu-ms": 60,
+        "render-readback-wall-ms": 60
+      }
+    },
+    "12-10_cadence": {
+      "capture": "build/cloud-edge-latency/fine/cadence/capture.json",
+      "receipts": "build/cloud-edge-latency/fine/cadence/frames.json",
+      "receipts_sha256": "73f723ad32e3f14c3f45763b9beb2ec0528ed211048ea75991b24c341cfcd965",
+      "binary_sha256": "ba3b0d600589eb88fcf016c22e7b39c187d95e418027839071f0e254a8eac85c",
+      "route_sha256": "38b2a2ff5416756ca64c2a4ad76e4bbad63dff7323cbb63adcf7985f2c8e22c9",
+      "archive": "build/taipei-wind-sea/forward-snapshots/tick-0000000125.vxdraw",
+      "component": "cloud",
+      "exposure": "1",
+      "first_utc": "2026 9 10 4.00083333333",
+      "last_utc": "2026 9 10 4.00127777778",
+      "retained_frames": 48,
+      "statistics": {
+        "gpu-ms": {
+          "p50": 16.61675,
+          "p95": 17.88048,
+          "p99": 18.68298,
+          "max": 18.8988
+        },
+        "render-readback-wall-ms": {
+          "p50": 18.86405,
+          "p95": 19.97752,
+          "p99": 21.06997,
+          "max": 21.3154
+        },
+        "cpu-prepare-ms": {
+          "p50": 0.03135,
+          "p95": 0.04302,
+          "p99": 0.04465,
+          "max": 0.04552
+        },
+        "cpu-lighting-ms": {
+          "p50": 0.00307,
+          "p95": 0.00464,
+          "p99": 0.00756,
+          "max": 0.00762
+        },
+        "cpu-readback-ms": {
+          "p50": 1.15019,
+          "p95": 1.28165,
+          "p99": 1.79383,
+          "max": 2.18881
+        },
+        "gpu-pass-integrate-cloud-guide-rays-ms": {
+          "p50": 8.4156,
+          "p95": 8.71926,
+          "p99": 8.8633,
+          "max": 8.94464
+        },
+        "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+          "p50": 5.11283,
+          "p95": 6.1097,
+          "p99": 6.80591,
+          "max": 6.94067
+        }
+      },
+      "within_30hz": {
+        "gpu-ms": 48,
+        "render-readback-wall-ms": 48
+      }
+    },
+    "12-10_edge": {
+      "capture": "build/cloud-edge-latency/fine/edge/capture.json",
+      "receipts": "build/cloud-edge-latency/fine/edge/frames.json",
+      "receipts_sha256": "84e941fb9c795d7fcc70e30b03eff79c12f0756ed7a2d40908900f81be538228",
+      "binary_sha256": "ba3b0d600589eb88fcf016c22e7b39c187d95e418027839071f0e254a8eac85c",
+      "route_sha256": "c3bfd7bc6c23c51a89a3fb3f4de12bf6023b2414f1a92b41255694e4bdfffbe0",
+      "archive": "models/Terrain/Regions/kaikoura/semantic/vegetation-slope/with-ground-detail.vxdraw",
+      "component": "combined",
+      "exposure": "1",
+      "first_utc": "2026 12 8 0",
+      "last_utc": "2026 12 8 0",
+      "retained_frames": 59,
+      "statistics": {
+        "gpu-ms": {
+          "p50": 9.60608,
+          "p95": 13.53706,
+          "p99": 14.43658,
+          "max": 14.7115
+        },
+        "render-readback-wall-ms": {
+          "p50": 20.8937,
+          "p95": 29.83879,
+          "p99": 43.47192,
+          "max": 51.412
+        },
+        "cpu-prepare-ms": {
+          "p50": 7.61691,
+          "p95": 11.48309,
+          "p99": 25.00564,
+          "max": 35.74439
+        },
+        "cpu-lighting-ms": {
+          "p50": 1.17962,
+          "p95": 3.15733,
+          "p99": 4.50986,
+          "max": 4.58654
+        },
+        "cpu-readback-ms": {
+          "p50": 0.47028,
+          "p95": 0.60803,
+          "p99": 0.81718,
+          "max": 0.92277
+        },
+        "gpu-pass-integrate-cloud-guide-rays-ms": {
+          "p50": 0.70554,
+          "p95": 0.96993,
+          "p99": 1.15036,
+          "max": 1.16224
+        },
+        "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+          "p50": 1.65888,
+          "p95": 1.99188,
+          "p99": 2.07727,
+          "max": 2.13606
+        }
+      },
+      "within_30hz": {
+        "gpu-ms": 59,
+        "render-readback-wall-ms": 57
+      }
+    },
+    "12-10_rain": {
+      "capture": "build/cloud-edge-latency/fine/rain/capture.json",
+      "receipts": "build/cloud-edge-latency/fine/rain/frames.json",
+      "receipts_sha256": "77d1961b8a852aaa9bed7c664136da683889041092b2f738c7892ba04a5e1e70",
+      "binary_sha256": "ba3b0d600589eb88fcf016c22e7b39c187d95e418027839071f0e254a8eac85c",
+      "route_sha256": "ab4796ac04403a6483c7fd1bcab8800bf4270f968a7c0e3755a594e5f83dd829",
+      "archive": "build/native-visual-modules/scenes/taipei-coast-ocean.vxdraw",
+      "component": "combined",
+      "exposure": "1",
+      "first_utc": "2026 9 10 4.00069444444",
+      "last_utc": "2026 9 10 4.00486111111",
+      "retained_frames": 90,
+      "statistics": {
+        "gpu-ms": {
+          "p50": 20.7657,
+          "p95": 38.87467,
+          "p99": 47.39465,
+          "max": 48.3611
+        },
+        "render-readback-wall-ms": {
+          "p50": 22.8003,
+          "p95": 44.12947,
+          "p99": 58.46116,
+          "max": 108.19
+        },
+        "cpu-prepare-ms": {
+          "p50": 0.21117,
+          "p95": 1.34086,
+          "p99": 12.46366,
+          "max": 88.32226
+        },
+        "cpu-lighting-ms": {
+          "p50": 0.01522,
+          "p95": 0.0196,
+          "p99": 9.74697,
+          "max": 88.15654
+        },
+        "cpu-readback-ms": {
+          "p50": 0.51521,
+          "p95": 0.5908,
+          "p99": 0.60422,
+          "max": 0.66927
+        },
+        "gpu-pass-integrate-cloud-guide-rays-ms": {
+          "p50": 3.7376,
+          "p95": 10.39677,
+          "p99": 12.17821,
+          "max": 18.64704
+        },
+        "gpu-pass-rasterize-cloud-radiance-and-reprojection-ms": {
+          "p50": 9.33018,
+          "p95": 23.42323,
+          "p99": 31.21743,
+          "max": 32.40858
+        },
+        "gpu-pass-depth-aware-world-space-rain-and-snow-ms": {
+          "p50": 0.02234,
+          "p95": 0.02463,
+          "p99": 0.03161,
+          "max": 0.03174
+        }
+      },
+      "within_30hz": {
+        "gpu-ms": 75,
+        "render-readback-wall-ms": 68
+      }
+    }
+  }
+}

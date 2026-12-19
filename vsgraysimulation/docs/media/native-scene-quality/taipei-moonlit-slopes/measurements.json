@@ -1,0 +1,68 @@
+{
+  "scene": "taipei-80km-ocean.vxdraw",
+  "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "field_of_view_deg": 58,
+  "exposure": 7000,
+  "detail_exposure": 896000,
+  "main_roi_xyxy": [
+    300,
+    380,
+    900,
+    660
+  ],
+  "comparisons": [
+    {
+      "local": "2026-04-17T19:52:00+08:00",
+      "phase": 0.00111478032,
+      "dark_sky_plus_moon_horizontal_lux": 0.0008000046766651998,
+      "direct_horizontal_lux": 0.0,
+      "diffuse_horizontal_lux": 0.0008000046766651998,
+      "before": 1.5375256538391114e-06,
+      "after": 3.640770730284348e-10,
+      "pages": 0,
+      "missing": 0,
+      "facing_normalized_direct": 0.0,
+      "away_normalized_direct": 0.0
+    },
+    {
+      "local": "2026-04-24T19:50:00+08:00",
+      "phase": 0.541694045,
+      "dark_sky_plus_moon_horizontal_lux": 0.0312632904922053,
+      "direct_horizontal_lux": 0.024370628434919432,
+      "diffuse_horizontal_lux": 0.0068926620572858765,
+      "before": 1.5294671058654785e-06,
+      "after": 2.5652698589517797e-08,
+      "pages": 202,
+      "missing": 0,
+      "facing_normalized_direct": 7.29006727716509e-08,
+      "away_normalized_direct": 6.787570958389336e-08
+    },
+    {
+      "local": "2026-05-01T23:40:00+08:00",
+      "phase": 0.997984469,
+      "dark_sky_plus_moon_horizontal_lux": 0.15796217435301066,
+      "direct_horizontal_lux": 0.12572973687644426,
+      "diffuse_horizontal_lux": 0.03223243747656639,
+      "before": 1.6313910484313963e-06,
+      "after": 1.2845491137625232e-07,
+      "pages": 195,
+      "missing": 0,
+      "facing_normalized_direct": 4.3237479581294747e-07,
+      "away_normalized_direct": 2.409917345243323e-07
+    }
+  ],
+  "full_to_new": 352.8234016708321,
+  "old_full_to_new": 1.0610496445102613,
+  "slope_sample_counts": [
+    296,
+    2432
+  ],
+  "slope_masks": "Same terrain ROI; depth-derived geometric normals. Dot with near-full moon >0.90 or <0.35. Ratios are medians of linear direct / base-color luminance per pixel.",
+  "facing_over_away": 1.7941478228137806,
+  "lux_scale": "Approximate scene photometric convention: 100000 lx per unit of direct irradiance; diffuse E/pi multiplied by pi.",
+  "references": [
+    "https://rockynook.com/article/photographing-moonlit-landscapes-by-glenn-randall/",
+    "https://doi.org/10.1038/s41598-018-37817-8",
+    "https://doi.org/10.1111/2041-210X.14299"
+  ]
+}

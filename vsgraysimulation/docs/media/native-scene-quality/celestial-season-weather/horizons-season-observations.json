@@ -1,0 +1,76 @@
+{
+  "observer_geodetic_east_north_km": [
+    121.772,
+    25.078,
+    1.62318
+  ],
+  "ephemeris": "JPL Horizons DE441, AIRLESS",
+  "series": {
+    "sun": {
+      "url": "https://ssd.jpl.nasa.gov/api/horizons.api?format=text&COMMAND=%2710%27&OBJ_DATA=NO&MAKE_EPHEM=YES&EPHEM_TYPE=OBSERVER&CENTER=%27coord%40399%27&COORD_TYPE=GEODETIC&SITE_COORD=%27121.772%2C25.078%2C1.62318%27&TLIST=%272461119.427083333%2C2461212.427083333%2C2461306.427083333%2C2461396.427083333%27&QUANTITIES=%274%2C10%2C13%27&CSV_FORMAT=YES&ANG_FORMAT=DEG",
+      "observations": [
+        {
+          "utc": "2026-03-19T22:15:00+00:00",
+          "azimuth_deg": 91.783165,
+          "elevation_deg": 3.161316,
+          "illuminated_pct": 100.0,
+          "diameter_arcsec": 1926.699
+        },
+        {
+          "utc": "2026-06-20T22:15:00+00:00",
+          "azimuth_deg": 70.384698,
+          "elevation_deg": 14.028411,
+          "illuminated_pct": 100.0,
+          "diameter_arcsec": 1887.957
+        },
+        {
+          "utc": "2026-09-22T22:15:00+00:00",
+          "azimuth_deg": 93.114494,
+          "elevation_deg": 6.689833,
+          "illuminated_pct": 100.0,
+          "diameter_arcsec": 1911.593
+        },
+        {
+          "utc": "2026-12-21T22:15:00+00:00",
+          "azimuth_deg": 113.699944,
+          "elevation_deg": -4.729437,
+          "illuminated_pct": 100.0,
+          "diameter_arcsec": 1950.191
+        }
+      ]
+    },
+    "moon": {
+      "url": "https://ssd.jpl.nasa.gov/api/horizons.api?format=text&COMMAND=%27301%27&OBJ_DATA=NO&MAKE_EPHEM=YES&EPHEM_TYPE=OBSERVER&CENTER=%27coord%40399%27&COORD_TYPE=GEODETIC&SITE_COORD=%27121.772%2C25.078%2C1.62318%27&TLIST=%272461133.020833333%2C2461221.020833333%2C2461310.020833333%2C2461399.020833333%27&QUANTITIES=%274%2C10%2C13%27&CSV_FORMAT=YES&ANG_FORMAT=DEG",
+      "observations": [
+        {
+          "utc": "2026-04-02T12:30:00+00:00",
+          "azimuth_deg": 116.198703,
+          "elevation_deg": 25.189689,
+          "illuminated_pct": 99.65764,
+          "diameter_arcsec": 1827.161
+        },
+        {
+          "utc": "2026-06-29T12:30:00+00:00",
+          "azimuth_deg": 136.971107,
+          "elevation_deg": 20.209858,
+          "illuminated_pct": 99.65131,
+          "diameter_arcsec": 1776.377
+        },
+        {
+          "utc": "2026-09-26T12:30:00+00:00",
+          "azimuth_deg": 109.38129,
+          "elevation_deg": 40.345191,
+          "illuminated_pct": 99.94014,
+          "diameter_arcsec": 1906.266
+        },
+        {
+          "utc": "2026-12-24T12:30:00+00:00",
+          "azimuth_deg": 74.932538,
+          "elevation_deg": 37.38553,
+          "illuminated_pct": 99.50421,
+          "diameter_arcsec": 2031.727
+        }
+      ]
+    }
+  }
+}

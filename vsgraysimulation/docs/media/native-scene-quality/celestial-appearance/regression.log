@@ -1,0 +1,16 @@
+Internal ctest changing into directory: /home/mte/FOLD/GitProject/vsgraysimulation/build
+Test project /home/mte/FOLD/GitProject/vsgraysimulation/build
+    Start  1: render_native_celestial
+1/5 Test  #1: render_native_celestial ...........   Passed    0.01 sec
+    Start  3: render_native_weather_gpu
+2/5 Test  #3: render_native_weather_gpu .........   Passed    0.63 sec
+    Start 20: earth_atmosphere_consistency
+3/5 Test #20: earth_atmosphere_consistency ......   Passed    3.81 sec
+    Start 21: earth_cloud_ocean_consistency
+4/5 Test #21: earth_cloud_ocean_consistency .....   Passed    3.01 sec
+    Start 42: cloud_temporal_reprojection_gpu
+5/5 Test #42: cloud_temporal_reprojection_gpu ...   Passed    0.26 sec
+
+100% tests passed, 0 tests failed out of 5
+
+Total Test time (real) =   7.72 sec

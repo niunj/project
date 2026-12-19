@@ -1,0 +1,30 @@
+{
+  "may-moon": {
+    "utc": "2021 5 26 19.25",
+    "vFov": 3.5,
+    "exposure": 12.0,
+    "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "source_scene": "99fd46a42db4e158f3d07735447d0bbe936e70e7915d4b88e88eebd2c242ecfe",
+    "before_binary": "9499b689da77c8e514738a9ef96e05f4907bf8e309b00565ac0851921a0eb42a",
+    "after_binary": "21d31da4e97a989792923b0debd94be45990826400779cd0d1991127001867f7",
+    "lit_pixels": 19696,
+    "east_lon_deg": 0.8615767314755218,
+    "north_lat_deg": 0.7102775427330215,
+    "old_lroc_correlation": 0.9223301028757491,
+    "new_lroc_correlation": 0.9999646668197759
+  },
+  "oct-moon": {
+    "utc": "2020 10 31 20.3833333333",
+    "vFov": 3.5,
+    "exposure": 12.0,
+    "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "source_scene": "99fd46a42db4e158f3d07735447d0bbe936e70e7915d4b88e88eebd2c242ecfe",
+    "before_binary": "9499b689da77c8e514738a9ef96e05f4907bf8e309b00565ac0851921a0eb42a",
+    "after_binary": "21d31da4e97a989792923b0debd94be45990826400779cd0d1991127001867f7",
+    "lit_pixels": 15280,
+    "east_lon_deg": -1.455980997106023,
+    "north_lat_deg": 4.383576956230115,
+    "old_lroc_correlation": 0.8177342161343706,
+    "new_lroc_correlation": 0.9999784676285421
+  }
+}

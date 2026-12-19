@@ -1,0 +1,1041 @@
+{
+  "measurement": "Earth native Vulkan flight, 1920 by 1080, same camera, UTC, sun, exposure and weather, 7 camera sequences. GPU timestamps and wall time for render plus synchronous RGBA8 readback. The first published frame of each flight is excluded. Missing pass timings counted as zero when a pass was not executed. Wall time excludes ground imagery scheduling, frame file encoding, and simulation. Terrain routes each measured twice per build.",
+  "routes": {
+    "cloud": {
+      "frames": 61,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "before": {
+        "gpu": {
+          "median": 421.27049999999997,
+          "p95": 429.2888,
+          "max": 429.793
+        },
+        "readback": {
+          "median": 422.676,
+          "p95": 430.58785,
+          "max": 431.122
+        },
+        "shadow": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "upload": {
+          "median": 0.001472,
+          "p95": 0.001632,
+          "max": 0.001664
+        },
+        "prepare-imagery": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "missing": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "redrawn": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "requested": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "upload-texture-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "upload-geometry-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "rebounds-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "cloud-integration": {
+          "median": 417.712128,
+          "p95": 425.992704,
+          "max": 426.285056
+        }
+      },
+      "after": {
+        "gpu": {
+          "median": 145.60899999999998,
+          "p95": 212.23119999999997,
+          "max": 219.98
+        },
+        "readback": {
+          "median": 147.58249999999998,
+          "p95": 213.45005,
+          "max": 221.963
+        },
+        "shadow": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "upload": {
+          "median": 0.001472,
+          "p95": 0.0016655999999999997,
+          "max": 0.00176
+        },
+        "prepare-imagery": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "missing": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "redrawn": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "requested": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "upload-texture-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "upload-geometry-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "rebounds-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "cloud-integration": {
+          "median": 143.051264,
+          "p95": 209.64331520000002,
+          "max": 217.38905599999998
+        }
+      }
+    },
+    "cadence": {
+      "frames": 49,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "before": {
+        "gpu": {
+          "median": 209.25099999999998,
+          "p95": 213.45940000000002,
+          "max": 215.0
+        },
+        "readback": {
+          "median": 210.44150000000002,
+          "p95": 219.57645,
+          "max": 229.84
+        },
+        "shadow": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "upload": {
+          "median": 0.001472,
+          "p95": 0.0016,
+          "max": 0.007168
+        },
+        "prepare-imagery": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "missing": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "redrawn": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "requested": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "upload-texture-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "upload-geometry-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "rebounds-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "cloud-integration": {
+          "median": 205.67859199999998,
+          "p95": 209.1878912,
+          "max": 210.01728
+        }
+      },
+      "after": {
+        "gpu": {
+          "median": 120.536,
+          "p95": 128.70125000000002,
+          "max": 129.503
+        },
+        "readback": {
+          "median": 122.525,
+          "p95": 130.756,
+          "max": 131.585
+        },
+        "shadow": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "upload": {
+          "median": 0.001536,
+          "p95": 0.0017167999999999999,
+          "max": 0.001792
+        },
+        "prepare-imagery": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "missing": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "redrawn": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "requested": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "upload-texture-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "upload-geometry-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "rebounds-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "cloud-integration": {
+          "median": 117.749248,
+          "p95": 125.9154432,
+          "max": 126.718976
+        }
+      }
+    },
+    "rain": {
+      "frames": 91,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "before": {
+        "gpu": {
+          "median": 52.11835,
+          "p95": 338.3212,
+          "max": 494.913
+        },
+        "readback": {
+          "median": 67.97695,
+          "p95": 340.068,
+          "max": 497.592
+        },
+        "shadow": {
+          "median": 0.0,
+          "p95": 0.20083679999999998,
+          "max": 0.403712
+        },
+        "upload": {
+          "median": 0.000912,
+          "p95": 0.006609599999999998,
+          "max": 17.14528
+        },
+        "prepare-imagery": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "missing": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "redrawn": {
+          "median": 0.0,
+          "p95": 15.0,
+          "max": 38.0
+        },
+        "requested": {
+          "median": 47.0,
+          "p95": 110.54999999999983,
+          "max": 212.0
+        },
+        "upload-texture-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 183.563232421875
+        },
+        "upload-geometry-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.01407623291015625
+        },
+        "rebounds-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "cloud-integration": {
+          "median": 44.439552,
+          "p95": 331.8352896,
+          "max": 489.04192
+        }
+      },
+      "after": {
+        "gpu": {
+          "median": 33.120599999999996,
+          "p95": 257.04685,
+          "max": 272.724
+        },
+        "readback": {
+          "median": 36.174499999999995,
+          "p95": 259.6428,
+          "max": 274.832
+        },
+        "shadow": {
+          "median": 0.0,
+          "p95": 0.10871999999999962,
+          "max": 0.5312
+        },
+        "upload": {
+          "median": 0.000864,
+          "p95": 0.0032511999999999936,
+          "max": 16.832192
+        },
+        "prepare-imagery": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "missing": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "redrawn": {
+          "median": 0.0,
+          "p95": 7.6499999999999915,
+          "max": 16.0
+        },
+        "requested": {
+          "median": 27.0,
+          "p95": 53.55,
+          "max": 103.0
+        },
+        "upload-texture-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 183.563232421875
+        },
+        "upload-geometry-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.01407623291015625
+        },
+        "rebounds-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "cloud-integration": {
+          "median": 26.742272,
+          "p95": 251.529728,
+          "max": 266.79296
+        }
+      }
+    },
+    "snow": {
+      "frames": 91,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "before": {
+        "gpu": {
+          "median": 56.46215,
+          "p95": 112.56445,
+          "max": 117.565
+        },
+        "readback": {
+          "median": 60.71355,
+          "p95": 116.54675,
+          "max": 142.884
+        },
+        "shadow": {
+          "median": 0.0,
+          "p95": 0.19960159999999996,
+          "max": 0.433216
+        },
+        "upload": {
+          "median": 0.0008,
+          "p95": 0.003131199999999992,
+          "max": 17.794304
+        },
+        "prepare-imagery": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "missing": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "redrawn": {
+          "median": 0.0,
+          "p95": 15.0,
+          "max": 38.0
+        },
+        "requested": {
+          "median": 47.0,
+          "p95": 110.54999999999983,
+          "max": 212.0
+        },
+        "upload-texture-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 183.563232421875
+        },
+        "upload-geometry-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.01407623291015625
+        },
+        "rebounds-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "cloud-integration": {
+          "median": 47.991296000000006,
+          "p95": 106.1248512,
+          "max": 111.27808
+        }
+      },
+      "after": {
+        "gpu": {
+          "median": 31.03815,
+          "p95": 43.268815,
+          "max": 47.6798
+        },
+        "readback": {
+          "median": 33.594,
+          "p95": 46.547015,
+          "max": 109.994
+        },
+        "shadow": {
+          "median": 0.0,
+          "p95": 0.10914559999999962,
+          "max": 0.531296
+        },
+        "upload": {
+          "median": 0.000864,
+          "p95": 0.003337599999999994,
+          "max": 16.797024
+        },
+        "prepare-imagery": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "missing": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "redrawn": {
+          "median": 0.0,
+          "p95": 7.6499999999999915,
+          "max": 16.0
+        },
+        "requested": {
+          "median": 27.0,
+          "p95": 53.55,
+          "max": 103.0
+        },
+        "upload-texture-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 183.563232421875
+        },
+        "upload-geometry-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.01407623291015625
+        },
+        "rebounds-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "cloud-integration": {
+          "median": 24.648704000000002,
+          "p95": 35.89836799999999,
+          "max": 39.20486399999999
+        }
+      }
+    },
+    "terrain": {
+      "frames": 90,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "before": {
+        "gpu": {
+          "median": 28.3552,
+          "p95": 43.45534,
+          "max": 50.9941
+        },
+        "readback": {
+          "median": 80.7742,
+          "p95": 117.93699999999994,
+          "max": 157.581
+        },
+        "shadow": {
+          "median": 0.0,
+          "p95": 6.822547199999995,
+          "max": 9.23904
+        },
+        "upload": {
+          "median": 0.868384,
+          "p95": 4.941817599999998,
+          "max": 11.67824
+        },
+        "prepare-imagery": {
+          "median": 0.149657,
+          "p95": 23.772852399999994,
+          "max": 369.014709
+        },
+        "missing": {
+          "median": 91.0,
+          "p95": 164.0,
+          "max": 176.0
+        },
+        "redrawn": {
+          "median": 0.0,
+          "p95": 400.0,
+          "max": 400.0
+        },
+        "requested": {
+          "median": 491.0,
+          "p95": 564.0,
+          "max": 576.0
+        },
+        "upload-texture-MiB": {
+          "median": 4.25,
+          "p95": 35.8,
+          "max": 103.22749328613281
+        },
+        "upload-geometry-MiB": {
+          "median": 0.3009033203125,
+          "p95": 4.647565460205073,
+          "max": 6.690570831298828
+        },
+        "rebounds-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "cloud-integration": {
+          "median": 3.9424,
+          "p95": 9.8009088,
+          "max": 14.804992
+        }
+      },
+      "after": {
+        "gpu": {
+          "median": 24.341,
+          "p95": 54.03219999999999,
+          "max": 84.7391
+        },
+        "readback": {
+          "median": 67.0013,
+          "p95": 114.95459999999996,
+          "max": 153.76
+        },
+        "shadow": {
+          "median": 0.012096,
+          "p95": 5.946143999999999,
+          "max": 36.597984
+        },
+        "upload": {
+          "median": 0.08944,
+          "p95": 2.550451199999994,
+          "max": 8.173184
+        },
+        "prepare-imagery": {
+          "median": 0.145401,
+          "p95": 0.21252359999999998,
+          "max": 0.247803
+        },
+        "missing": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "redrawn": {
+          "median": 1.0,
+          "p95": 214.79999999999995,
+          "max": 262.0
+        },
+        "requested": {
+          "median": 255.0,
+          "p95": 289.0,
+          "max": 292.0
+        },
+        "upload-texture-MiB": {
+          "median": 0.0,
+          "p95": 15.128497314453108,
+          "max": 65.53515625
+        },
+        "upload-geometry-MiB": {
+          "median": 0.3009033203125,
+          "p95": 4.647565460205073,
+          "max": 6.690570831298828
+        },
+        "rebounds-MiB": {
+          "median": 0.0,
+          "p95": 12.799999999999955,
+          "max": 61.03515625
+        },
+        "cloud-integration": {
+          "median": 3.980288,
+          "p95": 9.483264,
+          "max": 15.655936
+        }
+      },
+      "repeat-p95": [
+        {
+          "run": "before",
+          "gpu": 43.45534,
+          "readback": 117.93699999999994,
+          "shadow": 6.822547199999995,
+          "image-prepare": 23.772852399999994,
+          "upload": 4.941817599999998,
+          "texture-upload-MiB": 35.8,
+          "shadow-pages-missing": 164.0,
+          "shadow-pages-redrawn": 400.0
+        },
+        {
+          "run": "before2",
+          "gpu": 57.35269999999999,
+          "readback": 126.41739999999993,
+          "shadow": 9.102719999999998,
+          "image-prepare": 19.559586799999995,
+          "upload": 4.9012991999999995,
+          "texture-upload-MiB": 35.8,
+          "shadow-pages-missing": 164.0,
+          "shadow-pages-redrawn": 400.0
+        },
+        {
+          "run": "after",
+          "gpu": 54.03219999999999,
+          "readback": 114.95459999999996,
+          "shadow": 5.946143999999999,
+          "image-prepare": 0.21252359999999998,
+          "upload": 2.550451199999994,
+          "texture-upload-MiB": 15.128497314453108,
+          "shadow-pages-missing": 0.0,
+          "shadow-pages-redrawn": 214.79999999999995,
+          "shadow-triangles": 11426057.2
+        },
+        {
+          "run": "final-repeat",
+          "gpu": 38.27831999999999,
+          "readback": 116.91319999999999,
+          "shadow": 4.561638399999999,
+          "image-prepare": 0.3185794,
+          "upload": 2.7132031999999993,
+          "texture-upload-MiB": 15.240997314453107,
+          "shadow-pages-missing": 0.0,
+          "shadow-pages-redrawn": 214.79999999999995,
+          "shadow-triangles": 11426057.2
+        }
+      ]
+    },
+    "driver": {
+      "frames": 48,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "before": {
+        "gpu": {
+          "median": 21.7705,
+          "p95": 24.706899999999997,
+          "max": 25.1116
+        },
+        "readback": {
+          "median": 61.3858,
+          "p95": 66.06653999999999,
+          "max": 70.0221
+        },
+        "shadow": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "upload": {
+          "median": 0.000768,
+          "p95": 0.0009087999999999998,
+          "max": 0.009088
+        },
+        "prepare-imagery": {
+          "median": 0.166606,
+          "p95": 0.25389659999999975,
+          "max": 0.286468
+        },
+        "missing": {
+          "median": 153.0,
+          "p95": 153.0,
+          "max": 153.0
+        },
+        "redrawn": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "requested": {
+          "median": 553.0,
+          "p95": 553.0,
+          "max": 553.0
+        },
+        "upload-texture-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "upload-geometry-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "rebounds-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "cloud-integration": {
+          "median": 2.712576,
+          "p95": 3.1717376,
+          "max": 3.185664
+        }
+      },
+      "after": {
+        "gpu": {
+          "median": 22.9214,
+          "p95": 24.88763,
+          "max": 25.0702
+        },
+        "readback": {
+          "median": 58.8426,
+          "p95": 61.39051,
+          "max": 61.8852
+        },
+        "shadow": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "upload": {
+          "median": 0.000768,
+          "p95": 0.0009503999999999999,
+          "max": 0.001056
+        },
+        "prepare-imagery": {
+          "median": 0.151882,
+          "p95": 0.1820864,
+          "max": 0.195777
+        },
+        "missing": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "redrawn": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "requested": {
+          "median": 217.0,
+          "p95": 217.0,
+          "max": 217.0
+        },
+        "upload-texture-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "upload-geometry-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "rebounds-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "cloud-integration": {
+          "median": 3.3413120000000003,
+          "p95": 3.9047167999999997,
+          "max": 4.079616
+        }
+      },
+      "repeat-p95": [
+        {
+          "run": "before",
+          "gpu": 24.706899999999997,
+          "readback": 66.06653999999999,
+          "image-prepare": 0.25389659999999975,
+          "upload": 0.0009087999999999998,
+          "texture-upload-MiB": 0.0,
+          "shadow-pages-missing": 153.0,
+          "shadow-pages-redrawn": 0.0
+        },
+        {
+          "run": "before2",
+          "gpu": 25.44981,
+          "readback": 62.72089,
+          "image-prepare": 0.2014645,
+          "upload": 0.000832,
+          "texture-upload-MiB": 0.0,
+          "shadow-pages-missing": 153.0,
+          "shadow-pages-redrawn": 0.0
+        },
+        {
+          "run": "after",
+          "gpu": 24.88763,
+          "readback": 61.39051,
+          "image-prepare": 0.1820864,
+          "upload": 0.0009503999999999999,
+          "texture-upload-MiB": 0.0,
+          "shadow-pages-missing": 0.0,
+          "shadow-pages-redrawn": 0.0,
+          "shadow-triangles": 0.0
+        },
+        {
+          "run": "final-repeat",
+          "gpu": 24.5443,
+          "readback": 64.57025,
+          "image-prepare": 0.24345729999999977,
+          "upload": 0.000832,
+          "texture-upload-MiB": 0.0,
+          "shadow-pages-missing": 0.0,
+          "shadow-pages-redrawn": 0.0,
+          "shadow-triangles": 0.0
+        }
+      ]
+    },
+    "edge": {
+      "frames": 60,
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "before": {
+        "gpu": {
+          "median": 17.1953,
+          "p95": 21.13515,
+          "max": 21.418
+        },
+        "readback": {
+          "median": 55.0116,
+          "p95": 63.36974999999996,
+          "max": 86.1112
+        },
+        "shadow": {
+          "median": 0.0,
+          "p95": 1.1031359999999995,
+          "max": 2.730816
+        },
+        "upload": {
+          "median": 0.0016,
+          "p95": 1.2549183999999987,
+          "max": 5.776224
+        },
+        "prepare-imagery": {
+          "median": 0.068174,
+          "p95": 20.24816419999997,
+          "max": 326.685912
+        },
+        "missing": {
+          "median": 176.0,
+          "p95": 176.0,
+          "max": 176.0
+        },
+        "redrawn": {
+          "median": 0.0,
+          "p95": 93.59999999999968,
+          "max": 268.0
+        },
+        "requested": {
+          "median": 576.0,
+          "p95": 576.0,
+          "max": 576.0
+        },
+        "upload-texture-MiB": {
+          "median": 0.0,
+          "p95": 5.649999999999935,
+          "max": 62.53515625
+        },
+        "upload-geometry-MiB": {
+          "median": 0.0,
+          "p95": 0.6973495483398426,
+          "max": 10.876571655273438
+        },
+        "rebounds-MiB": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "cloud-integration": {
+          "median": 7.76192,
+          "p95": 9.9094528,
+          "max": 10.244096
+        }
+      },
+      "after": {
+        "gpu": {
+          "median": 15.9071,
+          "p95": 19.982760000000003,
+          "max": 20.5059
+        },
+        "readback": {
+          "median": 53.5416,
+          "p95": 63.42847999999997,
+          "max": 84.2477
+        },
+        "shadow": {
+          "median": 0.013728,
+          "p95": 0.5155935999999995,
+          "max": 3.299712
+        },
+        "upload": {
+          "median": 0.001504,
+          "p95": 0.46584639999999533,
+          "max": 5.725952
+        },
+        "prepare-imagery": {
+          "median": 0.069468,
+          "p95": 0.08613569999999993,
+          "max": 0.125368
+        },
+        "missing": {
+          "median": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "redrawn": {
+          "median": 7.0,
+          "p95": 36.89999999999978,
+          "max": 154.0
+        },
+        "requested": {
+          "median": 306.0,
+          "p95": 314.1,
+          "max": 323.0
+        },
+        "upload-texture-MiB": {
+          "median": 0.0,
+          "p95": 4.0,
+          "max": 61.03515625
+        },
+        "upload-geometry-MiB": {
+          "median": 0.0,
+          "p95": 0.6973495483398426,
+          "max": 10.876571655273438
+        },
+        "rebounds-MiB": {
+          "median": 0.0,
+          "p95": 4.0,
+          "max": 61.03515625
+        },
+        "cloud-integration": {
+          "median": 7.272448000000001,
+          "p95": 9.1472896,
+          "max": 9.316352
+        }
+      },
+      "repeat-p95": [
+        {
+          "run": "before",
+          "gpu": 21.13515,
+          "readback": 63.36974999999996,
+          "shadow": 1.1031359999999995,
+          "image-prepare": 20.24816419999997,
+          "upload": 1.2549183999999987,
+          "texture-upload-MiB": 5.649999999999935,
+          "shadow-pages-missing": 176.0,
+          "shadow-pages-redrawn": 93.59999999999968
+        },
+        {
+          "run": "before2",
+          "gpu": 20.766009999999998,
+          "readback": 60.57277999999996,
+          "shadow": 1.125577599999999,
+          "image-prepare": 19.616215699999998,
+          "upload": 1.2568575999999987,
+          "texture-upload-MiB": 5.649999999999935,
+          "shadow-pages-missing": 176.0,
+          "shadow-pages-redrawn": 93.59999999999968
+        },
+        {
+          "run": "after",
+          "gpu": 19.982760000000003,
+          "readback": 63.42847999999997,
+          "shadow": 0.5155935999999995,
+          "image-prepare": 0.08613569999999993,
+          "upload": 0.46584639999999533,
+          "texture-upload-MiB": 4.0,
+          "shadow-pages-missing": 0.0,
+          "shadow-pages-redrawn": 36.89999999999978,
+          "shadow-triangles": 1655076.8999999997
+        },
+        {
+          "run": "final-repeat",
+          "gpu": 22.1637,
+          "readback": 75.36020999999995,
+          "shadow": 0.6110399999999998,
+          "image-prepare": 0.1134244,
+          "upload": 0.5116831999999936,
+          "texture-upload-MiB": 4.0,
+          "shadow-pages-missing": 0.0,
+          "shadow-pages-redrawn": 36.89999999999978,
+          "shadow-triangles": 1655076.8999999997
+        }
+      ]
+    }
+  }
+}

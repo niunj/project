@@ -1,0 +1,153 @@
+{
+  "route_sha256": "7a9c055e3599a405484b50a814c8034222bd975b34b472d898b8b852d41c6d4f",
+  "samples": 1153,
+  "simulation_seconds": 144.0,
+  "scene_file": "build/native-visual-modules/scenes/taipei-80km-ocean.vxdraw",
+  "scene_sha256": "99fd46a42db4e158f3d07735447d0bbe936e70e7915d4b88e88eebd2c242ecfe",
+  "source": "Native Taipei scene, WGS84 anchor. The published terrain triangles were intersected vertically at each eye position. Clouds were independently sampled on CPU with GLSL density, 2 m footprint, same seed, weather, wind and clock. Optical path estimates use 10 m quadrature over the front 300 m and 20 m quadrature to above the weather ceiling in the sun or moon direction. They measure cloud extinction only.",
+  "wind_speed_m_s": 8,
+  "wind_azimuth_degrees": 70,
+  "authored_base_top_m": [
+    850,
+    2700
+  ],
+  "camera_direction_degrees": {
+    "axes": "yaw clockwise from geographic north, pitch above horizontal, chart approximation",
+    "start": [
+      98.00000000001374,
+      2.000000000000363
+    ],
+    "maximum_yaw": {
+      "seconds": 97.75,
+      "value": 157.29642734085925
+    },
+    "minimum_pitch": {
+      "seconds": 112.5,
+      "value": -20.61640873918066
+    },
+    "end": [
+      88.00000000000377,
+      -1.9999999999997646
+    ]
+  },
+  "phases": {
+    "day": {
+      "profile": "validate-day.csv",
+      "profile_sha256": "6ca2552038ca790cb9cab85a4c1c3d5acbe1c17e55c795fe61b8b9daef1c0ac4",
+      "weather_sha256": "4d4649b5fdc182c07ad67e8a302854ed038f2ea9ca35769602e809327232598b",
+      "utc": [
+        "2026-09-25T23:27:00+00:00",
+        "2026-09-25T23:29:24+00:00"
+      ],
+      "taipei_time": [
+        "2026-09-26T07:27:00+08:00",
+        "2026-09-26T07:29:24+08:00"
+      ],
+      "agl_start_min_end_m": [
+        6.57122,
+        3.8011,
+        3573.11
+      ],
+      "point_density_threshold": 0.0001,
+      "inside_cloud_samples": 176,
+      "inside_cloud_first_last_frame": [
+        407,
+        582
+      ],
+      "inside_cloud_first_last_elapsed_s": [
+        50.875,
+        72.75
+      ],
+      "inside_cloud_first_last_eye_chart_m": [
+        972.93,
+        1716.68
+      ],
+      "minimum_forward_cloud_transmission_300m": 0.201006,
+      "minimum_elapsed_s": 57.625,
+      "illuminant": "sun",
+      "illuminant_above_horizon_degrees_start_end": [
+        22.537,
+        23.0668
+      ],
+      "moon_illuminated_fraction_start_end": [
+        0.993453,
+        0.993481
+      ],
+      "cloud_transmittance_toward_illuminant": {
+        "ground": 0.000353086,
+        "most_obscured_forward_sample": 0.00201334,
+        "last_in_cloud": 1.0,
+        "final": 1.0
+      }
+    },
+    "night": {
+      "profile": "validate-night.csv",
+      "profile_sha256": "b2260069bc114ec682a899ad17de55d7bab4436b46d2b09429843bf34e451709",
+      "weather_sha256": "e10fc38f404e0e09cd6f7c6a9aaf123784c3b6ae8f75e96b466d4708837416c0",
+      "utc": [
+        "2026-09-26T11:12:00+00:00",
+        "2026-09-26T11:14:24+00:00"
+      ],
+      "taipei_time": [
+        "2026-09-26T19:12:00+08:00",
+        "2026-09-26T19:14:24+08:00"
+      ],
+      "agl_start_min_end_m": [
+        6.57122,
+        3.8011,
+        3573.11
+      ],
+      "point_density_threshold": 0.0001,
+      "inside_cloud_samples": 176,
+      "inside_cloud_first_last_frame": [
+        407,
+        582
+      ],
+      "inside_cloud_first_last_elapsed_s": [
+        50.875,
+        72.75
+      ],
+      "inside_cloud_first_last_eye_chart_m": [
+        972.93,
+        1716.68
+      ],
+      "minimum_forward_cloud_transmission_300m": 0.201006,
+      "minimum_elapsed_s": 57.625,
+      "illuminant": "moon",
+      "illuminant_above_horizon_degrees_start_end": [
+        23.4273,
+        23.9553
+      ],
+      "moon_illuminated_fraction_start_end": [
+        0.998801,
+        0.99881
+      ],
+      "cloud_transmittance_toward_illuminant": {
+        "ground": 0.000955805,
+        "most_obscured_forward_sample": 0.0025233,
+        "last_in_cloud": 1.0,
+        "final": 1.0
+      }
+    }
+  },
+  "maximum_absolute_day_night_difference": {
+    "seconds": 0.0,
+    "eyeY": 0.0,
+    "groundY": 0.0,
+    "agl": 0.0,
+    "density": 0.0,
+    "transmission_forward_300m": 0.0
+  },
+  "regional_crown_probe": {
+    "method": "At route start, ray-probe each object independently over a 13 by 13 footprint around its core. Highest 7.5 m vertical step with normalised density >0.018. Before/after compare weather-object growth at the same shader settings. Crown height is relative to the weather chart. This measurement does not infer actual cloud altitude from observations.",
+    "stable_objects": 135,
+    "base_bound_max_change_m_rounded": 0.00100000000009004,
+    "crown_growth_at_least_100m": 46,
+    "crown_growth_at_least_300m": 31,
+    "maximum_sampled_crown_m_before_after": [
+      1743.89,
+      2132.1
+    ],
+    "largest_conservative_upper_bound_m": 2638.83
+  }
+}

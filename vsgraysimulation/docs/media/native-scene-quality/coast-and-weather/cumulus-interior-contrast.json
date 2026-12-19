@@ -1,0 +1,61 @@
+{
+  "method": "Mean of 32x32 local displayed-luma standard deviations within pixel rectangle (320,240)-(1600,880), original 1920x1080 snapshots. Values in 8-bit display codes.",
+  "samples": [
+    {
+      "frame": 0,
+      "average-local-std": {
+        "before": 1.506821632385254,
+        "transport-only": 1.4970437288284302,
+        "after": 1.490020751953125
+      }
+    },
+    {
+      "frame": 10,
+      "average-local-std": {
+        "before": 0.9549040198326111,
+        "transport-only": 0.9484045505523682,
+        "after": 0.9145182967185974
+      }
+    },
+    {
+      "frame": 20,
+      "average-local-std": {
+        "before": 0.8433200716972351,
+        "transport-only": 0.8338048458099365,
+        "after": 0.8408477306365967
+      }
+    },
+    {
+      "frame": 30,
+      "average-local-std": {
+        "before": 0.7424668669700623,
+        "transport-only": 0.7330511212348938,
+        "after": 0.8011020421981812
+      }
+    },
+    {
+      "frame": 40,
+      "average-local-std": {
+        "before": 0.5710712671279907,
+        "transport-only": 0.5627346634864807,
+        "after": 0.5832056999206543
+      }
+    },
+    {
+      "frame": 50,
+      "average-local-std": {
+        "before": 0.6254277229309082,
+        "transport-only": 0.613976776599884,
+        "after": 0.6900474429130554
+      }
+    },
+    {
+      "frame": 60,
+      "average-local-std": {
+        "before": 0.5936083793640137,
+        "transport-only": 0.5984234809875488,
+        "after": 0.663421630859375
+      }
+    }
+  ]
+}

@@ -1,0 +1,1227 @@
+{
+  "baseline-30km": {
+    "n": 64,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 24.7682,
+      "p95": 25.9699,
+      "p99": 26.2108,
+      "max": 26.2108
+    },
+    "render-readback-wall-ms": {
+      "p50": 29.116,
+      "p95": 31.2105,
+      "p99": 34.058,
+      "max": 34.058
+    },
+    "cpu-fence-wait-ms": {
+      "p50": 24.9442,
+      "p95": 26.2623,
+      "p99": 26.3969,
+      "max": 26.3969
+    },
+    "cpu-setup-ms": {
+      "p50": 0.6006,
+      "p95": 0.9149,
+      "p99": 1.3083,
+      "max": 1.3083
+    },
+    "cpu-readback-ms": {
+      "p50": 1.0871,
+      "p95": 2.2133,
+      "p99": 2.476,
+      "max": 2.476
+    },
+    "cpu-prepare-ms": {
+      "p50": 1.7724,
+      "p95": 3.0742,
+      "p99": 4.0927,
+      "max": 4.0927
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 4.1947,
+      "p95": 6.7057,
+      "p99": 7.8684,
+      "max": 7.8684
+    },
+    "frames-wall-above-33.3-ms": 1,
+    "slowest": {
+      "serial": "45",
+      "uploaded-geometry-bytes": "0",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "26.1896",
+      "render-readback-wall-ms": "34.058",
+      "cpu-setup-ms": "0.984708",
+      "cpu-prepare-ms": "3.567192",
+      "cpu-page-index-ms": "0.06519",
+      "cpu-geometry-plan-ms": "0.277233",
+      "cpu-lighting-ms": "0.118597",
+      "cpu-solid-demand-ms": "1.846406",
+      "cpu-solid-trace-ms": "0.575055",
+      "cpu-shadow-plan-ms": "0.198077",
+      "cpu-uploads-ms": "9.6e-05",
+      "cpu-schedule-ms": "0.487639",
+      "cpu-record-ms": "0.189585",
+      "cpu-submit-ms": "0.031672",
+      "cpu-fence-wait-ms": "26.396889",
+      "cpu-history-ms": "0.010918",
+      "cpu-readback-ms": "2.124169",
+      "cpu-retire-ms": "0.236606",
+      "earth-context-tile-requests": "0"
+    }
+  },
+  "baseline-400km": {
+    "n": 96,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 9.1091,
+      "p95": 9.8123,
+      "p99": 11.4656,
+      "max": 11.4656
+    },
+    "render-readback-wall-ms": {
+      "p50": 10.882,
+      "p95": 11.9181,
+      "p99": 13.3779,
+      "max": 13.3779
+    },
+    "cpu-fence-wait-ms": {
+      "p50": 9.339,
+      "p95": 9.9805,
+      "p99": 11.7288,
+      "max": 11.7288
+    },
+    "cpu-setup-ms": {
+      "p50": 0.4896,
+      "p95": 0.5657,
+      "p99": 1.0007,
+      "max": 1.0007
+    },
+    "cpu-readback-ms": {
+      "p50": 0.4657,
+      "p95": 1.132,
+      "p99": 1.3549,
+      "max": 1.3549
+    },
+    "cpu-prepare-ms": {
+      "p50": 0.3102,
+      "p95": 0.3769,
+      "p99": 0.4966,
+      "max": 0.4966
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 1.7951,
+      "p95": 2.5999,
+      "p99": 3.1362,
+      "max": 3.1362
+    },
+    "frames-wall-above-33.3-ms": 0,
+    "slowest": {
+      "serial": "36",
+      "uploaded-geometry-bytes": "0",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "11.4656",
+      "render-readback-wall-ms": "13.3779",
+      "cpu-setup-ms": "0.535384",
+      "cpu-prepare-ms": "0.314281",
+      "cpu-page-index-ms": "0.016977",
+      "cpu-geometry-plan-ms": "0.075586",
+      "cpu-lighting-ms": "0.030661",
+      "cpu-solid-demand-ms": "0.000563",
+      "cpu-solid-trace-ms": "0",
+      "cpu-shadow-plan-ms": "0.012363",
+      "cpu-uploads-ms": "3.5e-05",
+      "cpu-schedule-ms": "0.130194",
+      "cpu-record-ms": "0.080214",
+      "cpu-submit-ms": "0.015602",
+      "cpu-fence-wait-ms": "11.72881",
+      "cpu-history-ms": "0.003727",
+      "cpu-readback-ms": "0.502332",
+      "cpu-retire-ms": "0.061703",
+      "earth-context-tile-requests": "0"
+    }
+  },
+  "current-30km": {
+    "n": 96,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 23.531,
+      "p95": 23.9689,
+      "p99": 24.4851,
+      "max": 24.4851
+    },
+    "render-readback-wall-ms": {
+      "p50": 26.8526,
+      "p95": 27.5373,
+      "p99": 27.7648,
+      "max": 27.7648
+    },
+    "cpu-fence-wait-ms": {
+      "p50": 23.7641,
+      "p95": 24.2444,
+      "p99": 24.6655,
+      "max": 24.6655
+    },
+    "cpu-setup-ms": {
+      "p50": 0.0574,
+      "p95": 0.0633,
+      "p99": 0.088,
+      "max": 0.088
+    },
+    "cpu-readback-ms": {
+      "p50": 0.6272,
+      "p95": 0.7098,
+      "p99": 0.7796,
+      "max": 0.7796
+    },
+    "cpu-prepare-ms": {
+      "p50": 1.9832,
+      "p95": 2.2221,
+      "p99": 2.6978,
+      "max": 2.6978
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 3.3266,
+      "p95": 3.6027,
+      "p99": 4.1324,
+      "max": 4.1324
+    },
+    "frames-wall-above-33.3-ms": 0,
+    "slowest": {
+      "serial": "7",
+      "uploaded-geometry-bytes": "0",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "24.4851",
+      "render-readback-wall-ms": "27.7648",
+      "cpu-setup-ms": "0.05717",
+      "cpu-prepare-ms": "1.950406",
+      "cpu-page-index-ms": "0.031446",
+      "cpu-geometry-plan-ms": "0.172754",
+      "cpu-lighting-ms": "0.054646",
+      "cpu-solid-demand-ms": "1.036232",
+      "cpu-solid-trace-ms": "0.32033",
+      "cpu-shadow-plan-ms": "0.077607",
+      "cpu-uploads-ms": "9.6e-05",
+      "cpu-schedule-ms": "0.227027",
+      "cpu-record-ms": "0.112173",
+      "cpu-submit-ms": "0.023908",
+      "cpu-fence-wait-ms": "24.665501",
+      "cpu-history-ms": "0.007531",
+      "cpu-readback-ms": "0.663153",
+      "cpu-retire-ms": "0.050846",
+      "earth-context-tile-requests": "0"
+    }
+  },
+  "current-400km": {
+    "n": 96,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 8.5506,
+      "p95": 8.9287,
+      "p99": 8.987,
+      "max": 8.987
+    },
+    "render-readback-wall-ms": {
+      "p50": 9.9073,
+      "p95": 10.2252,
+      "p99": 10.3409,
+      "max": 10.3409
+    },
+    "cpu-fence-wait-ms": {
+      "p50": 8.7619,
+      "p95": 9.1041,
+      "p99": 9.1477,
+      "max": 9.1477
+    },
+    "cpu-setup-ms": {
+      "p50": 0.0242,
+      "p95": 0.0297,
+      "p99": 0.0399,
+      "max": 0.0399
+    },
+    "cpu-readback-ms": {
+      "p50": 0.5013,
+      "p95": 0.5575,
+      "p99": 0.6223,
+      "max": 0.6223
+    },
+    "cpu-prepare-ms": {
+      "p50": 0.2927,
+      "p95": 0.3172,
+      "p99": 0.3463,
+      "max": 0.3463
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 1.332,
+      "p95": 1.4291,
+      "p99": 1.5048,
+      "max": 1.5048
+    },
+    "frames-wall-above-33.3-ms": 0,
+    "slowest": {
+      "serial": "6",
+      "uploaded-geometry-bytes": "0",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "8.9376",
+      "render-readback-wall-ms": "10.3409",
+      "cpu-setup-ms": "0.027823",
+      "cpu-prepare-ms": "0.315348",
+      "cpu-page-index-ms": "0.030699",
+      "cpu-geometry-plan-ms": "0.062917",
+      "cpu-lighting-ms": "0.028156",
+      "cpu-solid-demand-ms": "0.000543",
+      "cpu-solid-trace-ms": "0",
+      "cpu-shadow-plan-ms": "0.014324",
+      "cpu-uploads-ms": "7.7e-05",
+      "cpu-schedule-ms": "0.162426",
+      "cpu-record-ms": "0.083506",
+      "cpu-submit-ms": "0.020724",
+      "cpu-fence-wait-ms": "9.14766",
+      "cpu-history-ms": "0.006128",
+      "cpu-readback-ms": "0.523003",
+      "cpu-retire-ms": "0.048946",
+      "earth-context-tile-requests": "0"
+    }
+  },
+  "previous-long-run-30km": {
+    "n": 32,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 23.709,
+      "p95": 24.1545,
+      "p99": 24.1599,
+      "max": 24.1599
+    },
+    "render-readback-wall-ms": {
+      "p50": 27.3712,
+      "p95": 27.9427,
+      "p99": 29.4661,
+      "max": 29.4661
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 3.6301,
+      "p95": 4.3015,
+      "p99": 5.5414,
+      "max": 5.5414
+    },
+    "frames-wall-above-33.3-ms": 0,
+    "slowest": {
+      "serial": "6",
+      "uploaded-geometry-bytes": "0",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "23.9247",
+      "render-readback-wall-ms": "29.4661",
+      "earth-context-tile-requests": "0"
+    }
+  },
+  "previous-long-run-400km": {
+    "n": 32,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 10.3991,
+      "p95": 11.0754,
+      "p99": 11.1188,
+      "max": 11.1188
+    },
+    "render-readback-wall-ms": {
+      "p50": 32.3722,
+      "p95": 38.5688,
+      "p99": 42.1241,
+      "max": 42.1241
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 21.9481,
+      "p95": 27.4934,
+      "p99": 32.0661,
+      "max": 32.0661
+    },
+    "frames-wall-above-33.3-ms": 10,
+    "slowest": {
+      "serial": "6",
+      "uploaded-geometry-bytes": "0",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "10.058",
+      "render-readback-wall-ms": "42.1241",
+      "earth-context-tile-requests": "0"
+    }
+  },
+  "film-day": {
+    "n": 289,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 5.046,
+      "p95": 10.6194,
+      "p99": 17.2275,
+      "max": 20.8071
+    },
+    "render-readback-wall-ms": {
+      "p50": 6.32,
+      "p95": 17.4981,
+      "p99": 21.4128,
+      "max": 26.1504
+    },
+    "cpu-fence-wait-ms": {
+      "p50": 5.2136,
+      "p95": 16.141,
+      "p99": 19.5826,
+      "max": 23.229
+    },
+    "cpu-setup-ms": {
+      "p50": 0.0189,
+      "p95": 0.0281,
+      "p99": 0.0364,
+      "max": 0.0454
+    },
+    "cpu-readback-ms": {
+      "p50": 0.4871,
+      "p95": 0.7954,
+      "p99": 1.263,
+      "max": 1.2701
+    },
+    "cpu-prepare-ms": {
+      "p50": 0.2831,
+      "p95": 0.3795,
+      "p99": 0.6057,
+      "max": 0.8805
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 1.2808,
+      "p95": 3.369,
+      "p99": 7.5105,
+      "max": 10.1131
+    },
+    "frames-wall-above-33.3-ms": 0,
+    "slowest": {
+      "serial": "6",
+      "uploaded-geometry-bytes": "0",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "16.0373",
+      "render-readback-wall-ms": "26.1504",
+      "cpu-setup-ms": "0.045429",
+      "cpu-prepare-ms": "0.880471",
+      "cpu-page-index-ms": "0.039964",
+      "cpu-geometry-plan-ms": "0.188928",
+      "cpu-lighting-ms": "0.077276",
+      "cpu-solid-demand-ms": "0.000614",
+      "cpu-solid-trace-ms": "0",
+      "cpu-shadow-plan-ms": "0.040633",
+      "cpu-uploads-ms": "0.000168",
+      "cpu-schedule-ms": "0.444026",
+      "cpu-record-ms": "0.159884",
+      "cpu-submit-ms": "0.029376",
+      "cpu-fence-wait-ms": "23.229018",
+      "cpu-history-ms": "0.004839",
+      "cpu-readback-ms": "1.224197",
+      "cpu-retire-ms": "0.12097",
+      "earth-context-tile-requests": "0"
+    }
+  },
+  "film-descent": {
+    "n": 769,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 22.0213,
+      "p95": 40.9496,
+      "p99": 61.3163,
+      "max": 71.564
+    },
+    "render-readback-wall-ms": {
+      "p50": 28.6731,
+      "p95": 48.3619,
+      "p99": 70.6532,
+      "max": 102.924
+    },
+    "cpu-fence-wait-ms": {
+      "p50": 22.272,
+      "p95": 41.1807,
+      "p99": 61.4724,
+      "max": 71.8184
+    },
+    "cpu-setup-ms": {
+      "p50": 0.0695,
+      "p95": 0.1629,
+      "p99": 0.2001,
+      "max": 2.8248
+    },
+    "cpu-readback-ms": {
+      "p50": 0.9994,
+      "p95": 1.329,
+      "p99": 2.3126,
+      "max": 4.7639
+    },
+    "cpu-prepare-ms": {
+      "p50": 2.2466,
+      "p95": 8.2324,
+      "p99": 15.5842,
+      "max": 72.8238
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 5.2337,
+      "p95": 12.5417,
+      "p99": 19.5299,
+      "max": 78.2548
+    },
+    "frames-wall-above-33.3-ms": 241,
+    "slowest": {
+      "serial": "698",
+      "uploaded-geometry-bytes": "0",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "24.6692",
+      "render-readback-wall-ms": "102.924",
+      "cpu-setup-ms": "0.0567",
+      "cpu-prepare-ms": "72.823797",
+      "cpu-page-index-ms": "0.114487",
+      "cpu-geometry-plan-ms": "0.090421",
+      "cpu-lighting-ms": "71.983927",
+      "cpu-solid-demand-ms": "0.054706",
+      "cpu-solid-trace-ms": "0.027161",
+      "cpu-shadow-plan-ms": "0.214246",
+      "cpu-uploads-ms": "7.9e-05",
+      "cpu-schedule-ms": "0.167468",
+      "cpu-record-ms": "0.103021",
+      "cpu-submit-ms": "0.016245",
+      "cpu-fence-wait-ms": "24.875604",
+      "cpu-history-ms": "0.007824",
+      "cpu-readback-ms": "4.763856",
+      "cpu-retire-ms": "0.086474",
+      "earth-context-tile-requests": "0"
+    }
+  },
+  "shared-orbit-b": {
+    "n": 80,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 8.5271,
+      "p95": 11.2899,
+      "p99": 19.7302,
+      "max": 19.7302
+    },
+    "render-readback-wall-ms": {
+      "p50": 9.9332,
+      "p95": 21.118,
+      "p99": 26.9622,
+      "max": 26.9622
+    },
+    "cpu-fence-wait-ms": {
+      "p50": 8.7218,
+      "p95": 19.947,
+      "p99": 25.8308,
+      "max": 25.8308
+    },
+    "cpu-setup-ms": {
+      "p50": 0.0257,
+      "p95": 0.0361,
+      "p99": 0.0402,
+      "max": 0.0402
+    },
+    "cpu-readback-ms": {
+      "p50": 0.5347,
+      "p95": 0.695,
+      "p99": 1.5504,
+      "max": 1.5504
+    },
+    "cpu-prepare-ms": {
+      "p50": 0.2997,
+      "p95": 0.3466,
+      "p99": 0.4332,
+      "max": 0.4332
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 1.4014,
+      "p95": 8.5953,
+      "p99": 11.2516,
+      "max": 11.2516
+    },
+    "frames-wall-above-33.3-ms": 0,
+    "slowest": {
+      "serial": "77",
+      "uploaded-geometry-bytes": "0",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "17.7202",
+      "render-readback-wall-ms": "26.9622",
+      "cpu-setup-ms": "0.024372",
+      "cpu-prepare-ms": "0.301175",
+      "cpu-page-index-ms": "0.012062",
+      "cpu-geometry-plan-ms": "0.065553",
+      "cpu-lighting-ms": "0.034325",
+      "cpu-solid-demand-ms": "0.00054",
+      "cpu-solid-trace-ms": "0",
+      "cpu-shadow-plan-ms": "0.012745",
+      "cpu-uploads-ms": "9.4e-05",
+      "cpu-schedule-ms": "0.153942",
+      "cpu-record-ms": "0.083651",
+      "cpu-submit-ms": "0.020097",
+      "cpu-fence-wait-ms": "25.830787",
+      "cpu-history-ms": "0.003135",
+      "cpu-readback-ms": "0.478577",
+      "cpu-retire-ms": "0.059696",
+      "earth-context-tile-requests": "0"
+    }
+  },
+  "shared-orbit-a": {
+    "n": 80,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 8.5025,
+      "p95": 8.9957,
+      "p99": 9.0017,
+      "max": 9.0017
+    },
+    "render-readback-wall-ms": {
+      "p50": 9.9668,
+      "p95": 10.4923,
+      "p99": 12.0309,
+      "max": 12.0309
+    },
+    "cpu-fence-wait-ms": {
+      "p50": 8.7286,
+      "p95": 9.1827,
+      "p99": 9.2786,
+      "max": 9.2786
+    },
+    "cpu-setup-ms": {
+      "p50": 0.0199,
+      "p95": 0.0276,
+      "p99": 0.0567,
+      "max": 0.0567
+    },
+    "cpu-readback-ms": {
+      "p50": 0.6343,
+      "p95": 0.8477,
+      "p99": 1.2009,
+      "max": 1.2009
+    },
+    "cpu-prepare-ms": {
+      "p50": 0.2865,
+      "p95": 0.3453,
+      "p99": 1.0453,
+      "max": 1.0453
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 1.4664,
+      "p95": 1.7825,
+      "p99": 3.097,
+      "max": 3.097
+    },
+    "frames-wall-above-33.3-ms": 0,
+    "slowest": {
+      "serial": "6",
+      "uploaded-geometry-bytes": "0",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "8.93392",
+      "render-readback-wall-ms": "12.0309",
+      "cpu-setup-ms": "0.056729",
+      "cpu-prepare-ms": "1.045309",
+      "cpu-page-index-ms": "0.063436",
+      "cpu-geometry-plan-ms": "0.213839",
+      "cpu-lighting-ms": "0.121235",
+      "cpu-solid-demand-ms": "0.001358",
+      "cpu-solid-trace-ms": "0",
+      "cpu-shadow-plan-ms": "0.040762",
+      "cpu-uploads-ms": "0.000152",
+      "cpu-schedule-ms": "0.460794",
+      "cpu-record-ms": "0.212991",
+      "cpu-submit-ms": "0.042383",
+      "cpu-fence-wait-ms": "9.023892",
+      "cpu-history-ms": "0.005098",
+      "cpu-readback-ms": "1.053381",
+      "cpu-retire-ms": "0.093992",
+      "earth-context-tile-requests": "0"
+    }
+  },
+  "shared-coast": {
+    "n": 80,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 23.4632,
+      "p95": 23.8434,
+      "p99": 31.8068,
+      "max": 31.8068
+    },
+    "render-readback-wall-ms": {
+      "p50": 26.5217,
+      "p95": 27.4202,
+      "p99": 36.1271,
+      "max": 36.1271
+    },
+    "cpu-fence-wait-ms": {
+      "p50": 23.6534,
+      "p95": 24.0248,
+      "p99": 31.9451,
+      "max": 31.9451
+    },
+    "cpu-setup-ms": {
+      "p50": 0.0562,
+      "p95": 0.0609,
+      "p99": 0.0826,
+      "max": 0.0826
+    },
+    "cpu-readback-ms": {
+      "p50": 0.5479,
+      "p95": 0.6551,
+      "p99": 0.7724,
+      "max": 0.7724
+    },
+    "cpu-prepare-ms": {
+      "p50": 1.8848,
+      "p95": 2.3847,
+      "p99": 3.0188,
+      "max": 3.0188
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 3.0885,
+      "p95": 3.8341,
+      "p99": 4.5091,
+      "max": 4.5091
+    },
+    "frames-wall-above-33.3-ms": 1,
+    "slowest": {
+      "serial": "6",
+      "uploaded-geometry-bytes": "0",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "31.8068",
+      "render-readback-wall-ms": "36.1271",
+      "cpu-setup-ms": "0.056989",
+      "cpu-prepare-ms": "2.766858",
+      "cpu-page-index-ms": "0.026899",
+      "cpu-geometry-plan-ms": "0.185922",
+      "cpu-lighting-ms": "0.116133",
+      "cpu-solid-demand-ms": "1.158526",
+      "cpu-solid-trace-ms": "0.51189",
+      "cpu-shadow-plan-ms": "0.226398",
+      "cpu-uploads-ms": "0.000166",
+      "cpu-schedule-ms": "0.276887",
+      "cpu-record-ms": "0.159056",
+      "cpu-submit-ms": "0.028355",
+      "cpu-fence-wait-ms": "31.945084",
+      "cpu-history-ms": "0.004778",
+      "cpu-readback-ms": "0.772443",
+      "cpu-retire-ms": "0.053794",
+      "earth-context-tile-requests": "0"
+    }
+  },
+  "synchronized-orbit-a": {
+    "n": 80,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 20.0144,
+      "p95": 29.834,
+      "p99": 32.3888,
+      "max": 32.3888
+    },
+    "render-readback-wall-ms": {
+      "p50": 25.1688,
+      "p95": 33.9675,
+      "p99": 40.5397,
+      "max": 40.5397
+    },
+    "cpu-fence-wait-ms": {
+      "p50": 23.5829,
+      "p95": 32.1943,
+      "p99": 37.529,
+      "max": 37.529
+    },
+    "cpu-setup-ms": {
+      "p50": 0.0301,
+      "p95": 0.0457,
+      "p99": 0.0934,
+      "max": 0.0934
+    },
+    "cpu-readback-ms": {
+      "p50": 0.9913,
+      "p95": 2.1313,
+      "p99": 2.8148,
+      "max": 2.8148
+    },
+    "cpu-prepare-ms": {
+      "p50": 0.4114,
+      "p95": 0.6072,
+      "p99": 0.9952,
+      "max": 0.9952
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 4.7145,
+      "p95": 12.5226,
+      "p99": 13.2088,
+      "max": 13.2088
+    },
+    "frames-wall-above-33.3-ms": 5,
+    "slowest": {
+      "serial": "23",
+      "uploaded-geometry-bytes": "0",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "31.8862",
+      "render-readback-wall-ms": "40.5397",
+      "cpu-setup-ms": "0.029125",
+      "cpu-prepare-ms": "0.444013",
+      "cpu-page-index-ms": "0.01696",
+      "cpu-geometry-plan-ms": "0.103921",
+      "cpu-lighting-ms": "0.041472",
+      "cpu-solid-demand-ms": "0.000369",
+      "cpu-solid-trace-ms": "0",
+      "cpu-shadow-plan-ms": "0.019173",
+      "cpu-uploads-ms": "5.6e-05",
+      "cpu-schedule-ms": "0.193103",
+      "cpu-record-ms": "0.088548",
+      "cpu-submit-ms": "0.019387",
+      "cpu-fence-wait-ms": "37.467301",
+      "cpu-history-ms": "0.005382",
+      "cpu-readback-ms": "2.14019",
+      "cpu-retire-ms": "0.146393",
+      "earth-context-tile-requests": "0"
+    },
+    "common-window-seconds": 2.867,
+    "first-serial": "16",
+    "last-serial": "95"
+  },
+  "synchronized-orbit-b": {
+    "n": 84,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 18.2885,
+      "p95": 27.698,
+      "p99": 29.3328,
+      "max": 29.3328
+    },
+    "render-readback-wall-ms": {
+      "p50": 23.1665,
+      "p95": 32.5573,
+      "p99": 33.847,
+      "max": 33.847
+    },
+    "cpu-fence-wait-ms": {
+      "p50": 21.1875,
+      "p95": 30.7743,
+      "p99": 31.8186,
+      "max": 31.8186
+    },
+    "cpu-setup-ms": {
+      "p50": 0.0302,
+      "p95": 0.0471,
+      "p99": 0.0542,
+      "max": 0.0542
+    },
+    "cpu-readback-ms": {
+      "p50": 0.9236,
+      "p95": 1.5396,
+      "p99": 1.7899,
+      "max": 1.7899
+    },
+    "cpu-prepare-ms": {
+      "p50": 0.417,
+      "p95": 0.5567,
+      "p99": 0.8428,
+      "max": 0.8428
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 4.4839,
+      "p95": 12.7243,
+      "p99": 18.4602,
+      "max": 18.4602
+    },
+    "frames-wall-above-33.3-ms": 2,
+    "slowest": {
+      "serial": "17",
+      "uploaded-geometry-bytes": "0",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "25.3205",
+      "render-readback-wall-ms": "33.847",
+      "cpu-setup-ms": "0.033346",
+      "cpu-prepare-ms": "0.517545",
+      "cpu-page-index-ms": "0.021872",
+      "cpu-geometry-plan-ms": "0.116844",
+      "cpu-lighting-ms": "0.048146",
+      "cpu-solid-demand-ms": "0.000435",
+      "cpu-solid-trace-ms": "0",
+      "cpu-shadow-plan-ms": "0.022675",
+      "cpu-uploads-ms": "7.3e-05",
+      "cpu-schedule-ms": "0.244225",
+      "cpu-record-ms": "0.120831",
+      "cpu-submit-ms": "0.024594",
+      "cpu-fence-wait-ms": "31.818641",
+      "cpu-history-ms": "0.004901",
+      "cpu-readback-ms": "0.939359",
+      "cpu-retire-ms": "0.118381",
+      "earth-context-tile-requests": "0"
+    },
+    "common-window-seconds": 2.867,
+    "first-serial": "17",
+    "last-serial": "100"
+  },
+  "synchronized-coast": {
+    "n": 42,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 46.7303,
+      "p95": 56.6636,
+      "p99": 62.2467,
+      "max": 62.2467
+    },
+    "render-readback-wall-ms": {
+      "p50": 55.5862,
+      "p95": 66.433,
+      "p99": 72.3841,
+      "max": 72.3841
+    },
+    "cpu-fence-wait-ms": {
+      "p50": 52.0272,
+      "p95": 62.8276,
+      "p99": 68.7116,
+      "max": 68.7116
+    },
+    "cpu-setup-ms": {
+      "p50": 0.0673,
+      "p95": 0.1057,
+      "p99": 0.1205,
+      "max": 0.1205
+    },
+    "cpu-readback-ms": {
+      "p50": 0.9493,
+      "p95": 1.4407,
+      "p99": 2.9354,
+      "max": 2.9354
+    },
+    "cpu-prepare-ms": {
+      "p50": 2.0351,
+      "p95": 2.7576,
+      "p99": 2.812,
+      "max": 2.812
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 8.7279,
+      "p95": 13.3888,
+      "p99": 15.0031,
+      "max": 15.0031
+    },
+    "frames-wall-above-33.3-ms": 42,
+    "slowest": {
+      "serial": "46",
+      "uploaded-geometry-bytes": "0",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "62.2467",
+      "render-readback-wall-ms": "72.3841",
+      "cpu-setup-ms": "0.05449",
+      "cpu-prepare-ms": "1.896311",
+      "cpu-page-index-ms": "0.024521",
+      "cpu-geometry-plan-ms": "0.12654",
+      "cpu-lighting-ms": "0.062331",
+      "cpu-solid-demand-ms": "1.012268",
+      "cpu-solid-trace-ms": "0.332949",
+      "cpu-shadow-plan-ms": "0.078972",
+      "cpu-uploads-ms": "4.4e-05",
+      "cpu-schedule-ms": "0.219027",
+      "cpu-record-ms": "0.109957",
+      "cpu-submit-ms": "0.017282",
+      "cpu-fence-wait-ms": "68.711564",
+      "cpu-history-ms": "0.010208",
+      "cpu-readback-ms": "1.30828",
+      "cpu-retire-ms": "0.049589",
+      "earth-context-tile-requests": "0"
+    },
+    "common-window-seconds": 2.867,
+    "first-serial": "15",
+    "last-serial": "56"
+  },
+  "descent-orbit": {
+    "n": 288,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 23.2629,
+      "p95": 35.8597,
+      "p99": 39.2943,
+      "max": 45.3567
+    },
+    "render-readback-wall-ms": {
+      "p50": 31.0112,
+      "p95": 45.5571,
+      "p99": 48.5017,
+      "max": 90.6544
+    },
+    "cpu-fence-wait-ms": {
+      "p50": 23.5308,
+      "p95": 36.1244,
+      "p99": 39.568,
+      "max": 45.5836
+    },
+    "cpu-setup-ms": {
+      "p50": 0.0615,
+      "p95": 0.188,
+      "p99": 0.2088,
+      "max": 2.8248
+    },
+    "cpu-readback-ms": {
+      "p50": 0.9825,
+      "p95": 1.3362,
+      "p99": 2.3959,
+      "max": 2.5957
+    },
+    "cpu-prepare-ms": {
+      "p50": 3.7356,
+      "p95": 8.0251,
+      "p99": 10.006,
+      "max": 15.096
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 7.1406,
+      "p95": 13.0323,
+      "p99": 17.1574,
+      "max": 45.2977
+    },
+    "frames-wall-above-33.3-ms": 96,
+    "slowest": {
+      "serial": "225",
+      "uploaded-geometry-bytes": "101035872",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "45.3567",
+      "render-readback-wall-ms": "90.6544",
+      "cpu-setup-ms": "0.187086",
+      "cpu-prepare-ms": "7.240248",
+      "cpu-page-index-ms": "1.101219",
+      "cpu-geometry-plan-ms": "0.265599",
+      "cpu-lighting-ms": "0.825623",
+      "cpu-solid-demand-ms": "0.119124",
+      "cpu-solid-trace-ms": "0.054561",
+      "cpu-shadow-plan-ms": "0.085953",
+      "cpu-uploads-ms": "32.753406",
+      "cpu-schedule-ms": "0.256114",
+      "cpu-record-ms": "0.16494",
+      "cpu-submit-ms": "0.019745",
+      "cpu-fence-wait-ms": "45.583642",
+      "cpu-history-ms": "0.008751",
+      "cpu-readback-ms": "0.822856",
+      "cpu-retire-ms": "3.609843",
+      "earth-context-tile-requests": "0"
+    }
+  },
+  "descent-cloud-crossing": {
+    "n": 132,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 24.2647,
+      "p95": 61.7347,
+      "p99": 69.8123,
+      "max": 71.564
+    },
+    "render-readback-wall-ms": {
+      "p50": 31.184,
+      "p95": 68.44,
+      "p99": 75.4974,
+      "max": 76.2027
+    },
+    "cpu-fence-wait-ms": {
+      "p50": 24.5372,
+      "p95": 62.0735,
+      "p99": 69.8802,
+      "max": 71.8184
+    },
+    "cpu-setup-ms": {
+      "p50": 0.0795,
+      "p95": 0.1373,
+      "p99": 0.1539,
+      "max": 0.1692
+    },
+    "cpu-readback-ms": {
+      "p50": 0.9882,
+      "p95": 1.9652,
+      "p99": 2.1652,
+      "max": 2.2683
+    },
+    "cpu-prepare-ms": {
+      "p50": 2.1404,
+      "p95": 7.8456,
+      "p99": 11.7135,
+      "max": 15.8508
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 5.0821,
+      "p95": 10.8188,
+      "p99": 15.7851,
+      "max": 19.4553
+    },
+    "frames-wall-above-33.3-ms": 65,
+    "slowest": {
+      "serial": "369",
+      "uploaded-geometry-bytes": "288568",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "67.2716",
+      "render-readback-wall-ms": "76.2027",
+      "cpu-setup-ms": "0.11827",
+      "cpu-prepare-ms": "5.341904",
+      "cpu-page-index-ms": "1.455181",
+      "cpu-geometry-plan-ms": "0.312942",
+      "cpu-lighting-ms": "1.037375",
+      "cpu-solid-demand-ms": "0.128437",
+      "cpu-solid-trace-ms": "0.049174",
+      "cpu-shadow-plan-ms": "0.465034",
+      "cpu-uploads-ms": "0.018848",
+      "cpu-schedule-ms": "0.375943",
+      "cpu-record-ms": "0.242703",
+      "cpu-submit-ms": "0.022448",
+      "cpu-fence-wait-ms": "67.379127",
+      "cpu-history-ms": "0.012074",
+      "cpu-readback-ms": "1.161292",
+      "cpu-retire-ms": "1.519377",
+      "earth-context-tile-requests": "0"
+    }
+  },
+  "descent-coastal-hills": {
+    "n": 156,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 18.3013,
+      "p95": 29.198,
+      "p99": 31.5277,
+      "max": 32.8746
+    },
+    "render-readback-wall-ms": {
+      "p50": 23.676,
+      "p95": 41.0787,
+      "p99": 44.3178,
+      "max": 50.5303
+    },
+    "cpu-fence-wait-ms": {
+      "p50": 18.5543,
+      "p95": 29.5475,
+      "p99": 31.7183,
+      "max": 33.2195
+    },
+    "cpu-setup-ms": {
+      "p50": 0.0744,
+      "p95": 0.151,
+      "p99": 0.1713,
+      "max": 0.2358
+    },
+    "cpu-readback-ms": {
+      "p50": 0.9377,
+      "p95": 1.2459,
+      "p99": 1.5757,
+      "max": 2.3176
+    },
+    "cpu-prepare-ms": {
+      "p50": 2.8731,
+      "p95": 9.2592,
+      "p99": 10.8484,
+      "max": 15.5842
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 5.6287,
+      "p95": 12.9785,
+      "p99": 20.0913,
+      "max": 20.1955
+    },
+    "frames-wall-above-33.3-ms": 27,
+    "slowest": {
+      "serial": "473",
+      "uploaded-geometry-bytes": "4889276",
+      "uploaded-texture-bytes": "6815744",
+      "gpu-ms": "30.3348",
+      "render-readback-wall-ms": "50.5303",
+      "cpu-setup-ms": "0.077945",
+      "cpu-prepare-ms": "15.584167",
+      "cpu-page-index-ms": "4.831642",
+      "cpu-geometry-plan-ms": "0.120222",
+      "cpu-lighting-ms": "2.305516",
+      "cpu-solid-demand-ms": "0.082529",
+      "cpu-solid-trace-ms": "0.026981",
+      "cpu-shadow-plan-ms": "0.326476",
+      "cpu-uploads-ms": "0.731512",
+      "cpu-schedule-ms": "0.312273",
+      "cpu-record-ms": "0.401642",
+      "cpu-submit-ms": "0.025308",
+      "cpu-fence-wait-ms": "30.922328",
+      "cpu-history-ms": "0.013007",
+      "cpu-readback-ms": "1.575745",
+      "cpu-retire-ms": "0.875714",
+      "earth-context-tile-requests": "112"
+    }
+  },
+  "descent-approach-ship": {
+    "n": 193,
+    "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "size": "1920 1080",
+    "gpu-ms": {
+      "p50": 21.5441,
+      "p95": 35.9224,
+      "p99": 38.1655,
+      "max": 38.5389
+    },
+    "render-readback-wall-ms": {
+      "p50": 25.5004,
+      "p95": 40.9433,
+      "p99": 100.034,
+      "max": 102.924
+    },
+    "cpu-fence-wait-ms": {
+      "p50": 21.8165,
+      "p95": 36.1115,
+      "p99": 38.4605,
+      "max": 38.7072
+    },
+    "cpu-setup-ms": {
+      "p50": 0.0781,
+      "p95": 0.136,
+      "p99": 0.1629,
+      "max": 0.1657
+    },
+    "cpu-readback-ms": {
+      "p50": 1.0612,
+      "p95": 1.3211,
+      "p99": 4.4837,
+      "max": 4.7639
+    },
+    "cpu-prepare-ms": {
+      "p50": 1.3716,
+      "p95": 8.6077,
+      "p99": 69.4918,
+      "max": 72.8238
+    },
+    "paired-wall-minus-gpu-ms": {
+      "p50": 3.4628,
+      "p95": 11.4358,
+      "p99": 74.7409,
+      "max": 78.2548
+    },
+    "frames-wall-above-33.3-ms": 53,
+    "slowest": {
+      "serial": "698",
+      "uploaded-geometry-bytes": "0",
+      "uploaded-texture-bytes": "0",
+      "gpu-ms": "24.6692",
+      "render-readback-wall-ms": "102.924",
+      "cpu-setup-ms": "0.0567",
+      "cpu-prepare-ms": "72.823797",
+      "cpu-page-index-ms": "0.114487",
+      "cpu-geometry-plan-ms": "0.090421",
+      "cpu-lighting-ms": "71.983927",
+      "cpu-solid-demand-ms": "0.054706",
+      "cpu-solid-trace-ms": "0.027161",
+      "cpu-shadow-plan-ms": "0.214246",
+      "cpu-uploads-ms": "7.9e-05",
+      "cpu-schedule-ms": "0.167468",
+      "cpu-record-ms": "0.103021",
+      "cpu-submit-ms": "0.016245",
+      "cpu-fence-wait-ms": "24.875604",
+      "cpu-history-ms": "0.007824",
+      "cpu-readback-ms": "4.763856",
+      "cpu-retire-ms": "0.086474",
+      "earth-context-tile-requests": "0"
+    }
+  }
+}

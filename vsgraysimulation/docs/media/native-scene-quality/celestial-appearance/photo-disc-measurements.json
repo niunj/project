@@ -1,0 +1,81 @@
+{
+  "reference": "solar-distance-dumitriu.jpg",
+  "photo_method": "Circle fits to top and bottom red-channel limb crossings.",
+  "photo_sweep": [
+    {
+      "threshold_red_u8": 25,
+      "near_xy_radius_px": [
+        1439.7494969522497,
+        1395.5742743070643,
+        1182.5520309188175
+      ],
+      "far_xy_radius_px": [
+        1440.768528206748,
+        1402.0839903047654,
+        1148.580293996325
+      ],
+      "ratio": 1.029577154596909
+    },
+    {
+      "threshold_red_u8": 40,
+      "near_xy_radius_px": [
+        1439.398458304342,
+        1395.5866664784583,
+        1181.5241473808576
+      ],
+      "far_xy_radius_px": [
+        1440.7511837841412,
+        1402.1002124146585,
+        1148.3676737424394
+      ],
+      "ratio": 1.0288726985237784
+    },
+    {
+      "threshold_red_u8": 65,
+      "near_xy_radius_px": [
+        1439.1381472154537,
+        1395.4849841038717,
+        1180.288736592602
+      ],
+      "far_xy_radius_px": [
+        1440.688802002553,
+        1402.104408529954,
+        1148.1121721707943
+      ],
+      "ratio": 1.0280256278103643
+    },
+    {
+      "threshold_red_u8": 90,
+      "near_xy_radius_px": [
+        1439.0876331192312,
+        1395.2187922450305,
+        1179.0509077861884
+      ],
+      "far_xy_radius_px": [
+        1440.610379985759,
+        1402.0692879365533,
+        1148.0196841493614
+      ],
+      "ratio": 1.0270302191375926
+    }
+  ],
+  "captures": {
+    "near": {
+      "center_xy_and_equivalent_radius_px": [
+        959.5,
+        539.5,
+        83.78167824843898
+      ],
+      "display_gray_threshold_u8": 192.9189
+    },
+    "far": {
+      "center_xy_and_equivalent_radius_px": [
+        959.5,
+        539.5,
+        81.04716411626445
+      ],
+      "display_gray_threshold_u8": 190.3487
+    }
+  },
+  "engine_ratio": 1.0337397879616341
+}

@@ -1,0 +1,287 @@
+{
+  "1623": {
+    "clear": {
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "utc": "2026 9 26 11.2194444444",
+      "clip": "-1.53489149 5.53012657 -1.80449644e-09 0.902248263 0 -13.1442471 -7.87883925e-10 0.393941969 7.89633131 1.07494783 -3.50758644e-10 0.175379321 -38671.4375 108782.312 0.0999727398 13627.6396",
+      "size": "1920 1080",
+      "exposure": "7000",
+      "sun": "-0.925427973 -0.352520794 -0.13896811",
+      "moon": "0.904165268 0.401676208 0.145400807",
+      "moon-phase": "0.999276221",
+      "visibility-m": "18000",
+      "cloud-base-m": "2150",
+      "cloud-top-m": "4300",
+      "rain-mm-hour": "0",
+      "snow-mm-hour": "0",
+      "binary_sha256": "21d31da4e97a989792923b0debd94be45990826400779cd0d1991127001867f7",
+      "scene_sha256": "99fd46a42db4e158f3d07735447d0bbe936e70e7915d4b88e88eebd2c242ecfe",
+      "weather": {
+        "label": "同空气无云",
+        "cover": 0.0,
+        "overcast": 0.0,
+        "visibility": 18000,
+        "humidity": 0.84,
+        "base": 2150,
+        "top": 4300,
+        "rain": 0,
+        "snow": 0,
+        "wetness": 0,
+        "snow_cover": 0
+      },
+      "projected_centre_px": [
+        729.3131440725186,
+        472.89423344827327
+      ],
+      "core_linear_Y": 0.024042478179931638,
+      "annulus_linear_Y": 2.3040175437927243e-06,
+      "core_to_annulus": 10435.023919285992,
+      "inner_to_outer_limb": 13486.827701461649,
+      "disc_radius_deg": 0.2635149949354623,
+      "core_linear_RGB": [
+        0.0305938720703125,
+        0.02297210693359375,
+        0.015354156494140625
+      ],
+      "core_px": 692,
+      "annulus_px": 13719
+    },
+    "overcast": {
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "utc": "2026 9 26 11.2194444444",
+      "clip": "-1.53489149 5.53012657 -1.80449644e-09 0.902248263 0 -13.1442471 -7.87883925e-10 0.393941969 7.89633131 1.07494783 -3.50758644e-10 0.175379321 -38671.4375 108782.312 0.0999727398 13627.6396",
+      "size": "1920 1080",
+      "exposure": "7000",
+      "sun": "-0.925427973 -0.352520794 -0.13896811",
+      "moon": "0.904165268 0.401676208 0.145400807",
+      "moon-phase": "0.999276221",
+      "visibility-m": "18000",
+      "cloud-base-m": "2150",
+      "cloud-top-m": "4300",
+      "rain-mm-hour": "0",
+      "snow-mm-hour": "0",
+      "binary_sha256": "21d31da4e97a989792923b0debd94be45990826400779cd0d1991127001867f7",
+      "scene_sha256": "99fd46a42db4e158f3d07735447d0bbe936e70e7915d4b88e88eebd2c242ecfe",
+      "weather": {
+        "label": "阴天",
+        "cover": 0.96,
+        "overcast": 0.97,
+        "visibility": 18000,
+        "humidity": 0.84,
+        "base": 2150,
+        "top": 4300,
+        "rain": 0,
+        "snow": 0,
+        "wetness": 0,
+        "snow_cover": 0
+      },
+      "projected_centre_px": [
+        729.3131440725186,
+        472.89423344827327
+      ],
+      "core_linear_Y": 2.4534225463867187e-06,
+      "annulus_linear_Y": 2.291584014892578e-06,
+      "core_to_annulus": 1.0706229972117025,
+      "inner_to_outer_limb": 1.0,
+      "disc_radius_deg": 0.2635149949354623,
+      "core_linear_RGB": [
+        2.086162567138672e-06,
+        2.5033950805664062e-06,
+        3.039836883544922e-06
+      ],
+      "core_px": 692,
+      "annulus_px": 13719
+    },
+    "cloud_disc_excess_relative_to_clear": 6.732003287536326e-06
+  },
+  "3200": {
+    "clear": {
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "utc": "2026 9 26 11.2194444444",
+      "clip": "-1.53489149 5.53012657 -1.80449644e-09 0.902248263 0 -13.1442471 -7.87883869e-10 0.393941939 7.89633131 1.07494771 -3.50758644e-10 0.175379321 -38671.4375 129508.422 0.0999739841 13006.4639",
+      "size": "1920 1080",
+      "exposure": "7000",
+      "sun": "-0.925427973 -0.352520794 -0.13896811",
+      "moon": "0.904166818 0.401672691 0.145401046",
+      "moon-phase": "0.99927634",
+      "visibility-m": "18000",
+      "cloud-base-m": "2150",
+      "cloud-top-m": "4300",
+      "rain-mm-hour": "0",
+      "snow-mm-hour": "0",
+      "binary_sha256": "21d31da4e97a989792923b0debd94be45990826400779cd0d1991127001867f7",
+      "scene_sha256": "99fd46a42db4e158f3d07735447d0bbe936e70e7915d4b88e88eebd2c242ecfe",
+      "weather": {
+        "label": "同空气无云",
+        "cover": 0.0,
+        "overcast": 0.0,
+        "visibility": 18000,
+        "humidity": 0.84,
+        "base": 2150,
+        "top": 4300,
+        "rain": 0,
+        "snow": 0,
+        "wetness": 0,
+        "snow_cover": 0
+      },
+      "projected_centre_px": [
+        729.3126815307284,
+        472.92397192499374
+      ],
+      "core_linear_Y": 0.025144061279296873,
+      "annulus_linear_Y": 1.3422131538391113e-06,
+      "core_to_annulus": 18733.28480456156,
+      "inner_to_outer_limb": 23469.386015201995,
+      "disc_radius_deg": 0.2635154217890197,
+      "core_linear_RGB": [
+        0.0313720703125,
+        0.02410888671875,
+        0.0170745849609375
+      ],
+      "core_px": 691,
+      "annulus_px": 13722
+    },
+    "overcast": {
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "utc": "2026 9 26 11.2194444444",
+      "clip": "-1.53489149 5.53012657 -1.80449644e-09 0.902248263 0 -13.1442471 -7.87883869e-10 0.393941939 7.89633131 1.07494771 -3.50758644e-10 0.175379321 -38671.4375 129508.422 0.0999739841 13006.4639",
+      "size": "1920 1080",
+      "exposure": "7000",
+      "sun": "-0.925427973 -0.352520794 -0.13896811",
+      "moon": "0.904166818 0.401672691 0.145401046",
+      "moon-phase": "0.99927634",
+      "visibility-m": "18000",
+      "cloud-base-m": "2150",
+      "cloud-top-m": "4300",
+      "rain-mm-hour": "0",
+      "snow-mm-hour": "0",
+      "binary_sha256": "21d31da4e97a989792923b0debd94be45990826400779cd0d1991127001867f7",
+      "scene_sha256": "99fd46a42db4e158f3d07735447d0bbe936e70e7915d4b88e88eebd2c242ecfe",
+      "weather": {
+        "label": "阴天",
+        "cover": 0.96,
+        "overcast": 0.97,
+        "visibility": 18000,
+        "humidity": 0.84,
+        "base": 2150,
+        "top": 4300,
+        "rain": 0,
+        "snow": 0,
+        "wetness": 0,
+        "snow_cover": 0
+      },
+      "projected_centre_px": [
+        729.3126815307284,
+        472.92397192499374
+      ],
+      "core_linear_Y": 5.71380853652954e-06,
+      "annulus_linear_Y": 5.71380853652954e-06,
+      "core_to_annulus": 1.0,
+      "inner_to_outer_limb": 1.0,
+      "disc_radius_deg": 0.2635154217890197,
+      "core_linear_RGB": [
+        4.351139068603516e-06,
+        5.841255187988281e-06,
+        8.463859558105469e-06
+      ],
+      "core_px": 691,
+      "annulus_px": 13722
+    },
+    "cloud_disc_excess_relative_to_clear": 0.0
+  },
+  "5200": {
+    "clear": {
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "utc": "2026 9 26 11.2194444444",
+      "clip": "-1.53489149 5.53012657 -1.80449644e-09 0.902248263 0 -13.1442471 -7.87883869e-10 0.393941939 7.89633131 1.07494771 -3.50758644e-10 0.175379321 -38671.4375 155796.922 0.0999755561 12218.5801",
+      "size": "1920 1080",
+      "exposure": "7000",
+      "sun": "-0.925427973 -0.352520823 -0.13896811",
+      "moon": "0.904168725 0.401668251 0.145401359",
+      "moon-phase": "0.999276459",
+      "visibility-m": "18000",
+      "cloud-base-m": "2150",
+      "cloud-top-m": "4300",
+      "rain-mm-hour": "0",
+      "snow-mm-hour": "0",
+      "binary_sha256": "21d31da4e97a989792923b0debd94be45990826400779cd0d1991127001867f7",
+      "scene_sha256": "99fd46a42db4e158f3d07735447d0bbe936e70e7915d4b88e88eebd2c242ecfe",
+      "weather": {
+        "label": "同空气无云",
+        "cover": 0.0,
+        "overcast": 0.0,
+        "visibility": 18000,
+        "humidity": 0.84,
+        "base": 2150,
+        "top": 4300,
+        "rain": 0,
+        "snow": 0,
+        "wetness": 0,
+        "snow_cover": 0
+      },
+      "projected_centre_px": [
+        729.3122501284182,
+        472.9613828232357
+      ],
+      "core_linear_Y": 0.02623856506347656,
+      "annulus_linear_Y": 1.0315179824829102e-06,
+      "core_to_annulus": 25436.84696637004,
+      "inner_to_outer_limb": 32490.494579914477,
+      "disc_radius_deg": 0.2635159821417434,
+      "core_linear_RGB": [
+        0.032073974609375,
+        0.025238037109375,
+        0.0189666748046875
+      ],
+      "core_px": 691,
+      "annulus_px": 13716
+    },
+    "overcast": {
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "utc": "2026 9 26 11.2194444444",
+      "clip": "-1.53489149 5.53012657 -1.80449644e-09 0.902248263 0 -13.1442471 -7.87883869e-10 0.393941939 7.89633131 1.07494771 -3.50758644e-10 0.175379321 -38671.4375 155796.922 0.0999755561 12218.5801",
+      "size": "1920 1080",
+      "exposure": "7000",
+      "sun": "-0.925427973 -0.352520823 -0.13896811",
+      "moon": "0.904168725 0.401668251 0.145401359",
+      "moon-phase": "0.999276459",
+      "visibility-m": "18000",
+      "cloud-base-m": "2150",
+      "cloud-top-m": "4300",
+      "rain-mm-hour": "0",
+      "snow-mm-hour": "0",
+      "binary_sha256": "21d31da4e97a989792923b0debd94be45990826400779cd0d1991127001867f7",
+      "scene_sha256": "99fd46a42db4e158f3d07735447d0bbe936e70e7915d4b88e88eebd2c242ecfe",
+      "weather": {
+        "label": "阴天",
+        "cover": 0.96,
+        "overcast": 0.97,
+        "visibility": 18000,
+        "humidity": 0.84,
+        "base": 2150,
+        "top": 4300,
+        "rain": 0,
+        "snow": 0,
+        "wetness": 0,
+        "snow_cover": 0
+      },
+      "projected_centre_px": [
+        729.3122501284182,
+        472.9613828232357
+      ],
+      "core_linear_Y": 0.02623856506347656,
+      "annulus_linear_Y": 1.0315179824829102e-06,
+      "core_to_annulus": 25436.84696637004,
+      "inner_to_outer_limb": 32490.494579914477,
+      "disc_radius_deg": 0.2635159821417434,
+      "core_linear_RGB": [
+        0.032073974609375,
+        0.025238037109375,
+        0.0189666748046875
+      ],
+      "core_px": 691,
+      "annulus_px": 13716
+    },
+    "cloud_disc_excess_relative_to_clear": 1.0
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "units": "8-bit displayed luma",
+  "frames": 49,
+  "mean-absolute-error": {
+    "median": 0.05070987716317177,
+    "p95": 0.05520592182874679,
+    "max": 0.056578412652015686
+  },
+  "error-temporal-second-difference": {
+    "median": 0.1520756185054779,
+    "p95": 0.1634576067328453,
+    "max": 0.16722559928894043
+  },
+  "rms-gradient-on-reference-edges": {
+    "median": 0.9311572909355164,
+    "p95": 0.942161476612091,
+    "max": 0.9423800110816956
+  }
+}
