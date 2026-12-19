@@ -1,0 +1,139 @@
+[
+  {
+    "source": "docs/media/native-scene-quality/taipei-orbit/taipei-day.mp4",
+    "archived": "视频资料/01-地球白天.mp4",
+    "bytes": 4576880,
+    "sha256": "da2d42479c107480148ea0ce5ce8908e6c47f38f807f470d989d02d2227badc8",
+    "video": {
+      "programs": [],
+      "streams": [
+        {
+          "codec_name": "h264",
+          "width": 1920,
+          "height": 1080
+        }
+      ],
+      "format": {
+        "duration": "12.042000"
+      }
+    }
+  },
+  {
+    "source": "docs/media/native-scene-quality/taipei-orbit/taipei-descent.mp4",
+    "archived": "视频资料/02-高空下降.mp4",
+    "bytes": 34540962,
+    "sha256": "65c14906c86df96fb2313c6a9116edc33d05b8d89c0146506a323302db03a06c",
+    "video": {
+      "programs": [],
+      "streams": [
+        {
+          "codec_name": "h264",
+          "width": 1920,
+          "height": 1080
+        }
+      ],
+      "format": {
+        "duration": "32.042000"
+      }
+    }
+  },
+  {
+    "source": "docs/media/native-scene-quality/taipei-orbit/cloud-crossing/taipei-descent-comparison.mp4",
+    "archived": "视频资料/03-穿云对比.mp4",
+    "bytes": 53300940,
+    "sha256": "c2a309b041cc191d0a400ecfd960d6b4f5fe7934267de4b1a70d9d3c5fbceb7e",
+    "video": {
+      "programs": [],
+      "streams": [
+        {
+          "codec_name": "h264",
+          "width": 3840,
+          "height": 1080
+        }
+      ],
+      "format": {
+        "duration": "32.042000"
+      }
+    }
+  },
+  {
+    "source": "docs/media/native-scene-quality/taipei-orbit/taipei-sea-flyby.mp4",
+    "archived": "视频资料/04-海面飞行.mp4",
+    "bytes": 41301423,
+    "sha256": "6a5e0a0ff1df7245d1af440ad3c634c7212f832420bf4e9f1008ba3a76acfbfe",
+    "video": {
+      "programs": [],
+      "streams": [
+        {
+          "codec_name": "h264",
+          "width": 1920,
+          "height": 1080
+        }
+      ],
+      "format": {
+        "duration": "48.042000"
+      }
+    }
+  },
+  {
+    "source": "docs/media/native-scene-quality/taipei-orbit/coastal-dusk.mp4",
+    "archived": "视频资料/05-海岸黄昏.mp4",
+    "bytes": 34487782,
+    "sha256": "b2b7838ae9cbe272763765489fb9458c0fd53a61fd0ab5ff5b2b539fb1534396",
+    "video": {
+      "programs": [],
+      "streams": [
+        {
+          "codec_name": "h264",
+          "width": 1920,
+          "height": 1080
+        }
+      ],
+      "format": {
+        "duration": "46.542000"
+      }
+    }
+  },
+  {
+    "source": "docs/media/native-scene-quality/taipei-orbit/orbit-storyboard.jpg",
+    "archived": "视频资料/地球飞行分镜.jpg",
+    "bytes": 139829,
+    "sha256": "c5c03dcc4454cbd394d00d8452b09c75d33a8d8566bf1f127e4df6d7a54fdfd4"
+  },
+  {
+    "source": "docs/media/native-scene-quality/taipei-orbit/low-cloud-comparison.jpg",
+    "archived": "视频资料/低云对比.jpg",
+    "bytes": 226428,
+    "sha256": "5f09abab2117e9307f82fa0c78f4d09b6fd721ae04f88eacbf0ceb266eb14881"
+  },
+  {
+    "source": "docs/media/native-scene-quality/celestial-appearance/lunar-phases.jpg",
+    "archived": "视频资料/月相效果.jpg",
+    "bytes": 69660,
+    "sha256": "efcdbcc7e4e9cccc17a658c3c50c9c6ffa84e413b0e3c1849e20350a2a4b8016"
+  },
+  {
+    "source": "docs/media/native-scene-quality/celestial-appearance/seasonal-sky.jpg",
+    "archived": "视频资料/季节天空.jpg",
+    "bytes": 112164,
+    "sha256": "55230ba136c71eed3634bcb55c9fa60f0fc00c103f208eccb9eaf8b9cf074569"
+  },
+  {
+    "source": "docs/media/native-scene-quality/celestial-appearance/weather-wide.jpg",
+    "archived": "视频资料/天气与日月效果.jpg",
+    "bytes": 216498,
+    "sha256": "0eaef3ef30fcbd5e1b34792dafa4bc20e088cd601cc866ce92f284255b4e5d34"
+  },
+  {
+    "source": "docs/media/native-scene-quality/celestial-appearance/sun-ice-1080p.png",
+    "archived": "视频资料/太阳与冰晶晕.png",
+    "bytes": 521896,
+    "sha256": "ea55d0e10cd3835f3512886c2133236fe9cbeb7043f3f274243ef5a8626e7dd8"
+  },
+  {
+    "source": "docs/media/native-scene-quality/celestial-appearance/moon-ice-1080p.png",
+    "archived": "视频资料/月亮与冰晶晕.png",
+    "bytes": 320693,
+    "sha256": "dcbff82a86ac3a094a5e98dbce77c84b75db5b840a15f778d4a493b490f92513"
+  }
+]
