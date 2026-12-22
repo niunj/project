@@ -11,6 +11,10 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <map>
 #include <mutex>
 #include <string>
@@ -30,9 +34,12 @@ constexpr size_t rolloverBytes=320u*1024u*1024u;
 constexpr size_t headerBytes=sizeof(VkPipelineCacheHeaderVersionOne);
 struct Cache {
     VkPipelineCache handle{};
+    VkPhysicalDeviceProperties gpu{};
     fs::path path;
     size_t loaded=0;
     uint64_t loadedHash=0;
+    struct Saved {size_t size;uint64_t hash;};
+    std::future<Saved> writing;
 };
 struct Registry {
     std::mutex mutex;
@@ -81,28 +88,89 @@ std::vector<char> load(const fs::path& file,const VkPhysicalDeviceProperties& gp
     return bytes;
 }
 
-void save(VkDevice device,Cache& cache,bool growthOnly=false) {
-    size_t size=0;
-    if(vkGetPipelineCacheData(device,cache.handle,&size,nullptr)!=VK_SUCCESS)return;
-    if(profile())std::fprintf(stderr,"voxel pipeline cache loaded=%zu exported=%zu bytes\n",cache.loaded,size);
-    // Some drivers implement a private disk cache and export only the header.
-    if(cache.path.empty()||size<=headerBytes||size>maxBytes||size<cache.loaded)return;
-    if(growthOnly&&size==cache.loaded)return;
-    std::vector<char> bytes(size);
-    if(vkGetPipelineCacheData(device,cache.handle,&size,bytes.data())!=VK_SUCCESS||size<=headerBytes)return;
-    bytes.resize(size);
+// Only host bytes leave the device thread. Bound staging to one outstanding
+// export per device. A later batch or close will collect any skipped growth.
+// A second process can add material variants while an Earth viewport is
+// open. Serialize only file publication, never pipeline creation or drawing.
+// A stale checkpoint defers reconciliation until device shutdown.
+struct WriterLock {
+    explicit WriterLock(const fs::path& path) {
+        fs::create_directories(path.parent_path());
+        fd=::open((path.string()+".lock").c_str(),O_CREAT|O_RDWR|O_CLOEXEC,0600);
+        if(fd>=0&&::flock(fd,LOCK_EX)!=0){::close(fd);fd=-1;}
+    }
+    ~WriterLock(){if(fd>=0)::close(fd);}
+    WriterLock(const WriterLock&)=delete;
+    int fd=-1;
+};
+bool changedOnDisk(const fs::path& path,uint64_t expected) {
+    std::ifstream in(path,std::ios::binary|std::ios::ate);
+    if(!in||in.tellg()<=std::streamoff(headerBytes+8)||in.tellg()>std::streamoff(rolloverBytes+8))return false;
+    in.seekg(-8,std::ios::end);
+    uint64_t hash=0;
+    return in.read(reinterpret_cast<char*>(&hash),8)&&hash!=expected;
+}
+Cache::Saved persist(fs::path path,std::vector<char> bytes) {
     const auto checksum=fingerprint(bytes);
-    if(size==cache.loaded&&checksum==cache.loadedHash)return;
-    fs::create_directories(cache.path.parent_path());
-    auto temp=cache.path;
-    temp+="."+std::to_string(Clock::now().time_since_epoch().count())+".tmp";
+    fs::create_directories(path.parent_path());
+    auto temp=path;
+    temp+="."+std::to_string(getpid())+"."+std::to_string(Clock::now().time_since_epoch().count())+".tmp";
     std::ofstream output(temp,std::ios::binary|std::ios::trunc);
     output.write(bytes.data(),bytes.size()).write(reinterpret_cast<const char*>(&checksum),8);
     output.close();
     std::error_code error;
-    if(output)fs::rename(temp,cache.path,error);
-    if(!output||error)fs::remove(temp,error);
-    else {cache.loaded=size;cache.loadedHash=checksum;}
+    if(output)fs::rename(temp,path,error);
+    if(!output||error){fs::remove(temp,error);return {};}
+    return {bytes.size(),checksum};
+}
+
+void save(VkDevice device,Cache& cache,bool checkpoint=false) {
+    if(cache.writing.valid()) {
+        if(checkpoint&&cache.writing.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+        try {
+            const auto done=cache.writing.get();
+            if(done.size){cache.loaded=done.size;cache.loadedHash=done.hash;}
+        } catch(...) {} // Retry at the next joined boundary.
+    }
+    size_t size=0;
+    if(vkGetPipelineCacheData(device,cache.handle,&size,nullptr)!=VK_SUCCESS)return;
+    if(profile())std::fprintf(stderr,"voxel pipeline cache loaded=%zu exported=%zu bytes\n",cache.loaded,size);
+    if(cache.path.empty()||size<=headerBytes||size>maxBytes||size<cache.loaded||(checkpoint&&size==cache.loaded))return;
+    std::vector<char> bytes(size);
+    if(vkGetPipelineCacheData(device,cache.handle,&size,bytes.data())!=VK_SUCCESS||size<=headerBytes)return;
+    bytes.resize(size);
+    // Drivers can evict a variant and replace it without growing. Check
+    // equal-size payloads once on teardown, never at a frame checkpoint.
+    if(size==cache.loaded&&fingerprint(bytes)==cache.loadedHash)return;
+    if(checkpoint) {
+        cache.writing=std::async(std::launch::async,[path=cache.path,expected=cache.loadedHash,bytes=std::move(bytes)]() mutable {
+            WriterLock lock(path);
+            if(lock.fd<0||changedOnDisk(path,expected))return Cache::Saved{};
+            return persist(path,std::move(bytes));
+        });
+        return;
+    }
+    WriterLock lock(cache.path);
+    if(lock.fd<0)return;
+    if(changedOnDisk(cache.path,cache.loadedHash)) {
+        uint64_t hash=0;
+        auto peer=load(cache.path,cache.gpu,hash);
+        if(!peer.empty()) {
+            VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+            ci.initialDataSize=peer.size();
+            ci.pInitialData=peer.data();
+            VkPipelineCache other{};
+            if(vkCreatePipelineCache(device,&ci,nullptr,&other)!=VK_SUCCESS)return;
+            const auto merged=vkMergePipelineCaches(device,cache.handle,1,&other);
+            vkDestroyPipelineCache(device,other,nullptr);
+            if(merged!=VK_SUCCESS||vkGetPipelineCacheData(device,cache.handle,&size,nullptr)!=VK_SUCCESS||
+               size<peer.size()||size>maxBytes)return;
+            bytes.resize(size);
+            if(vkGetPipelineCacheData(device,cache.handle,&size,bytes.data())!=VK_SUCCESS)return;
+            bytes.resize(size);
+        }
+    }
+    persist(cache.path,std::move(bytes));
 }
 }
 
@@ -112,6 +180,7 @@ void openPipelineCache(VkDevice device,VkPhysicalDevice physical) noexcept {
     try {
         VkPhysicalDeviceProperties gpu{};
         vkGetPhysicalDeviceProperties(physical,&gpu);
+        cache.gpu=gpu;
         cache.path=cacheFile(gpu);
         auto bytes=load(cache.path,gpu,cache.loadedHash);
         VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};

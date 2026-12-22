@@ -57,9 +57,45 @@ json preview(uint32_t id,const json& platforms,const json& navigation,
         }
         return nullptr;
     }
+    RadarFrame radar;
+    if (broker.latestRadar(id, &radar) && !radar.empty() &&
+        radar.rd_map.size() == size_t(radar.range_bins) * radar.doppler_bins) {
+        auto out = metadata(radar, "radar");
+        out["radar"] = {{"range_bins",radar.range_bins}, {"pulses",radar.doppler_bins},
+                        {"sample_rate_hz",radar.sample_rate_hz}, {"beam_az_deg",radar.beam_az_deg},
+                        {"bandwidth_hz",radar.bandwidth},{"prf_hz",radar.prf},{"pulse_width_s",radar.pulse_width}};
+        auto& fields=out["radar"];
+        if(radar.range_max>radar.range_min){
+            fields["range_min_m"]=radar.range_min;
+            fields["range_max_m"]=radar.range_max;
+        }
+        if(radar.receiver && radar.receiver->valid()) {
+            fields["noise_iq_rms"]=radar.receiver->noise_iq_rms;
+            fields["first_transmit_s"]=radar.receiver->first_transmit_s;
+        }
+        if (radar.stage == 0) {
+            // First pulse, without interpolation or a display-side receiver model.
+            const auto count = std::min(512u, radar.range_bins);
+            json samples = json::array();
+            for (uint32_t i=0; i<count; ++i) {
+                const auto iq = radar.rd_map[i];
+                if (!std::isfinite(iq.real()) || !std::isfinite(iq.imag())) return nullptr;
+                samples.push_back({iq.real(), iq.imag()});
+            }
+            out["radar"]["first_pulse"] = std::move(samples);
+        } else if (radar.stage == 2 && radar.rd_map.size() <= 2048u*2048u) {
+            std::vector<float> db;
+            db.reserve(radar.rd_map.size());
+            for (const auto iq : radar.rd_map) db.push_back(20.f * std::log10(std::max(1e-12f,std::abs(iq))));
+            out["image"] = image(db,radar.range_bins,radar.doppler_bins,radar.stage);
+        } else return nullptr;
+        return out;
+    }
     VisFrame vis;
     if(broker.latestVis(id,&vis)&&!vis.empty()){
         auto out=metadata(vis,"visible");
+        if(vis.fov>0.)out["fov_rad"]=vis.fov;
+        if(vis.exposure_time>0.)out["exposure_s"]=vis.exposure_time;
         const auto* camera=vis.camera ? &*vis.camera : nullptr;
         if(camera)out["camera"]={{"profile_id",camera->profile_id},{"profile_revision",camera->profile_revision},
             {"exposure_start_ns",std::to_string(camera->exposure_start_ns)},{"exposure_end_ns",std::to_string(vis.timestamp_ns)},
@@ -89,6 +125,10 @@ json preview(uint32_t id,const json& platforms,const json& navigation,
     IrFrame ir;
     if(broker.latestIr(id,&ir)&&!ir.empty()){
         auto out=metadata(ir,"infrared");
+        if(ir.fov_horizontal>0.)out["horizontal_fov_rad"]=ir.fov_horizontal;
+        if(ir.integration_time>0.)out["exposure_s"]=ir.integration_time;
+        if(ir.wavelength_min>0. && ir.wavelength_max>ir.wavelength_min)
+            out["band_um"]={ir.wavelength_min,ir.wavelength_max};
         out["image"]=image(ir.radiance,ir.width,ir.height,ir.stage);
         return out;
     }
@@ -97,12 +137,26 @@ json preview(uint32_t id,const json& platforms,const json& navigation,
 }
 
 void refreshPreviewProducts(const std::filesystem::path& directory,const std::set<uint32_t>& desired,
-                            const json& platforms,const json& navigation,
+                            const json& platforms,const json& navigation,const json& equipment,
                             uint64_t tick,uint64_t revision,double time) {
     for(const auto id:desired) {
         const auto info=EquipmentRegistry::instance().findById(id);
         if(info&&!info->powered)continue;
-        const auto product=preview(id,platforms,navigation,tick,revision,time);
+        auto product=preview(id,platforms,navigation,tick,revision,time);
+        if(product.is_null())continue;
+        // Pin tuning to this measured product. A historical request must not
+        // inherit the most recently selected waveform or pointing settings.
+        for(const auto& unit:equipment)if(unit.at("id")==id){
+            if(unit.contains("sample_available")&&!unit.at("sample_available").get<bool>()){product=nullptr;break;}
+            if(product.contains("radar")&&unit.contains("waveform"))product["radar"]["waveform"]=unit.at("waveform");
+            if(unit.contains("range_track")&&unit.at("range_track").at("frame_id")==product.at("frame_id"))
+                product["range_track"]=unit.at("range_track");
+            if(unit.contains("station")&&unit.at("station").contains("input")){
+                product["settings"]=unit.at("station").at("input");
+                product["settings_tick"]=unit.at("station").at("tick");
+            }
+            break;
+        }
         if(product.is_null())continue;
         QSaveFile file(QString::fromStdString((directory/("frame-"+std::to_string(id)+".json")).string()));
         const auto body=QByteArray::fromStdString(product.dump());

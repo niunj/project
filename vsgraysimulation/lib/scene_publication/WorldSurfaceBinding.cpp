@@ -46,6 +46,11 @@ struct WorldSurfaceBinding::Load {
     std::shared_future<SurfaceAssets> ready;
 };
 
+void WorldSurfaceBinding::waitForPrewarm() const {
+    if(!load_)return;
+    const auto& assets=load_->ready.get();
+    if(!assets.error.empty())throw std::runtime_error(assets.error);
+}
 void WorldSurfaceBinding::apply(NativeEarthViewFrame& frame,const NativeEarthViewRequest& request) {
     const auto& snapshot=*request.snapshot;
     const auto& assets=snapshot.visualAssets;

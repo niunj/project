@@ -1,3 +1,6 @@
+#include <vsgraysim/engine/ComputedResources.h>
+#include <vsgraysim/asset_runtime/PageVersion.h>
+#include <bit>
 #include <vsgraysim/render/VoxelTaskScheduler.h>
 #include <vsgraysim/render/NativeVoxelLighting.h>
 
@@ -7,6 +10,8 @@
 #include <compare>
 #include <cstddef>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <chrono>
 #include <future>
@@ -437,7 +442,8 @@ struct MaterialSample {Vec3 diffuse,f0,emission;float ao,roughness;};
 // non-radiometric detail atlas for turf and fine terrain, even at night.
 // Use the effective slot in both the probe cache key and ray evaluation.
 uint32_t emissionPage(const NativeSurfaceDraw& draw) {
-    return draw.vegetationUv||(draw.terrain&&draw.groundMaterialDetail==5u)?UINT32_MAX:draw.emissiveTexture;
+    if(draw.detail==NativeSurfaceDraw::Detail::Wood&&draw.woodyProfile[1]==3.f)return UINT32_MAX;
+    return draw.vegetationUv||(draw.terrain&&(draw.groundMaterialDetail==5u||draw.groundMaterialDetail==7u||draw.groundMaterialDetail==9u))?UINT32_MAX:draw.emissiveTexture;
 }
 
 MaterialSample lightMaterial(const NativeVoxelScene& scene,const Hit& hit) {
@@ -472,7 +478,15 @@ float fract(float value) {return value-std::floor(value);}
 // The geometry BVHs, page keys and worker are common. Probe validity and
 // the receiver tree refer to the previous camera-local surface selection.
 namespace {
+// Two tiers, eight fixed corner directions per exact receiver. A hit bit
+// represents only line-of-sight, never accumulated radiance or probe age.
+struct ReceiverVisibility {
+    Vec3 origin{};
+    uint32_t known=0,blocked=0;
+};
+
 struct LightingViewState {
+    std::vector<ReceiverVisibility> links;
     std::map<GeometryKey,Page> pages;
     std::vector<Instance> instances;
     Bvh sceneBvh;
@@ -506,13 +520,14 @@ struct NativeVoxelLighting::Impl : LightingViewState {
     uint64_t selected=0;
     std::map<uint64_t,LightingViewState> parked;
 
-    std::vector<Change> prepare(const NativeVoxelScene&,const Vec3& eye);
+    std::vector<std::pair<uint32_t,uint32_t>> reliefLinks;
+    std::vector<Change> prepare(const NativeVoxelScene&,const Vec3& eye,bool screenRelief);
     Hit trace(const NativeVoxelScene&,const Ray&,float reach,bool shadow=false) const;
     Probe integrate(const NativeVoxelScene&,const ProbeKey&) const;
     Vec3 directDiffuse(const NativeVoxelScene&,const Hit&,const MaterialSample&,Vec3& solar,bool& sunVisible) const;
 };
 
-std::vector<NativeVoxelLighting::Impl::Change> NativeVoxelLighting::Impl::prepare(const NativeVoxelScene& scene,const Vec3& eye) {
+std::vector<NativeVoxelLighting::Impl::Change> NativeVoxelLighting::Impl::prepare(const NativeVoxelScene& scene,const Vec3& eye,bool screenRelief) {
     if(building.valid()&&building.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
         for(auto& [key,mesh]:building.get()) {
             // The other camera may have submitted while the worker ran.
@@ -537,12 +552,26 @@ std::vector<NativeVoxelLighting::Impl::Change> NativeVoxelLighting::Impl::prepar
     std::vector<Instance> nextInstances;
     std::vector<Bounds> bounds;
     nextInstances.reserve(scene.draws.size());bounds.reserve(scene.draws.size());
+    // Relief is appended after its parent. Share only with a receiver actually
+    // admitted this frame, never with an absent/damaged or differently posed shell.
+    reliefLinks.clear();
+    struct Receiver {uint32_t index=UINT32_MAX;Bounds box;};
+    std::unordered_map<std::string_view,Receiver> hosts;
+    if(screenRelief)for(const auto& draw:scene.draws)
+        if(draw.detail==NativeSurfaceDraw::Detail::FacadeRelief)hosts.try_emplace(draw.object);
     const float sceneReach=viewReach+radianceReach+secondaryReach+shadowReach+2.f*probeSpacing.back();
     for(uint32_t i=0;i<scene.draws.size();++i) {
         const auto& draw=scene.draws[i];
         // These pages hold a shader template. Their stored vertices do not
         // describe the foliage positions seen by a CPU lighting ray.
         if(draw.vegetationUv)continue;
+        if(!hosts.empty()&&draw.detail==NativeSurfaceDraw::Detail::FacadeRelief) {
+            const auto host=hosts.at(draw.object).index;
+            if(host!=UINT32_MAX&&scene.draws[host].pose==draw.pose) {
+                reliefLinks.emplace_back(i,host);
+                continue;
+            }
+        }
         if(draw.geometry>=scene.geometry.size())continue;
         const auto& resource=scene.geometry[draw.geometry];
         const auto& geometry=*resource;
@@ -565,6 +594,17 @@ std::vector<NativeVoxelLighting::Impl::Change> NativeVoxelLighting::Impl::prepar
         const auto& affine=page.affine;
         const auto& world=page.world;
         if(!world.valid()||distanceSquared(world,eye)>sceneReach*sceneReach)continue;
+        // Casements are unit assets placed in each opening, not meshes
+        // in the shell's coordinates. Share the admitted shell's far-field
+        // probes only within the reveal. Their live shading stays per pixel.
+        if(screenRelief&&draw.detail==NativeSurfaceDraw::Detail::FacadeRelief&&draw.groundMaterialDetail>=6&&draw.groundMaterialDetail<=9) {
+            const auto& host=hosts.at(draw.object);
+            if(host.index!=UINT32_MAX&&distanceSquared(host.box,world.low)<=.24f*.24f&&
+               distanceSquared(host.box,world.high)<=.24f*.24f) {
+                reliefLinks.emplace_back(i,host.index);
+                continue;
+            }
+        }
         if(!page.mesh) {
             for(const auto& [_,view]:parked) {
                 const auto it=view.pages.find(key);
@@ -613,6 +653,10 @@ std::vector<NativeVoxelLighting::Impl::Change> NativeVoxelLighting::Impl::prepar
                 identity->second={texture,appendHash(key.digest,key.second)};
             }
             material=appendHash(material,identity->second.second);
+        }
+        if(!hosts.empty()&&!draw.terrain&&!draw.transparent&&draw.detail==NativeSurfaceDraw::Detail::None) {
+            auto host=hosts.find(draw.object);
+            if(host!=hosts.end()&&host->second.index==UINT32_MAX)host->second={i,world};
         }
         nextInstances.push_back({draw.object,key,draw.pose,material,world,*affine,page.mesh,i});
         bounds.push_back(world);
@@ -849,6 +893,10 @@ void NativeVoxelLighting::publishTextureKey(const std::shared_ptr<const NativeTe
 }
 
 void NativeVoxelLighting::update(const NativeVoxelScene& scene,const NativeVoxelView& view) {
+    update(scene,view,false);
+}
+
+void NativeVoxelLighting::update(const NativeVoxelScene& scene,const NativeVoxelView& view,bool screenRelief) {
     auto& state=*impl_;
     state.stats={};
     ++state.frame;
@@ -864,7 +912,8 @@ void NativeVoxelLighting::update(const NativeVoxelScene& scene,const NativeVoxel
     const auto& incident=lunar?view.moonlight:view.sunlight;
     const auto sunDelta=subtract(state.sun,sun);
     // Intensity, sky colour and cloud changes do not change the visibility rays.
-    const bool lightChanged=!state.hasPrevious||dot(sunDelta,sunDelta)>2.5e-7f;
+    const bool cold=!state.hasPrevious;
+    const bool lightChanged=cold||dot(sunDelta,sunDelta)>2.5e-7f;
     state.anchor=scene.anchor;state.previousTime=scene.timeSeconds;state.hasPrevious=true;
     if(lightChanged)state.sun=sun;
 
@@ -881,8 +930,27 @@ void NativeVoxelLighting::update(const NativeVoxelScene& scene,const NativeVoxel
         if(i<view.pointLights.size())record(view.pointLights[i]);
     }
     state.lamps=view.pointLights;
-    const auto dirty=state.prepare(scene,view.eye);
-    for(auto& [key,probe]:state.probes) {
+    using Clock=std::chrono::steady_clock;
+    const bool profile=std::getenv("VSGRAYSIM_NATIVE_CPU_STAGE_TIMINGS")!=nullptr;
+    auto mark=[&] {return profile?Clock::now():Clock::time_point{};};
+    const auto start=mark();
+    const auto dirty=state.prepare(scene,view.eye,screenRelief);
+    const auto prepared=mark();
+    // The two eight-corner segments stay inside the coarsest grid
+    // neighbourhood of their exact origin. A tile entering the far side
+    // of the view cannot change line-of-sight in an unrelated building.
+    // For large edits discard everything instead of a quadratic search.
+    if(cold||dirty.size()>32)state.links.clear();
+    state.links.resize(scene.draws.size());
+    if(!cold&&!dirty.empty()&&dirty.size()<=32)for(auto& link:state.links) {
+        if(!link.known)continue;
+        const auto box=neighborhood(link.origin,probeSpacing.back()+2.f*rayEpsilon);
+        for(const auto& change:dirty)if(overlap(change.bounds,box)) {
+            link.known=link.blocked=0;
+            break;
+        }
+    }
+    if(!dirty.empty()||!lampChanges.empty()||lightChanged)for(auto& [key,probe]:state.probes) {
         Bounds influence=neighborhood(probePosition(key),radianceReach+secondaryReach);
         for(const auto& changed:lampChanges)if(overlap(changed,influence)) {
             probe.refresh=true;
@@ -940,7 +1008,7 @@ void NativeVoxelLighting::update(const NativeVoxelScene& scene,const NativeVoxel
         std::nth_element(selected.begin(),selected.begin()+maxProbes,selected.end(),compare);
         selected.resize(maxProbes);
     }
-    std::sort(selected.begin(),selected.end(),compare);
+    // Only jobs that will actually be integrated need ordered priorities.
     std::vector<std::pair<ProbeKey,float>> refresh;
     for(const auto& [key,priority]:selected) {
         auto& probe=state.probes.try_emplace(key).first->second;
@@ -948,8 +1016,8 @@ void NativeVoxelLighting::update(const NativeVoxelScene& scene,const NativeVoxel
         if(probe.refresh)refresh.emplace_back(key,priority*(probe.valid?.12f:1.f)*
             (1.f+.016f*float(std::min<uint64_t>(300,state.frame-probe.computed))));
     }
-    std::sort(refresh.begin(),refresh.end(),compare);
     const auto refreshed=std::min(refresh.size(),probesPerUpdate);
+    std::partial_sort(refresh.begin(),refresh.begin()+refreshed,refresh.end(),compare);
     // All rays query the same immutable acceleration structures. Merge in
     // priority order so worker completion order cannot change the cache.
     std::array<Probe,probesPerUpdate> integrated;
@@ -994,6 +1062,93 @@ void NativeVoxelLighting::update(const NativeVoxelScene& scene,const NativeVoxel
         count=remaining;
     }
     state.stats.sharedProbes=uint32_t(refreshed-count);
+    // Persistent, sparse 4^3 bricks of six-lobe transfer. Pack only the cells
+    // already requested by this update, in spatial (not camera priority) order.
+    // Do not serialize frame counters, bool padding, pointers or final exposure.
+    struct Brick {ProbeKey origin;std::vector<size_t> indices;bool loaded=false;};
+    std::vector<Brick> bricks;
+    if(count&&state.lamps.empty()&&(!lightChanged||cold)&&
+       std::any_of(state.instances.begin(),state.instances.end(),[&](auto& i){return scene.draws[i.draw].terrain;})&&
+       sdk::Resources::shared().enabled()){
+        for(size_t n=0;n<count;++n){
+            auto origin=refresh[jobs[n]].first;
+            for(auto& axis:origin.cell)axis-=((axis%4)+4)%4;
+            auto it=std::find_if(bricks.begin(),bricks.end(),[&](auto& b){return b.origin==origin;});
+            if(it==bricks.end())it=bricks.insert(it,{origin,{}});
+            it->indices.push_back(jobs[n]);
+        }
+    }
+    const auto planned=mark();
+    const auto integrateBricks=[&](size_t first,size_t end){
+        static const compute::Registry registry({{"terrain.lightTransport",1,compute::Scope::Persistent,{}}});
+        for(size_t n=first;n<end;++n){
+            auto& block=bricks[n];
+            const auto& origin=block.origin;
+            auto& ids=block.indices;
+            std::sort(ids.begin(),ids.end(),[&](size_t a,size_t b){return refresh[a].first<refresh[b].first;});
+            // Include the full reach of both diffuse bounces and the longest
+            // shadow ray, even when a caster lies outside the receiver tile.
+            auto box=neighborhood(probePosition(origin),radianceReach+secondaryReach+4*rayEpsilon);
+            for(auto& axis:box.high)axis+=3*probeSpacing[origin.tier];
+            auto toward=scale(state.sun,shadowReach);
+            box.include(Bounds{add(box.low,toward),add(box.high,toward)});
+            asset::PageVersion version;
+            auto addField=[&](const auto& v){version.add(std::as_bytes(std::span(&v,1)));};
+            addField(state.anchor);addField(state.sun);addField(origin.cell);addField(origin.tier);
+            addField(probeSpacing);addField(probeRays);addField(rayEpsilon);
+            addField(radianceReach);addField(secondaryReach);addField(shadowReach);
+            bool terrain=false;
+            for(const auto& instance:state.instances)if(overlap(box,instance.world)){
+                terrain|=scene.draws[instance.draw].terrain;
+                addField(instance.geometry.vertices);addField(instance.geometry.indices);
+                addField(instance.geometry.vertexCount);addField(instance.geometry.indexCount);
+                addField(instance.pose);addField(instance.material);
+            }
+            if(!terrain){
+                for(auto i:ids)integrated[i]=state.integrate(scene,refresh[i].first);
+                continue;
+            }
+            uint64_t mask=0;
+            for(auto i:ids){
+                unsigned lane=0;
+                for(int j=0;j<3;++j)lane=4*lane+unsigned(refresh[i].first.cell[j]-origin.cell[j]);
+                mask|=uint64_t(1)<<lane;
+            }
+            auto plan=registry.plan({"terrain.lightTransport"},[&](auto&){
+                return compute::Stamp{{version.digest,version.second,mask,std::endian::native==std::endian::little}};
+            });
+            constexpr size_t stride=sizeof(NativeDrawLighting)+sizeof(Transport)+1;
+            const auto size=ids.size()*stride;
+            auto recipe=sdk::persistentComputation(plan.jobs.back(),"terrain.lightTransport",{},size);
+            bool built=false;
+            auto data=sdk::Resources::shared().reuseInteractive(recipe,[&]{
+                built=true;
+                sdk::Resources::Bytes bytes(size);
+                auto* p=bytes.data();
+                for(auto i:ids){
+                    auto probe=state.integrate(scene,refresh[i].first);
+                    std::memcpy(p,&probe.lighting,sizeof(probe.lighting));p+=sizeof(probe.lighting);
+                    std::memcpy(p,&probe.response,sizeof(probe.response));p+=sizeof(probe.response);
+                    *p++=probe.insideSurface;
+                }
+                return bytes;
+            });
+            block.loaded=!built;
+            const auto* p=data.data();
+            for(auto i:ids){
+                auto& probe=integrated[i];
+                std::memcpy(&probe.lighting,p,sizeof(probe.lighting));p+=sizeof(probe.lighting);
+                std::memcpy(&probe.response,p,sizeof(probe.response));p+=sizeof(probe.response);
+                probe.insideSurface=*p++!=0;
+                probe.valid=true;probe.refresh=false;
+            }
+        }
+    };
+    if(!bricks.empty()){
+        VoxelTaskScheduler::shared().parallelFor(VoxelTaskScheduler::Kind::Lighting,bricks.size(),integrateBricks);
+        for(const auto& b:bricks)if(b.loaded)state.stats.terrainProbesReused+=uint32_t(b.indices.size());
+        count=0;
+    }
     const auto integrate=[&](size_t first,size_t end) {
         for(size_t n=first;n<end;++n) {
             const auto i=jobs[n];
@@ -1020,42 +1175,68 @@ void NativeVoxelLighting::update(const NativeVoxelScene& scene,const NativeVoxel
     state.stats.residentProbes=static_cast<uint32_t>(state.probes.size());
     state.stats.refreshedProbes=static_cast<uint32_t>(refreshed);
 
-    for(const auto& receiver:receivers) {
-        NativeDrawLighting result;
-        Transport transport{};
-        result.diffuse={};
-        float weightSum=0.f;
-        for(const auto& grid:receiver.grids)for(const auto& candidate:grid) {
-            if(candidate.weight<=.001f)continue;
-            const auto entry=state.probes.find(candidate.key);
-            if(entry==state.probes.end()||!entry->second.valid||entry->second.insideSurface)continue;
-            const auto delta=subtract(probePosition(candidate.key),receiver.surface);
-            const float distance=std::sqrt(dot(delta,delta));
-            if(distance>2.f*rayEpsilon) {
-                const auto direction=scale(delta,1.f/distance);
-                if(state.trace(scene,{add(receiver.surface,scale(direction,rayEpsilon)),direction},
-                               distance-2.f*rayEpsilon,true).draw!=UINT32_MAX)continue;
+    const auto integratedAt=mark();
+    // One receiver owns exactly one draw, mask and output record. All
+    // probes and both levels of BVH remain immutable until the join.
+    const auto gather=[&](size_t first,size_t end) {
+        for(size_t index=first;index<end;++index) {
+            const auto& receiver=receivers[index];
+            NativeDrawLighting result;
+            Transport transport{};
+            result.diffuse={};
+            float weightSum=0.f;
+            auto& links=state.links[receiver.draw];
+            if(links.origin!=receiver.surface)links={receiver.surface};
+            unsigned corner=0;
+            for(const auto& grid:receiver.grids)for(const auto& candidate:grid) {
+                const auto bit=1u<<corner++;
+                if(candidate.weight<=.001f)continue;
+                const auto entry=state.probes.find(candidate.key);
+                if(entry==state.probes.end()||!entry->second.valid||entry->second.insideSurface)continue;
+                if(!(links.known&bit)) {
+                    const auto delta=subtract(probePosition(candidate.key),receiver.surface);
+                    const float distance=std::sqrt(dot(delta,delta));
+                    if(distance>2.f*rayEpsilon) {
+                        const auto direction=scale(delta,1.f/distance);
+                        if(state.trace(scene,{add(receiver.surface,scale(direction,rayEpsilon)),direction},
+                                       distance-2.f*rayEpsilon,true).draw!=UINT32_MAX)links.blocked|=bit;
+                    }
+                    links.known|=bit;
+                }
+                if(links.blocked&bit)continue;
+                weightSum+=candidate.weight;
+                for(size_t face=0;face<axes.size();++face)for(size_t channel=0;channel<4;++channel) {
+                    result.diffuse[face][channel]+=entry->second.lighting.diffuse[face][channel]*candidate.weight;
+                    transport[face][channel]=add(transport[face][channel],scale(entry->second.response[face][channel],candidate.weight));
+                    result.reflection[face][channel]+=entry->second.lighting.reflection[face][channel]*candidate.weight;
+                }
             }
-            weightSum+=candidate.weight;
-            for(size_t face=0;face<axes.size();++face)for(size_t channel=0;channel<4;++channel) {
-                result.diffuse[face][channel]+=entry->second.lighting.diffuse[face][channel]*candidate.weight;
-                transport[face][channel]=add(transport[face][channel],scale(entry->second.response[face][channel],candidate.weight));
-                result.reflection[face][channel]+=entry->second.lighting.reflection[face][channel]*candidate.weight;
+            // Missing or wall-occluded probes fall back continuously to the sky.
+            for(auto& face:result.diffuse)face[3]+=std::max(0.f,1.f-weightSum);
+            // Preserve the CPU lighting interface at regional illumination. The
+            // shader only applies the local difference from that reference.
+            for(size_t face=0;face<axes.size();++face) {
+                const auto& t=transport[face];
+                for(size_t k=0;k<4;++k)result.transport[face][k]=encodeTransfer(t[k]);
+                for(size_t c=0;c<3;++c) {
+                    result.diffuse[face][c]+=t[0][c]*incident[c]+t[1][c]*view.skyLight[c];
+                    result.reflection[face][c]+=t[2][c]*incident[c]+t[3][c]*view.skyLight[c];
+                }
             }
+            state.output[receiver.draw]=result;
         }
-        // Missing or wall-occluded probes fall back continuously to the sky.
-        for(auto& face:result.diffuse)face[3]+=std::max(0.f,1.f-weightSum);
-        // Preserve the CPU lighting interface at regional illumination. The
-        // shader only applies the local difference from that reference.
-        for(size_t face=0;face<axes.size();++face) {
-            const auto& t=transport[face];
-            for(size_t k=0;k<4;++k)result.transport[face][k]=encodeTransfer(t[k]);
-            for(size_t c=0;c<3;++c) {
-                result.diffuse[face][c]+=t[0][c]*incident[c]+t[1][c]*view.skyLight[c];
-                result.reflection[face][c]+=t[2][c]*incident[c]+t[3][c]*view.skyLight[c];
-            }
-        }
-        state.output[receiver.draw]=result;
+    };
+    if(receivers.size()>=64)
+        VoxelTaskScheduler::shared().parallelFor(VoxelTaskScheduler::Kind::Lighting,receivers.size(),gather);
+    else gather(0,receivers.size());
+    for(const auto& [detail,host]:state.reliefLinks)state.output[detail]=state.output[host];
+    if(profile) {
+        const auto finish=mark();
+        auto ms=[](auto elapsed){return std::chrono::duration<double,std::milli>(elapsed).count();};
+        if(ms(finish-start)>8.)
+            std::fprintf(stderr,"probe-stage %llu instances %.3f plan %.3f integrate %.3f gather %.3f changed %zu receivers %zu refresh %zu\n",
+                static_cast<unsigned long long>(state.frame),ms(prepared-start),ms(planned-prepared),
+                ms(integratedAt-planned),ms(finish-integratedAt),dirty.size(),receivers.size(),refreshed);
     }
 }
 

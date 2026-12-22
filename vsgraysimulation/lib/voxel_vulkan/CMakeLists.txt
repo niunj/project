@@ -12,8 +12,11 @@ if(NOT TARGET vsgraysim_foundation)
     add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../foundation" "${CMAKE_BINARY_DIR}/lib/foundation")
 endif()
 find_package(Threads REQUIRED)
+if(NOT TARGET vsgraysim_compute_resource)
+    add_subdirectory(../compute_resource "${CMAKE_BINARY_DIR}/lib/compute_resource")
+endif()
 add_library(vsgraysim_vulkan_backend STATIC
-    GpuPageExchange.cpp ExternalDisplayBuffer.cpp VoxelFrameContext.cpp VoxelDeviceContext.cpp VoxelGpuAllocator.cpp
+    GpuComputedResourcePool.cpp GpuComputeHub.cpp GpuCacheLedger.cpp GpuProductChannel.cpp GpuProductImage.cpp GpuSharedPage.cpp GpuPageExchange.cpp ExternalDisplayBuffer.cpp VoxelFrameContext.cpp VoxelDeviceContext.cpp VoxelGpuAllocator.cpp
     VulkanRayScene.cpp VulkanPipelineCache.cpp VulkanComputeDispatch.cpp VulkanPlatform.cpp VulkanSceneDevice.cpp VulkanGraphicsPipeline.cpp VulkanFullscreenPass.cpp)
 get_filename_component(vulkan_backend_public_include "${CMAKE_CURRENT_SOURCE_DIR}/../../include" ABSOLUTE)
 target_include_directories(vsgraysim_vulkan_backend
@@ -21,7 +24,14 @@ target_include_directories(vsgraysim_vulkan_backend
 target_link_libraries(vsgraysim_vulkan_backend PUBLIC Vulkan::Vulkan vsgraysim_base_core vsgraysim::asset_runtime PRIVATE vsgraysim_task_runtime)
 add_library(vsgraysim::gpu_backend ALIAS vsgraysim_vulkan_backend)
 target_compile_features(vsgraysim_vulkan_backend PUBLIC cxx_std_20)
+target_link_libraries(vsgraysim_vulkan_backend PUBLIC "$<BUILD_INTERFACE:vsgraysim_compute_resource>")
 set_target_properties(vsgraysim_vulkan_backend PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+if(BUILD_TESTING)
+    add_executable(sim_gpu_computed_tests tests/computed.cpp)
+    target_link_libraries(sim_gpu_computed_tests PRIVATE vsgraysim::gpu_backend Threads::Threads)
+    add_test(NAME gpu_computed_pool COMMAND sim_gpu_computed_tests)
+endif()
 
 if(BUILD_TESTING AND UNIX)
     # Exercise invalid driver blobs and failed creation without a physical GPU.
@@ -35,6 +45,9 @@ if(BUILD_TESTING AND UNIX)
 endif()
 
 if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(sim_compute_ledger_tests tests/ledger.cpp)
+    target_link_libraries(sim_compute_ledger_tests PRIVATE vsgraysim::gpu_backend)
+    add_test(NAME gpu_compute_ledger COMMAND sim_compute_ledger_tests)
     add_executable(sim_gpu_backend_contracts tests/contracts.cpp)
     target_link_libraries(sim_gpu_backend_contracts PRIVATE vsgraysim::gpu_backend)
     add_test(NAME p3_gpu_backend COMMAND sim_gpu_backend_contracts)
@@ -48,6 +61,7 @@ endif()
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     include(GNUInstallDirs)
     include(CMakePackageConfigHelpers)
+    install(DIRECTORY ../../include/vsgraysim/compute DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/vsgraysim")
     set(pkg "${CMAKE_INSTALL_LIBDIR}/cmake/VoxelGpuBackend")
     set_target_properties(vsgraysim_vulkan_backend PROPERTIES EXPORT_NAME gpu_backend)
     install(TARGETS vsgraysim_vulkan_backend EXPORT VoxelGpuBackendTargets

@@ -3,7 +3,7 @@
 namespace vsgraysim::render {
 
 uint32_t recordVoxelOpaqueCommands(VkCommandBuffer target,const DrawMatrix& projection,
-                                  std::span<const VoxelOpaqueCommand> draws) {
+                                  std::span<const VoxelOpaqueCommand> draws,const VoxelPipelineMap* remap) {
     VkPipeline boundPipeline=VK_NULL_HANDLE;
     VkPipelineLayout boundLayout=VK_NULL_HANDLE;
     std::array<VkDescriptorSet,4> boundSets{};
@@ -12,7 +12,9 @@ uint32_t recordVoxelOpaqueCommands(VkCommandBuffer target,const DrawMatrix& proj
     for(const auto& draw:draws) {
         if(boundPipeline!=draw.pipeline) {
             boundPipeline=draw.pipeline;
-            vkCmdBindPipeline(target,VK_PIPELINE_BIND_POINT_GRAPHICS,boundPipeline);
+            VkPipeline active=boundPipeline;
+            if(remap)for(const auto& [src,dst]:*remap)if(src==active){active=dst;break;}
+            vkCmdBindPipeline(target,VK_PIPELINE_BIND_POINT_GRAPHICS,active);
         }
         if(boundLayout!=draw.layout||boundSets!=draw.sets) {
             boundLayout=draw.layout;

@@ -1,0 +1,128 @@
+{
+  "license": "CC0-1.0",
+  "reference": "https://polyhaven.com/license",
+  "packer": "tools/earth/bake_surface_detail.cpp",
+  "channels": [
+    "orthophoto luminance residual, neutral 128",
+    "normal u",
+    "normal v down",
+    "roughness"
+  ],
+  "charts": [
+    {
+      "name": "brown_mud_rocks_01",
+      "authors": {
+        "Rob Tuytel": "All"
+      },
+      "source": "https://polyhaven.com/a/brown_mud_rocks_01",
+      "dimensions_mm": [
+        1299.996018409729,
+        1299.996018409729
+      ],
+      "inputs": [
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/brown_mud_rocks_01/brown_mud_rocks_01_diff_1k.jpg",
+          "sha256": "805675195f875f75b8f34410d8ead8b75c25643cdb2c0a8b0936d0f2698cce8c",
+          "file": "brown_mud_rocks_01-Diffuse.jpg"
+        },
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/brown_mud_rocks_01/brown_mud_rocks_01_nor_gl_1k.jpg",
+          "sha256": "755bb531b62b3395879d6df2aeb435d1c97104a0c61b6c0e50a428ce676af738",
+          "file": "brown_mud_rocks_01-nor_gl.jpg"
+        },
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/brown_mud_rocks_01/brown_mud_rocks_01_rough_1k.jpg",
+          "sha256": "c1cb623c31d87eee0726a9881fd9f29ddc2b409538774e686f31a8998394598c",
+          "file": "brown_mud_rocks_01-Rough.jpg"
+        }
+      ]
+    },
+    {
+      "name": "grass_ground",
+      "authors": {
+        "Charlotte Baglioni": "All"
+      },
+      "source": "https://polyhaven.com/a/grass_ground",
+      "dimensions_mm": [
+        2509.999990463257,
+        2509.999990463257
+      ],
+      "inputs": [
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/grass_ground/grass_ground_diff_1k.jpg",
+          "sha256": "a79cc5ed65af0f80261b39a383b64a8c5272c5144d724deb43dbc29f0e4cd19b",
+          "file": "grass_ground-Diffuse.jpg"
+        },
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/grass_ground/grass_ground_nor_gl_1k.jpg",
+          "sha256": "7000e2ccd479bb7b66dcdf4faef7b47554324566886314ca620cbf03e274e826",
+          "file": "grass_ground-nor_gl.jpg"
+        },
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/grass_ground/grass_ground_rough_1k.jpg",
+          "sha256": "111341f948b7e073edf7ac6add8777e1bf10df8959400df3863243e89bbc8c08",
+          "file": "grass_ground-Rough.jpg"
+        }
+      ]
+    },
+    {
+      "name": "gravel_ground_01",
+      "authors": {
+        "Rob Tuytel": "All"
+      },
+      "source": "https://polyhaven.com/a/gravel_ground_01",
+      "dimensions_mm": [
+        3000,
+        3000
+      ],
+      "inputs": [
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/gravel_ground_01/gravel_ground_01_diff_1k.jpg",
+          "sha256": "c3a12b0e3a9399913158dd5cfa1d67ede066970acd1f99e5b89969ac13f89089",
+          "file": "gravel_ground_01-Diffuse.jpg"
+        },
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/gravel_ground_01/gravel_ground_01_nor_gl_1k.jpg",
+          "sha256": "3a832b27276d1457031b164147434558bd245469dc27fd1ff6ae075bde0b12b2",
+          "file": "gravel_ground_01-nor_gl.jpg"
+        },
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/gravel_ground_01/gravel_ground_01_rough_1k.jpg",
+          "sha256": "49030879da62c9fe5def030e33be2262c8b68c7c50cd189c4bab0f16c229e410",
+          "file": "gravel_ground_01-Rough.jpg"
+        }
+      ]
+    },
+    {
+      "name": "forest_ground_04",
+      "authors": {
+        "Rob Tuytel": "Photography, Processing",
+        "Rico Cilliers": "Minor adjustment"
+      },
+      "source": "https://polyhaven.com/a/forest_ground_04",
+      "dimensions_mm": [
+        3150.0000953674316,
+        3150.0000953674316
+      ],
+      "inputs": [
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/forest_ground_04/forest_ground_04_diff_1k.jpg",
+          "sha256": "50a4dda30875020c64385261aa7e00e2155b592302fa6794165f58fae73cbd2c",
+          "file": "forest_ground_04-Diffuse.jpg"
+        },
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/forest_ground_04/forest_ground_04_nor_gl_1k.jpg",
+          "sha256": "9c3a0200e02ce40edffbbf9f5f623ef08ea9b1b7812b556182ec978f88887151",
+          "file": "forest_ground_04-nor_gl.jpg"
+        },
+        {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/forest_ground_04/forest_ground_04_rough_1k.jpg",
+          "sha256": "89d4d50395eb92824a64132c4bc8a5a09009071e0b325ab66dc3104c7a3090ed",
+          "file": "forest_ground_04-Rough.jpg"
+        }
+      ]
+    }
+  ],
+  "sha256": "62b0c66d259f1b4345d0815b01031145f784d7c45df999928048c8017f660e96",
+  "command": "bake_surface_detail <source> natural-v1.png --natural"
+}

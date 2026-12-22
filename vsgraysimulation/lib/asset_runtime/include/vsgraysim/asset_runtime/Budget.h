@@ -6,14 +6,15 @@ namespace vsgraysim::asset {
 // Object slots are distinct from total physical cells, surface vertices,
 // solver limits and memory. Fragments never consume authored slots.
 struct SceneBudget {
-    static constexpr std::size_t roots=256,fragments=256,objects=roots+fragments;
+    // The complete coastal base occupies 256 slots before user deployments.
+    static constexpr std::size_t roots=256+64,fragments=256,objects=roots+fragments;
     std::size_t authored=0,detached=0;
     void add(bool fragment) {
         if(fragment) {
             if(detached==fragments)throw std::invalid_argument("voxel fragment budget exhausted");
             ++detached;
         } else {
-            if(authored==roots)throw std::invalid_argument("voxel scene exceeds 256 authored objects");
+            if(authored==roots)throw std::invalid_argument("voxel scene exceeds authored object capacity");
             ++authored;
         }
     }

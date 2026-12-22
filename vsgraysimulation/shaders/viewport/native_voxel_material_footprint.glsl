@@ -7,9 +7,12 @@ vec4 solidLocalShadingFootprint(uint rgba,uint surface,uint instance,vec3 positi
     vec3 local=((object.inversePose*vec4(position,1.0)).xyz-object.originCell.xyz)/cellSize;
     vec3 centres=local-.5;
     ivec3 low=ivec3(floor(centres));
-    // Cubic weights keep the footprint's slope continuous at cell centres.
-    // Its support is one cell wide and stays in the receiver's coordinates.
-    vec3 fraction=smoothstep(vec3(0),vec3(1),fract(centres));
+    // A glossy curved panel has nearly linear normal variation locally.
+    // Hermite interpolation flattens every cell centre and produces a
+    // periodic ripple in the reflection. Preserve linear slopes on paint.
+    float gloss=1.-smoothstep(.32,.60,roughness);
+    vec3 f=fract(centres);
+    vec3 fraction=mix(smoothstep(vec3(0),vec3(1),f),f,gloss);
     ivec3 dimensions=ivec3(object.dimensions.xyz);
     ivec3 brickDimensions=(dimensions+brickSide-1)/brickSide;
     vec3 geometry=unitOr(transpose(mat3(object.pose))*geometryNormal,vec3(0,1,0));

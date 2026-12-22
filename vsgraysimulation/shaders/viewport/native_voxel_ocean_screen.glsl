@@ -74,7 +74,10 @@ NativeOceanScreenHit nativeOceanTraceScene(vec3 origin,vec3 direction,
 
     // Bound long glancing rays by their filtered reflection weight.
     // Dense samples near the origin retain contact detail at a hull or beach.
-    int steps=int(clamp(ceil(pixelLength*.22),4.0,round(mix(8.,18.,budget))));
+    float limit=mix(8.,18.,budget);
+    if(voxelFrame.waterCounts.z==1u)limit-=3.*smoothstep(.11,.34,roughness)*(1.-budget);
+    if(voxelFrame.waterCounts.z>=2u)limit+=(voxelFrame.waterCounts.z==3u?6.:3.)*budget;
+    int steps=int(clamp(ceil(pixelLength*.22),4.0,round(limit)));
     // Test the complete, clipped ray against up to four blocks. Long
     // rays retain the original loop without an additional fetch per tap.
     vec2 bias=vec2(.01);

@@ -1,4 +1,5 @@
 #include "SensorPanels.h"
+#include <QSignalBlocker>
 #include "SonarDisplayPanel.h"
 #include "PanelProcessing.h"
 #include "RadarTerrainMap.h"
@@ -13,13 +14,12 @@
 #include <QSpinBox>
 #include <QStandardItemModel>
 #include <QStackedWidget>
-#include <QTabWidget>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
-#include <QSplitter>
+#include <QTabWidget>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
@@ -78,7 +78,10 @@ public:
 private:
     static double delayUs(double slant){return slant*(2e6/299792458.);}
     size_t sampleCount()const{return showIq_?iq_.size():db_.size();}
-    QRectF graph()const{return QRectF(rect()).adjusted(54,24,-26,-42);}
+    QRectF graph()const{
+        const auto margin=fontMetrics().horizontalAdvance("-9.99e-123")+10;
+        return QRectF(rect()).adjusted(margin,24,-margin/2,-42);
+    }
     void mouseMoveEvent(QMouseEvent* event)override{
         const auto area=graph();
         cursor_=!sampleCount()||area.width()<=0||!area.contains(event->position())?-1:
@@ -120,7 +123,7 @@ private:
             painter.drawText(QRectF(2,y-9,area.left()-8,18),Qt::AlignRight|Qt::AlignVCenter,
                              QString::number(upper-n*(upper-lower)/4.,'g',3));
             const auto range=first_+(count-1)*step_*n/4.;
-            painter.drawText(QRectF(x-26,area.bottom()+3,52,17),Qt::AlignCenter,
+            painter.drawText(QRectF(x-area.left()/2,area.bottom()+3,area.left(),20),Qt::AlignCenter,
                              QString::number(fastTime_?delayUs(range):range,'g',4));
         }
         painter.drawText(QRectF(area.left(),2,area.width(),18),Qt::AlignRight|Qt::AlignVCenter,
@@ -212,6 +215,7 @@ public:
     int width=0,height=0;
     double prf=0,rangeMin=0,rangeStep=0;
     bool rdStage=false;
+    QString reading;
     bool echoRangeInitialized=false;
     std::optional<uint8_t> productStage;
     void clearPresentation() {
@@ -220,6 +224,7 @@ public:
         ppi->setPowered(false); ppi->setTargets({}); ppi->clearEcho();
         terrain->clearStation();productStage.reset();
         ppi->setGroundLayer({});ppiChartState->setText(QStringLiteral("等待地物散射"));
+        reading.clear();status->setToolTip({});
         echoRangeInitialized=false;
         timing->hide();timingReadout->hide();
         curve->setTrace({},{},0,0,false);
@@ -255,9 +260,8 @@ RadarDisplayPanel::RadarDisplayPanel(QWidget* parent):DisplayPanel(parent),d_(ne
     threshold->setToolTip(tr("只影响此工作台的检测与航迹分析，不修改仿真发射参数。参考窗在线性功率域平均，峰值以下 100 dB 的数值尾迹不参与检测；这不是接收机噪声标定。")); detectionLayout->addWidget(threshold);
     connect(threshold,qOverload<double>(&QDoubleSpinBox::valueChanged),this,[this](double value){auto parameters=d_->cfar.params(); parameters.threshold_db=float(value); d_->cfar.setParams(parameters); ++d_->parameters; d_->revision=~0ull;});
     detectionLayout->addWidget(new QLabel(tr("波束中心投影 · 非测角解算"),d_->detectionControls));
-    tools->addWidget(d_->detectionControls);tools->addStretch(); root->addLayout(tools);
-    auto* splitter=new QSplitter(Qt::Horizontal,this);
-    d_->mapTabs=new QTabWidget(splitter);d_->mapTabs->setObjectName("radarMapTabs");
+    tools->addWidget(d_->detectionControls);tools->addStretch();
+    d_->mapTabs=new QTabWidget(this);d_->mapTabs->setObjectName("radarMapTabs");
     auto* ppiPane=new QWidget(d_->mapTabs);auto* ppiLayout=new QVBoxLayout(ppiPane);ppiLayout->setContentsMargins(0,0,0,0);
     d_->ppi=new PpiDisplay(ppiPane); d_->ppi->setMinimumSize(220,164); d_->ppi->setSweepSpeed(0); d_->ppi->setPowered(false);
     ppiLayout->addWidget(d_->ppi,1);
@@ -272,10 +276,11 @@ RadarDisplayPanel::RadarDisplayPanel(QWidget* parent):DisplayPanel(parent),d_(ne
     d_->terrain=new RadarTerrainMap(mapPane);mapLayout->addWidget(d_->terrain,1);
     d_->terrainState=new QLabel(tr("等待场景底图"),mapPane);d_->terrainState->setWordWrap(true);mapLayout->addWidget(d_->terrainState);
     d_->mapTabs->addTab(mapPane,tr("地理参考"));
-    auto* imageArea=new QWidget(splitter); auto* right=new QVBoxLayout(imageArea); right->setContentsMargins(0,0,0,0);
+    auto* imageArea=new QWidget(d_->mapTabs); auto* right=new QVBoxLayout(imageArea); right->setContentsMargins(0,0,0,0);
+    right->addLayout(tools);
     d_->plots=new QStackedWidget(imageArea);
     d_->curve=new RadarCurve(d_->plots);d_->plots->addWidget(d_->curve);
-    d_->rd=new ScrollableImageView(d_->plots); d_->rd->setMinimumSize(240,132);d_->plots->addWidget(d_->rd);
+    d_->rd=new ScrollableImageView(d_->plots); d_->rd->setObjectName("radarMatrix"); d_->rd->setMinimumSize(240,132);d_->plots->addWidget(d_->rd);
     d_->rd->setToolTip(tr("滚轮缩放，拖动平移；十字光标显示距离、多普勒与相对幅度。"));
     d_->rd->pixelText=[this](int x,int y) {
         if(x<0 || y<0 || x>=d_->width || y>=d_->height) return QString();
@@ -294,8 +299,9 @@ RadarDisplayPanel::RadarDisplayPanel(QWidget* parent):DisplayPanel(parent),d_(ne
     d_->timing=new PulseTimingStrip(imageArea);d_->timing->hide();right->addWidget(d_->timing);
     d_->timingReadout=new QLabel(imageArea);d_->timingReadout->setWordWrap(true);d_->timingReadout->hide();right->addWidget(d_->timingReadout);
     d_->axes=new QLabel(tr("等待回波数据"),imageArea);d_->axes->setWordWrap(true);right->addWidget(d_->axes);
-    splitter->addWidget(d_->mapTabs); splitter->addWidget(imageArea); splitter->setStretchFactor(0,1); splitter->setStretchFactor(1,1);
-    root->addWidget(splitter,1); d_->status=new QLabel(tr("等待测量数据"),this); d_->status->setWordWrap(true); root->addWidget(d_->status);
+    d_->mapTabs->addTab(imageArea,tr("回波分析"));
+    d_->mapTabs->setCurrentWidget(imageArea);
+    root->addWidget(d_->mapTabs,1); d_->status=new QLabel(tr("等待测量数据"),this); d_->status->setWordWrap(true); root->addWidget(d_->status);
 }
 RadarDisplayPanel::~RadarDisplayPanel()=default;
 void RadarDisplayPanel::setEarthMap(const std::string& path){d_->terrain->setSource(path);}
@@ -370,11 +376,13 @@ void RadarDisplayPanel::tick(EquipmentSession* session) {
         else if(mode==EchoMatrix)axes=raw?tr("原始 I/Q · 快时间 × 脉冲"):tr("P%1 复数幅度矩阵").arg(out.stage);
         else axes=raw?tr("回波脉冲 %1/%2 · 距离门 %3–%4 m").arg(d_->pulse->value()).arg(out.height).arg(out.rangeMin,0,'f',1).arg(out.rangeGateMax,0,'f',1):
                       tr("距离包络 · 各距离单元的多普勒峰值");
-        if(d_->echoRangeInitialized)axes+=tr(" · PPI 方位 %1° · 已观测 %2/360").arg(d_->ppi->sweepBearing(),0,'f',1).arg(d_->ppi->echoBearingCount());
+        if(d_->echoRangeInitialized)axes+=tr(" · PPI 方位 %1° · 已观测 %2/360").arg((std::lround(d_->ppi->sweepBearing()*10.)%3600+3600)%3600/10.,0,'f',1).arg(d_->ppi->echoBearingCount());
         d_->axes->setText(axes);
+        d_->reading=tr("帧 %1 · 采样 %2 s · %3 × %4").arg(out.frame).arg(out.time,0,'f',3).arg(out.width).arg(out.height);
         metrics(this,out,d_->processor.coalesced());setProperty("processedSummary",tr("P%1 · 帧 %2 · t=%3 s · %4×%5 · 后台 %6 ms").arg(out.stage).arg(out.frame).arg(out.time,0,'f',3).arg(out.width).arg(out.height).arg(out.processingMs,0,'f',2));
     }
-    d_->status->setText(stateText(session)+" · "+property("processedSummary").toString());
+    if(!d_->reading.isEmpty())d_->status->setToolTip(property("processedSummary").toString());
+    d_->status->setText(d_->reading.isEmpty()?stateText(session):stateText(session)+" · "+d_->reading);
 }
 
 class ImageDisplayPanel::Impl {
@@ -390,6 +398,7 @@ public:
     QLabel* isarScaleBar=nullptr;
     QSpinBox* isarSpan=nullptr;
     QCheckBox* contrast=nullptr;
+    int contrastStage=-1;
     QCheckBox* logarithmic=nullptr;
     QCheckBox* spectrum=nullptr;
     QCheckBox* isar=nullptr;
@@ -403,10 +412,10 @@ public:
     double isarPeak=0.;
     uint32_t width=0,height=0;
     QString units;
-    QString summary;
+    QString summary,reading;
     void clearPresentation() {
         ++parameters;revision=~0ull; width=height=0; values.clear(); iq.clear(); isarAxes.reset();
-        units.clear(); summary.clear(); image->clear();imageAxes->hide();isarScale->hide();isarPeak=0.;
+        units.clear(); summary.clear();reading.clear();status->setToolTip({}); image->clear();imageAxes->hide();isarScale->hide();isarPeak=0.;
     }
 };
 ImageDisplayPanel::ImageDisplayPanel(SensorType type,QWidget* parent,bool compact):DisplayPanel(parent),d_(new Impl) {
@@ -470,6 +479,14 @@ void ImageDisplayPanel::tick(EquipmentSession* session) {
     input.isarDynamicRangeDb=d_->isarSpan->value();
     if(d_->type==SensorType::IR){input.ir=session->irSnapshot();if(!input.ir&&session->ir())input.ir=std::make_shared<IrFrame>(*session->ir());}
     if(d_->type==SensorType::VIS){input.vis=session->visSnapshot();if(!input.vis&&session->vis())input.vis=std::make_shared<VisFrame>(*session->vis());}
+    // A processed thermal frame already carries its own calibrated display
+    // window. Re-stretching it by default would undo the noise floor.
+    if(input.ir&&d_->contrastStage!=input.ir->stage){
+        d_->contrastStage=input.ir->stage;
+        const QSignalBlocker block(d_->contrast);
+        d_->contrast->setChecked(input.ir->stage!=4);
+        input.stretch=d_->contrast->isChecked();
+    }
     const auto vis=input.vis;
     const bool cameraRgb=vis&&vis->camera&&!vis->camera->srgb.empty();
     const bool colorPreview=vis&&(vis->hasLinearRgb()||cameraRgb);
@@ -517,26 +534,33 @@ void ImageDisplayPanel::tick(EquipmentSession* session) {
                 "background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 black,stop:0.333 red,stop:0.667 yellow,stop:1 white);");
         }else if(d_->type==SensorType::SAR){kind=out.localSpectrum?tr("SAR 距离–多普勒预览（未聚焦）"):out.stage==0?tr("SAR 原始回波 · 快时间 × 脉冲（未聚焦）"):out.stage==1?tr("SAR 距离压缩（未聚焦）"):out.stage==2?tr("SAR 距离-多普勒（未聚焦）"):tr("SAR 复数产品（未声明聚焦）");d_->units=tr("|IQ| 相对幅度");}
         else {
-            kind=d_->type==SensorType::IR?tr("红外"):colorPreview?tr("可见光 RGB"):tr("可见光");
+            kind=d_->type==SensorType::IR?tr("红外"):out.colorPreview?tr("可见光 RGB"):tr("可见光");
             d_->units=out.stage<=2?tr("W/m²/sr"):out.stage==3?tr("满阱比例"):tr("归一化 DN");
-            if(vis&&vis->camera) {
+            if(out.cameraProduct) {
                 if(out.stage==2)d_->units=tr("W/m²");
                 if(out.stage==3)d_->units=tr("DN");
                 if(out.stage==4)d_->units=tr("sRGB");
             }
         }
+        d_->reading=tr("%1 · %2 · 帧 %3 · 采样 %4 s · %5 × %6")
+            .arg(kind,d_->units).arg(out.frame).arg(out.time,0,'f',3).arg(out.width).arg(out.height);
         d_->summary=tr("%1 · P%2 · 帧 %3 · t=%4 s · %5×%6 · [%7, %8] %9 · 后台 %10 ms").arg(kind).arg(out.stage).arg(out.frame).arg(out.time,0,'f',3).arg(out.width).arg(out.height).arg(out.minimum,0,'g',5).arg(out.maximum,0,'g',5).arg(d_->units).arg(out.processingMs,0,'f',2);
-        if(out.fovRadians>0&&out.exposureSeconds>0)
-            d_->summary+=tr(" · 水平视场 %1° · 积分 %2 ms").arg(out.fovRadians*180/3.141592653589793,0,'f',1).arg(out.exposureSeconds*1000,0,'f',1);
+        QString settings;
+        const bool ir=d_->type==SensorType::IR;
+        if(out.fovRadians>0)settings+=(ir?tr("水平视场 %1°"):tr("视场 %1°")).arg(out.fovRadians*180/3.141592653589793,0,'f',1);
+        if(out.exposureSeconds>0)settings+=(ir?tr("  积分 %1 ms"):tr("  曝光 %1 ms")).arg(out.exposureSeconds*1000,0,'g',4);
         if(out.bandMaxMicrons>out.bandMinMicrons&&out.bandMinMicrons>0)
-            d_->summary+=tr(" · %1–%2 μm").arg(out.bandMinMicrons,0,'g',3).arg(out.bandMaxMicrons,0,'g',3);
-        if(vis&&vis->camera)
-            d_->summary+=tr(" · %1 位 · 增益 %2× · 曝光 %3 点采样")
-                .arg(unsigned(vis->camera->adc_bits)).arg(vis->camera->analog_gain,0,'g',3)
-                .arg(vis->camera->exposure_samples);
+            settings+=tr("  %1–%2 μm").arg(out.bandMinMicrons,0,'g',3).arg(out.bandMaxMicrons,0,'g',3);
+        if(out.cameraProduct)
+            settings+=tr("  %1 位 · 增益 %2× · %3 点采样").arg(out.adcBits).arg(out.analogGain,0,'g',3).arg(out.exposureSamples);
+        if(!settings.isEmpty()){
+            d_->summary+=" · "+settings.trimmed();
+            d_->reading+="\n"+settings.trimmed();
+        }
         metrics(this,out,d_->processor.coalesced());
     }
-    d_->status->setText(stateText(session)+" · "+d_->summary);
+    d_->status->setToolTip(d_->summary);
+    d_->status->setText(d_->reading.isEmpty()?stateText(session):stateText(session)+" · "+d_->reading);
 }
 ImageDisplayPanel::~ImageDisplayPanel()=default;
 std::unique_ptr<DisplayPanel> createPanelFor(SensorType type,QWidget* parent) {

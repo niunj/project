@@ -4,6 +4,8 @@
 #include <QResizeEvent>
 #include <QFocusEvent>
 #include <QHideEvent>
+#include <QHelpEvent>
+#include <QToolTip>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -20,6 +22,32 @@ void writing(QPainter& p,const QRectF& r,const QString& s,double size,QColor col
 }
 QString reading(std::optional<double> v,int places=0){return v?QString::number(*v,'f',places):QString("---");}
 double heading(double value){const double h=std::fmod(value,360.);return h<0?h+360:h;}
+
+struct DriveMeter {
+    const char* key;
+    const char* label;
+    double lo,hi;
+    int places;
+    double factor=1.;
+    const char* command=nullptr;
+};
+using MeterList=std::array<DriveMeter,5>;
+const MeterList* driveMeters(const nlohmann::json& state){
+    if(!state.contains("flight_control")||!state["flight_control"].is_object()||
+       state["flight_control"].value("mode","")!="manual_model")return nullptr;
+    static const MeterList wing{{
+        {"airspeed_mps","真空速 m/s",0,40,1},{"alpha_deg","迎角 °",-30,30,1},
+        {"motor_rpm","电机 rpm",0,9000,0},{"left_deg","左升降副翼 °",-22,22,1},{"right_deg","右升降副翼 °",-22,22,1}}};
+    static const MeterList ship{{
+        {"rudder_deg","实际舵角 °",-35,35,1,1,"flight_control.input.rudder_deg"},
+        {"shaft_rpm","轴速 rpm",-60,150,1,1,"flight_control.actual.target_rpm"},
+        {"turn_dps","转向率 °/min",-110,110,2,60},{"surge_mps","纵向速度 m/s",-6,12,2},{"sway_mps","横向速度 m/s",-2,2,3}}};
+    const auto model=state.value("model_id","");
+    if(model=="skywalker-x8")return &wing;
+    if(model=="cg57"||model=="surface-vessel")return &ship;
+    return nullptr;
+}
+constexpr int stripHeight=44;
 
 void arrangeInstruments(CockpitProfile& profile) {
     std::vector<CockpitInstrument*> displays, gauges;
@@ -60,10 +88,10 @@ bool PlatformInstruments::loadProfile(const QString& path,QString& error) {
         for(const auto& i:profile_.instruments)if(i.kind=="mfd")pages_[i.id]=i.initialPage.isEmpty()?(pages_.isEmpty()?"FLT":"CTRL"):i.initialPage;setPayloadSession(nullptr);update();error.clear();return true;
     }catch(const std::exception& e){error=QString::fromUtf8(e.what());return false;}
 }
-void PlatformInstruments::layoutPayload(){if(!payload_)return;for(const auto& i:profile_.instruments)if(i.kind=="payload"){payload_->setGeometry(panelRect(i.rect).toAlignedRect());payload_->show();payload_->raise();return;}}
+void PlatformInstruments::layoutPayload(){if(!payload_)return;if(summary_||domain_!=PlatformDomain::Air){payload_->hide();return;}for(const auto& i:profile_.instruments)if(i.kind=="payload"){payload_->setGeometry(panelRect(i.rect).toAlignedRect());payload_->show();payload_->raise();return;}}
 void PlatformInstruments::resizeEvent(QResizeEvent* e){QWidget::resizeEvent(e);layoutPayload();}
 void PlatformInstruments::setPayloadSession(EquipmentSession* session){
-    if(domain_!=PlatformDomain::Air){if(payload_)payload_->hide();return;}
+    if(summary_||domain_!=PlatformDomain::Air){if(payload_)payload_->hide();return;}
     const bool configured=std::any_of(profile_.instruments.begin(),profile_.instruments.end(),[](const auto& i){return i.kind=="payload";});
     if(!configured)return;
     if(session&&session->sensorType()!=SensorType::VIS&&session->sensorType()!=SensorType::IR)session=nullptr;
@@ -75,11 +103,11 @@ std::optional<double> PlatformInstruments::measurement(const nlohmann::json& dat
     try {
         if(binding=="ground_speed_kt") {
             const auto x=measurement(data,"velocity.0"),z=measurement(data,"velocity.2");
-            if(x&&z)return std::hypot(*x,*z)*1.943844;
+            if(x&&z)return std::hypot(*x,*z)*3600./1852.;
             return {};
         }
         if(binding=="ground_speed_kmh") {
-            if(const auto speed=measurement(data,"ground_speed_kt"))return *speed*(3.6/1.943844);
+            if(const auto speed=measurement(data,"ground_speed_kt"))return *speed*1.852;
             return {};
         }
         const auto* at=&data;
@@ -123,7 +151,9 @@ void PlatformInstruments::drawInstrument(QPainter& p,const CockpitInstrument& i)
         }
         writing(p,QRectF(r.x(),r.y()+h*.02,w,h*.13),page+"    "+(fresh_?"DATA":"HOLD"),font*.07,green);
         if(page=="FLT"||page=="NAV") {
-            const auto centre=r.center()+QPointF(0,-h*.04);const double yaw=heading(measurement(state_,"yaw").value_or(0));p.save();p.translate(centre);p.rotate(-yaw);p.setBrush(Qt::NoBrush);p.setPen(QPen(QColor("#518b52"),1));
+            const auto grid=measurement(state_,"yaw");
+            if(!grid){writing(p,r,"HDG —",font*.07,green);p.restore();return;}
+            const auto centre=r.center()+QPointF(0,-h*.04);const double yaw=heading(*grid);p.save();p.translate(centre);p.rotate(-yaw);p.setBrush(Qt::NoBrush);p.setPen(QPen(QColor("#518b52"),1));
             for(double f:{.16,.25})p.drawEllipse(QPointF(0,0),font*f,font*f);
             for(int d=0;d<360;d+=30){p.save();p.rotate(d);p.drawLine(QPointF(0,-h*.22),QPointF(0,-h*.27));writing(p,QRectF(-w*.075,-h*.33,w*.15,h*.08),QString::number(d/10),font*.055,green);p.restore();}p.restore();
             p.setPen(QPen(green,1.5));const auto c=centre;p.drawLine(c+QPointF(0,-h*.1),c+QPointF(-w*.06,h*.05));p.drawLine(c+QPointF(0,-h*.1),c+QPointF(w*.06,h*.05));
@@ -171,10 +201,11 @@ void PlatformInstruments::drawTelemetry(QPainter& p) {
     struct Reading { QString label, value, unit; };
     const bool ground=domain_==PlatformDomain::Ground;
     const bool air=domain_==PlatformDomain::Air;
-    const auto headingDeg=measurement(state_,"yaw");
+    const auto trueHeading=measurement(state_,"heading_deg");
+    const auto headingDeg=trueHeading?trueHeading:measurement(state_,"yaw");
     const std::array readings{
         Reading{air?tr("地速"):tr("对地速度"),reading(measurement(state_,ground?"ground_speed_kmh":"ground_speed_kt"),1),ground?"km/h":"kt"},
-        Reading{tr("网格航向"),headingDeg?QString::number(int(std::lround(heading(*headingDeg)))%360).rightJustified(3,'0'):"---","°"},
+        Reading{trueHeading?(air?tr("真航向"):tr("真艏向")):tr("网格航向"),headingDeg?QString::number(int(std::lround(heading(*headingDeg)))%360).rightJustified(3,'0'):"---","°"},
         Reading{air?tr("局部高度"):tr("俯仰"),reading(measurement(state_,air?"position.1":"pitch"),1),air?"m":"°"},
         Reading{air?tr("垂直速度"):tr("横滚"),reading(measurement(state_,air?"velocity.1":"roll"),1),air?"m/s":"°"}
     };
@@ -212,8 +243,142 @@ void PlatformInstruments::drawControls(QPainter& p) {
     writing(p,stick.adjusted(5,0,-stick.width()*.49,0),stickName,font,ink);
     writing(p,throttle.adjusted(5,0,-throttle.width()*.35,0),throttleName+"\n"+QString::number(throttle_*100,'f',0)+" %",font,ink);
 }
+void PlatformInstruments::setSummaryMode(bool compact) {
+    if(summary_==compact)return;
+    cancelInteraction();
+    summary_=compact;
+    setMinimumHeight(compact?112:330);
+    setMaximumHeight(compact?142:QWIDGETSIZE_MAX);
+    layoutPayload();
+    update();
+}
+bool PlatformInstruments::event(QEvent* event) {
+    if(event->type()!=QEvent::ToolTip||!summary_||state_.empty())return QWidget::event(event);
+    auto* help=static_cast<QHelpEvent*>(event);
+    const bool air=domain_==PlatformDomain::Air;
+    const auto field=[this](const QString& key,const QString& unit){
+        const auto value=measurement(state_,key);
+        return key+"  "+(value?QString::number(*value,'f',4)+" "+unit:tr("未回传"));
+    };
+    const auto head=field(measurement(state_,"heading_deg")?"heading_deg":"yaw","°");
+    const auto track=field("course_deg","°");
+    const auto speed=field("velocity.0","m/s")+" · "+field("velocity.2","m/s");
+    const auto* meters=driveMeters(state_);
+    const int h=height()-(meters?stripHeight:0);
+    const auto col=help->pos().x()<h?-1:(help->pos().x()-h)*5/std::max(1,width()-h-8);
+    QString source;
+    if(meters&&help->pos().y()>=h){
+        const auto& m=(*meters)[std::clamp(help->pos().x()*5/std::max(1,width()),0,4)];
+        source=QString::fromStdString(state_["flight_control"].value("dynamics",""))+" · "+
+               field("flight_control.sample_tick",tr("步"))+"\n"+field(QString("flight_control.actual.")+m.key,m.factor==60?"°/s × 60":"");
+        if(m.command)source+="\n"+field(m.command,"");
+    }else if(col==0)source=head;
+    else if(col==1)source=speed+tr("\n水平合速度 × %1").arg(domain_==PlatformDomain::Ground?"3.6":"3600 / 1852");
+    else if(air&&col==2)source=field(measurement(state_,"altitude_m")?"altitude_m":"position.1","m");
+    else if(air&&col==3)source=field("velocity.1","m/s");
+    else if((air&&col==4)||(!air&&col==2))source=track;
+    else if(!air&&col==3)source=state_.contains("submersible_motion")?field("submersible_motion.depth_m","m"):field("pitch","°");
+    else if(!air&&col==4)source=field("roll","°");
+    else source=air?field("pitch","°")+" · "+field("roll","°"):head+" · "+track;
+    QToolTip::showText(help->globalPos(),tr("平台 #%1 · 仿真 %2 s\n%3")
+        .arg(reading(measurement(state_,"platform_id")),reading(measurement(state_,"sim_time"),3),source),this);
+    return true;
+}
+void PlatformInstruments::drawSummary(QPainter& p) {
+    const bool sea=domain_==PlatformDomain::Sea, ground=domain_==PlatformDomain::Ground;
+    const bool submerged=state_.contains("submersible_motion");
+    const auto get=[this](const char* key){return measurement(state_,key);};
+    const auto hdg=get("heading_deg"), grid=get("yaw"), cog=get("course_deg");
+    const auto pitch=get("pitch"),roll=get("roll");
+    const auto bearing=[](std::optional<double> v){
+        return v?QString::number(std::lround(heading(*v)*10.)%3600/10.,'f',1):QString("—");
+    };
+    const auto value=[](std::optional<double> v){return v?QString::number(*v,'f',1):QString("—");};
+    const auto accent=fresh_?QColor("#a2efdd"):QColor("#f2bf7b");
+    const auto* meters=driveMeters(state_);
+    const int h=height()-(meters?stripHeight:0), dial=h-22, count=5;
+    if(meters){
+        const auto tick=get("flight_control.sample_tick");
+        const bool current=fresh_&&tick&&tick==get("time.tick");
+        const double cell=width()/5.;
+        for(size_t i=0;i<meters->size();++i){
+            const auto& m=(*meters)[i];
+            auto v=measurement(state_,QString("flight_control.actual.")+m.key);
+            if(!current)v.reset();
+            if(v){
+                *v*=m.factor;
+                if(std::abs(*v)<.5*std::pow(10.,-m.places))*v=0.;
+            }
+            const auto pos=[&](double n){return cell*i+8+(cell-16)*std::clamp((n-m.lo)/(m.hi-m.lo),0.,1.);};
+            const auto order=m.command?get(m.command):std::optional<double>{};
+            const bool showOrder=order&&current&&(i==0||*tick>get("flight_control.command_tick").value_or(*tick));
+            writing(p,{cell*i,double(h),cell,15},QString::fromUtf8(m.label),11,QColor("#9fb5c4"));
+            writing(p,{cell*i,double(h+14),cell*(showOrder?.58:1.),19},reading(v,m.places),15,accent);
+            if(showOrder)writing(p,{cell*(i+.57),double(h+14),cell*.42,19},tr("令 ")+reading(order),11,QColor("#ffcb87"));
+            p.fillRect(QRectF(pos(m.lo),h+36,cell-16,3),QColor("#294351"));
+            if(v)p.fillRect(QRectF(std::min(pos(0),pos(*v)),h+36,std::abs(pos(0)-pos(*v)),3),accent);
+            p.fillRect(QRectF(pos(0),h+35,1,5),QColor("#aec6cb"));
+            if(showOrder)p.fillRect(QRectF(pos(*order),h+33,2,9),QColor("#ffcb87"));
+        }
+    }
+    const double column=(width()-h-8.)/count;
+    const auto field=[&](int index,const QString& label,const QString& number,const QString& unit){
+        const auto x=h+column*index;
+        p.setPen(QColor("#293c4b"));p.drawLine(QPointF(x,h*.18),QPointF(x,h*.82));
+        writing(p,{x,0,column,h*.56},label+"  "+unit,std::min(15.,column*.11),QColor("#a4b8c9"));
+        writing(p,{x,h*.37,column,h*.49},number,std::min(31.,column*.21),accent);
+    };
+    // Earth-referenced track and body orientation can differ. Never infer one from the other.
+    if(sea||ground){
+        const auto direction=hdg?hdg:grid;
+        if(direction){
+            p.save();p.translate(h/2.,h/2.);p.rotate(-heading(*direction));
+            for(int k=0;k<36;++k){
+                p.setPen(QPen(k%9==0?accent:QColor("#718c9f"),k%9==0?2:1));
+                p.drawLine(QPointF(0,-dial*.47),QPointF(0,-dial*(k%3?.43:.39)));
+                if(k%9==0)writing(p,{-12.,-dial*.39,24.,18.},QString("NESW").mid(k/9,1),13,accent);
+                p.rotate(10.);
+            }
+            p.restore();
+            if(hdg&&cog){
+                p.save();p.translate(h/2.,h/2.);p.rotate(*cog-*hdg);
+                p.setPen(QPen(accent,2));
+                p.drawLine(0,12,0,-20);p.drawLine(-6,-12,0,-20);p.drawLine(6,-12,0,-20);
+                p.restore();
+            }
+            p.setPen(QPen(QColor("#ffc681"),3));p.drawLine(h/2,4,h/2,18);
+        }else writing(p,{0,0,double(h),double(h)},"—",24,accent);
+    }else{
+        if(pitch&&roll){
+            p.save();p.translate(h/2.,h/2.);
+            QPainterPath clip;clip.addEllipse(QPointF(),dial*.48,dial*.48);p.setClipPath(clip);
+            p.rotate(-*roll);p.translate(0,std::clamp(*pitch,-90.,90.)*dial/80.);
+            p.fillRect(-h,-2*h,2*h,2*h,QColor("#365c75"));
+            p.fillRect(-h,0,2*h,2*h,QColor("#77634d"));
+            p.setPen(QColor("#ccdce8"));p.drawLine(-h,0,h,0);
+            for(int i=-3;i<=3;++i)if(i)p.drawLine(-10,i*dial/8,10,i*dial/8);
+            p.restore();p.setPen(QPen(QColor("#ffca7b"),3));
+            p.drawLine(h/2-30,h/2,h/2-8,h/2);p.drawLine(h/2+8,h/2,h/2+30,h/2);
+        }else writing(p,{0,0,double(h),double(h)},"—",24,accent);
+    }
+    field(0,hdg?(sea?tr("真艏向"):tr("真航向")):tr("网格航向"),bearing(hdg?hdg:grid),"°");
+    field(1,sea?tr("对地航速"):ground?tr("车速"):tr("地速"),
+        value(get(ground?"ground_speed_kmh":"ground_speed_kt")),ground?"km/h":"kt");
+    if(sea||ground){
+        field(2,tr("航迹角"),bearing(cog),"°");
+        field(3,submerged?tr("潜深"):sea?tr("纵摇"):tr("俯仰"),value(submerged?get("submersible_motion.depth_m"):pitch),submerged?"m":"°");
+        field(4,sea?tr("横摇"):tr("横滚"),value(roll),"°");
+    }else{
+        const auto ellipsoid=get("altitude_m");
+        field(2,ellipsoid?tr("椭球高"):tr("局部高度"),value(ellipsoid?ellipsoid:get("position.1")),"m");
+        field(3,tr("升降率"),value(get("velocity.1")),"m/s");
+        field(4,tr("航迹角"),bearing(cog),"°");
+    }
+}
 void PlatformInstruments::paintEvent(QPaintEvent*) {
     QPainter p(this);p.fillRect(rect(),QColor("#0c141c"));p.setRenderHint(QPainter::Antialiasing);
+    // The shared navigation strip only needs a live platform snapshot.
+    if(summary_){drawSummary(p);return;}
     if(profile_.id.isEmpty()){writing(p,rect(),tr("请选择仪表配置"),18,QColor("#d1b17c"));return;}
     const auto board=imageRect();p.fillRect(board,QColor("#182630"));
     if(profile_.automaticLayout||domain_!=PlatformDomain::Air)drawTelemetry(p);
@@ -236,13 +401,15 @@ void PlatformInstruments::paintEvent(QPaintEvent*) {
     } else {
         const bool sea=domain_==PlatformDomain::Sea;
         frame({"speed","dial",sea?tr("航速"):tr("车速"),sea?"ground_speed_kt":"ground_speed_kmh",sea?"kt":"km/h",{}, {.10,.28,.235,.52},0,sea?50.:100.,1});
-        frame({"heading","compass",tr("网格航向"),"yaw",{}, {}, {.383,.28,.235,.52}});
+        const bool north=measurement(state_,"heading_deg").has_value();
+        frame({"heading","compass",north?tr("真航向"):tr("网格航向"),north?"heading_deg":"yaw",{}, {}, {.383,.28,.235,.52}});
         frame({"attitude","attitude",sea?tr("舰体姿态"):tr("车体姿态"),{}, {}, {}, {.665,.28,.235,.52}});
     }
     if(lighting_<1)p.fillRect(imageRect(),QColor(0,0,0,int((1-lighting_)*155)));
     if(!fresh_)writing(p,panelRect(domain_==PlatformDomain::Air?QRectF(.29,.845,.42,.031):QRectF(.28,.87,.44,.06)),state_.empty()?tr("等待平台遥测"):tr("保留最后一帧遥测"),board.height()*.020,QColor("#e5b065"));
 }
 void PlatformInstruments::mousePressEvent(QMouseEvent* e) {
+    if(summary_){e->ignore();return;}
     if(e->button()!=Qt::LeftButton||domain_!=PlatformDomain::Air)return QWidget::mousePressEvent(e);
     const auto at=normalized(e->position());const bool stick=profile_.stick.contains(at),throttle=profile_.throttle.contains(at);
     if(stick||throttle){if(!enabled_){if(statusChanged)statusChanged(tr("请先接管飞机并选择手动操纵"));return;}if(interactionStarted)interactionStarted();drag_=stick?"stick":"throttle";press_=at;setFocus(Qt::MouseFocusReason);grabMouse();dragTo(at);return;}

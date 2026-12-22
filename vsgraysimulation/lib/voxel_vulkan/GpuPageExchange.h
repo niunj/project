@@ -28,6 +28,7 @@ public:
     const auto& descriptors()const {return storage_->descriptors();}
     Submission publish(std::span<const Page>,uint64_t acknowledged);
     using ReadCommands=std::function<void(VkCommandBuffer,VkBuffer,VkDeviceSize)>;
+    Submission publishGpu(const ReadCommands& write,uint64_t acknowledged);
     void consume(uint64_t generation,const ReadCommands&);
     VkResult wait(uint64_t timeout=UINT64_MAX){return frame_.wait(timeout);}
 private:

@@ -50,8 +50,10 @@ using detail::NativeComputeImage;
 using detail::checkCompute;
 
 constexpr auto queueBindings=[] {
-    std::array<VkDescriptorSetLayoutBinding,11> result{};
-    for(uint32_t i=0;i<result.size();++i) {
+    std::array<VkDescriptorSetLayoutBinding,13> result{};
+    result[11]={13,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+    result[12]={14,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+    for(uint32_t i=0;i<11;++i) {
         const auto type=(i==0||i==5||i==10)?VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
             (i==8||i==9)?VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         result[i]={i,type,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
@@ -457,7 +459,7 @@ NativeGraphPassId NativeCloudTemporal::append(NativeFrameGraph& graph,const Nati
             sampleView(targets.guide.raw.view),sampleView(targets.guide.motion.view),
             transportTexture(),state.local.density,state.local.optics,
             {VK_NULL_HANDLE,targets.trace.raw.view,general},{VK_NULL_HANDLE,targets.trace.motion.view,general}};
-        dispatch->update(0,descriptors,std::array{state.globals,state.local.field,state.rayQueue});
+        dispatch->update(0,descriptors,std::array{state.globals,state.local.field,state.rayQueue,state.local.columns,state.local.scattering});
         // The first three words are VkDispatchIndirectCommand. A second
         // dimension keeps X within the Vulkan minimum even for 8K images.
         constexpr uint32_t row=65535u*64u;

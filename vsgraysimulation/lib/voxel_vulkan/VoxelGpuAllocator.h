@@ -14,6 +14,8 @@ public:
     struct Budget {
         VkDeviceSize working=0,retention=0;
         bool pressure=false;
+        VkDeviceSize globalBytes=0,globalLimit=0;
+        uint32_t members=1;
     };
     struct Slice {
         VkDeviceMemory memory{};
@@ -35,7 +37,12 @@ public:
     // External allocations have a dedicated lifetime. Count imports
     // separately so a received FD is never treated as a second allocation.
     std::shared_ptr<void> trackExternal(VkDeviceSize bytes,bool imported);
+    // Unlike a staging buffer this allocation outlives its exporter.
+    // Pass the returned lease FD alongside the external memory FD.
+    int sharedImageCreditFd(VkDeviceSize bytes) const;
     static Budget planBudget(VkDeviceSize heap,VkDeviceSize reserved,VkDeviceSize headroom,uint32_t clients);
+    static Budget planResidency(Budget perView,VkDeviceSize bytes,VkDeviceSize limit,
+                                uint32_t members,uint32_t views,VkDeviceSize driverHeadroom);
     Budget budget(uint32_t clients) const;
     VkDeviceSize pageBudget(uint32_t clients,VkDeviceSize* returnCache=nullptr) const;
     struct State;

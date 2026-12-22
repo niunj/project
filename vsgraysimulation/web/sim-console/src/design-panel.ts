@@ -1,10 +1,10 @@
 import { type Api } from './earth-view';
 import { type Anchor } from './earth-geo';
 
-export type Project = { project_id: string; name: string; published_revision_id: string; description?: string; area?: string; thumbnail?: string };
+export type Project = { owner?:string;project_id: string; name: string; published_revision_id: string; description?: string; area?: string; thumbnail?: string };
 type Coordinates = [number, number, number];
 type SceneObject = { id: string; role: string; position_m: Coordinates; editable: boolean; model_id?: string; label?: string };
-type Action = { op: 'place' | 'add_target'; object?: string; id?: string; model?: string; position: {local_m: Coordinates} };
+type Action = { op: 'place' | 'add_target' | 'route' | 'attach_sensor'; profile?:string; speed_mps?:number; points?:{local_m:Coordinates}[]; object?: string; id?: string; model?: string; position: {local_m: Coordinates} };
 type Plan = { format: string; actions: Action[] };
 export type Layout = {
   project_id: string; revision: number; positions: Record<string, Coordinates>; objects: SceneObject[];
@@ -25,10 +25,16 @@ const localNames: Record<string, string> = {
 
 export class DesignPanel {
   private project?: Project;
+  private editorRevision=0;
   private layout?: Layout;
   private selected?: SceneObject;
   private busy = false;
   private refreshing = false;
+  private readonly move=child<HTMLFormElement>('#move-object');
+  private readonly coordinates=Array.from(this.move.querySelectorAll('input'));
+  private dirty=false;
+  private base=0;
+  private undo?:{id:string;revision:number;value:Coordinates|null};
   private readonly form = child<HTMLFormElement>('#smart-layout');
   private readonly apply = child<HTMLButtonElement>('#smart-apply');
   private readonly planView = child('#smart-preview');
@@ -51,6 +57,14 @@ export class DesignPanel {
               private readonly preview: (project: Project, layout: Layout) => void,
               private readonly opened: (runId: string) => void,
               private readonly focus: (position: Coordinates) => void) {
+    child('#invite-editor').onsubmit=e=>{
+      e.preventDefault();
+      void this.members(child<HTMLInputElement>('#editor-account').value.trim(),true);
+    };
+    this.move.oninput=()=>{this.dirty=true;};
+    this.move.onsubmit=e=>{e.preventDefault();void this.moveObject(false);};
+    this.move.onreset=e=>{e.preventDefault();this.dirty=false;this.selectObject(this.selected);};
+    child('#revert-move').onclick=()=>void this.moveObject(true);
     this.form.addEventListener('submit', event => {
       event.preventDefault();
       void this.prepare();
@@ -70,6 +84,25 @@ export class DesignPanel {
     });
   }
 
+  private async members(account?:string,allow=false){
+    const p=this.project;
+    if(!p||p.owner||!sessionStorage.getItem('vsim.account'))return;
+    const root=child('#editors');
+    try{
+      const result=await this.api<{revision:number;members:string[]}>(this.path(p,'editors'),account?'POST':'GET',
+        account?{account,allow,expected_revision:this.editorRevision}:undefined);
+      if(this.project!==p)return;
+      this.editorRevision=result.revision;
+      child('#collaboration').hidden=false;
+      root.replaceChildren(...result.members.map(who=>{
+        const button=document.createElement('button');
+        button.textContent=who+' · 撤销授权';button.onclick=()=>void this.members(who,false);
+        return button;
+      }));
+      if(account)child<HTMLInputElement>('#editor-account').value='';
+    }catch(e){this.report(e);if(account)void this.members();}
+  }
+
   close() {
     this.project = undefined;
     this.layout = undefined;
@@ -85,6 +118,9 @@ export class DesignPanel {
     const point=position.map(value=>value.toFixed(2)).join(', ');
     this.deploymentFeedback.textContent='拾取地表位置（东、上、南，米） '+point;
     if (!this.selected?.editable) return;
+    this.coordinates.forEach((input,i)=>input.value=position[i].toFixed(3));
+    this.dirty=true;
+    if(this.project?.owner)return;
     this.instruction.value=`移动到 (${point}) 米`;
     this.clearPlan();
     this.instruction.focus();
@@ -92,15 +128,18 @@ export class DesignPanel {
 
   private path(project: Project, action = 'layout') {
     return '/projects/' + encodeURIComponent(project.project_id) + '/' + action +
-      '?revision=' + encodeURIComponent(project.published_revision_id);
+      '?revision=' + encodeURIComponent(project.published_revision_id)+(project.owner?'&owner='+encodeURIComponent(project.owner):'');
   }
 
   async selectProject(project: Project) {
-    this.project = project;
+    this.project = project;this.undo=undefined;this.dirty=false;
     this.layout = undefined;
     this.clearHistory();
     this.selectObject(undefined);
-    child('#workspace-name').textContent = project.name;
+    child('#workspace-name').textContent = project.owner?project.owner+' · 协作位置编辑':project.name;
+    child('#collaboration').hidden=true;
+    child('#design').classList.toggle('guest-draft',!!project.owner);
+    if(!project.owner)void this.members();
     child('#design-title').textContent = project.name;
     child('#design-anchor').textContent = '正在读取场景';
     this.feedback.textContent = '';
@@ -111,13 +150,40 @@ export class DesignPanel {
       this.selectObject(layout.objects.find(object => object.editable) ?? layout.objects[0]);
       const { lat, lon, alt } = layout.geo_anchor;
       child('#design-anchor').textContent = lat !== undefined && lon !== undefined
-        ? `WGS84 · ${lat.toFixed(4)}° N · ${lon.toFixed(4)}° E · 锚点 ${(alt ?? 0).toFixed(1)} m`
+        ? `WGS84 · ${Math.abs(lat).toFixed(4)}° ${lat<0?'S':'N'} · ${Math.abs(lon).toFixed(4)}° ${lon<0?'W':'E'} · 锚点 ${(alt ?? 0).toFixed(1)} m`
         : '场景地理视口';
       this.showPreview();
-      void this.loadPublications(project);
+      if(!project.owner)void this.loadPublications(project);
     } catch (error) {
       if (this.project === project) this.report(error);
     }
+  }
+
+  selectMarker(id:string){
+    const item=this.layout?.objects.find(o=>o.id===id);
+    if(item)this.selectObject(item);
+  }
+
+  private async moveObject(undo:boolean){
+    const {project,layout,selected}=this;
+    if(!project||!layout||!selected?.editable||this.busy)return;
+    if(undo&&this.undo?.id!==selected.id)return;
+    const previous=layout.positions[selected.id]??null;
+    const change=undo?this.undo!.value:this.coordinates.map(x=>x.valueAsNumber);
+    const expected=undo?this.undo!.revision:this.base;
+    this.setBusy(true);
+    try{
+      const result=await this.api<Layout>(this.path(project),'PUT',{
+        expected_revision:expected,position_updates:{[selected.id]:change}
+      });
+      if(project!==this.project)return;
+      this.layout=result;
+      this.undo=undo?undefined:{id:selected.id,revision:result.revision,value:previous};
+      this.dirty=false;
+      this.selectObject(result.objects.find(o=>o.id===selected.id));
+      this.showPreview();
+      this.feedback.textContent=(undo?'已撤销移动':'已保存位置')+' · r'+result.revision;
+    }catch(e){this.report(e,child('#move-hint'));}finally{this.setBusy(false);}
   }
 
   selectedModel() { return this.selected?.model_id; }
@@ -138,7 +204,10 @@ export class DesignPanel {
   }
 
   private selectObject(object?: SceneObject, preservePlan = false) {
+    if(this.selected?.id!==object?.id)this.dirty=false;
     this.selected = object;
+    this.move.hidden=!object?.editable;
+    child<HTMLButtonElement>('#revert-move').disabled=!object||this.undo?.id!==object.id;
     if (!preservePlan) {
       this.clearPlan();
       this.deploymentFeedback.textContent = '';
@@ -153,7 +222,7 @@ export class DesignPanel {
     child('#edit-author').textContent = this.layout?.last_edit ? '最近提交 · ' + this.layout.last_edit.author : '';
     child('#focus-object').hidden = object?.role !== 'target';
     const binding = object ? this.layout?.model_bindings?.[object.id] : undefined;
-    child('#sensor-binding').hidden = !object?.model_id;
+    child('#sensor-binding').hidden = !!this.project?.owner || !object?.model_id;
     this.unbind.hidden = !binding;
     child('#binding-note').textContent = binding ? `传感材质 · 模型档案 r${binding.revision}` : '传感材质 · 使用场景设置';
     this.launch.disabled = !this.layout || this.busy;
@@ -163,6 +232,12 @@ export class DesignPanel {
     position.replaceChildren();
     if (object && this.layout && object.editable) {
       const values = this.layout.positions[object.id] ?? object.position_m;
+      if(!this.dirty){
+        this.base=this.layout.revision;
+        this.coordinates.forEach((input,i)=>input.value=String(values[i]));
+      }
+      child('#move-hint').textContent=this.dirty&&this.base!==this.layout.revision?
+        '共享版本已变化，保留当前输入。同一对象冲突时请重读位置。':'单位为米 · Alt 单击地表可填入坐标';
       ['东 X','上 Y','南 Z'].forEach((label, index) => {
         const pair = document.createElement('div');
         const name = document.createElement('dt'), value = document.createElement('dd');
@@ -222,6 +297,11 @@ export class DesignPanel {
       this.prepared = planned;
       this.planView.replaceChildren(...planned.plan.actions.map(action => {
         const row = document.createElement('p');
+        if (action.op === 'route' || action.op === 'attach_sensor') {
+          row.textContent = action.object + (action.op === 'route'
+            ? ' · ' + action.points?.length + ' 个航点 · ' + action.speed_mps + ' m/s' : ' · 挂载 ' + action.profile);
+          return row;
+        }
         const name = action.op === 'add_target' ? `添加 ${action.model} · ${action.id}`
           : `移动 ${localNames[action.object ?? ''] ?? action.object}`;
         row.textContent = name +
@@ -362,7 +442,7 @@ export class DesignPanel {
   private report(error: unknown, target = this.feedback) { target.textContent = error instanceof Error ? error.message : String(error); }
 
   private setBusy(busy: boolean) {
-    this.busy = busy;
+    this.busy = busy;this.move.inert=busy;
     const submit = this.form.querySelector<HTMLButtonElement>('button[type=submit]')!;
     submit.disabled = this.apply.disabled = this.bind.disabled = this.unbind.disabled = busy;
     this.launch.disabled = busy || !this.layout;

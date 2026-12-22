@@ -61,6 +61,8 @@ layout(set = 0, binding = 3) uniform BandUbo {
     vec4 spectralAir; // sea-level K, lapse K/m, extinction/m, scale height m
     vec4 spectralOptions; // enabled, cloud single-scattering albedo
     vec4 sceneOceanWakes[48];
+    vec4 irHeader;
+    vec4 irTable[24];
 } bb;
 
 layout(set = 0, binding = 4) uniform sampler2D lutTex;    // 波段出射度 LUT (512×1)
@@ -616,6 +618,41 @@ vec3 tvAlbedo(vec2 uv, uint slot) {
     return clamp(kd.rgb, vec3(0.02), vec3(1.0));
 }
 
+// Fractional cover from the co-registered orthoimage. A reflectance cue
+// estimates material fractions, never temperature or display brightness.
+// Keep this in sync with the five presets in inferredThermalMaterials().
+void sampleLandHeat(ivec2 pixel, uint material, inout vec4 response, inout float eps) {
+    const uint kind = uint(response.x - 3.0);
+    if (material < kind) return;
+    const uint first = material - kind;
+    if (first + 4u >= uint(mats.length()) / 4u) return;
+    const vec4 attrib = imageLoad(inG3, pixel);
+    const uint slot = uint(attrib.z + 0.5);
+    if (slot == 0u || slot >= uint(texSlots.length()) || texSlots[slot].a < 0.5) return;
+    const vec3 rgb = textureLod(albedoTex, vec3(attrib.xy, float(slot-1u)), 0.0).rgb;
+    const float light = dot(rgb, vec3(0.27,0.57,0.16));
+    const float green = (rgb.g - max(rgb.r,rgb.b)) / (light + 0.04);
+    const float blue = (min(rgb.b*1.16,rgb.g)-rgb.r) / (light + 0.04);
+    const float water = smoothstep(0.14,0.55,blue) * smoothstep(0.72,1.05,rgb.b/(rgb.g+0.005))
+                      * (1.0-smoothstep(0.18,0.34,light));
+    const float plant = (1.0-water) * smoothstep(0.04,0.42,green);
+    const float canopy = plant * (1.0-smoothstep(0.05,0.15,light));
+    const float mineral = (1.0-water-plant)*smoothstep(0.12,0.32,light);
+    const float fractions[5] = float[5](1.0-water-plant-mineral,canopy,plant-canopy,mineral,water);
+    vec3 heat = vec3(0);
+    vec2 bands = vec2(0);
+    for (uint i=0u; i<5u; ++i) {
+        const uint m = (first+i)*4u;
+        heat += fractions[i]*mats[m+2u].yzw;
+        bands += fractions[i]*mats[m].zw;
+    }
+    // Bounded intra-class shortwave absorption proxy. Never use an
+    // orthoimage shadow as a permanent cold spot or modulate open water.
+    heat.x *= 1.0 + (1.0-water)*clamp(0.12-light,-0.10,0.10);
+    response.yzw = heat;
+    eps = bb.band.w < 2.5 ? bands.x : bands.y;
+}
+
 /// GGX 镜面太阳耀斑 (Smith-Hammon 可见性近似, F0=0.02 介电; 轻量保留主耀斑带形态)
 float ggxSun(vec3 N, vec3 L, vec3 V, float rough, float strength, float esun) {
     if (strength <= 0.0 || esun <= 0.0) return 0.0;
@@ -794,7 +831,9 @@ void main() {
     // 起伏) + 白沫 (发射率向 1.0 靠拢, 与批次3 白沫面组同值; 非水 foam=0 恒等)
     float slopeVar;
     const float foam = seaShade(N, g1.xyz, specB.z, slopeVar);
-    const vec4 response = mats[matId * 4 + 2];
+    vec4 response = mats[matId * 4 + 2];
+    if (bb.band.w >= 1.5 && response.x >= 3.0 && response.x <= 65538.0)
+        sampleLandHeat(px, matId, response, eps);
     // A material with no specular lobe is diffuse. Treating painted airframes
     // as mirrors sampled the unresolved solar disc and created huge false IR glints.
     const bool diffuseSurface = response.x > 1.5 || (specB.z < .5 && specB.x <= 0.0);
@@ -853,7 +892,22 @@ void main() {
             const vec3 thermalNormal = diffuseSurface ? unpackThermalNormal(pointNormal.w,Nraw) : Nraw;
             exposure = (max(dot(thermalNormal, solarDir),0.0) * heatShadow - max(solarDir.y,0.0)) * daylight;
         }
-        Teff = surfaceTemperature(T, response, mats[matId * 4 + 3], bb.thermalState, bb.band5.y, exposure);
+        vec4 heatSource = mats[matId * 4 + 3];
+        if (response.x > 1.0 && response.x < 1.5) {
+            const vec4 chart=imageLoad(inG3,px);
+            if (response.x >= 1.25 && chart.w >= 1.0) heatSource.x = chart.w - 1.0;
+            // Optional bounded shortwave absorption proxy for painted skins.
+            // Only affects solar heating, never emission, powered loads or RAW.
+            if (response.x == 1.125 || response.x == 1.375) {
+                const uint slot=uint(chart.z+0.5);
+                if (slot>0u && slot<uint(texSlots.length()) && texSlots[slot].a>0.5) {
+                    const vec3 linearRGB=textureLod(albedoTex,vec3(chart.xy,float(slot-1u)),0.).rgb;
+                    const float albedo=dot(linearRGB,LUMA_W);
+                    response.y*=1.+clamp((.14-albedo)*.65,-.15,.08);
+                }
+            }
+        }
+        Teff = surfaceTemperature(T, response, heatSource, bb.thermalState, bb.band5.y, exposure);
     }
     if(isSea && bb.spectralOptions.x>.5)Teff=T; // input skin temperature; no invented wave-phase heating
     // C1 天空反射 (Kirchhoff 能量守恒): ρ(θ)=ρ0+(1-ρ0)·(1-cosθ)^5 (Schlick,
@@ -885,11 +939,16 @@ void main() {
     const float pathHeight = max(0.0, 0.5 * (cb.cam.y + g1.y));
     const float pathTemperature = clamp(293.15 + bb.thermalState.y - 0.0065 * pathHeight, 210.0, 330.0);
     const float pathSource = thermalPath ? bandExitance(pathTemperature) / PI : skyRadiance(pathDir);
-    const float L_path = (1.0 - tau) * pathSource;
+    float airTau=tau;
+    float L_path=(1.-tau)*pathSource;
+    if(bb.irHeader.x>.5) {
+        airTau=1.;L_path=0.;
+        spectralAirSegment(cb.cam.xyz,pathDir,0.,rangeM,rangeM,airTau,L_path);
+    }
     // #5 视线穿云 (相机→目标): 云体衰减目标 + 云发射叠加 (热像穿云语义;
     // 晴空 τ_c=1/cl=0 与旧式逐位一致)
     float vTau, vCl;
     cloudMarch(cb.cam.xyz, pathDir, 12, rangeM, vTau, vCl);
     const float cloudEmission = (thermalPath ? 1.0 - vTau : vCl) * bb.band4.w;
-    writeSceneRadiance(px, vec4(cloudEmission + vTau * (L_target * tau + L_path), Teff, epsE, rangeKm));
+    writeSceneRadiance(px, vec4(cloudEmission + vTau * (L_target * airTau + L_path), Teff, epsE, rangeKm));
 }

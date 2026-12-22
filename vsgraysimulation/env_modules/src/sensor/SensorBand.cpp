@@ -1,3 +1,4 @@
+#include "../../../include/vsgraysim/optics/BandResponse.h"
 /// @file SensorBand.cpp —— BandSpec/普朗克波段 LUT/晴空大气 (蓝方物理, CPU 预计算)。
 #include "rocky_env/SensorApi.h"
 
@@ -46,16 +47,8 @@ bool irSpectralOn() {
 }
 
 double sensorResponse(BandType t, double lambda_um) {
-    // 逻辑斯蒂边沿 (σ 宽 w): L(x)=1/(1+exp(-4x)) — x=±1 处 ~0.88/0.12
-    auto edge = [](double x) { return 1.0 / (1.0 + std::exp(-4.0 * x)); };
-    switch (t) {
-        case BandType::MWIR:   // InSb 光伏: 3.6..4.8 μm (典型制冷热像标称), 边沿 0.15
-            return edge((lambda_um - 3.60) / 0.15) * edge((4.80 - lambda_um) / 0.15);
-        case BandType::LWIR:   // HgCdTe/微测辐射热计: 8.5..13.0 μm (典型标称), 边沿 0.40
-            return edge((lambda_um - 8.50) / 0.40) * edge((13.0 - lambda_um) / 0.40);
-        default:               // TV/SWIR: 平坦 (不改动)
-            return 1.0;
-    }
+    if(t!=BandType::MWIR&&t!=BandType::LWIR)return 1.;
+    return vsgraysim::optics::cameraResponse(t==BandType::LWIR,lambda_um);
 }
 
 double bandAbsorptionShape(BandType t, double lambda_um) {

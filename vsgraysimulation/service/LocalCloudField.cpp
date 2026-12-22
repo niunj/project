@@ -1,7 +1,10 @@
 #include "LocalCloudField.h"
 #include <vsgraysim/render/CloudStepClock.h>
 #include <vsgraysim/render/NativeCloudSolver.h>
-#include <QCryptographicHash>
+#include <vsgraysim/asset_runtime/Digest.h>
+#include <vsgraysim/task_runtime/TaskExecutor.h>
+#include <chrono>
+#include <cstring>
 #include <QSaveFile>
 #include <cmath>
 #include <deque>
@@ -18,6 +21,10 @@ struct LocalCloudField::Impl {
     nlohmann::json published;
     std::array<double,2> windTravel{};
     uint64_t fieldTick=0, lastPublished=0;
+    struct Volume { uint64_t revision; std::filesystem::path path; nlohmann::json descriptor; };
+    using Writer=tasks::TaskExecutor<1>;
+    std::unique_ptr<Writer> writer;
+    std::future<Volume> pending;
 };
 
 LocalCloudField::LocalCloudField(const CloudTick& state, const nlohmann::json& clouds,
@@ -57,28 +64,50 @@ void LocalCloudField::advance(const CloudTick& state) {
     p.windTravel[1]+=frame.ambientWind.z*advanced;
     p.fieldTick=state.tick;
 }
-const nlohmann::json& LocalCloudField::publish() {
+void LocalCloudField::stageDisplay() {
     auto& p=*impl_;
     const auto revision=p.field->revision();
-    if(p.lastPublished==revision && !p.published.is_null())return p.published;
+    if(p.pending.valid() || (revision==p.lastPublished && !p.published.is_null()))return;
     const auto cells=p.field->readThermodynamics();
-    const auto bytes=QByteArray::fromRawData(reinterpret_cast<const char*>(cells.data()),
-                                              qsizetype(cells.size_bytes()));
-    const auto hash=QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex().toStdString();
-    const auto path=p.directory/("cloud-"+p.generation+"-"+std::to_string(revision)+".bin");
-    QSaveFile file(QString::fromStdString(path.string()));
-    if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit())
-        throw std::runtime_error("cannot publish local cloud field");
+    // The solver owns the GPU mapping. The writer must never hold that span
+    // across the next advance or access the Vulkan device from another thread.
+    std::vector<uint8_t> bytes(cells.size_bytes());
+    std::memcpy(bytes.data(),cells.data(),bytes.size());
     const auto& c=p.field->config();
     const auto centre=cells[(size_t(c.depth/2)*c.height+c.height/2)*c.width+c.width/2];
-    p.published={{"generation",p.generation},{"revision",std::to_string(revision)},{"field_tick",std::to_string(p.fieldTick)},
-                 {"sha256",hash},{"shape_xyz",{c.width,c.height,c.depth}},{"voxel_m",c.voxelSizeMetres},
+    const auto path=p.directory/("cloud-"+p.generation+"-"+std::to_string(revision)+".bin");
+    nlohmann::json metadata={{"generation",p.generation},{"revision",std::to_string(revision)},{"field_tick",std::to_string(p.fieldTick)},
+                 {"shape_xyz",{c.width,c.height,c.depth}},{"voxel_m",c.voxelSizeMetres},
                  {"origin_east_up_north_m",{c.originMetres.x,c.originMetres.y,c.originMetres.z}},
                  {"wind_travel_east_north_m",p.windTravel},{"format","rgba32f-le-x-fastest"},{"channels",{"vapour_kg_kg","liquid_kg_m3","temperature_delta_K","rain_kg_m3"}},
                  {"centre_liquid_kg_m3",centre.y},{"bytes",bytes.size()}};
-    p.lastPublished=revision;
-    p.files.push_back(path);
-    if(p.files.size()>4){std::filesystem::remove(p.files.front());p.files.pop_front();}
-    return p.published;
+    if(!p.writer)p.writer=std::make_unique<Impl::Writer>(Impl::Writer::Policy{1,{1},{0},1});
+    p.pending=p.writer->submit(0,[bytes=std::move(bytes),volume=Impl::Volume{revision,path,std::move(metadata)}]() mutable {
+        volume.descriptor["sha256"]=asset::sha256(bytes);
+        QSaveFile file(QString::fromStdString(volume.path.string()));
+        const auto size=qint64(bytes.size());
+        if(!file.open(QIODevice::WriteOnly)||file.write(reinterpret_cast<const char*>(bytes.data()),size)!=size||!file.commit())
+            throw std::runtime_error("cannot publish local cloud field");
+        return std::move(volume);
+    });
+}
+const nlohmann::json& LocalCloudField::publish(bool allowPending) {
+    auto& p=*impl_;
+    for(;;) {
+        if(!p.pending.valid()){
+            if(!p.published.is_null() && p.lastPublished==p.field->revision())return p.published;
+            stageDisplay();
+        }
+        if(allowPending&&!p.published.is_null() &&
+           p.pending.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return p.published;
+        auto result=p.pending.get();
+        p.lastPublished=result.revision;
+        p.published=std::move(result.descriptor);
+        p.files.push_back(std::move(result.path));
+        if(p.files.size()>4){std::filesystem::remove(p.files.front());p.files.pop_front();}
+        if(allowPending)return p.published;
+        // A pause can arrive while the last regular publication is in flight.
+        // Drain it, then write the exact final field if the solver has advanced.
+    }
 }
 }

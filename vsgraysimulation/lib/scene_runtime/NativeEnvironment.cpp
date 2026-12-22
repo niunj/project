@@ -1,3 +1,4 @@
+#include <vsgraysim/optics/Visibility.h>
 #include <vsgraysim/nature/EnvironmentSystems.h>
 #include <vsgraysim/render/NativeEnvironment.h>
 #include <vsgraysim/render/NativeEarth.h>
@@ -329,20 +330,7 @@ NativeLightningFlash evaluateLightning(const NativeEnvironmentInput& input,const
 
 std::array<float,4> nativePrecipitationOptics(float visibilityExtinction,float rainMmHour,float snowMmHour,
                                               float cloudBaseM,float cloudTopM) {
-    // Divide the existing surface visibility budget between suspended haze
-    // and falling hydrometeors. Rate-to-extinction curves are approximate;
-    // flakes have more extinction per unit water equivalent than drops.
-    const float rain=3.7e-5f*std::pow(std::max(0.f,rainMmHour),.73f);
-    const float snow=4.4e-4f*std::pow(std::max(0.f,snowMmHour),.79f);
-    const float requested=rain+snow;
-    if(requested<=0.f||visibilityExtinction<=0.f)return {};
-    const float layerShare=std::lerp(.70f,.52f,snow/requested);
-    const float fraction=std::min(1.f,layerShare*visibilityExtinction/requested);
-    const float base=std::clamp(cloudBaseM,100.f,6500.f);
-    const float thickness=std::max(120.f,cloudTopM-cloudBaseM);
-    const float start=std::max(45.f,.74f*base);
-    const float end=base+std::clamp(.18f*thickness,90.f,740.f);
-    return {rain*fraction,snow*fraction,start,end};
+    return vsgraysim::optics::precipitation(visibilityExtinction,rainMmHour,snowMmHour,cloudBaseM,cloudTopM);
 }
 
 NativeEnvironmentState evaluateNativeEnvironment(const NativeEnvironmentInput& input) {
@@ -386,9 +374,8 @@ NativeEnvironmentState evaluateNativeEnvironment(const NativeEnvironmentInput& i
     const auto rayleighDensity=std::exp(-altitude/8500.f);
     const auto aerosolDensity=std::exp(-altitude/1200.f);
     const auto seasonalClimate=orbitalSeasonalClimate(input);
-    state.aerosolDensity=std::clamp(input.aerosolTurbidity*(1.f+.60f*input.humidity)*
-        (1.f+std::min(input.windSpeedMps/80.f,.35f))*
-        std::lerp(1.f,seasonalClimate.aerosolScale,state.planetaryBlend),.35f,8.f);
+    state.aerosolDensity=vsgraysim::optics::aerosol(input.aerosolTurbidity,input.humidity,input.windSpeedMps,
+        std::lerp(1.f,seasonalClimate.aerosolScale,state.planetaryBlend));
     // Treat the unresolvable continuous layer independently of the daylight
     // sky distribution. A closed rain deck can obscure either celestial body.
     const float cloudThickness=std::max(0.f,input.cloudTopM-input.cloudBaseM);
@@ -408,9 +395,8 @@ NativeEnvironmentState evaluateNativeEnvironment(const NativeEnvironmentInput& i
     // The authored visibility is the total horizontal contrast range at a
     // two-percent threshold. Molecular and aerosol extinction already consume
     // part of that budget (reference green wavelength, in inverse metres).
-    constexpr float rayleighGreen=13.558e-6f,mieExtinction=4.444e-6f;
-    state.fogExtinction=std::max(0.f,3.912f/std::max(10.f,input.visibilityM)-
-        rayleighGreen-mieExtinction*state.aerosolDensity);
+    constexpr float mieExtinction=4.444e-6f;
+    state.fogExtinction=vsgraysim::optics::suspendedBudget(input.visibilityM,state.aerosolDensity);
     state.fogHeightM=input.fogHeightM;
     constexpr NativeVec3 rayleigh{.0493f,.1152f,.2814f};
     const auto weatherOptics=nativePrecipitationOptics(state.fogExtinction,input.rainMmHour,input.snowMmHour,

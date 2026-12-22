@@ -37,7 +37,9 @@ struct PanelResult {
     double time=0,processingMs=0,rangeMin=0,rangeStep=0,rangeGateMax=0,prf=0,beam=0;
     double fovRadians=0, exposureSeconds=0, bandMinMicrons=0, bandMaxMicrons=0;
     uint32_t width=0,height=0;uint8_t stage=0;
-    bool localSpectrum=false;
+    bool localSpectrum=false, colorPreview=false, cameraProduct=false;
+    unsigned adcBits=0, exposureSamples=0;
+    double analogGain=0;
     std::optional<IsarImageAxes> isarAxes;
     std::optional<RadarFrame::Receiver> receiver;
     std::optional<std::vector<RadarFrame::GroundSample>> ground;

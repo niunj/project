@@ -36,8 +36,12 @@ struct NativeDisplayCompletion {
 };
 
 class ExternalDisplayBuffer;
+struct NativeDisplaySelection;
 struct NativeVoxelFrame {
+    uint32_t cachedModelTiles=0; // subset of solidTileClasses[1]
     uint64_t materialFitBytes=0;
+    uint64_t pointVisibilityBytes=0;
+    bool pointVisibilityReused=false;
     uint32_t surfaceTileCapacity=0,solidTilesSubmitted=0,oceanTilesSubmitted=0,oceanWorkgroups=0;
     std::array<uint32_t,3> solidTileClasses{}; // terrain, model, mixed
     bool surfaceQueueReused=false,opaqueOrderReused=false;
@@ -110,8 +114,38 @@ struct NativeVoxelFrame {
     uint32_t gpuProjectionReuses=0;
     bool graphCacheHit=false,asyncEarth=false,earthGraphCacheHit=false;
     bool cloudShadowReused=false,skyRadianceReused=false;
+    bool skyRadianceUsed=false,oceanSpectrumReused=false;
+    bool cloudDensityUsed=false,cloudDensityReused=false,cloudOpticsUsed=false,cloudOpticsReused=false;
+    uint32_t opticalTableUploadBytes=0;
+    uint32_t importedImages=0,exportedImages=0,importedImageBytes=0;
+    std::uint32_t computeClients=1,discoveryFallbacks=0,discoveryWaitUs=0;
+    // Physical ledger and logical cache subsets overlap. Never sum the two.
+    std::uint64_t globalResidentBytes=0,globalResidencyLimit=0;
+    std::uint64_t terrainCacheBytes=0,geometryCacheBytes=0,textureCacheBytes=0,lightingCacheBytes=0;
+    std::uint32_t residencyMembers=1,asyncRequests=0,readyOnArrival=0,directImages=0,avoidedCopyBytes=0;
+    bool residencyPressure=false;
+    std::uint64_t pageUploadBytesSaved=0,publisherCopyBytesSaved=0;
+    std::uint32_t importedGeometryPages=0,importedTexturePages=0,importedTerrainPages=0;
+    uint64_t adoptedSolidBytes=0,adoptedChartBytes=0,adoptedSpatialBytes=0;
+    uint64_t solidCowBytes=0,chartCowBytes=0;
+    uint64_t privateBrickBytes=0;
+    uint64_t readReplicaBytes=0,readReplicaBudget=0;
+    uint32_t readReplicaWaits=0,weatherCacheVersions=0,probeCacheVersions=0;
+    uint32_t modelDevicePages=0,modelDeviceMisses=0;
+    uint32_t brickPartitions=0;
+    float qualityBudgetMs=0,solarDiskRangeM=0;
+    uint8_t qualityTier=0;
+    std::array<uint8_t,5> passTiers{};
+    std::array<float,5> passCosts{},passCoverage{},passBudgets{};
+    bool solarCacheHit=false;
+    uint32_t retainedProbeBytes=0;
+    bool expandedEdgeSampling=false;
+    uint32_t solidBankDetaches=0,adoptedProbeBlocks=0;
+    std::uint32_t sharedPageCount=0,pageTimelineWaits=0,assetWaitUs=0,localPageHits=0;
+    std::uint64_t globalComputeBudgetBytes=0,autoExportsTotal=0;
+    uint64_t computedResidentBytes=0,computedBudgetBytes=0;
     uint32_t cloudShadowTilesUpdated=0; // active 8x8 tiles, excludes atlas padding
-    uint32_t sharedLightingProbes=0;
+    uint32_t terrainProbesReused=0,sharedLightingProbes=0,sharedSolidProbes=0,sharedShadowPages=0;
     uint32_t computeFamily=VK_QUEUE_FAMILY_IGNORED;
     uint32_t gpuClusterCandidates=0,gpuIndirectSlots=0,gpuIndirectBatches=0,gpuCountedSlots=0;
     uint32_t pendingGeometryPromotions=0;
@@ -122,7 +156,9 @@ struct NativeVoxelFrame {
     bool temporalResolved=false;
     bool fogHistoryReused=false;
     bool cloudTemporalResolved=false,cloudHistoryReused=false,cloudCheckerboard=false;
+    uint32_t worldRadiancePatches=0;
     bool hybridLighting=false;
+    bool radianceHistoryBound=false; // Previous GPU cache eligible. Individual samples can still reject it.
     uint64_t cloudRayQueueBytes=0;
     uint32_t cloudRaysIntegrated=0; // Available with GPU pass timings.
     std::array<uint32_t,6> cloudRayReasons{};
@@ -151,7 +187,8 @@ public:
     // Expected maximum exposure guides radiance attachment precision, not the view exposure.
     explicit NativeVoxelRenderer(VkExtent2D);
     // For a dedicated offscreen host without measurement pipelines.
-    struct DisplayWorker {};
+    // Optional larger presentation grid, used only for owning RGBA output.
+    struct DisplayWorker { VkExtent2D presentationExtent{}; };
     NativeVoxelRenderer(VkExtent2D,DisplayWorker);
     NativeVoxelRenderer(VkExtent2D,float expectedExposure);
     NativeVoxelRenderer(VkExtent2D initialRenderExtent,std::shared_ptr<VulkanInstance>,
@@ -173,6 +210,15 @@ public:
     std::shared_future<NativeDisplayCompletion> displayCompletion();
     void enqueue(const NativeVoxelScene&,const NativeVoxelView&,
         NativeVoxelReadback=NativeVoxelReadback::AllAttachments);
+    // During preparation, deliver an already completed older submission on
+    // the owner thread. The sink must not re-enter the renderer. Unfinished
+    // frames remain in the ordinary FIFO. Never waits for GPU progress.
+    using CompletionSink=std::function<void(NativeVoxelFrame&&)>;
+    void enqueuePipelined(const NativeVoxelScene&,const NativeVoxelView&,NativeVoxelReadback,const CompletionSink&);
+    // A paired SDK capture may replay an immutable selection for exactly
+    // the same prepared scene. GPU handles and temporal histories stay local.
+    using DisplaySelection=std::shared_ptr<const NativeDisplaySelection>;
+    void enqueueDisplay(const NativeVoxelScene&,const NativeVoxelView&,DisplaySelection&,const CompletionSink&);
     std::shared_ptr<ExternalDisplayBuffer> createExternalDisplay();
     // Re-submit only after the consumer has signalled the return semaphore.
     void enqueueExternal(const NativeVoxelScene&,const NativeVoxelView&,std::shared_ptr<ExternalDisplayBuffer>,
@@ -197,6 +243,8 @@ public:
     void selectView(uint64_t key);
     void releaseView(uint64_t key);
     uint64_t terrainImageryBudgetBytes() const;
+    void connectProducts(int socket,bool publisher);
+    void prewarmProducts();
     foundation::DeviceId deviceId() const;
     const std::string& deviceName() const;
 private:

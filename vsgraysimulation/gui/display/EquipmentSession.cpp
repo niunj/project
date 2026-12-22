@@ -18,6 +18,7 @@ bool EquipmentSession::bind(uint32_t id,const std::string& name) {
 }
 void EquipmentSession::unbind() {
     binding_.reset();
+    acquisition_.clear();first_mode_frame_.reset();sample_available_=true;
     radar_view_.reset();sar_view_.reset();ir_view_.reset();vis_view_.reset();sonar_view_.reset();
     equipment_id_=0; binding_generation_=0; name_.clear(); frames_=0; last_frame_id_=0; last_sim_time_=0;
     has_frame_=false; connected_=false; active_=false; paused_=false; powered_=false;
@@ -27,16 +28,30 @@ void EquipmentSession::unbind() {
     control_status_.clear(); last_stage_=255;
 }
 double EquipmentSession::frameAgeSeconds() const { return frame_timer_.isValid() ? frame_timer_.elapsed()*.001 : -1.; }
+void EquipmentSession::updateAcquisition(const std::string& mode,bool available,std::optional<uint64_t> first){
+    acquisition_=mode;
+    sample_available_=available;
+    first_mode_frame_=first;
+    if(has_frame_&&(!available||(first&&last_frame_id_<*first))){
+        ++binding_generation_;
+        has_frame_=false;
+        radar_view_.reset();sar_view_.reset();ir_view_.reset();vis_view_.reset();
+    }
+}
 bool EquipmentSession::stale() const {
-    return has_frame_ && (!connected_ || (!paused_ && powered_ && frameAgeSeconds()>stale_after_s_));
+    return has_frame_ && (!connected_ || (acquisition_!="held" && !paused_ && powered_ && frameAgeSeconds()>stale_after_s_));
 }
 QString EquipmentSession::statusText() const {
     if(!bound()) return QStringLiteral("未绑定");
-    if(!connected_) return QStringLiteral("链路离线 · 保留最后帧");
+    if(!connected_) return has_frame_?QStringLiteral("链路离线 · 保留最后帧"):QStringLiteral("链路离线");
     if(power_request_) return QStringLiteral("等待仿真端电源回报");
     if(!powered_) return QStringLiteral("设备已关机");
+    if(acquisition_=="standby")return QStringLiteral("装备待机 · 未采集");
+    if(acquisition_=="single")return QStringLiteral("已触发 · 等待完整采样");
+    if(!sample_available_)return QStringLiteral("等待当前任务的新采样");
+    if(acquisition_=="held"&&has_frame_)return QStringLiteral("单次采集完成 · 保留测量帧");
     if(waiting_surface_) return QStringLiteral("等待同版本地表与测量");
-    if(paused_) return QStringLiteral("仿真已暂停 · 保留最后帧");
+    if(paused_) return has_frame_?QStringLiteral("仿真已暂停 · 保留最后帧"):QStringLiteral("仿真已暂停 · 等待首次采样");
     if(!has_frame_) return QStringLiteral("已连接 · 等待测量数据");
     if(stale()) return QStringLiteral("数据超时 · %1 s 未更新").arg(frameAgeSeconds(),0,'f',1);
     return QStringLiteral("实时数据 · 帧龄 %1 s").arg(frameAgeSeconds(),0,'f',2);
@@ -75,7 +90,7 @@ void EquipmentSession::tick(std::optional<uint64_t> surface,bool surfaceReady,bo
     }
     waiting_surface_=!surfaceReady;
     if(!connected_ || !powered_) return;
-    if(!surfaceReady) return;
+    if(!surfaceReady||!sample_available_) return;
     auto result=binding_->latest(surface);
     if(result.surfaceMismatch){
         waiting_surface_=true;
@@ -86,7 +101,7 @@ void EquipmentSession::tick(std::optional<uint64_t> surface,bool surfaceReady,bo
         return;
     }
     const auto receive=[&](auto& view,auto& frame){
-        if(!frame)return;
+        if(!frame||(first_mode_frame_&&frame->frame_id<*first_mode_frame_))return;
         noteFrame(frame->frame_id,frame->sim_time,frame->stage);
         view=std::move(frame);
     };
@@ -108,6 +123,6 @@ bool EquipmentSession::setPowered(bool on) {
     return true;
 }
 bool EquipmentSession::setRadarMode(int) {
-    control_status_=QStringLiteral("仿真后端尚未提供雷达模式执行接口"); return false;
+    control_status_=QStringLiteral("该旧版索引接口已禁用，请使用雷达扫描与波形设置"); return false;
 }
 }}}

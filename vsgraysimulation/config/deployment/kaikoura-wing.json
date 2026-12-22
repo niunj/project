@@ -1,0 +1,44 @@
+{
+  "format": "scene-deployment-v1",
+  "actions": [
+    {
+      "op": "add_target",
+      "id": "wing",
+      "model": "skywalker-x8",
+      "position": {
+        "local_m": [
+          -500,
+          110,
+          245
+        ]
+      }
+    },
+    {
+      "op": "route",
+      "object": "wing",
+      "points": [
+        {
+          "local_m": [
+            -500,
+            110,
+            245
+          ]
+        },
+        {
+          "local_m": [
+            -500,
+            110,
+            295
+          ]
+        }
+      ],
+      "speed_mps": 10
+    },
+    {
+      "op": "attach_sensor",
+      "object": "wing",
+      "profile": "coastal-pulse-preview",
+      "name": "wing-radar"
+    }
+  ]
+}

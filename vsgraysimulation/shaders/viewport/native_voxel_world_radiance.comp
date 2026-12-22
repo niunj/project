@@ -1,0 +1,88 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_voxel_world_frame.glsl"
+#include "native_voxel_world_trace.glsl"
+layout(set=0,binding=3) uniform sampler2D exchangeField;
+layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
+layout(rgba16f,set=0,binding=1) uniform writeonly image3D field;
+
+// Project the solid angle of nearby diffuse panels and porous crowns onto
+// six cosine lobes. All coordinates are in metres, independent of clip space.
+void main() {
+    if(screenFrame.worldOriginCount.w<.5)return;
+    ivec3 cell=ivec3(gl_GlobalInvocationID);
+    vec3 p=screenFrame.worldOriginCount.xyz+probePitch*(vec3(cell)+.5);
+    vec4 lobes[6];
+    for(int a=0;a<6;a++)lobes[a]=vec4(0.);
+    for(int i=0;i<int(screenFrame.worldOriginCount.w);i++) {
+        NativeRadiancePatch panel=screenFrame.patches[i];
+        vec3 d=panel.centreRadius.xyz-p;
+        // Distance to the closest point controls range only. Its direction
+        // can be exactly tangent to a receiver beside a large wall.
+        vec3 incomingAxis=d;
+        float reach=length(vec2(panel.centreRadius.w,max(0.,panel.axis.w)))+13.;
+        if(dot(d,d)>reach*reach)continue;
+        bool tree=panel.axis.w<0.;
+        vec3 axis=panel.axis.xyz;
+        float mass,cosine;
+        if(tree) {
+            vec3 r=max(vec3(.08),axis);
+            float dist=max(.04,length(d));
+            vec3 ray=d/dist;
+            float projected=r.x*r.y*r.z*length(ray/r);
+            float coverage=projected/(projected+dist*dist);
+            float depth=max(0.,1.-length(d/r));
+            mass=mix(coverage,1.,depth)*panel.albedoOpacity.a;
+            cosine=.16+.16*max(.0,dot(ray,screenFrame.sun.xyz));
+        } else {
+            float front=-dot(axis,d);
+            if(front<=0.)continue;
+            vec3 tangent=vec3(axis.z,0,-axis.x);
+            float halfW=panel.centreRadius.w,halfH=panel.axis.w;
+            d-=tangent*clamp(dot(d,tangent),-.86*halfW,.86*halfW);
+            d.y-=clamp(d.y,-.86*halfH,.86*halfH);
+            float dist=max(.04,length(d));
+            // Projected-area quadrature across the finite panel keeps a
+            // wall above a receiver visible even beside its lower edge.
+            vec3 moment=vec3(0);
+            float weight=0.;
+            for(int k=0;k<4;k++) {
+                vec3 delta=incomingAxis+.57735027*(tangent*halfW*((k&1)==0?-1.:1.)
+                            +vec3(0.,halfH*((k&2)==0?-1.:1.),0.));
+                float inv=inversesqrt(max(.04,dot(delta,delta)+.15*halfW*halfH));
+                float solidAngle=front*inv*inv*inv;
+                moment+=solidAngle*delta*inv;
+                weight+=solidAngle;
+            }
+            incomingAxis=moment/max(.00001,weight);
+            float area=4.*halfW*halfH;
+            mass=area/(area+3.141593*dist*dist)*(front/dist)*panel.albedoOpacity.a;
+            cosine=max(0.,dot(axis,screenFrame.sun.xyz));
+        }
+        if(screenFrame.sun.w>.5)cosine=0.;
+        float range=length(d);
+        mass*=1.-smoothstep(7.,13.,range);
+        if(mass<.001)continue;
+        vec4 transfer=texelFetch(exchangeField,ivec2(i,0),0);
+        // Terminate at the nearest interior part of the actual wall.
+        mass*=localVisibility(p,d,-1,i);
+        if(mass<.001)continue;
+        vec3 direction=incomingAxis/max(.01,length(incomingAxis));
+        vec3 incoming=max(vec3(0),screenFrame.localSky.rgb)*(tree?.81:.63)
+                     +max(vec3(0),screenFrame.incident.rgb)*(cosine*transfer.a/3.141593)+transfer.rgb;
+        vec3 bounce=incoming*clamp(panel.albedoOpacity.rgb,vec3(0),vec3(.92));
+        // Wall occlusion is already present in the CPU probe visibility.
+        // The transient canopy additionally replaces a share of the sky.
+        vec4 term=vec4(bounce*(tree?.62:.32),tree?.65:.14)*mass;
+        for(int a=0;a<3;a++) {
+            lobes[2*a]+=term*max(0.,direction[a]);
+            lobes[2*a+1]+=term*max(0.,-direction[a]);
+        }
+    }
+    for(int a=0;a<6;a++) {
+        vec4 f=lobes[a];
+        // Saturate overlapping projected areas as optical depth increases.
+        float covered=1.-exp(-f.w);
+        imageStore(field,cell+ivec3(0,0,a*lattice.z),vec4(min(vec3(32000.),f.rgb*(covered/max(.0001,f.w))),covered));
+    }
+}

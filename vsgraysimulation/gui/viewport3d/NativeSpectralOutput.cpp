@@ -334,14 +334,19 @@ private:
         if(!sampleSkyBand(sky,profile_.band.lambda_min,profile_.band.lambda_max,90,reference,sigma,sun))
             throw std::runtime_error("invalid spectral sky inputs");
         const auto B=[&](double temperature){return lut_.exitance(temperature)/3.141592653589793;};
-        if(thermal)thermalSky.calibrateZenith(reference,B);
+        const auto& column=environment.spectral_path;
+        if(column[0]) {
+            thermalSky.extinctionPerM=earth::sampleColumn(column,-column[1],1000).first*.001;
+            const auto upper=earth::sampleColumn(column,3000-column[1],1000).first*.001;
+            thermalSky.scaleHeightM=3000./std::max(.1,std::log(thermalSky.extinctionPerM/std::max(1.e-12,upper)));
+        }else if(thermal)thermalSky.calibrateZenith(reference,B);
         else thermalSky.extinctionPerM=std::max(0.,sigma)*.001;
         if(!tv)rt->setSpectralEnvironment(float(thermalSky.airK),float(thermalSky.lapseKPerM),
             float(thermalSky.extinctionPerM),float(thermalSky.scaleHeightM),.85f);
         view_.owner.setProperty("spectralEnvironmentParameters",QString::fromStdString(nlohmann::json{
             {"air_temperature_k",thermalSky.airK},{"lapse_k_per_m",thermalSky.lapseKPerM},
             {"air_extinction_per_m",thermalSky.extinctionPerM},{"scale_height_m",thermalSky.scaleHeightM},
-            {"cloud_swir_albedo_assumed",.85},{"ocean_harmonics",snapshot.ocean?snapshot.ocean->harmonics.size():0},
+            {"infrared_column",bool(column[0])},{"cloud_swir_albedo_assumed",.85},{"ocean_harmonics",snapshot.ocean?snapshot.ocean->harmonics.size():0},
             {"ocean_wakes",snapshot.ocean?snapshot.ocean->wakes.size():0}}.dump()));
         for(uint32_t y=0;y<128;++y) {
             std::array<float,4> radiance{};
@@ -350,7 +355,23 @@ private:
                 const double hi=tv?(c==0?.50e-6:c==1?.59e-6:.78e-6):profile_.band.lambda_max;
                 double l=0,sigma=0,sun=0;
                 if(!thermal && sampleSkyBand(sky,lo,hi,(y+.5)*90/128.,l,sigma,sun))radiance[c]=float(l);
-                if(thermal)radiance[c]=float(thermalSky.radiance(std::max(0.,eye.y),std::sin((y+.5)*1.5707963267948966/128.),B));
+                if(thermal) {
+                    const double sine=std::sin((y+.5)*1.5707963267948966/128.);
+                    const double origin=std::max(0.,eye.y);
+                    if(!column[0])radiance[c]=float(thermalSky.radiance(origin,sine,B));
+                    else {
+                        double length=thermalSky.distanceToTop(origin,sine),trans=1.,sum=0.;
+                        for(int i=0;i<16;++i){
+                            double a=length*i*i/256.,b=length*(i+1)*(i+1)/256.;
+                            double h=thermalSky.height(origin,sine,(a+b)*.5);
+                            auto [od,fraction]=earth::sampleColumn(column,h,length);
+                            double absorbed=-std::expm1(-od*(b-a)/std::clamp(length,15.625,256000.));
+                            sum+=trans*absorbed*fraction*B(std::max(193.,thermalSky.airK-.0065*std::clamp(h+column[1],0.,11000.)));
+                            trans*=1.-absorbed;
+                        }
+                        radiance[c]=float(sum);
+                    }
+                }
             }
             if(tv)radiance[3]=.0722f*radiance[0]+.7152f*radiance[1]+.2126f*radiance[2];
             for(uint32_t x=0;x<256;++x)for(uint32_t c=0;c<channels;++c)skyPixels[(y*256+x)*channels+c]=radiance[c];

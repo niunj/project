@@ -4,6 +4,7 @@
 
 layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
 layout(set=0,binding=1,rgba16f) uniform writeonly image3D brickOptics;
+layout(set=0,binding=8) uniform sampler3D priorBricks;
 layout(push_constant) uniform Light { vec4 direction,dirtyLo,dirtyHi; } light;
 
 void main() {
@@ -24,7 +25,10 @@ void main() {
             vec2 span=publishedBoxSpan(centre,skyRays[i],1.e6,light.dirtyLo.xyz,light.dirtyHi.xyz);
             refresh=span.y>=span.x&&span.y>0.;
         }
-        if(!refresh)return;
+        if(!refresh) {
+            imageStore(brickOptics,brick,texelFetch(priorBricks,brick,0));
+            return;
+        }
     }
     float lower=1.e20,upper=0.;
     for(int z=lo.z;z<=hi.z;++z)for(int y=lo.y;y<=hi.y;++y)for(int x=lo.x;x<=hi.x;++x) {

@@ -23,6 +23,21 @@ class NativeWaterSurface {
     water::SurfaceClock clock{};
     water::XZ slope{};
     std::array<double,4> anchor{};
+    // Only terrain that can cover a chart sample can invalidate the bottom.
+    // Project the page sphere with each pose row (including shear / scale).
+    // Missing bounds take the original full rasterization path.
+    static bool overlaps(const NativeGeometryPage& page,const NativeMatrix& m,water::XZ lower) {
+        const auto& b=page.sphere;
+        if(!(b[3]>=0.f))return true;
+        for(int i=0;i<2;++i) {
+            const int k=2*i;
+            const float center=m[12+k]+b[0]*m[k]+b[1]*m[4+k]+b[2]*m[8+k]-lower[i];
+            const float radius=b[3]*std::sqrt(m[k]*m[k]+m[4+k]*m[4+k]+m[8+k]*m[8+k]);
+            // Allow for a rounded sphere and chart edges at metre spacing.
+            if(center < -radius-1.f||center > N+radius)return false;
+        }
+        return true;
+    }
     static void triangle(std::vector<float>& depth,Point a,Point b,Point c) {
         float det=(b[0]-a[0])*(c[2]-a[2])-(c[0]-a[0])*(b[2]-a[2]);
         if(std::abs(det)<1.e-6f)return;
@@ -69,6 +84,7 @@ public:
         bool dirty=!valid||slope!=o.meanSlope||lower!=origin||datum!=o.meanHeightM||cutoff!=view.estimatedShoreFloorCutoffM;
         size_t index=0;
         if(view.eye[1]-o.meanHeightM<300)for(auto& d:scene.draws)if(d.terrain&&!d.transparent) {
+            if(!overlaps(*scene.geometry[d.geometry],d.pose,lower))continue;
             if(index>=pages.size()||pages[index].page.lock()!=scene.geometry[d.geometry]||pages[index].pose!=d.pose)dirty=true;
             ++index;
         }
@@ -78,6 +94,7 @@ public:
             std::vector<float> depth(N*N,std::numeric_limits<float>::infinity());
             if(index)for(auto& d:scene.draws)if(d.terrain&&!d.transparent) {
                 const auto& p=scene.geometry[d.geometry];const auto& m=d.pose;
+                if(!overlaps(*p,m,lower))continue;
                 pages.push_back({p,m});
                 auto project=[&](uint32_t i){
                     auto [x,y,z]=p->vertices[i].position;

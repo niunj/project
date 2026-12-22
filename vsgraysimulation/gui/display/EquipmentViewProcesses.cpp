@@ -33,7 +33,11 @@ bool EquipmentViewProcesses::open(const EquipmentInfo& equipment,const std::stri
     QString mode=equipment.type==SensorType::RADAR?"radar":equipment.type==SensorType::IR?"infrared":equipment.type==SensorType::SAR?"sar":equipment.type==SensorType::SONAR?"sonar":"optical";
     if(const auto* model=model_packages::equipmentModel(equipment.model_id))
         mode=QString::fromLatin1(model->console.data(),qsizetype(model->console.size()));
-    return launch(*view.process,{"--equipment-view="+QString::number(equipment.equipment_id),"--workmode="+mode,"--view-state="+view.path,"--view-scene="+QString::fromStdString(scene),"--view-managed=1"},{0,128,0});
+    QStringList args{"--equipment-view="+QString::number(equipment.equipment_id),"--workmode="+mode,"--view-state="+view.path,"--view-scene="+QString::fromStdString(scene),"--view-managed=1"};
+    const auto* app=QCoreApplication::instance();
+    const auto run=app->property("displayServiceRun").toString();
+    if(!run.isEmpty())args<<"--service-run="+run<<"--service-url="+app->property("displayServiceUrl").toString();
+    return launch(*view.process,args,{0,128,0});
 }
 void EquipmentViewProcesses::close(uint32_t id,bool force){auto it=views_.find(id);if(it==views_.end())return;if(force)it->second.process->kill();else {it->second.process->send("quit\n");it->second.process->closeInput();}}
 bool EquipmentViewProcesses::openConsole(const QString& mode,uint32_t platform,const std::vector<EquipmentInfo>& equipment,const std::string& scene){
@@ -44,7 +48,11 @@ bool EquipmentViewProcesses::openConsole(const QString& mode,uint32_t platform,c
     if(p&&p->running())return p->send("raise\n");
     p=std::make_shared<process::Child>();
     QStringList ids;for(const auto& e:equipment)if(!platform||e.platform_id==platform)ids<<QString::number(e.equipment_id);
-    return launch(*p,{"--console-view="+mode,"--workmode="+mode,"--equipment="+ids.join(","),"--preferred-platform="+QString::number(platform),"--view-scene="+QString::fromStdString(scene),"--view-managed=1"},{0,384,256});
+    QStringList args{"--console-view="+mode,"--workmode="+mode,"--equipment="+ids.join(","),"--preferred-platform="+QString::number(platform),"--view-scene="+QString::fromStdString(scene),"--view-managed=1"};
+    const auto* app=QCoreApplication::instance();
+    const auto run=app->property("displayServiceRun").toString();
+    if(!run.isEmpty())args<<"--service-run="+run<<"--service-url="+app->property("displayServiceUrl").toString();
+    return launch(*p,args,{0,384,256});
 }
 void EquipmentViewProcesses::closeConsoles(){for(auto& [key,p]:consoles_)if(p->running()){p->send("quit\n");p->closeInput();}}
 void EquipmentViewProcesses::closeAll(){closeConsoles();for(const auto& [id,v]:views_)close(id);}

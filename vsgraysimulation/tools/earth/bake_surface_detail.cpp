@@ -26,10 +26,13 @@ auto load(const std::filesystem::path& p,int channels){
 }
 }
 int main(int argc,char** argv)try{
-    if(argc!=3)throw std::runtime_error("expected source directory and output PNG");
+    bool natural=argc==4&&std::string(argv[3])=="--natural";
+    if(argc!=3&&!natural)throw std::runtime_error("expected source directory and output PNG [--natural]");
     std::vector<unsigned char> packed(side*side*4);
     int q=0;
-    for(std::string id:{"rock_face_03","brown_mud_dry","asphalt_02","concrete_floor_02"}){
+    const std::vector<std::string> survey{"rock_face_03","brown_mud_dry","asphalt_02","concrete_floor_02"};
+    const std::vector<std::string> biome{"brown_mud_rocks_01","grass_ground","gravel_ground_01","forest_ground_04"};
+    for(const auto& id:natural?biome:survey){
         const auto base=std::filesystem::path(argv[1]);
         auto color=load(base/(id+"-Diffuse.jpg"),1);
         auto normal=load(base/(id+"-nor_gl.jpg"),3);

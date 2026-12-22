@@ -245,6 +245,9 @@ if(VSGRAYSIM_ENABLE_USD)
     voxel_use_adapter(vsgraysim_world_usd usd)
 endif()
 
+if(NOT TARGET vsgraysim_scientific_runtime)
+    add_subdirectory("${earth_repo}/lib/scientific_runtime" "${CMAKE_BINARY_DIR}/lib/scientific_runtime")
+endif()
 add_library(vsgraysim_voxel_domain STATIC
     ${earth_repo}/src/earth/VoxelTerrain.cpp ${earth_repo}/src/earth/VoxelTerrainPhysics.cpp
     ${earth_repo}/src/earth/TiledVoxelTerrainPhysics.cpp
@@ -253,11 +256,11 @@ add_library(vsgraysim_voxel_domain STATIC
     ${earth_repo}/src/earth/VoxelScenePackage.cpp ${earth_repo}/src/earth/VoxelTerrainPages.cpp
     ${earth_repo}/src/earth/SceneWeather.cpp ${earth_repo}/src/earth/VoxelSculpt.cpp
     ${earth_repo}/src/earth/VoxelFracture.cpp ${earth_repo}/src/earth/VoxelCrush.cpp
-    ${earth_repo}/src/earth/VoxelSensorMaterials.cpp
+    ${earth_repo}/src/earth/VoxelSensorMaterials.cpp ${earth_repo}/src/earth/ScientificAtmosphere.cpp
     ${earth_repo}/src/earth/VoxelEarthPatch.cpp ${earth_repo}/src/earth/VoxelOcean.cpp
     ${earth_repo}/src/earth/VoxelOceanOptics.cpp)
 target_link_libraries(vsgraysim_voxel_domain PUBLIC vsgraysim_world_inputs
-    PRIVATE vsgraysim_world_physics vsgraysim_world_raster vsgraysim_world_usd)
+    PRIVATE vsgraysim_world_physics vsgraysim_world_raster vsgraysim_world_usd vsgraysim_scientific_runtime)
 
 add_library(vsgraysim_meshoptimizer STATIC
     "${earth_repo}/third_party/support/meshoptimizer/allocator.cpp"

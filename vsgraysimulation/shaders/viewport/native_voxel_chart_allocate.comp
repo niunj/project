@@ -67,7 +67,9 @@ void main(){
         if(i==0u)misses=0;
         barrier();
         for(uint j=i;j<n;j+=128u)if(cmd[scratch+j]==invalid){
-            uint index=atomicAdd(misses,1u),id=links[index],at=src[tokens+j];
+            // Cold banks must have identical physical addresses in all processes.
+            // A restored bank rebuilds only private metadata, never its texels.
+            uint index=reset?j:atomicAdd(misses,1u),id=links[index],at=src[tokens+j];
             if(slots[id].installed!=0u)atomicAdd(evictions,1u);
             slots[id].key=loadKey(at);slots[id].installed=serial;slots[id].sampled=0;
             cmd[scratch+j]=id;
@@ -86,5 +88,5 @@ void main(){
         uint lo=cmd[scratch+src[at]],hi=j+1u<src[4]?cmd[scratch+src[at+1u]]:0u;
         address[src[0]+j/2u]=lo|(hi<<16u);
     }
-    if(i==0u){cmd[0]=misses;cmd[1]=1u;cmd[2]=1u;cmd[3]=evictions;}
+    if(i==0u){cmd[0]=reset?(src[3]==2u?0u:n):misses;cmd[1]=1u;cmd[2]=1u;cmd[3]=evictions;}
 }

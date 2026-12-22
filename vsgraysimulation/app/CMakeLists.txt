@@ -13,7 +13,7 @@ add_executable(vsgraysim_launcher
     ../gui/HealthPanel.cpp
 )
 target_include_directories(vsgraysim_launcher PRIVATE "${CMAKE_SOURCE_DIR}/gui")
-target_link_libraries(vsgraysim_launcher PRIVATE vsgraysim::process_runtime Qt6::Widgets Threads::Threads spdlog::spdlog)
+target_link_libraries(vsgraysim_launcher PRIVATE vsgraysim::process_runtime Qt6::Widgets Qt6::Network Threads::Threads spdlog::spdlog)
 target_compile_definitions(vsgraysim_launcher PRIVATE QT6_PLUGIN_PATH="${QT6_PREFIX}/plugins")
 set_target_properties(vsgraysim_launcher PROPERTIES
     AUTOMOC ON
@@ -132,8 +132,13 @@ if(TARGET vsgraysim_sim_service)
     add_dependencies(vsgraysim_sim_service vsgraysim_web_view)
 endif()
 
+add_executable(vsgraysim_task_manager task_manager/main.cpp)
+target_link_libraries(vsgraysim_task_manager PRIVATE Qt6::Widgets Qt6::Network)
+target_compile_features(vsgraysim_task_manager PRIVATE cxx_std_20)
+install(TARGETS vsgraysim_task_manager RUNTIME DESTINATION bin)
+
 # ---- 公共 RPATH 设置 ----
-foreach(_tgt vsgraysim_scene_designer
+foreach(_tgt vsgraysim_task_manager vsgraysim_scene_designer
              vsgraysim_sim_control vsgraysim_control vsgraysim_voxel_workshop)
     set_target_properties(${_tgt} PROPERTIES
         BUILD_RPATH_USE_ORIGIN TRUE

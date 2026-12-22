@@ -11,6 +11,7 @@ struct Simulation::State {
     std::shared_ptr<const Environment> environment;
 };
 Simulation::Simulation(const std::string& topic,std::string_view options):state_(std::make_unique<State>()) {
+    configureSurveyData();
     auto project=engine::projects().open(topic);
     const auto& doc=project.document;
     const auto empty=engine::Json::object();
@@ -19,8 +20,12 @@ Simulation::Simulation(const std::string& topic,std::string_view options):state_
     state_->run=engine::createRun(std::move(project),engine::Json::parse(options));
 }
 Simulation::~Simulation()=default;
-std::string Simulation::inspect(const std::string& path){return engine::projects().inspect(path).dump();}
+std::string Simulation::inspect(const std::string& path){
+    configureSurveyData();
+    return engine::projects().inspect(path).dump();
+}
 std::string Simulation::publish(const std::string& path,std::string_view topic) {
+    configureSurveyData();
     return engine::projects().publish(path,engine::Json::parse(topic)).dump();
 }
 bool Simulation::step(bool keepRunning){return state_->run->tick(keepRunning);}

@@ -61,11 +61,12 @@ document.addEventListener('visibilitychange',()=>{ if (document.hidden) stopSwee
 const design = new DesignPanel(call, (project,layout) => {
   if (mode !== 'design') return;
   const {lat,lon,alt,heading_deg}=layout.geo_anchor;
-  earth.show(`design/${project.project_id}/${project.published_revision_id}`, {
+  earth.show(`design/${project.project_id}/${project.published_revision_id}`+(project.owner?'/'+project.owner+'/'+layout.revision:''), {
+    draft_owner:project.owner,
     project_id: project.project_id, published_revision_id: project.published_revision_id
   }, 'tb', true,lat!==undefined && lon!==undefined ? {lat,lon,alt,heading_deg} : undefined);
   earth.setMarkers(layout.objects.filter(object=>object.role==='target').map(object=>({
-    name:object.label??object.id,position:layout.positions[object.id]??object.position_m
+    name:object.label??object.id,select:()=>design.selectMarker(object.id),position:layout.positions[object.id]??object.position_m
   })));
 }, id => location.assign('/simulation?run=' + encodeURIComponent(id)), position => earth.focus(position));
 earth.onGroundPick=position=>{if (mode==='design') design.pickGround(position);};
@@ -154,7 +155,7 @@ function showPage(next: Page, project?: Project) {
   }
   element('view-tools').hidden = element('earth').hidden = element('render-status').hidden = next === 'gallery';
   element('toggle-panels').hidden = next !== 'design';
-  element('data-source').textContent = next === 'models' ? '独立模型视口' : '台北 · Sentinel-2B 10 m · GLO-30 DSM';
+  element('data-source').textContent = next === 'models' ? '独立模型视口' : (project?.area||'工程地形')+' · WGS84';
   element('view-interaction-hint').textContent = next === 'models'
     ? '拖动观察 · Shift 拖动改姿态 · 滚轮缩放' : '拖动旋转 · Shift 拖动平移 · 滚轮缩放';
   if (next === 'gallery') {
@@ -176,7 +177,8 @@ function showRoute() {
   const params = new URLSearchParams(location.search);
   const project = projects.find(item => item.project_id === params.get('project') &&
     (!params.get('revision') || item.published_revision_id === params.get('revision')));
-  showPage(project ? 'design' : 'gallery',project);
+  const owner=params.get('owner');
+  showPage(project?'design':'gallery',project&&owner?{...project,owner}:project);
 }
 
 function renderCatalog() {
@@ -245,6 +247,9 @@ async function connect() {
     connection.textContent = '服务在线';
     connection.dataset.online = 'true';
   } catch (error) {
+    if(error instanceof ApiError&&error.status===403&&active?.owner){
+      gallery();element('gallery-status').textContent='位置编辑权限已收回';return;
+    }
     if (error instanceof ApiError && error.status === 401) {
       client.id = '';
       earth.resetConnection();

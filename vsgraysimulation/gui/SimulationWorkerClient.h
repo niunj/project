@@ -7,6 +7,7 @@
 #include <QTemporaryDir>
 #include <nlohmann/json.hpp>
 #include <functional>
+#include <optional>
 #include <chrono>
 
 namespace vsgraysim::gui {
@@ -17,8 +18,14 @@ public:
     ~SimulationWorkerClient() override;
     void start(const QString& project,bool recover=false);
     void connectService(const QUrl&, const QString& run);
+    void connectEquipmentControls(const QUrl&,const QString& run,const QString& generation);
+    void sendStationSettings(bool equipment,uint32_t id,const nlohmann::json& args);
+    void setAcquisition(uint32_t equipment,const QString& mode);
+    void connectPlatformControls(const QUrl&, const QString& run, const QString& generation);
+    bool commandPending() const {return serviceSubmitting_||!serviceJob_.isEmpty();}
     bool command(const std::string&);
-    void setCourse(uint32_t platform, double heading, double speed);
+    void postOperatorAction(const QString& action, nlohmann::json body);
+    void setCourse(uint32_t platform, double heading, double speed,std::optional<double> climb={});
     void setRadioValidationMode(const QString&);
     std::function<void(const QString&)> serviceNotice;
     void poll();
@@ -34,10 +41,13 @@ private:
     void pollService();
     void request(const QByteArray& method, const QString& path, Json body, Reply, const QString& lease = {});
     void acquire(const QString& kind, uint32_t target, std::function<void(QString)>);
+    void releaseClock();
     void sendServiceCommand(const QString& path, const QString& kind, uint32_t target, Json body);
     QString runPath(const QString& tail = {}) const;
     QNetworkAccessManager network_;
     QUrl serviceUrl_;
+    bool equipmentStation_=false;
+    QString pinnedGeneration_;
     QString serviceRun_, serviceClient_, serviceGeneration_, serviceJob_;
     std::map<std::pair<QString, uint32_t>, QString> serviceLeases_;
     std::chrono::steady_clock::time_point servicePolled_{}, serviceRenewed_{};

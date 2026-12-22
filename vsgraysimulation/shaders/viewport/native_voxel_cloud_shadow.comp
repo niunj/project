@@ -9,6 +9,7 @@
 
 layout(local_size_x=8,local_size_y=8) in;
 layout(set=0,binding=1,rgba16f) uniform writeonly image2D transmittanceField;
+layout(set=0,binding=8) uniform sampler2D priorShadow;
 layout(push_constant) uniform CloudShadowChart {vec4 window;uint phase;} cloudShadow;
 
 shared uint possibleClouds[2];
@@ -110,6 +111,15 @@ void main() {
     int width=inner?extent.y-extent.x:extent.x;
     // Whole workgroups only. Padding in the bottom right is never sampled.
     if(int(tile.x*gl_WorkGroupSize.x)>=width)return;
+    // Write a complete new version. Each updated group carries its
+    // complementary tile(s) forward without modifying any other view.
+    if(cloudShadow.phase!=0u) {
+        int count=cloudShadow.phase>4u?1:3;
+        for(int i=1;i<=count;++i) {
+            ivec2 p=texel^ivec2(8*(i&1),8*(i>>1));
+            imageStore(transmittanceField,p,texelFetch(priorShadow,p,0));
+        }
+    }
     ivec2 pixel=texel-ivec2(0,inner?extent.x:0);
     float scale=inner?nativeInnerShadowSpan(extent):1.;
     float footprint=cloudShadow.window.z*scale/float(width);

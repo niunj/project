@@ -105,7 +105,7 @@ public:
 
 private:
     vsg::ref_ptr<vsg::floatArray> envData_;   ///< env UBO (仅回退路径: 池缺失时本地更新)
-    vsg::ref_ptr<vsg::floatArray> bandData_;  ///< BandUbo: 3984 floats / 15936 bytes;
+    vsg::ref_ptr<vsg::floatArray> bandData_;  ///< BandUbo: 4084 floats / 16336 bytes;
                                               ///< environment, clouds, optical media, foam and scene ocean packets.
     float volCache_[11] = {};                 ///< setCloudVolume 数值去重缓存
     float waveCache_[66] = {};                ///< setOceanWave 数值去重缓存 (64+count+Q)

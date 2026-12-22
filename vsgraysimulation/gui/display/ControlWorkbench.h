@@ -8,7 +8,7 @@
 #include <map>
 #include <QElapsedTimer>
 #include <nlohmann/json.hpp>
-class QTreeWidget; class QTableWidget; class QComboBox; class QPlainTextEdit; class QDockWidget; class QTimer; class QLineEdit;
+class QPushButton; class QTreeWidget; class QTableWidget; class QComboBox; class QPlainTextEdit; class QDockWidget; class QTimer; class QLineEdit;
 namespace vsgraysim::viewport3d {class Viewport3DView;}
 namespace vsgraysim::gui::display {
 class FlightPanel;
@@ -37,6 +37,8 @@ public:
     void closeEquipmentView(uint32_t,bool force=false);
     void setExpectedScene(const std::string& value){expected_scene_=value;}
     void setPreferredPlatform(uint32_t value){preferred_platform_=value;}
+    void connectEquipmentService(const QUrl&,const QString& run,const QString& generation,uint32_t id);
+    void connectPlatformService(const QUrl&,const QString& run,const QString& generation);
     void openPlatformConsole(const QString&,uint32_t platform=0);
     void closePlatformConsoles();
 private:
@@ -72,6 +74,8 @@ private:
     QComboBox* preset_=nullptr;
     QLineEdit* filter_=nullptr;
     QLabel* state_=nullptr;
+    QPushButton* device_power_=nullptr;
+    void showSimulationState(bool online, bool running, double seconds, const std::string& scene);
     QTimer* timer_=nullptr;
     bool connect_remote_=true,forced_bound_=false;
     int ticks_=0;

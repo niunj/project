@@ -1,4 +1,7 @@
 #include "VoxelDeviceContext.h"
+#include "GpuPassQuality.h"
+#include "GpuProductChannel.h"
+#include "GpuComputeHub.h"
 #include <vsgraysim/render/ExternalDisplayBuffer.h>
 #include "NativeEnvironmentHistory.h"
 #include "VoxelFrameContext.h"
@@ -52,11 +55,17 @@
 #include "VoxelOpaqueCommands.h"
 #include "native_voxel_vert.h"
 #include "native_voxel_frag.h"
+#include "native_voxel_frag_primitive.h"
 #include "native_voxel_hybrid_frag.h"
+#include "native_voxel_hybrid_frag_primitive.h"
 #include "native_voxel_opaque_frag.h"
+#include "native_voxel_opaque_frag_primitive.h"
 #include "native_voxel_opaque_frag_tiles.h"
+#include "native_voxel_opaque_frag_tiles_primitive.h"
 #include "native_voxel_opaque_hybrid_frag_tiles.h"
+#include "native_voxel_opaque_hybrid_frag_tiles_primitive.h"
 #include "native_voxel_opaque_hybrid_frag.h"
+#include "native_voxel_opaque_hybrid_frag_primitive.h"
 #include "native_voxel_sky_frag.h"
 #include "native_voxel_sky_frag_hybrid.h"
 #include "native_voxel_shadow_vert.h"
@@ -77,6 +86,8 @@
 #include "native_voxel_overlay_frag.h"
 #include "native_voxel_sea_comp.h"
 #include "native_voxel_ocean_spectrum_comp.h"
+#include "native_voxel_ocean_sky_comp.h"
+#include "native_voxel_cloud_shadow_comp.h"
 #include "native_voxel_sea_reflection_comp.h"
 #include "native_voxel_sea_solid_reflection_comp.h"
 #include "native_voxel_sea_solid_reflection_comp_banked.h"
@@ -90,11 +101,20 @@
 #include "native_voxel_solid_comp.h"
 #include "native_voxel_spatial_comp.h"
 #include "native_voxel_shadow_ray_vert.h"
+#include "native_voxel_visibility_frag.h"
+#include "native_voxel_owner_frag.h"
+#include "native_voxel_owner_frag_primitive.h"
+#include "native_voxel_mask_frag.h"
+#include "native_voxel_mask_frag_primitive.h"
 #include "native_voxel_solid_shadow_frag.h"
 #include "native_voxel_solid_shadow_frag_banked.h"
 #include "native_voxel_solid_sun_comp.h"
 #include "native_voxel_solid_resolve_frag.h"
 #include "native_voxel_solid_hybrid_frag.h"
+#include "native_voxel_solid_deferred_comp.h"
+#include "native_voxel_solid_deferred_comp_banked.h"
+#include "native_voxel_solid_deferred_comp_hdr32.h"
+#include "native_voxel_solid_deferred_comp_hdr32_banked.h"
 #include "native_voxel_solid_glass_frag.h"
 #include "native_voxel_solid_edge_frag.h"
 #include "native_voxel_solid_edge_frag_opaque.h"
@@ -134,6 +154,7 @@
 
 #include "NativeWaterSurface.h"
 namespace vsgraysim::render {
+using PassQ=GpuPassQuality;
 namespace {
 
 // Generated terrain shells have a 14-hex feature key and often include
@@ -141,7 +162,7 @@ namespace {
 // must not be treated as a flat colour-only facade.
 bool surveyFacade(const NativeSurfaceDraw& draw) {
     const std::string_view name=draw.object;
-    if(draw.terrain||draw.transparent||draw.vegetationUv||draw.normalTexture!=UINT32_MAX||
+    if(draw.detail==NativeSurfaceDraw::Detail::FacadeRelief||draw.terrain||draw.transparent||draw.vegetationUv||draw.normalTexture!=UINT32_MAX||
        draw.texture==UINT32_MAX||!name.starts_with("building-"))return false;
     const auto key=name.substr(9);
     return (key.size()==14&&key.find_first_not_of("0123456789abcdef")==key.npos)||
@@ -171,7 +192,7 @@ constexpr VkExtent2D shadowExtent{NativeShadowPages::atlasExtent,NativeShadowPag
 constexpr VkFormat depthFormat=VK_FORMAT_D32_SFLOAT;
 constexpr VkFormat lightingSurfaceFormat=VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat overlayFormat=VK_FORMAT_R8G8B8A8_UNORM;
-constexpr size_t lightingSurfaceCount=4;
+constexpr size_t lightingSurfaceCount=5;
 constexpr uint32_t noTexture=UINT32_MAX;
 constexpr size_t cloudCapacity=64;
 
@@ -208,16 +229,23 @@ VkDeviceSize alignTo(VkDeviceSize size,VkDeviceSize alignment) {
 
 class DeviceMemory {
 public:
-    explicit DeviceMemory(VkPhysicalDevice adapter,VoxelDeviceContext& ctx):context(ctx) {
+    explicit DeviceMemory(VkPhysicalDevice adapter,VoxelDeviceContext& ctx,std::shared_ptr<GpuComputeHub> hub):context(ctx),hub(std::move(hub)) {
         vkGetPhysicalDeviceMemoryProperties(adapter,&properties);
         ++context.viewCount;
         beginFrame();
     }
     ~DeviceMemory(){--context.viewCount;}
     bool pressure=false;
-    void beginFrame(){
+    GpuQualityPlan quality;
+    void beginFrame(uint8_t priority=1,uint64_t pixels=0,uint64_t bricks=0){
+        clients=hub?hub->clients():1;
         auto plan=context.allocator.budget(context.viewCount.load());
         budget=plan.working;returnCache=plan.retention;pressure=plan.pressure;
+        static const bool disableProducts=std::getenv("VSGRAYSIM_NO_GPU_COMPUTE_CACHE")!=nullptr;
+        quality=GpuQualityPlan::select(budget,returnCache,hub?hub->cap():UINT64_MAX,clients,
+            pressure,priority,pixels,bricks,sizeof(NativeSolidPage::Cells));
+        if(hub)hub->pressure(pressure);
+        context.computed.setBudget(disableProducts?0:quality.deviceBytes);
     }
 
     uint32_t find(uint32_t typeMask,VkMemoryPropertyFlags required,VkMemoryPropertyFlags preferred) const {
@@ -234,6 +262,8 @@ public:
 
     VkDeviceSize cacheBudget() const {return budget;}
     VoxelDeviceContext& context;
+    std::shared_ptr<GpuComputeHub> hub;
+    unsigned clients=1;
     VkDeviceSize budget=0,returnCache=0;
     VkPhysicalDeviceMemoryProperties properties{};
 };
@@ -255,6 +285,7 @@ public:
             require(vkCreateBuffer(device,&descriptor,nullptr,&buffer),"create native voxel buffer");
             VkMemoryRequirements requirements{};
             vkGetBufferMemoryRequirements(device,buffer,&requirements);
+            bytes=requirements.size;
             const auto type=memory.find(requirements.memoryTypeBits,
                 host ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT : 0,
                 host ? hostPreference : VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
@@ -263,6 +294,9 @@ public:
             mapped=allocation_.mapped;
         } catch(...) {destroy();throw;}
     }
+    Buffer(VkDevice dev,VkDeviceSize length,GpuSharedPage::Ptr page)
+        :physical(page),device(dev),size(length),bytes(page->allocation()),buffer(page->buffer()){}
+    GpuSharedPage::Ptr physical;
     ~Buffer() {destroy();}
     Buffer(const Buffer&)=delete;
     Buffer& operator=(const Buffer&)=delete;
@@ -280,7 +314,7 @@ public:
     }
 
     VkDevice device;
-    VkDeviceSize size;
+    VkDeviceSize size,bytes=0;
     VkBuffer buffer=VK_NULL_HANDLE;
     void* mapped=nullptr;
 
@@ -290,6 +324,10 @@ private:
     }
 
     void destroy() noexcept {
+        if(physical){
+            VoxelFrameContext::retire(device,[owner=std::move(physical)]{});
+            return;
+        }
         VoxelFrameContext::retire(device,[d=device,b=buffer,lease=std::move(allocation_.lease)]{
             vkDestroyBuffer(d,b,nullptr);
         });
@@ -342,6 +380,15 @@ public:
             bytes=requirements.size;
         } catch(...) {destroy();throw;}
     }
+    Image(VkDevice dev,VkExtent2D size,std::shared_ptr<GpuProductImage> imported)
+        :device(dev),extent(size),aspect(VK_IMAGE_ASPECT_COLOR_BIT),levels(1),
+         image(imported->image()),view(imported->view()),bytes(imported->offer().allocation),
+         shared_(std::move(imported)){}
+    Image(VkDevice dev,VkExtent2D size,uint32_t mips,GpuSharedPage::Ptr page)
+        :physical(page),device(dev),extent(size),aspect(VK_IMAGE_ASPECT_COLOR_BIT),levels(mips),
+         image(page->image()),view(page->view()),chartView(page->chartView()),bytes(page->allocation()){}
+    GpuSharedPage::Ptr physical;
+    bool available()const{return physical&&physical->published();}
     ~Image() {destroy();}
     Image(const Image&)=delete;
     Image& operator=(const Image&)=delete;
@@ -352,10 +399,19 @@ public:
     uint32_t levels;
     VkImage image=VK_NULL_HANDLE;
     VkImageView view=VK_NULL_HANDLE,chartView=VK_NULL_HANDLE;
+    uint32_t publishedTiles=0; // dense prefix of a cold GPU chart generation
     VkDeviceSize bytes=0;
 
 private:
     void destroy() noexcept {
+        if(physical){
+            VoxelFrameContext::retire(device,[owner=std::move(physical)]{});
+            return;
+        }
+        if(shared_){
+            VoxelFrameContext::retire(device,[owner=std::move(shared_)]{});
+            return;
+        }
         VoxelFrameContext::retire(device,[d=device,i=image,v=view,c=chartView,lease=std::move(allocation_.lease)]{
             if(c)vkDestroyImageView(d,c,nullptr);
             vkDestroyImageView(d,v,nullptr);
@@ -364,6 +420,7 @@ private:
     }
 
     VoxelGpuAllocator::Slice allocation_;
+    std::shared_ptr<GpuProductImage> shared_;
 };
 
 using detail::ContentKey;
@@ -506,28 +563,50 @@ bool visibleBounds(const Bounds& bounds,const NativeMatrix& clip) {
 }
 
 std::optional<VkRect2D> solidScreenArea(const NativeVoxelScene& scene,const std::set<std::string_view>& traced,
-                                      const NativeVoxelView& view,VkExtent2D extent,bool includeTerrain) {
+                                      const NativeVoxelView& view,VkExtent2D extent,bool includeTerrain,
+                                      std::array<uint32_t,18>* occupancy=nullptr) {
+    // The same projected bounds that establish the scissor also reject
+    // whole gaps between buildings. No new instance walk or GPU readback.
+    auto full=[&]() {
+        if(occupancy)occupancy->fill(UINT32_MAX);
+        return VkRect2D{{0,0},extent};
+    };
     std::array<float,2> low{1.f,1.f},high{-1.f,-1.f};
     bool projected=false;
     for(const auto& solid:scene.solids) {
         if((solid.terrain&&!includeTerrain)||!traced.contains(solid.object))continue;
         const auto& m=solid.pose;
-        if(m[3]!=0||m[7]!=0||m[11]!=0||m[15]!=1)return VkRect2D{{0,0},extent};
+        if(m[3]!=0||m[7]!=0||m[11]!=0||m[15]!=1)return full();
         auto end=solid.origin;
         for(size_t axis=0;axis<3;++axis)end[axis]+=float(solid.dimensions[axis])*solid.cellSize;
         const auto clip=multiplyNativeMatrices(view.viewProjection,solid.pose);
         if(!visibleBounds({solid.origin,end},clip))continue;
+        std::array<float,2> a{1.f,1.f},b{-1.f,-1.f};
         for(unsigned corner=0;corner<8;++corner) {
             const auto p=project(clip,{corner&1?end[0]:solid.origin[0],
                 corner&2?end[1]:solid.origin[1],corner&4?end[2]:solid.origin[2]});
             // Do not project through the eye plane. The viewport is a
             // conservative bound when that box crosses it.
-            if(p[3]<=1.e-5f)return VkRect2D{{0,0},extent};
+            if(!(p[3]>1.e-5f)||!std::isfinite(p[0])||!std::isfinite(p[1]))return full();
             for(size_t axis=0;axis<2;++axis) {
                 const float coordinate=std::clamp(p[axis]/p[3],-1.f,1.f);
-                low[axis]=std::min(low[axis],coordinate);
-                high[axis]=std::max(high[axis],coordinate);
+                a[axis]=std::min(a[axis],coordinate);
+                b[axis]=std::max(b[axis],coordinate);
             }
+        }
+        for(unsigned axis=0;axis<2;++axis) {
+            low[axis]=std::min(low[axis],a[axis]);
+            high[axis]=std::max(high[axis],b[axis]);
+        }
+        if(occupancy) {
+            // Expand for jitter and for the integer pixel-to-bin mapping.
+            const auto bin=[](float ndc,float margin,int bins) {
+                return std::clamp(int(((ndc+1.f)*.5f+margin)*bins),0,bins-1);
+            };
+            const int x0=bin(a[0],-2.f/extent.width,32),x1=bin(b[0],2.f/extent.width,32);
+            const int y0=bin(a[1],-2.f/extent.height,18),y1=bin(b[1],2.f/extent.height,18);
+            const uint32_t bits=(UINT32_MAX<<x0)&(UINT32_MAX>>(31-x1));
+            for(int row=y0;row<=y1;++row)(*occupancy)[row]|=bits;
         }
         projected=true;
     }
@@ -616,11 +695,10 @@ struct alignas(16) GpuHeader {
     std::array<float,4> celestial{},planetaryCloud{},planetaryCloudAdvection{};
     std::array<uint32_t,4> pointLightInfo{};
     GpuPointLights pointLights{};
-    std::array<uint32_t,nativeGgxDfgTable.size()> environmentGgxDfg=nativeGgxDfgTable;
     std::array<float,4> waterAppearanceChart{};
     std::array<float,4> waterAppearanceOptics{};
     std::array<uint32_t,NativeWaterAppearance::gridSize*NativeWaterAppearance::gridSize> waterAppearance{};
-    std::array<float,4> regionalDeck{},grassWind{},previousGrassWind{};
+    std::array<float,4> regionalDeck{},grassWind{},previousGrassWind{},grassBasis{},previousGrassBasis{};
     // The intersection of one column and row is a conservative 32 x 18
     // screen tile mask. Two 32-bit words cover the 64 published objects.
     std::array<std::array<uint32_t,2>,32> cloudScreenColumns{};
@@ -634,7 +712,10 @@ struct alignas(16) GpuHeader {
     water::SurfaceField surfaceField{};
     std::array<uint32_t,4> waterCounts{};
     std::array<water::Vector,512> waterZones{};
-    nature::EnvironmentFrame environment{};
+    struct {
+        nature::Spectrum cloud{},medium{};
+        nature::EnvironmentLighting lighting{};
+    } environment{};
 };
 
 struct alignas(16) GpuDraw {
@@ -660,14 +741,13 @@ static_assert(offsetof(GpuHeader,precipitation)==offsetof(GpuHeader,cloudHistory
 static_assert(offsetof(GpuHeader,precipitationTravel)==offsetof(GpuHeader,precipitation)+3*16);
 static_assert(offsetof(GpuHeader,celestial)==offsetof(GpuHeader,precipitationTravel)+3*16);
 static_assert(offsetof(GpuHeader,pointLightInfo)==offsetof(GpuHeader,celestial)+48);
-static_assert(offsetof(GpuHeader,environmentGgxDfg)==offsetof(GpuHeader,pointLightInfo)+16+sizeof(GpuPointLights));
-static_assert(offsetof(GpuHeader,waterAppearanceChart)==offsetof(GpuHeader,environmentGgxDfg)+16*16*sizeof(uint32_t));
+static_assert(offsetof(GpuHeader,waterAppearanceChart)==offsetof(GpuHeader,pointLightInfo)+16+sizeof(GpuPointLights));
 static_assert(offsetof(GpuHeader,regionalDeck)==offsetof(GpuHeader,waterAppearance)+NativeWaterAppearance::gridSize*
     NativeWaterAppearance::gridSize*sizeof(uint32_t));
 static_assert(offsetof(GpuHeader,grassWind)==offsetof(GpuHeader,regionalDeck)+16);
-static_assert(offsetof(GpuHeader,moonIncident)==offsetof(GpuHeader,grassWind)+2*16+50*8);
+static_assert(offsetof(GpuHeader,moonIncident)==offsetof(GpuHeader,grassWind)+4*16+50*8);
 static_assert(offsetof(GpuHeader,nature)==offsetof(GpuHeader,moonIncident)+3*16+67*16);
-static_assert(sizeof(GpuHeader)==offsetof(GpuHeader,nature)+64+sizeof(water::SurfaceField)+513*16+sizeof(nature::EnvironmentFrame));
+static_assert(sizeof(GpuHeader)==offsetof(GpuHeader,nature)+64+sizeof(water::SurfaceField)+513*16+4*16);
 static_assert(sizeof(nature::EnvironmentFrame)==(4+768+384)*16);
 static_assert(sizeof(GpuDraw)==512);
 static_assert(offsetof(GpuDraw,lighting)==144);
@@ -1217,7 +1297,7 @@ NativeCloudTemporal::TransportKeys cloudTransportFingerprint(const GpuHeader& he
 // Solar transmission is independent of sky colour, ocean phase, camera
 // orientation and exposure. The input set includes offscreen blockers.
 struct ShadowSnapshot {
-    ContentKey domain,field;
+    ContentKey domain,field,lineage;
     float base=0,top=0;
     std::array<float,2> weatherTravel{};
     std::array<GpuCloudObject,cloudCapacity> objects;
@@ -1247,7 +1327,7 @@ bool overlapsFineShadow(const GpuHeader& h,const GpuCloudObject& cloud) {
     return true;
 }
 
-ShadowSnapshot shadowSnapshot(const GpuHeader& h,const PublishedCloudVolume* local,double time,
+ShadowSnapshot shadowSnapshot(const GpuHeader& h,const PublishedCloudVolume* local,const ContentKey& density,double time,
                               const std::optional<ShadowSnapshot>& previous) {
     ShadowSnapshot s{};
     s.seconds=time;
@@ -1267,6 +1347,7 @@ ShadowSnapshot shadowSnapshot(const GpuHeader& h,const PublishedCloudVolume* loc
         s.domain.add(std::as_bytes(std::span(local->generation)));
         add(local->origin);add(local->size);
         add(local->cellMetres);add(local->windTravel);add(local->revision);
+        add(local->liquidMin);add(local->liquidMax);add(density.digest);add(density.second);
     }
     auto objects=std::span(s.objects).first(h.options[3]);
     std::copy_n(h.clouds.begin(),objects.size(),objects.begin());
@@ -1279,9 +1360,11 @@ ShadowSnapshot shadowSnapshot(const GpuHeader& h,const PublishedCloudVolume* loc
     s.field.add(std::as_bytes(std::span(&s.base,1)));
     s.field.add(std::as_bytes(std::span(&s.top,1)));
     s.field.add(std::as_bytes(objects));
+    s.lineage=s.field;
     if(!previous||previous->domain!=s.domain)return s;
     if(previous->field==s.field) {
         s.phase=previous->phase;
+        s.lineage=previous->lineage;
         return s;
     }
     // A moving layer also changes the altitude knots. Keep them in the
@@ -1315,10 +1398,32 @@ ShadowSnapshot shadowSnapshot(const GpuHeader& h,const PublishedCloudVolume* loc
     if(previous->phase&&fast!=(previous->phase>4))return s;
     s.phase=fast?(previous->phase==5?6:5):previous->phase%4+1;
     s.progressive=true;
+    const std::array history{previous->lineage.digest,previous->lineage.second,uint64_t(s.phase)};
+    s.lineage.add(std::as_bytes(std::span(history)));
     return s;
 }
 
-std::array<uint64_t,2> oceanSkyFingerprint(const GpuHeader& header,const PublishedCloudVolume* local) {
+// A shader update invalidates products even if two running SDK builds
+// still have the same recipe version and scene inputs.
+ContentKey productProgram(std::span<const uint32_t> words) {
+    ContentKey key;
+    key.add(std::as_bytes(words));
+    return key;
+}
+compute::Key shadowProductKey(const ShadowSnapshot& s) {
+    static const auto program=productProgram(native_voxel_cloud_shadow_comp);
+    static const compute::Registry registry({
+        {"cloud.density",1,compute::Scope::World,{}},
+        {"cloud.deepShadow",1,compute::Scope::World,{"cloud.density"}}
+    });
+    auto plan=registry.plan({"cloud.deepShadow"},[&](const auto& id){
+        const auto& version=id=="cloud.density"?s.field:s.lineage;
+        return compute::Stamp{{s.domain.second,version.digest,version.second,program.digest,program.second},s.domain.digest};
+    });
+    return std::move(plan.jobs[plan.outputs.front()].key);
+}
+
+std::array<uint64_t,2> oceanSkyFingerprint(const GpuHeader& header,const PublishedCloudVolume* local,const ContentKey& density) {
     ContentKey key;
     const auto add=[&](const auto& value){key.add(std::as_bytes(std::span(&value,1)));};
     add(header.options[2]);add(header.options[3]);
@@ -1345,6 +1450,8 @@ std::array<uint64_t,2> oceanSkyFingerprint(const GpuHeader& header,const Publish
     key.add(std::as_bytes(published));
     if(local) {
         key.add(std::as_bytes(std::span(local->sha256)));
+        if(local->sha256.empty())add(density);
+        add(local->liquidMin);add(local->liquidMax);
         key.add(std::as_bytes(std::span(local->generation)));
         add(local->origin);add(local->size);add(local->cellMetres);add(local->windTravel);add(local->revision);
     }
@@ -1352,6 +1459,52 @@ std::array<uint64_t,2> oceanSkyFingerprint(const GpuHeader& header,const Publish
     key.add(std::as_bytes(std::span(header.ocean.phases.front()).subspan(2)));
     return {key.digest,key.second};
 }
+
+// Pure fields use the local planet chart as world namespace. Two cameras
+// can share the field even at different ticks if every sampled input agrees.
+compute::Key waterProductKey(const GpuHeader& h,const PublishedCloudVolume* local,bool sky,const ContentKey& density={}) {
+    using compute::Scope;
+    static const compute::Registry registry({
+        {"atmosphere.inputs",1,Scope::World,{}},
+        {"water.hdrSky",1,Scope::World,{"atmosphere.inputs"}},
+        {"water.harmonics",1,Scope::World,{}},
+        {"water.spectrum",1,Scope::World,{"water.harmonics"}}
+    });
+    ContentKey chart;
+    chart.add(std::as_bytes(std::span(h.planetCentre)));
+    chart.add(std::as_bytes(std::span(h.planetAxis)));
+    static const auto skyProgram=productProgram(native_voxel_ocean_sky_comp);
+    static const auto waveProgram=productProgram(native_voxel_ocean_spectrum_comp);
+    const auto& program=sky?skyProgram:waveProgram;
+    auto plan=registry.plan({sky?"water.hdrSky":"water.spectrum"},[&](const auto& id){
+        compute::Stamp stamp{{chart.second,program.digest,program.second},chart.digest};
+        auto& values=stamp.parameters;
+        if(id=="atmosphere.inputs"){
+            auto digest=oceanSkyFingerprint(h,local,density);
+            values.insert(values.end(),digest.begin(),digest.end());
+        } else if(id=="water.harmonics"){
+            const auto& ocean=h.ocean;
+            const auto nearCount=uint32_t(ocean.phases[5][2]),farCount=uint32_t(ocean.phases[6][2]);
+            values.reserve(3+9*std::max(nearCount,farCount));
+            values.insert(values.end(),{nearCount,farCount});
+            for(uint32_t i=0;i<std::max(nearCount,farCount);++i){
+                for(float v:ocean.spectrum.at(i))values.push_back(std::bit_cast<uint32_t>(v));
+                values.push_back(std::bit_cast<uint32_t>(ocean.phases[i][0]));
+                for(float v:ocean.foamPhaseRotation[i])values.push_back(std::bit_cast<uint32_t>(v));
+            }
+        } else {
+            // Match the snapped origins in ocean_sky_coords.glsl and ocean_spectrum.comp.
+            auto appendOrigin=[&](float pitch,float offset){
+                for(int axis:{0,2})values.push_back(std::bit_cast<uint32_t>(std::floor(h.eye[axis]/pitch+offset)));
+            };
+            if(sky)appendOrigin(128.f,.5f);
+            else {appendOrigin(.3125f,0.f);appendOrigin(1.25f,0.f);}
+        }
+        return stamp;
+    });
+    return std::move(plan.jobs[plan.outputs.front()].key);
+}
+
 
 void appendOceanShadowReceivers(const GpuOcean& water,const NativeVoxelView& view,
                                 std::vector<NativeShadowReceiver>& receivers) {
@@ -1398,6 +1551,8 @@ struct GeometrySlab {
     static constexpr VkDeviceSize unit=16384,capacity=64*unit;
     Buffer storage;
     uint64_t occupied=0,lastDraw=0;
+    GeometrySlab(VkDevice device,VkDeviceSize size,GpuSharedPage::Ptr page)
+        :storage(device,size,std::move(page)){}
     GeometrySlab(VkDevice device,const DeviceMemory& memory,VkDeviceSize size)
         :storage(device,memory,size,VK_BUFFER_USAGE_TRANSFER_DST_BIT|
             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT,false,0,true) {}
@@ -1534,6 +1689,8 @@ struct PublishedSolidDirectory {
     std::vector<uint32_t> words;
     size_t displayTable=0,brickBounds=0;
     uint32_t heightBricks=0;
+    size_t activeSlots=0;
+    bool layered=false;
     std::shared_ptr<const detail::TerrainResidency> terrain;
     // Off-screen charts have no active directory references. Their physical
     // partition stays available for a return cut only while no owner writes it.
@@ -1550,8 +1707,10 @@ struct SolidDirectoryReference {
 
 // These match the std430 declarations and lattice in native_voxel_probe_data.glsl.
 constexpr std::array solidProbeDimensions{8,4,8};
-constexpr float solidProbeSpacing=4.f,solidProbeRange=18.f,solidProbeSunReach=1024.f;
-constexpr size_t solidProbeCount=solidProbeDimensions[0]*solidProbeDimensions[1]*solidProbeDimensions[2];
+constexpr float solidProbeSpacing=4.f,solidProbeRange=18.f+8.f+5.f,solidProbeSunReach=1024.f;
+constexpr size_t solidProbeLevelSize=solidProbeDimensions[0]*solidProbeDimensions[1]*solidProbeDimensions[2];
+constexpr size_t solidProbeCount=2*solidProbeLevelSize;
+constexpr float interiorProbeSpacing=.5f;
 constexpr VkDeviceSize solidProbeDataBytes=solidProbeCount*(16+6*(3*16+8)); // NativeVoxelProbe, std430
 constexpr size_t solidProbeRefreshBudget=48;
 using SolidProbeJob=std::array<int32_t,4>;
@@ -1561,7 +1720,8 @@ uint32_t solidProbeSlot(const SolidProbeJob& key) {
     const auto x=key[0]&(solidProbeDimensions[0]-1);
     const auto y=key[1]&(solidProbeDimensions[1]-1);
     const auto z=key[2]&(solidProbeDimensions[2]-1);
-    return uint32_t((z*solidProbeDimensions[1]+y)*solidProbeDimensions[0]+x);
+    return uint32_t((z*solidProbeDimensions[1]+y)*solidProbeDimensions[0]+x)+
+        (key[3]==2?uint32_t(solidProbeLevelSize):0u);
 }
 
 struct ProbeHistory {SolidProbeLight light{};uint64_t serial=0;};
@@ -1569,6 +1729,9 @@ struct ProbeHistory {SolidProbeLight light{};uint64_t serial=0;};
 struct SolidProbeCaster {
     Bounds bounds;
     NativeMatrix pose;
+    std::array<float,4> absorption;
+    float thickness;
+    bool operator==(const SolidProbeCaster&)const=default;
 };
 
 struct OverlayInstance {
@@ -1580,9 +1743,20 @@ struct OverlayInstance {
 constexpr uint32_t voxelCasterTag=NativeShadowPages::voxelTag;
 using TerrainPool=detail::NativeTerrainTexturePool;
 struct PreparedFrame {
+    // Survive recording and submission until the slot fence retires.
+    GpuComputedResourcePool::Lease skyProduct,waveProduct,airColumns,scattering,shadowProduct,previousShadow;
+    GpuComputeHub::Frame computeFrame;
+    std::array<compute::Key,GpuProductChannel::Count> productKeys;
+    std::array<GpuProductChannel::Transfer,GpuProductChannel::Count> transfers;
     TerrainPool::Plan terrainPlan;
     std::shared_ptr<Image> terrainPool;
     std::vector<VkBufferImageCopy> terrainCopies;
+    std::shared_ptr<Buffer> privateBricks;
+    bool layered=false;
+    bool adoptSolid=false,adoptChart=false,detachChart=false,carryTerrain=false;
+    GpuComputedResourcePool::Lease spatialProduct,spatialSource;
+    std::vector<VkBufferCopy> spatialCopies,spatialWrites;
+    std::vector<detail::NativeSolidHierarchyNode> spatialNext;
     bool hasVoxelShadowDraws=false;
     std::shared_ptr<NativeEarthDemand> earthDemand;
     uint64_t demandRevision=0;
@@ -1610,6 +1784,8 @@ struct PreparedFrame {
     std::vector<VoxelOpaqueCommand> opaque,transparent;
     std::array<std::vector<VoxelOpaqueCommand>,NativeDirectionalShadow::cascadeCount> shadow;
     std::optional<NativeShadowPlan> shadowPages;
+    GpuComputedResourcePool::Lease shadowBatch;
+    std::vector<VkBufferImageCopy> shadowCopies;
     std::vector<NativeGpuCluster> clusters;
     std::vector<std::pair<size_t,VkDeviceSize>> indirectBindings;
     std::unordered_map<HistoryKey,NativeMatrix,HistoryHash> previousDraws;
@@ -1630,6 +1806,14 @@ struct PreparedFrame {
     std::vector<ContentKey> spareSolidPages;
     std::array<SolidProbeJob,solidProbeCount> solidProbeKeys{};
     std::vector<SolidProbeJob> solidProbeJobs;
+    bool interiorProbes=false;
+    GpuComputedResourcePool::Lease densityProduct,brickProduct,priorBricks;
+    struct ProbeBlock {
+        GpuComputedResourcePool::Lease product;
+        std::vector<VkBufferCopy> copies;
+    };
+    std::vector<ProbeBlock> probeBlocks;
+    std::optional<ContentKey> probeInputs;
     SolidProbeLight solidProbeLight{};
     std::array<ProbeHistory,solidProbeCount> probeHistory{};
     GpuPointLights solidProbePointLights{};
@@ -1644,14 +1828,17 @@ struct PreparedFrame {
     VkDescriptorSet solidSet=VK_NULL_HANDLE,solidColorSet=VK_NULL_HANDLE;
     VkDeviceSize solidInstanceBytes=0,solidDirectoryBytes=0,solidHitBytes=0;
     VkDeviceSize solidSunBytes=0;
-    std::shared_ptr<Buffer> hitBacking,lightingBacking; // Pin the published generation until the slot retires.
-    float solidSunReach=0.f;
+    std::shared_ptr<Buffer> hitBacking,lightingBacking,previousProbeBacking; // Pin the published generation until the slot retires.
+    std::array<float,2> solarRange{}; // ray reach and four-tap disk range, metres
+    bool cachedModel=false;
     bool fullSolar=false,reuseSolar=false,reusePrimary=false;
     struct PrimaryRegion {
         std::array<uint32_t,2> origin{};
         uint32_t summaries=0,flags=0; // bit 0 water, bit 1 chart feedback
         std::array<float,4> ceiling{};
+        std::array<uint32_t,18> occupancy{};
     } primaryRegion;
+    static_assert(sizeof(PrimaryRegion)==104);
     uint32_t tileCapacity=0;
     VkBuffer waterWork=VK_NULL_HANDLE;
     bool tiledSea=false;
@@ -1697,7 +1884,7 @@ struct DrawDemand {
     NativeMatrix cameraClip;
     uint32_t shadowMask=0;
     uint32_t streamIndex=UINT32_MAX;
-    float cameraScale=0.f;
+    float cameraScale=0.f,projectedRadius=0.f;
     bool cameraCandidate=false,gpuResidentLod=false;
 };
 
@@ -1773,12 +1960,12 @@ void finishTexture(VkCommandBuffer command,const Image& image) {
         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
 }
 
-VkRenderPass makeRenderPass(VkDevice device,bool shadow,const std::array<VkFormat,4>& formats,bool hybrid=false) {
-    std::array<VkAttachmentDescription,4+lightingSurfaceCount> attachments{};
-    const uint32_t count=shadow?1:hybrid?uint32_t(attachments.size()):4,depth=shadow?0:3;
+VkRenderPass makeRenderPass(VkDevice device,bool shadow,const std::array<VkFormat,4>& formats,bool hybrid=false, VkFormat ownerFormat=VK_FORMAT_R32_UINT,bool exportOwners=false) {
+    std::array<VkAttachmentDescription,5+lightingSurfaceCount> attachments{};
+    const uint32_t count=shadow?1:hybrid?uint32_t(attachments.size()-1):4,depth=shadow?0:3;
     for(uint32_t i=0;i<count;++i) {
         auto& attachment=attachments[i];
-        attachment.format=shadow?depthFormat:i<formats.size()?formats[i]:i<6?lightingSurfaceFormat:formats[0];
+        attachment.format=shadow?depthFormat:i<formats.size()?formats[i]:i<6?lightingSurfaceFormat:i==8?VK_FORMAT_R32G32B32A32_UINT:formats[0];
         attachment.samples=VK_SAMPLE_COUNT_1_BIT;
         attachment.loadOp=shadow?VK_ATTACHMENT_LOAD_OP_LOAD:VK_ATTACHMENT_LOAD_OP_CLEAR;
         attachment.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
@@ -1792,7 +1979,8 @@ VkRenderPass makeRenderPass(VkDevice device,bool shadow,const std::array<VkForma
     VkAttachmentReference colors[]{{0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
         {1,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},{2,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
         {4,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},{5,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
-        {6,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},{7,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
+        {6,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},{7,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+        {8,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
     VkSubpassDescription subpass{};
     subpass.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS;
     subpass.colorAttachmentCount=shadow?0:hybrid?uint32_t(std::size(colors)):3;
@@ -1810,13 +1998,42 @@ VkRenderPass makeRenderPass(VkDevice device,bool shadow,const std::array<VkForma
             shadow?VkAccessFlags(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT):0,
             attachmentWrites|(shadow?VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT:0),0},
         {0,VK_SUBPASS_EXTERNAL,attachmentStages,resolveStages,attachmentWrites,resolveReads,0}};
+    // Private draw/primitive ownership per sample. Zero is sky, high bit selects
+    // the packed voxel hit plane, otherwise the value is a 1-based draw.
+    // Only the deferred compute path requires persistent ownership.
+    auto& token=attachments[count];
+    token=attachments[1];
+    token.format=ownerFormat;
+    token.storeOp=exportOwners?VK_ATTACHMENT_STORE_OP_STORE:VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    token.finalLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const VkAttachmentReference writer{count,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    const VkAttachmentReference reader{count,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkSubpassDescription visibility{};
+    visibility.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS;
+    visibility.colorAttachmentCount=1;
+    visibility.pColorAttachments=&writer;
+    visibility.pDepthStencilAttachment=&depthReference;
+    if(!shadow) {
+        subpass.inputAttachmentCount=1;
+        subpass.pInputAttachments=&reader;
+    }
+    const VkSubpassDescription stages[]{visibility,subpass};
+    constexpr auto tests=VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    const VkSubpassDependency visibleDeps[]{
+        {VK_SUBPASS_EXTERNAL,0,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|tests|VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            attachmentStages,VK_ACCESS_INPUT_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|attachmentWrites,
+            attachmentWrites|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT,VK_DEPENDENCY_BY_REGION_BIT},
+        {0,1,attachmentStages,attachmentStages|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,attachmentWrites,
+            VK_ACCESS_INPUT_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|attachmentWrites,VK_DEPENDENCY_BY_REGION_BIT},
+        {0,VK_SUBPASS_EXTERNAL,attachmentStages,resolveStages,attachmentWrites,resolveReads,0},
+        {1,VK_SUBPASS_EXTERNAL,attachmentStages,resolveStages,attachmentWrites,resolveReads,0}};
     VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-    info.attachmentCount=count;
+    info.attachmentCount=shadow?count:count+1;
     info.pAttachments=attachments.data();
-    info.subpassCount=1;
-    info.pSubpasses=&subpass;
-    info.dependencyCount=2;
-    info.pDependencies=dependencies;
+    info.subpassCount=shadow?1:2;
+    info.pSubpasses=shadow?&subpass:stages;
+    info.dependencyCount=shadow?2:uint32_t(std::size(visibleDeps));
+    info.pDependencies=shadow?dependencies:visibleDeps;
     VkRenderPass pass=VK_NULL_HANDLE;
     require(vkCreateRenderPass(device,&info,nullptr,&pass),"create native voxel render pass");
     return pass;
@@ -1880,13 +2097,13 @@ public:
     VkShaderModule module=VK_NULL_HANDLE;
 };
 
-// Four VkDrawIndirectCommands followed by a padded VkDispatchIndirectCommand.
+// Four draw records, a water dispatch and three material dispatches (16 bytes each).
 // Screen vertices are tightly packed float triples, one plane per material.
 constexpr VkDeviceSize dispatchOffset=4*sizeof(VkDrawIndirectCommand);
-constexpr VkDeviceSize tileHeader=dispatchOffset+16;
-constexpr VkDeviceSize tileBytes(uint32_t capacity) {return tileHeader+VkDeviceSize(capacity)*48;}
+constexpr VkDeviceSize tileHeader=dispatchOffset+4*16;
+constexpr VkDeviceSize tileBytes(uint32_t capacity) {return tileHeader+VkDeviceSize(capacity)*13*12;}
 constexpr VkDeviceSize tilePlane(uint32_t capacity,uint32_t bucket) {
-    return tileHeader+VkDeviceSize(capacity)*bucket*12;
+    return tileHeader+VkDeviceSize(capacity)*bucket*4*12;
 }
 
 struct FogReprojection {
@@ -1958,7 +2175,7 @@ enum class DrawMode : uint32_t {
 };
 
 std::unique_ptr<VulkanGraphicsPipeline> makePipeline(VkDevice device,VkRenderPass pass,VkPipelineLayout layout,
-    VkShaderModule vertex,VkShaderModule fragment,DrawMode mode,bool hybrid=false,uint32_t materialClass=0) {
+    VkShaderModule vertex,VkShaderModule fragment,DrawMode mode,bool hybrid=false,uint32_t materialClass=0,bool ownerPass=false,bool alphaOwner=false) {
     const bool rayShadow=mode==DrawMode::SolidShadow;
     const bool sky=mode==DrawMode::Sky,shadow=mode==DrawMode::Shadow||rayShadow;
     const bool precipitation=mode==DrawMode::Precipitation;
@@ -1970,11 +2187,16 @@ std::unique_ptr<VulkanGraphicsPipeline> makePipeline(VkDevice device,VkRenderPas
     const VkSpecializationMapEntry entry{0,0,sizeof(uint32_t)};
     const auto value=uint32_t(mode);
     const VkSpecializationInfo specialization{1,&entry,sizeof(value),&value};
+    // Ownership needs only current positions and IDs. Only masked surfaces
+    // need interpolants for cutout coverage. Keep the position path identical.
+    const VkSpecializationMapEntry vertexEntries[]{entry,{2,sizeof(uint32_t),sizeof(uint32_t)}};
+    const uint32_t vertexValues[]{value,alphaOwner?2u:1u};
+    const VkSpecializationInfo ownerInfo{2,vertexEntries,sizeof(vertexValues),vertexValues};
     const VkSpecializationMapEntry classEntry{1,0,sizeof(uint32_t)};
     const VkSpecializationInfo classInfo{1,&classEntry,sizeof(materialClass),&materialClass};
     const VkPipelineShaderStageCreateInfo stages[]{
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_VERTEX_BIT,vertex,"main",
-            precipitation||overlay||rayShadow||!fragment?nullptr:&specialization},
+            precipitation||overlay||rayShadow||!fragment?nullptr:ownerPass?&ownerInfo:&specialization},
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_FRAGMENT_BIT,fragment,"main",
             grass?&specialization:materialClass?&classInfo:nullptr}};
     const VkVertexInputBindingDescription binding{0,sizeof(NativeSurfaceVertex),VK_VERTEX_INPUT_RATE_VERTEX};
@@ -2022,9 +2244,17 @@ std::unique_ptr<VulkanGraphicsPipeline> makePipeline(VkDevice device,VkRenderPas
     const VkPipelineColorBlendAttachmentState premultiplied{VK_TRUE,VK_BLEND_FACTOR_ONE,
         VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,VK_BLEND_OP_ADD,VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
         VK_BLEND_OP_ADD,replace.colorWriteMask};
-    const std::array colors{transparent?premultiplied:replace,replace,replace,replace,replace,replace,replace};
+    std::array colors{transparent?premultiplied:replace,replace,replace,replace,replace,replace,replace,replace};
+    const bool deferred=!ownerPass&&(mode==DrawMode::Surface||mode==DrawMode::Solid||grass||sky);
+    if(deferred) {
+        // No ray-depth export in the resolve. The winning hit was tested
+        // exactly once and the fragment reads its token before any cell.
+        depth.depthWriteEnable=VK_FALSE;
+        depth.depthTestEnable=mode!=DrawMode::Solid;
+        depth.depthCompareOp=VK_COMPARE_OP_EQUAL;
+    }
     VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    blend.attachmentCount=shadow?0:(transparent||ocean)?1:cloudTrace?2:hybrid?uint32_t(colors.size()):3;
+    blend.attachmentCount=shadow?0:(transparent||ocean||ownerPass)?1:cloudTrace?2:hybrid?uint32_t(colors.size()):3;
     blend.pAttachments=shadow?nullptr:colors.data();
     constexpr VkDynamicState dynamicStates[]{VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
@@ -2043,6 +2273,7 @@ std::unique_ptr<VulkanGraphicsPipeline> makePipeline(VkDevice device,VkRenderPas
     info.pDynamicState=&dynamic;
     info.layout=layout;
     info.renderPass=pass;
+    info.subpass=deferred?1:0;
     return std::make_unique<VulkanGraphicsPipeline>(device,info);
 }
 
@@ -2100,8 +2331,11 @@ VulkanAdapter chooseRendererAdapter(const std::shared_ptr<VulkanInstance>& insta
 
 struct PendingNativeFrame {
     uint64_t ownerView=0;
+    GpuAdaptiveQuality::Decision qualityTicket;
+    PassQ::Plan passTicket;
     std::shared_future<NativeDisplayCompletion> delivery;
     std::future<void> notification;
+    std::future<std::vector<uint8_t>> packedReadback;
     PreparedFrame pages;
     std::shared_ptr<ExternalDisplayBuffer> mirror;
     NativeVoxelFrame stats;
@@ -2137,6 +2371,10 @@ struct ProbeBank {
 
 };
 struct NativeViewHistory : ProbeBank {
+    GpuAdaptiveQuality adaptive;
+    PassQ passQuality;
+    uint32_t promotionStalls=0;
+    double filteredGpuMs=0.;
     std::array<std::unique_ptr<Image>,2> mediumSource;
     FogReprojection previousFog{};
     unsigned mediumIndex=0;
@@ -2164,6 +2402,8 @@ struct NativeViewHistory : ProbeBank {
     uint64_t historyTick=0,historyRevision=0;
     uint64_t historyContent=0;
     double historySeconds=0.;
+    uint32_t reconstructionPhase=0;
+    std::array<float,2> lastJitter{};
     float historyLightningRadiance=0.f;
     std::array<double,4> historyAnchor{};
     NativeVec3 previousEye{},previousForward{},previousSun{},previousSky{};
@@ -2173,6 +2413,16 @@ struct NativeViewHistory : ProbeBank {
     CloudReprojectionFrame previousCloudFrame;
     std::vector<std::string> previousObjects;
     std::unordered_map<HistoryKey,NativeMatrix,HistoryHash> previousDraws;
+};
+
+struct NativeDisplaySelection {
+    VkExtent2D extent;
+    NativeMatrix clip;
+    uint64_t revision,contentRevision,tick;
+    size_t draws;
+    std::vector<uint8_t> tiers;
+    uint64_t stagedBytes;
+    uint32_t pending;
 };
 
 struct NativeVoxelRenderer::Impl : NativeViewHistory {
@@ -2197,6 +2447,9 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         std::unique_ptr<Buffer> solidInstances,solidDirectory,solidProbeJobs,spatialNodes,spatialCoverage,earthRequests,earthResidency,earthShortlist,earthQueue;
         uint32_t residentEarthLevels=0;
         detail::VoxelGpuScene gpuScene;
+        GpuComputedResourcePool::Lease lastSpatial;
+        std::vector<detail::NativeSolidHierarchyNode> spatialSnapshot;
+        uint64_t snapshotEpoch=0;
         std::weak_ptr<const PublishedSolidDirectory> patchedDirectory;
         struct VisibilityKey {
             uint64_t epoch;
@@ -2228,11 +2481,19 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
     uint32_t nextSlot() const{return (head+queued)%VoxelFrameContext::count;}
 
     Impl(VkExtent2D requested,std::shared_ptr<VulkanInstance> context,std::shared_ptr<VulkanSurface> surface,float exposure,
-         VulkanWorkload workload=VulkanWorkload::SceneAndSensors)
+         VulkanWorkload workload=VulkanWorkload::SceneAndSensors,VkExtent2D upscale={})
         :instance(std::move(context)),adapter(chooseRendererAdapter(instance,surface)),
          contextOwner(VoxelDeviceContext::acquire(instance,adapter,workload)),device(contextOwner->vk()),
-         memory(adapter.physical,*contextOwner) {
+         memory(adapter.physical,*contextOwner,GpuComputeHub::acquire(contextOwner)) {
         vkGetPhysicalDeviceProperties(adapter.physical,&properties);
+        if(upscale.width||upscale.height) {
+            if(upscale.width<requested.width||upscale.height<requested.height||
+               upscale.width>2ull*requested.width||upscale.height>2ull*requested.height||
+               upscale.width>properties.limits.maxImageDimension2D||upscale.height>properties.limits.maxImageDimension2D||
+               uint64_t(upscale.width)*upscale.height*4>properties.limits.maxStorageBufferRange)
+                throw std::invalid_argument("invalid temporal output extent");
+            if(upscale.width!=requested.width||upscale.height!=requested.height)upscaleExtent=upscale;
+        }
         name=properties.deviceName;
         if(properties.limits.maxPerStageDescriptorStorageBuffers>=7&&properties.limits.maxDescriptorSetStorageBuffers>=7) {
             const auto alignment=std::lcm<VkDeviceSize>(sizeof(NativeSolidPage::Cells),
@@ -2251,6 +2512,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         for(auto& f:frames) {
             f.wait();
             if(f.pending&&f.pending->delivery.valid())f.pending->delivery.wait();
+            if(f.pending&&f.pending->packedReadback.valid())f.pending->packedReadback.wait();
         }
         completionWorker.reset();
         release();
@@ -2258,7 +2520,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
 
     void initialize(VkExtent2D requested,float exposure) {
         for(auto& f:frames) {
-            f.initialize(device,adapter.graphics,adapter.transfer);
+            f.initialize(device,adapter.graphics,adapter.transfer,contextOwner->indexing.timelineSemaphore);
             if(contextOwner->compute)f.initializeCompute(adapter.compute);
         }
         selectSlot(0);
@@ -2288,11 +2550,13 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             constexpr VkDescriptorSetLayoutBinding opticsBindings[]{
                 {1,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
                 {5,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
-                {6,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}};
+                {6,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
+                {8,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}};
             localLightDispatch=std::make_unique<VulkanComputeDispatch>(device,native_voxel_published_light_comp,opticsBindings,1,48);
         }
         shadowImage=std::make_unique<Image>(device,memory,shadowExtent,depthFormat,
-            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_ASPECT_DEPTH_BIT);
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,VK_IMAGE_ASPECT_DEPTH_BIT);
 
         formats[0]=chooseSceneHdrFormat(adapter.physical,exposure);
         pixelBytes[0]=formats[0]==VK_FORMAT_R16G16B16A16_SFLOAT?8u:16u;
@@ -2322,7 +2586,25 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             if((auxiliary.optimalTilingFeatures&required)==required)
                 screenLighting=std::make_unique<NativeScreenLighting>(adapter.physical,device,formats[0]);
         }
-        opaquePass=makeRenderPass(device,false,formats,bool(screenLighting));
+        VkFormatProperties visibilityCaps{};
+        vkGetPhysicalDeviceFormatProperties(adapter.physical,VK_FORMAT_R32G32_UINT,&visibilityCaps);
+        if(contextOwner->features.features.geometryShader&&
+           (visibilityCaps.optimalTilingFeatures&VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)&&
+           !std::getenv("VSGRAYSIM_DRAW_ONLY_VISIBILITY"))ownerFormat=VK_FORMAT_R32G32_UINT;
+        const auto supportsImage=[&](VkFormat format,VkFormatFeatureFlags flags) {
+            VkFormatProperties caps{};
+            vkGetPhysicalDeviceFormatProperties(adapter.physical,format,&caps);
+            return (caps.optimalTilingFeatures&flags)==flags;
+        };
+        deferredMaterials=screenLighting&&solidComputeAvailable&&
+            properties.limits.maxPerStageDescriptorStorageImages>=7&&properties.limits.maxDescriptorSetStorageImages>=7&&
+            properties.limits.maxPerStageDescriptorStorageBuffers>=9&&properties.limits.maxDescriptorSetStorageBuffers>=9&&
+            properties.limits.maxPerStageDescriptorSamplers>=13&&properties.limits.maxPerStageDescriptorSampledImages>=13&&
+            supportsImage(ownerFormat,VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)&&
+            supportsImage(lightingSurfaceFormat,VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)&&
+            std::all_of(formats.begin(),formats.begin()+3,[&](VkFormat f){return supportsImage(f,VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);})&&
+            !std::getenv("VSGRAYSIM_FRAGMENT_VOXEL_MATERIALS");
+        opaquePass=makeRenderPass(device,false,formats,bool(screenLighting),ownerFormat,deferredMaterials);
         shadowPass=makeRenderPass(device,true,formats);
         transparentPass=makeCompositePass(device,false,formats[0]);
         oceanPass=makeCompositePass(device,true,formats[0]);
@@ -2348,10 +2630,10 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             properties.limits.maxPerStageDescriptorStorageImages>=5&&properties.limits.maxDescriptorSetStorageImages>=5&&
             !std::getenv("VSGRAYSIM_REFERENCE_OCEAN");
         makeLayouts();
-        const auto surfaceCode=screenLighting?std::span<const uint32_t>(native_voxel_hybrid_frag):
-            std::span<const uint32_t>(native_voxel_frag);
-        const auto earlyOpaqueCode=screenLighting?std::span<const uint32_t>(native_voxel_opaque_hybrid_frag):
-            std::span<const uint32_t>(native_voxel_opaque_frag);
+        const auto surfaceCode=screenLighting?visibilityShader(native_voxel_hybrid_frag,native_voxel_hybrid_frag_primitive):
+            visibilityShader(native_voxel_frag,native_voxel_frag_primitive);
+        const auto earlyOpaqueCode=screenLighting?visibilityShader(native_voxel_opaque_hybrid_frag,native_voxel_opaque_hybrid_frag_primitive):
+            visibilityShader(native_voxel_opaque_frag,native_voxel_opaque_frag_primitive);
         const auto skyCode=screenLighting?std::span<const uint32_t>(native_voxel_sky_frag_hybrid):
             std::span<const uint32_t>(native_voxel_sky_frag);
         const Shader vertex(device,native_voxel_vert),shadowVertex(device,native_voxel_shadow_vert);
@@ -2380,10 +2662,21 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         enqueue("cloud-forward",cloudPipeline,transparentPass,native_voxel_cloud_frag,DrawMode::Cloud);
         if(computeOcean)enqueue("publish ocean",oceanPublishPipeline,oceanPass,native_voxel_sea_publish_frag,DrawMode::OceanPublish);
         enqueue("ocean",oceanPipeline,oceanPass,native_voxel_sea_frag,DrawMode::Ocean);
+        builds.push_back({"surface-owners",[this,vs=vertex.module] {
+            const Shader solid(device,visibilityShader(native_voxel_owner_frag,native_voxel_owner_frag_primitive));
+            const Shader mask(device,visibilityShader(native_voxel_mask_frag,native_voxel_mask_frag_primitive));
+            const auto make=[&](VkPipelineLayout l,VkShaderModule fs,DrawMode mode=DrawMode::Surface) {
+                return makePipeline(device,opaquePass,l,vs,fs,mode,false,0,true,fs==mask.module);
+            };
+            opaqueOwner=make(layout,solid.module);
+            maskedOwner=make(layout,mask.module);
+            grassOwner=make(layout,solid.module,DrawMode::GrassBlades);
+            if(tileLayout)tileOwner=make(tileLayout,solid.module);
+        }});
         enqueue("surface",surfacePipeline,opaquePass,surfaceCode,DrawMode::Surface,bool(screenLighting));
         if(tileLayout)builds.push_back({"Earth imagery batch",[this,vs=vertex.module] {
-            const Shader fragment(device,screenLighting?std::span<const uint32_t>(native_voxel_opaque_hybrid_frag_tiles):
-                std::span<const uint32_t>(native_voxel_opaque_frag_tiles));
+            const Shader fragment(device,screenLighting?visibilityShader(native_voxel_opaque_hybrid_frag_tiles,native_voxel_opaque_hybrid_frag_tiles_primitive):
+                visibilityShader(native_voxel_opaque_frag_tiles,native_voxel_opaque_frag_tiles_primitive));
             tilePipeline=makePipeline(device,opaquePass,tileLayout,vs,fragment.module,DrawMode::Surface,bool(screenLighting));
         }});
         enqueue("opaque",earlyOpaquePipeline,opaquePass,earlyOpaqueCode,DrawMode::Surface,bool(screenLighting));
@@ -2410,30 +2703,36 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
 
         std::array<std::unique_ptr<Image>,4> images;
         std::array<std::unique_ptr<Image>,lightingSurfaceCount> lightingImages;
-        std::array<VkImageView,4+lightingSurfaceCount> views;
+        std::array<VkImageView,5+lightingSurfaceCount> views;
         for(size_t i=0;i<images.size();++i) {
             const bool depth=i==3;
             VkImageUsageFlags usage=depth?(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT):
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
             if(i==0)usage|=VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
-            if(i==0&&cloudTemporal)usage|=VK_IMAGE_USAGE_STORAGE_BIT;
-            if(temporal&&(i==1||i==2))usage|=VK_IMAGE_USAGE_SAMPLED_BIT;
+            if((i==0&&cloudTemporal)||(!depth&&deferredMaterials))usage|=VK_IMAGE_USAGE_STORAGE_BIT;
+            if((temporal||screenLighting)&&(i==1||i==2))usage|=VK_IMAGE_USAGE_SAMPLED_BIT;
             images[i]=std::make_unique<Image>(device,memory,requested,formats[i],usage|VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                 depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT);
             views[i]=images[i]->view;
         }
         if(screenLighting)for(size_t i=0;i<lightingImages.size();++i) {
-            lightingImages[i]=std::make_unique<Image>(device,memory,requested,i<2?lightingSurfaceFormat:formats[0],
-                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_ASPECT_COLOR_BIT);
+            lightingImages[i]=std::make_unique<Image>(device,memory,requested,i<2?lightingSurfaceFormat:i==4?VK_FORMAT_R32G32B32A32_UINT:formats[0],
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|(deferredMaterials?VK_IMAGE_USAGE_STORAGE_BIT:0),VK_IMAGE_ASPECT_COLOR_BIT);
             views[images.size()+i]=lightingImages[i]->view;
         }
+        auto owners=std::make_unique<Image>(device,memory,requested,ownerFormat,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT|(deferredMaterials?VK_IMAGE_USAGE_SAMPLED_BIT:VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT),
+            VK_IMAGE_ASPECT_COLOR_BIT);
+        const size_t ownerIndex=images.size()+(screenLighting?lightingImages.size():0);
+        views[ownerIndex]=owners->view;
         std::array<VkFramebuffer,3> targets{};
         try {
             const VkImageView oceanViews[]{views[0],views[3]};
-            targets[0]=makeFramebuffer(device,opaquePass,std::span(views.data(),screenLighting?views.size():images.size()),requested);
+            targets[0]=makeFramebuffer(device,opaquePass,std::span(views.data(),ownerIndex+1),requested);
             targets[1]=makeFramebuffer(device,transparentPass,std::span(views.data(),1),requested);
             targets[2]=makeFramebuffer(device,oceanPass,oceanViews,requested);
-            if(temporal)temporal->resize(requested);
+            if(upscaling()&&(!temporal||!solidComputeAvailable))throw std::runtime_error("temporal upscaling unavailable");
+            if(temporal)temporal->resize(upscaling()?upscaleExtent:requested);
             if(screenLighting)screenLighting->resize(requested,views[3]);
         } catch(...) {
             for(auto target:targets)if(target)vkDestroyFramebuffer(device,target,nullptr);
@@ -2451,6 +2750,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         transparentTarget=targets[1];
         oceanTarget=targets[2];
         outputs=std::move(images);
+        visibilityOwners=std::move(owners);
         surfaceLighting=std::move(lightingImages);
         extent=requested;
         for(auto& f:frames)f.readback.reset();
@@ -2458,12 +2758,14 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         displayPixels.reset();
         opaqueSnapshot.reset();
         depthSnapshot.reset();
-        sceneLobe.reset();waveGrid.reset();oceanPixels.reset();oceanSpreads={};haveWaterImages=false;haveWaterHistory=false;
+        sceneLobe.reset();oceanPixels.reset();oceanSpreads={};haveWaterImages=false;haveWaterHistory=false;
         for(auto& f:frames)f.oceanBounds.reset();
         haveOutput=false;
         scratchLayout=VK_IMAGE_LAYOUT_UNDEFINED;
         haveDepthSnapshot=false;
         filteredGpuMs=0.;
+        adaptive.reset();
+        passQuality.reset();
         promotionStalls=0;
         previousDraws.clear();
         previousSolidClips.clear();
@@ -2501,7 +2803,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
     };
     std::vector<std::weak_ptr<const uint8_t>> displayLeases;
     void prepareReadback(NativeVoxelReadback mode,bool overlays,NativeVoxelFrame& stats,const std::shared_ptr<ExternalDisplayBuffer>& mirror) {
-        const auto pixelCount=uint64_t(extent.width)*extent.height;
+        const auto pixelCount=uint64_t(displayExtent().width)*displayExtent().height;
         stats.gpuDisplayConversion=isDisplayReadback(mode)&&solidComputeAvailable&&
             std::endian::native==std::endian::little&&pixelCount*4u<=properties.limits.maxStorageBufferRange;
         VkDeviceSize bytes=0;
@@ -2554,7 +2856,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         if(!direct&&(!displayPixels||displayPixels->size<bytes))displayPixels=std::make_unique<Buffer>(device,memory,bytes,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,false);
         const std::array source{
-            VkDescriptorImageInfo{nearestSampler,outputs[0]->view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            VkDescriptorImageInfo{nearestSampler,upscaling()?temporal->nextColorView():outputs[0]->view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             VkDescriptorImageInfo{nearestSampler,overlays?displayOverlay->view:outputs[0]->view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
         if(mirror&&(!external||mirror==external||mirror->device()!=device||mirror->bytes()!=bytes))
             throw std::invalid_argument("incompatible second external display");
@@ -2581,9 +2883,12 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             {5,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
             {6,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
             {7,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
-            {8,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr}};
+            {8,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
+            {9,VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
+            {13,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,graphicsStages,nullptr},
+            {14,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,graphicsStages,nullptr}};
         VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        if(computeOcean)for(auto& b:globals)b.stageFlags|=VK_SHADER_STAGE_COMPUTE_BIT;
+        if(computeOcean||deferredMaterials)for(auto& b:globals)if(b.descriptorType!=VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)b.stageFlags|=VK_SHADER_STAGE_COMPUTE_BIT;
         setInfo.bindingCount=uint32_t(std::size(globals));
         setInfo.pBindings=globals;
         require(vkCreateDescriptorSetLayout(device,&setInfo,nullptr,&frameLayout),"create native voxel scene layout");
@@ -2591,6 +2896,16 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         for(uint32_t i=0;i<material.size();++i)
             material[i]={i,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};
         auto surfaceMaterial=material;
+        if(deferredMaterials) {
+            for(auto& b:surfaceMaterial)b.stageFlags|=VK_SHADER_STAGE_COMPUTE_BIT;
+            std::array<VkDescriptorSetLayoutBinding,9> writes{};
+            for(uint32_t i=0;i<8;++i)
+                writes[i]={i,i?VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+            writes[8]={8,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+            setInfo.bindingCount=uint32_t(writes.size());
+            setInfo.pBindings=writes.data();
+            require(vkCreateDescriptorSetLayout(device,&setInfo,nullptr,&resolveTargetsLayout),"create deferred voxel outputs");
+        }
         surfaceMaterial[1].stageFlags|=VK_SHADER_STAGE_VERTEX_BIT;
         surfaceMaterial[2].stageFlags|=VK_SHADER_STAGE_VERTEX_BIT;
         setInfo.bindingCount=uint32_t(surfaceMaterial.size());
@@ -2640,8 +2955,10 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
 
     void releaseSolidPipelines() noexcept {
         solidOceanKernel.reset();solidReflectionKernel.reset();
+        for(auto& kernel:deferredPipelines)vkDestroyPipeline(device,std::exchange(kernel,VK_NULL_HANDLE),nullptr);
+        vkDestroyPipelineLayout(device,std::exchange(deferredLayout,VK_NULL_HANDLE),nullptr);
         classifiedSurfaces={};
-        solidShadowPipeline.reset();solidPipeline.reset();solidGlassPipeline.reset();solidOceanPipeline.reset();
+        visibilityPipeline.reset();solidShadowPipeline.reset();solidPipeline.reset();solidGlassPipeline.reset();solidOceanPipeline.reset();
         solidEdgePipeline.reset();solidOpaqueEdgePipeline.reset();
         solidEdgeCompute.reset();
         solidCompute.reset();solidProbeCompute.reset();
@@ -2673,7 +2990,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             VkDescriptorSetLayoutBinding{3,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
             VkDescriptorSetLayoutBinding{4,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
             VkDescriptorSetLayoutBinding{5,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr}};
-        if(computeOcean)for(auto& b:hits)b.stageFlags|=VK_SHADER_STAGE_COMPUTE_BIT;
+        if(computeOcean||deferredMaterials)for(auto& b:hits)b.stageFlags|=VK_SHADER_STAGE_COMPUTE_BIT;
         VkDescriptorSetLayoutCreateInfo hitInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         hitInfo.bindingCount=uint32_t(active(hits).size());hitInfo.pBindings=hits.data();
         require(vkCreateDescriptorSetLayout(device,&hitInfo,nullptr,&solidReadLayout),"create solid hit descriptor layout");
@@ -2684,28 +3001,62 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             info.setLayoutCount=uint32_t(sets.size());info.pSetLayouts=sets.data();
             info.pushConstantRangeCount=1;info.pPushConstantRanges=&push;
             require(vkCreatePipelineLayout(device,&info,nullptr,&solidLayout),"create solid resolve layout");
-            const auto shader=screenLighting?code(native_voxel_solid_hybrid_frag,native_voxel_solid_hybrid_frag_banked):
-                code(native_voxel_solid_resolve_frag,native_voxel_solid_resolve_frag_banked);
-            const Shader vertex(device,native_voxel_vert),surface(device,shader);
+            const Shader vertex(device,native_voxel_vert);
+            const auto materialShader=deferredMaterials?
+                (formats[0]==VK_FORMAT_R16G16B16A16_SFLOAT?
+                    code(native_voxel_solid_deferred_comp,native_voxel_solid_deferred_comp_banked):
+                    code(native_voxel_solid_deferred_comp_hdr32,native_voxel_solid_deferred_comp_hdr32_banked)):
+                (screenLighting?code(native_voxel_solid_hybrid_frag,native_voxel_solid_hybrid_frag_banked):
+                    code(native_voxel_solid_resolve_frag,native_voxel_solid_resolve_frag_banked));
+            const Shader surface(device,materialShader);
+            if(deferredMaterials) {
+                const std::array deferredSets{frameLayout,materialLayout,resolveTargetsLayout,solidReadLayout};
+                const VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT,0,8};
+                VkPipelineLayoutCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+                ci.pPushConstantRanges=&pc;
+                ci.pushConstantRangeCount=1;
+                ci.setLayoutCount=uint32_t(deferredSets.size());
+                ci.pSetLayouts=deferredSets.data();
+                require(vkCreatePipelineLayout(device,&ci,nullptr,&deferredLayout),"create deferred voxel layout");
+            }
+            // One shared shader module. Use the existing bounded compiler pool
+            // for independent material variants, never compile on a camera cut.
+            const auto buildMaterial=[&](uint32_t mode) {
+                if(mode&&std::getenv("VSGRAYSIM_GENERIC_SOLID_MATERIAL"))return;
+                if(mode==3&&std::getenv("VSGRAYSIM_DISABLE_CACHED_MODELS"))return;
+                if(!deferredMaterials) {
+                    auto& target=mode?classifiedSurfaces[mode-1]:solidPipeline;
+                    target=makePipeline(device,opaquePass,solidLayout,vertex.module,surface.module,
+                                        DrawMode::Solid,bool(screenLighting),mode);
+                    return;
+                }
+                const VkSpecializationMapEntry entry{1,0,sizeof(mode)};
+                const VkSpecializationInfo spec{1,&entry,sizeof(mode),&mode};
+                VkComputePipelineCreateInfo kernel{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                kernel.layout=deferredLayout;
+                kernel.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+                kernel.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;
+                kernel.stage.module=surface.module;
+                kernel.stage.pName="main";
+                kernel.stage.pSpecializationInfo=&spec;
+                require(vkCreateComputePipelines(device,detail::pipelineCache(device),1,&kernel,nullptr,&deferredPipelines[mode]),
+                        "create deferred voxel materials");
+            };
             const detail::PipelineBuild builds[]{
                 {"solid-shadow",[&] {
                     const Shader ray(device,native_voxel_shadow_ray_vert),
                         depth(device,code(native_voxel_solid_shadow_frag,native_voxel_solid_shadow_frag_banked));
                     solidShadowPipeline=makePipeline(device,shadowPass,solidLayout,ray.module,depth.module,DrawMode::SolidShadow);
                 }},
-                {"solid-surface",[&] {
-                    solidPipeline=makePipeline(device,opaquePass,solidLayout,vertex.module,surface.module,DrawMode::Solid,bool(screenLighting));
+                {"opaque-visibility",[&] {
+                    const Shader visibility(device,native_voxel_visibility_frag);
+                    visibilityPipeline=makePipeline(device,opaquePass,solidLayout,vertex.module,visibility.module,
+                        DrawMode::Solid,bool(screenLighting),0,true);
                 }},
-                {"terrain-only",[&] {
-                    if(!std::getenv("VSGRAYSIM_GENERIC_SOLID_MATERIAL"))
-                        classifiedSurfaces[0]=makePipeline(device,opaquePass,solidLayout,vertex.module,surface.module,
-                            DrawMode::Solid,bool(screenLighting),1);
-                }},
-                {"model-only",[&] {
-                    if(!std::getenv("VSGRAYSIM_GENERIC_SOLID_MATERIAL"))
-                        classifiedSurfaces[1]=makePipeline(device,opaquePass,solidLayout,vertex.module,surface.module,
-                            DrawMode::Solid,bool(screenLighting),2);
-                }},
+                {"solid-surface",[&]{buildMaterial(0);}},
+                {"terrain-only",[&]{buildMaterial(1);}},
+                {"model-only",[&]{buildMaterial(2);}},
+                {"cached-model",[&]{buildMaterial(3);}},
                 {"solid-trace",[&] {
                     solidCompute=std::make_unique<VulkanComputeDispatch>(device,
                         packetTrace?code(native_voxel_solid_comp_packet,native_voxel_solid_comp_packet_banked):
@@ -2715,7 +3066,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 {"solid-solar-visibility",[&] {
                     solidSunCompute=std::make_unique<VulkanComputeDispatch>(device,
                         code(native_voxel_solid_sun_comp,native_voxel_solid_sun_comp_banked),
-                        active(solidProbeBindings),1,sizeof(float));
+                        active(solidProbeBindings),1,2*sizeof(float));
                 }},
                 {"solid-probes",[&] {
                     solidProbeCompute=std::make_unique<VulkanComputeDispatch>(device,code(native_voxel_probes_comp,native_voxel_probes_comp_banked),
@@ -2799,17 +3150,18 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 (solidPipelinesBanked?std::span<const uint32_t>(native_voxel_solid_edge_comp_banked):
                     std::span<const uint32_t>(native_voxel_solid_edge_comp));
             solidEdgeCompute=std::make_unique<VulkanComputeDispatch>(device,code,
-                std::span(bindings).first(bindings.size()-size_t(!solidPipelinesBanked)),1,6*sizeof(uint32_t));
+                std::span(bindings).first(bindings.size()-size_t(!solidPipelinesBanked)),1,7*sizeof(uint32_t));
         }
         const auto& pool=solidPool(frame);
-        const VkDeviceSize firstBank=solidPipelinesBanked?solidBankBytes:pool.size;
+        const VkDeviceSize firstBank=solidPipelinesBanked&&!frame.privateBricks?solidBankBytes:pool.size;
         const std::array buffers{
             VkDescriptorBufferInfo{slot().solidInstances->buffer,0,frame.solidInstanceBytes},
             VkDescriptorBufferInfo{slot().solidDirectory->buffer,0,frame.solidDirectoryBytes},
             VkDescriptorBufferInfo{pool.buffer,0,firstBank},
             VkDescriptorBufferInfo{solidHits->buffer,0,frame.solidHitBytes},
             VkDescriptorBufferInfo{edgeIntersections->buffer,0,edgeIntersections->size},
-            VkDescriptorBufferInfo{pool.buffer,firstBank,pool.size-firstBank}};
+            frame.privateBricks?VkDescriptorBufferInfo{frame.privateBricks->buffer,0,frame.privateBricks->size}:
+                VkDescriptorBufferInfo{pool.buffer,firstBank,pool.size-firstBank}};
         const std::array images{
             VkDescriptorImageInfo{VK_NULL_HANDLE,outputs[0]->view,VK_IMAGE_LAYOUT_GENERAL},
             VkDescriptorImageInfo{nearestSampler,opaqueSnapshot->view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -2823,11 +3175,13 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             return;
         }
         const uint32_t capacity=std::max(16u,std::bit_ceil(neededMaterials));
-        const VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,solidBankBytes?13u:12u},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,capacity*4+29+4*imagesPerBatch},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,25}};
+        const VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,solidBankBytes?14u:13u},
+            {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,1},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,2},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,capacity*4+30+4*imagesPerBatch},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,32}};
         VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        info.maxSets=capacity+5;
+        info.maxSets=capacity+6;
         info.poolSizeCount=uint32_t(std::size(sizes));
         info.pPoolSizes=sizes;
         VkDescriptorPool next=VK_NULL_HANDLE;
@@ -2877,7 +3231,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                size_t(dims[0])*dims[1]*dims[2]!=count||!std::isfinite(field->cellMetres)||field->cellMetres<=0.f)
                 throw std::invalid_argument("inconsistent published cloud dimensions or spacing");
         } else cloudBackdrop.reset();
-        if(!localCloudTexture) {
+        if(!localCloudShape[0]) {
             VkFormatProperties caps{};
             vkGetPhysicalDeviceFormatProperties(adapter.physical,VK_FORMAT_R32_SFLOAT,&caps);
             constexpr auto features=VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
@@ -2887,20 +3241,16 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         const bool filtered=field && localCloudFilter &&
             *std::max_element(field->size.begin(),field->size.end())<=properties.limits.maxImageDimension3D;
         const auto shape=filtered?field->size:std::array<uint32_t,3>{1,1,1};
-        if(shape!=localCloudShape) {
-            localCloudTexture=std::make_unique<Image>(device,memory,VkExtent2D{shape[0],shape[1]},
-                localCloudFilter?VK_FORMAT_R32_SFLOAT:VK_FORMAT_R8G8B8A8_UNORM,
-                VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,shape[2]);
-            localCloudShape=shape;
-            localCloudInitialized=false;
-        }
+        localCloudShape=shape;
         std::array<uint32_t,3> brickShape{};
         if(field&&localLightDispatch)for(size_t axis=0;axis<3;++axis)brickShape[axis]=(field->size[axis]+1)/2;
         // Compare immutable revisions once, never per display frame. Whole unchanged
         // rows are common for a local impulse. Only its downstream light paths are dirty.
+        const bool localDensityChangedAtEntry=localDensityChanged;
         localDensityChanged=true;
         localPartial=false;
-        if(field&&residentCloud&&localLightValid&&field->size==residentCloud->size&&
+        if(field&&residentCloud&&brickHistory&&!localDensityChangedAtEntry&&field->size==residentCloud->size&&
+           field->liquidMin==residentCloud->liquidMin&&field->liquidMax==residentCloud->liquidMax&&
            field->origin==residentCloud->origin&&field->cellMetres==residentCloud->cellMetres) {
             const auto dims=field->size;
             auto lo=dims;
@@ -2923,15 +3273,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 localDirtyHi[i]=float(hi[i])+1.5f;
             }
         }
-        if(brickShape!=localLightShape) {
-            localLightTexture.reset();
-            if(brickShape[0])localLightTexture=std::make_unique<Image>(device,memory,VkExtent2D{brickShape[0],brickShape[1]},
-                VK_FORMAT_R16G16B16A16_SFLOAT,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,
-                VK_IMAGE_ASPECT_COLOR_BIT,1,brickShape[2]);
-            localLightShape=brickShape;
-            localLightValid=false;
-        }
-        localCloudUpload=(filtered&&localDensityChanged)||!localCloudInitialized;
+        localLightShape=brickShape;
         const auto bytes=64+std::max<size_t>(1,count)*sizeof(float);
         if(bytes>properties.limits.maxStorageBufferRange)throw std::runtime_error("published cloud exceeds storage range");
         // Do not overwrite the previous revision's host-visible storage.
@@ -2949,16 +3291,182 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             std::memcpy(dest+48,field->liquidMax.data(),12);
             const float windPhase=float(std::remainder((12.566370614*field->windTravel[0]+7.*field->windTravel[1])/
                 field->cellMetres,6.283185307));
-            const float haveCache=localLightTexture?1.f:0.f;
+            const float haveCache=brickShape[0]?1.f:0.f;
             std::memcpy(dest+44,&windPhase,4);
             std::memcpy(dest+60,&haveCache,4);
             std::memcpy(dest+64,field->liquidKgM3.data(),count*sizeof(float));
         }
         localCloudBuffer->flush();
+        residentDensity={};
+        if(field&&field->sha256.empty())
+            residentDensity.add(std::as_bytes(std::span(field->liquidKgM3)));
         residentCloud=std::move(field);
     }
 
-    VkDescriptorSet publishFrameData(const GpuHeader& header,double shadowSeconds,std::span<const GpuDraw> drawData,
+    // A density upload has no camera or illumination dependency. Optical
+    // depth additionally depends on metric support and light direction.
+    // Keep the fallback 1x1x1 sampler valid on the SSBO-only path.
+    void prepareCloudProducts(PreparedFrame& frame,NativeVoxelFrame& stats,const GpuHeader& header) {
+        using compute::Scope;
+        static const compute::Registry recipes({
+            {"cloud.liquidR32",1,Scope::World,{}},
+            {"cloud.brickOptics",1,Scope::World,{"cloud.liquidR32"}}
+        });
+        if(localLightShape[0]) {
+            const auto& direction=std::max({header.cloudSun[0],header.cloudSun[1],header.cloudSun[2]})<1.e-6f?
+                header.moonDirection:header.sunDirection;
+            NativeVec3 chartDirection{};
+            const std::array axes{header.cloudEast,header.cloudUp,header.cloudNorth};
+            for(size_t i=0;i<3;++i)
+                chartDirection[i]=direction[0]*axes[i][0]+direction[1]*axes[i][1]+direction[2]*axes[i][2];
+            const auto light=std::hypot(chartDirection[0],chartDirection[1],chartDirection[2])>1.e-6f?unit(chartDirection):NativeVec3{0,1,0};
+            localLightDirection={light[0],light[1],light[2],0.f};
+        }
+        const bool steady=!localDensityChanged&&densityHistory;
+        if(steady)frame.densityProduct=densityHistory.retain();
+        if(steady&&localLightShape[0]&&brickHistory&&completedLightDirection==localLightDirection)
+            frame.brickProduct=brickHistory.retain();
+        if(!steady||(localLightShape[0]&&!frame.brickProduct)) {
+            auto plan=recipes.plan({localLightShape[0]?"cloud.brickOptics":"cloud.liquidR32"},[&](const auto& id){
+                ContentKey key;
+                auto add=[&](const auto& v){key.add(std::as_bytes(std::span(&v,1)));};
+                if(id=="cloud.liquidR32") {
+                    add(localCloudShape);add(localCloudFilter);add(bool(residentCloud));
+                    if(residentCloud) {
+                        key.add(std::as_bytes(std::span(residentCloud->sha256)));
+                        add(residentDensity);
+                    }
+                } else {
+                    add(residentCloud->origin);add(residentCloud->cellMetres);add(residentCloud->size);
+                    add(residentCloud->liquidMin);add(residentCloud->liquidMax);add(localLightDirection);
+                }
+                return compute::Stamp{{key.second},key.digest};
+            });
+            auto acquire=[&](compute::Job& job,const auto& dims,VkFormat format,VkImageUsageFlags usage) {
+                auto layout=job.recipe+"."+std::to_string(format);
+                for(auto n:dims)layout+="."+std::to_string(n);
+                return contextOwner->computed.acquire<Image>(std::move(job.key),std::move(layout),[&]{
+                    return std::make_unique<Image>(device,memory,VkExtent2D{dims[0],dims[1]},format,
+                        VK_IMAGE_USAGE_SAMPLED_BIT|usage,VK_IMAGE_ASPECT_COLOR_BIT,1,dims[2]);
+                },memory.quality.weatherVersions,true,GpuQualityPlan::Layer::Weather,memory.quality.priority);
+            };
+            if(!frame.densityProduct)frame.densityProduct=acquire(plan.jobs.front(),localCloudShape,
+                localCloudFilter?VK_FORMAT_R32_SFLOAT:VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            if(localLightShape[0])frame.brickProduct=acquire(plan.jobs.back(),localLightShape,
+                VK_FORMAT_R16G16B16A16_SFLOAT,VK_IMAGE_USAGE_STORAGE_BIT);
+        }
+        localCloudUpload=frame.densityProduct.needsCompute();
+        localLightDirty=frame.brickProduct.needsCompute();
+        if(localLightDirty&&localPartial&&brickHistory&&completedLightDirection==localLightDirection)
+            frame.priorBricks=brickHistory.retain();
+        stats.cloudDensityUsed=residentCloud&&localCloudShape==residentCloud->size&&localCloudFilter;
+        stats.cloudDensityReused=stats.cloudDensityUsed&&!localCloudUpload;
+        stats.cloudOpticsUsed=bool(frame.brickProduct);
+        stats.cloudOpticsReused=stats.cloudOpticsUsed&&!localLightDirty;
+    }
+
+    std::array<VkDescriptorBufferInfo,2> prepareOpticalTables(PreparedFrame& frame,NativeVoxelFrame& stats) {
+        struct Response {
+            decltype(nature::AtmosphereRuntime::diffuse) diffuse;
+            std::array<uint32_t,256> dfg;
+        };
+        static_assert(sizeof(Response)==7168&&offsetof(Response,dfg)==6144);
+        const auto& air=nature::AtmosphereRuntime::earth();
+        static const Response response{air.diffuse,nativeGgxDfgTable};
+        static const auto keys=[]{
+            using compute::Scope;
+            compute::Registry registry({{"air.columns",1,Scope::Persistent,{}},
+                {"air.multiscatter",1,Scope::Persistent,{"air.columns"}},
+                {"material.ggxDfg",1,Scope::Persistent,{}},
+                {"optics.response",1,Scope::Persistent,{"air.multiscatter","material.ggxDfg"}}});
+            return registry.plan({"air.columns","optics.response"},[](auto&){return compute::Stamp{};});
+        }();
+        auto bind=[&](unsigned index,auto& lease,const auto& values){
+            const auto& job=keys.jobs[keys.outputs[index]];
+            lease=contextOwner->computed.acquire<Buffer>(job.key,job.recipe,[&]{
+                return std::make_unique<Buffer>(device,memory,sizeof(values),VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,true);
+            },1,true,GpuQualityPlan::Layer::Atmosphere,memory.quality.priority);
+            auto& buffer=lease.template get<Buffer>();
+            if(lease.needsCompute()){
+                std::memcpy(buffer.mapped,&values,sizeof(values));
+                buffer.flush();
+                stats.opticalTableUploadBytes+=sizeof(values);
+            }
+            return VkDescriptorBufferInfo{buffer.buffer,0,sizeof(values)};
+        };
+        return {bind(0,frame.airColumns,air.columns),bind(1,frame.scattering,response)};
+    }
+
+    static VkExtent2D productSize(GpuProductChannel::Kind kind){
+        if(kind==GpuProductChannel::Sky)return {512,192};
+        if(kind==GpuProductChannel::Waves)return {512,768};
+        return {NativeCloudShadow::resolution,NativeCloudShadow::resolution+NativeCloudShadow::localResolution};
+    }
+    void beginProducts(PreparedFrame& frame,const GpuHeader& header,double seconds){
+        using Channel=GpuProductChannel;
+        const bool discover=!productsLink&&memory.hub&&!memory.pressure&&contextOwner->computed.stats().budget;
+        auto plan=[&](Channel::Kind kind,compute::Key key){
+            if(discover)memory.hub->begin(frame.computeFrame,kind,key,productSize(kind));
+            frame.productKeys[kind]=std::move(key);
+        };
+        pendingShadow.reset();
+        if(header.cloudShadowWindow[2]>0.f){
+            pendingShadow=shadowSnapshot(header,residentCloud.get(),residentDensity,seconds,submittedShadow);
+            if(!submittedShadow||pendingShadow->field!=submittedShadow->field)
+                plan(Channel::Shadow,shadowProductKey(*pendingShadow));
+        }
+        if(header.ocean.spectral[2])plan(Channel::Sky,waterProductKey(header,residentCloud.get(),true,residentDensity));
+        if(computeOcean&&header.ocean.spectral[1])plan(Channel::Waves,waterProductKey(header,nullptr,false));
+    }
+
+    GpuComputedResourcePool::Lease acquireProduct(PreparedFrame& frame,NativeVoxelFrame& stats,
+                                                 GpuProductChannel::Kind kind,const char* layout){
+        const auto extent=productSize(kind);
+        auto page=memory.hub?memory.hub->product(frame.computeFrame,kind):nullptr;
+        auto imported=memory.hub?memory.hub->receiveImage(frame.computeFrame,kind):nullptr;
+        const bool direct=bool(imported)||(page&&page->imported());
+        // Manual senders retain the original P5 transfer protocol. Never
+        // copy from an image released to the external queue family.
+        if(productsLink)frame.productKeys[kind].value+="/manual";
+        auto lease=contextOwner->computed.acquire<Image>(std::move(frame.productKeys[kind]),layout,[&]{
+            if(page)return std::make_unique<Image>(device,extent,1,page);
+            if(imported)return std::make_unique<Image>(device,extent,std::move(imported));
+            return std::make_unique<Image>(device,memory,extent,VK_FORMAT_R16G16B16A16_SFLOAT,
+                VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,VK_IMAGE_ASPECT_COLOR_BIT);
+        },memory.quality.weatherVersions,!direct&&!page,GpuQualityPlan::Layer::Weather,memory.quality.priority);
+        if(direct&&lease.needsCompute()){
+            // The P7 copy queue or the P8 frame's ownership acquire orders
+            // the first sample. Both paths avoid a private destination image.
+            if(page&&page->replica())lease.prepared();
+            else lease.submitted();
+            ++stats.importedImages;
+            if(!page||!page->replica())++stats.directImages;
+            stats.importedImageBytes+=extent.width*extent.height*8;
+            if(!page||!page->replica())stats.avoidedCopyBytes+=extent.width*extent.height*8;
+            if(page)stats.publisherCopyBytesSaved+=extent.width*extent.height*8;
+        }else if(!page)exchangeProduct(frame,stats,kind,lease,false);
+        return lease;
+    }
+    void exchangeProduct(PreparedFrame& frame,NativeVoxelFrame& stats,GpuProductChannel::Kind kind,
+                         GpuComputedResourcePool::Lease& lease,bool publish) noexcept {
+        if(!lease||(!publish&&!lease.needsCompute())||
+           memory.pressure||!contextOwner->computed.stats().budget)return;
+        auto& image=lease.get<Image>();
+        if(productsLink){
+            if(publish!=productsLink->sender()||
+               !productsLink->exchange(contextOwner,kind,lease.key(),image.image,image.extent,frame.transfers[kind]))return;
+        }else if(publish||!memory.hub||
+            !memory.hub->request(frame.computeFrame,kind,lease,image.image,image.extent,frame.transfers[kind]))return;
+        if(publish)++stats.exportedImages;
+        else {
+            lease.submitted(); // transfer is ordered before readers on this device queue
+            ++stats.importedImages;
+            stats.importedImageBytes+=image.extent.width*image.extent.height*8;
+        }
+    }
+
+    VkDescriptorSet publishFrameData(const GpuHeader& header,std::span<const GpuDraw> drawData,
         PreparedFrame& frame,NativeVoxelFrame& stats,const VkDescriptorImageInfo& stars,
         const VkDescriptorImageInfo& moon) {
         const VkDeviceSize bytes=sizeof(header)+drawData.size_bytes();
@@ -2970,39 +3478,41 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             std::memcpy(static_cast<std::byte*>(slot().drawBuffer->mapped)+sizeof(header),drawData.data(),drawData.size_bytes());
         slot().drawBuffer->flush();
         const auto set=allocateSet(frameLayout);
+        const VkDescriptorImageInfo owners{VK_NULL_HANDLE,visibilityOwners->view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         const VkDescriptorBufferInfo buffer{slot().drawBuffer->buffer,0,bytes};
         const VkDescriptorImageInfo image{shadowSampler,shadowImage->view,VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
         auto cloudImage=VkDescriptorImageInfo{nearestSampler,shadowImage->view,VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
-        const VkDescriptorImageInfo cloudVolume{localCloudFilter?linearSampler:nearestSampler,localCloudTexture->view,
+        prepareCloudProducts(frame,stats,header);
+        const VkDescriptorImageInfo cloudVolume{localCloudFilter?linearSampler:nearestSampler,frame.densityProduct.get<Image>().view,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         const VkDescriptorBufferInfo localVolume{localCloudBuffer->buffer,0,localCloudBuffer->size};
-        const VkDescriptorImageInfo optics=localLightTexture?
-            VkDescriptorImageInfo{linearSampler,localLightTexture->view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}:cloudVolume;
-        const PublishedCloudBindings local{localVolume,cloudVolume,optics};
-        if(localLightTexture) {
-            const auto& direction=std::max({header.cloudSun[0],header.cloudSun[1],header.cloudSun[2]})<1.e-6f?
-                header.moonDirection:header.sunDirection;
-            NativeVec3 chartDirection{};
-            const std::array axes{header.cloudEast,header.cloudUp,header.cloudNorth};
-            for(size_t i=0;i<3;++i)
-                chartDirection[i]=direction[0]*axes[i][0]+direction[1]*axes[i][1]+direction[2]*axes[i][2];
-            const auto light=std::hypot(chartDirection[0],chartDirection[1],chartDirection[2])>1.e-6f?unit(chartDirection):NativeVec3{0,1,0};
-            localLightDirection={light[0],light[1],light[2],0.f};
-            localLightDirty=localDensityChanged||!localLightValid||completedLightDirection!=localLightDirection;
-            if(localLightDirty) {
-                const VkDescriptorImageInfo output{VK_NULL_HANDLE,localLightTexture->view,VK_IMAGE_LAYOUT_GENERAL};
-                localLightDispatch->update(0,std::array{output,cloudVolume},std::span(&localVolume,1));
-            }
-        } else localLightDirty=false;
+        const VkDescriptorImageInfo optics=frame.brickProduct?
+            VkDescriptorImageInfo{linearSampler,frame.brickProduct.get<Image>().view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}:cloudVolume;
+        // Host writes are flushed before queue submission. The immutable
+        // buffers never participate in an in-flight GPU write.
+        const auto tables=prepareOpticalTables(frame,stats);
+        const PublishedCloudBindings local{localVolume,cloudVolume,optics,tables[0],tables[1]};
+        if(localLightDirty) {
+            const VkDescriptorImageInfo output{VK_NULL_HANDLE,frame.brickProduct.get<Image>().view,VK_IMAGE_LAYOUT_GENERAL};
+            const auto prior=frame.priorBricks?VkDescriptorImageInfo{linearSampler,frame.priorBricks.get<Image>().view,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}:cloudVolume;
+            localLightDispatch->update(0,std::array{output,cloudVolume,prior},std::span(&localVolume,1));
+        }
         const bool shadowEnabled=header.cloudShadowWindow[2]>0.f;
-        const auto skyKey=header.ocean.spectral[2]!=0u?
-            oceanSkyFingerprint(header,residentCloud.get()):std::array<uint64_t,2>{};
-        pendingShadow.reset();
         if(shadowEnabled) {
-            pendingShadow=shadowSnapshot(header,residentCloud.get(),shadowSeconds,submittedShadow);
-            stats.cloudShadowReused=submittedShadow&&pendingShadow->field==submittedShadow->field;
-            if(!stats.cloudShadowReused)cloudShadow->prepare(buffer,local);
-            cloudImage=cloudShadow->sampled();
+            if(submittedShadow&&pendingShadow->field==submittedShadow->field) {
+                frame.shadowProduct=shadowHistory.retain();
+            } else {
+                frame.shadowProduct=acquireProduct(frame,stats,GpuProductChannel::Shadow,"cloud.deepShadow.rgba16f.320x576");
+            }
+            stats.cloudShadowReused=!frame.shadowProduct.needsCompute();
+            const auto output=frame.shadowProduct.get<Image>().view;
+            if(!stats.cloudShadowReused) {
+                if(pendingShadow->progressive)frame.previousShadow=shadowHistory.retain();
+                const auto prior=frame.previousShadow?cloudShadow->sampled(frame.previousShadow.get<Image>().view):moon;
+                cloudShadow->prepare(buffer,local,output,prior);
+            }
+            cloudImage=cloudShadow->sampled(output);
         }
         if(header.environment.medium[0]>0.f) {
             if(!mediumDispatch) {
@@ -3030,7 +3540,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             const VkDescriptorImageInfo next{VK_NULL_HANDLE,mediumSource[1-mediumIndex]->view,VK_IMAGE_LAYOUT_GENERAL};
             mediumDispatch->update(0,std::array{volumeOut,cloudImage,previous,next,image},std::array{buffer});
         }
-        prepareCloudBackdrop(header,buffer,localVolume,frame);
+        prepareCloudBackdrop(header,buffer,local,frame);
         if(cloudTemporal) {
             cloudTemporal->prepareTransport(buffer,cloudTransportFingerprint(header));
             VkDescriptorBufferInfo queue{};
@@ -3051,7 +3561,10 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             cloudTemporal->prepareQueue(buffer,local,queue);
         }
         // A valid 2-D descriptor is required even in the analytic fallback.
-        if(header.ocean.spectral[2]!=0u)oceanSky->prepare(buffer,local,skyKey,header.eye);
+        if(header.ocean.spectral[2]!=0u){
+            frame.skyProduct=acquireProduct(frame,stats,GpuProductChannel::Sky,"hdrSky.512x192.rgba16f");
+            oceanSky->prepare(buffer,local,frame.skyProduct.get<Image>().view,frame.skyProduct.needsCompute());
+        }
         const auto environment=header.ocean.spectral[2]?oceanSky->sampled():moon;
         if(header.oceanDisturbance.counts[2]!=0u) {
             ContentKey fieldKey;
@@ -3073,13 +3586,16 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,5,0,1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,nullptr,&localVolume,nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,6,0,1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,&cloudVolume,nullptr,nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,7,0,1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,&optics,nullptr,nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,8,0,1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,&environment,nullptr,nullptr}};
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,8,0,1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,&environment,nullptr,nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,9,0,1,VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,&owners,nullptr,nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,13,0,1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,nullptr,&tables[0],nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,14,0,1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,nullptr,&tables[1],nullptr}};
         vkUpdateDescriptorSets(device,uint32_t(std::size(writes)),writes,0,nullptr);
         return set;
     }
 
     void prepareCloudBackdrop(const GpuHeader& header,const VkDescriptorBufferInfo& globals,
-                              const VkDescriptorBufferInfo& field,PreparedFrame& frame) {
+                              const PublishedCloudBindings& local,PreparedFrame& frame) {
         if(!localInView||header.cloudOrigin[3]<=0.f||!localLightDispatch||
            extent.width<256||extent.height<256||std::getenv("VSGRAYSIM_NATIVE_CLOUD_FULL_TRACE"))return;
         // Include the last display pixel when a dimension is not divisible by the stride.
@@ -3095,7 +3611,9 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 {2,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
                 {5,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
                 {6,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
-                {7,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}};
+                {7,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
+                {13,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
+                {14,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}};
             cloudBackdropDispatch=std::make_unique<VulkanComputeDispatch>(device,native_voxel_cloud_backdrop_comp,backdropBindings,1);
             const Shader vertex(device,native_voxel_vert),cached(device,native_voxel_cloud_frag_backdrop);
             cloudBackdropPipeline=makePipeline(device,transparentPass,layout,vertex.module,cached.module,DrawMode::Cloud);
@@ -3105,11 +3623,11 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_ASPECT_COLOR_BIT);
         const VkDescriptorImageInfo output{VK_NULL_HANDLE,cloudBackdrop->view,VK_IMAGE_LAYOUT_GENERAL};
         const VkDescriptorImageInfo depth{nearestSampler,outputs[3]->view,VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
-        const VkDescriptorImageInfo density{localCloudFilter?linearSampler:nearestSampler,localCloudTexture->view,
+        const VkDescriptorImageInfo density{localCloudFilter?linearSampler:nearestSampler,frame.densityProduct.get<Image>().view,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        const VkDescriptorImageInfo optics=localLightTexture?
-            VkDescriptorImageInfo{linearSampler,localLightTexture->view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}:density;
-        cloudBackdropDispatch->update(0,std::array{output,depth,density,optics},std::array{globals,field});
+        const VkDescriptorImageInfo optics=frame.brickProduct?
+            VkDescriptorImageInfo{linearSampler,frame.brickProduct.get<Image>().view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}:density;
+        cloudBackdropDispatch->update(0,std::array{output,depth,density,optics},std::array{globals,local.field,local.columns,local.scattering});
         frame.cloudBackdropSet=allocateSet(transmissionLayout);
         const VkDescriptorImageInfo backdrop{nearestSampler,cloudBackdrop->view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         const VkWriteDescriptorSet bindings[]{
@@ -3148,7 +3666,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         vkUpdateDescriptorSets(device,1,&write,0,nullptr);
     }
 
-    void prepareOceanCompute(PreparedFrame& frame) {
+    void prepareOceanCompute(PreparedFrame& frame,const GpuHeader& header,NativeVoxelFrame& stats) {
         auto& kernel=frame.solidSet?solidOceanKernel:oceanKernel;
         if(!kernel) {
             const std::array layouts{frameLayout,materialLayout,transmissionLayout,solidReadLayout};
@@ -3170,8 +3688,8 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             }
             reflection=std::make_unique<OceanKernel>(device,std::span(layouts).first(frame.solidSet?4:3),code);
         }
-        if(!waveGrid)waveGrid=std::make_unique<Image>(device,memory,VkExtent2D{512,768},VK_FORMAT_R16G16B16A16_SFLOAT,
-            VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_ASPECT_COLOR_BIT);
+        frame.waveProduct=acquireProduct(frame,stats,GpuProductChannel::Waves,"spectrum.512x768.rgba16f");
+        const auto* waveGrid=&frame.waveProduct.get<Image>();
         if(!oceanPixels)oceanPixels=std::make_unique<Image>(device,memory,extent,VK_FORMAT_R32G32B32A32_SFLOAT,
             VK_IMAGE_USAGE_STORAGE_BIT,VK_IMAGE_ASPECT_COLOR_BIT);
         const VkExtent2D lobeSize{(extent.width+1)/2,(extent.height+1)/2};
@@ -3227,13 +3745,13 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         return set;
     }
 
-    VkDescriptorSet prepareSceneDepth(bool shallow=false,bool mist=false) {
+    VkDescriptorSet prepareSceneDepth(const PreparedFrame& frame,bool shallow=false,bool mist=false) {
         const auto set=allocateSet(transmissionLayout);
         const VkDescriptorImageInfo depth{nearestSampler,outputs[3]->view,VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
         const auto field=shallow?oceanWakeField->breakers():depth;
         const auto volume=shallow?oceanWakeField->rollerVolume():depth;
         const VkDescriptorImageInfo air=mist?VkDescriptorImageInfo{terrainSampler,mediumGrid->view,VK_IMAGE_LAYOUT_GENERAL}:
-            VkDescriptorImageInfo{nearestSampler,localCloudTexture->view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo{nearestSampler,frame.densityProduct.get<Image>().view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         const VkWriteDescriptorSet writes[]{
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,1,0,1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,&depth,nullptr,nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,2,0,1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,&volume,nullptr,nullptr},
@@ -3253,7 +3771,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 {line.to[0],line.to[1],line.to[2],line.space==NativeVoxelOverlaySpace::Pixels?1.f:0.f},line.color};
         }
         slot().overlayVertices->flush();
-        frame.overlayDepthSet=prepareSceneDepth();
+        frame.overlayDepthSet=prepareSceneDepth(frame);
         frame.overlayCount=uint32_t(lines.size());
     }
 
@@ -3290,15 +3808,26 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             dirty.push_back(volume);
         };
         if(continuous) {
-            for(const auto& [key,data]:previousSolidProbeCasters) {
-                const auto next=frame.solidProbeCasters.find(key);
-                if(next==frame.solidProbeCasters.end()||next->second.pose!=data.pose||next->second.bounds!=data.bounds)
-                    addDirty(data.bounds);
-            }
-            for(const auto& [key,data]:frame.solidProbeCasters) {
-                const auto previous=previousSolidProbeCasters.find(key);
-                if(previous==previousSolidProbeCasters.end()||previous->second.pose!=data.pose||previous->second.bounds!=data.bounds)
-                    addDirty(data.bounds);
+            // Both maps use HistoryKey order. Merge once rather than doing
+            // two tree searches per caster on every camera-only update.
+            auto old=previousSolidProbeCasters.cbegin();
+            auto now=frame.solidProbeCasters.cbegin();
+            const auto oldEnd=previousSolidProbeCasters.cend(),nowEnd=frame.solidProbeCasters.cend();
+            while(old!=oldEnd||now!=nowEnd) {
+                if(now==nowEnd||(old!=oldEnd&&old->first<now->first)) {
+                    addDirty(old->second.bounds);
+                    ++old;
+                } else if(old==oldEnd||now->first<old->first) {
+                    addDirty(now->second.bounds);
+                    ++now;
+                } else {
+                    if(old->second!=now->second) {
+                        addDirty(old->second.bounds);
+                        addDirty(now->second.bounds);
+                    }
+                    ++old;
+                    ++now;
+                }
             }
             for(size_t i=0;i<frame.solidProbePointLights.size();++i) {
                 if(previousSolidProbePointLights[i]==frame.solidProbePointLights[i])continue;
@@ -3367,13 +3896,108 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             }
             if(i<count||candidates[i].clear)frame.solidProbeJobs.push_back(key);
         }
+        // The second bank is private to the eye. Refresh all changed fine
+        // slots together so a lamp change cannot reveal a half-lit cabin.
+        // An idle bank needs clearing only once, including on initial use.
+        if(frame.interiorProbes) {
+            for(int axis=0;axis<3;++axis)
+                first[axis]=int32_t(std::floor(std::clamp(header.eye[axis]/interiorProbeSpacing,-1.e8f,1.e8f)))-solidProbeDimensions[axis]/2;
+        }
+        if(frame.interiorProbes||!continuous||previousSolidProbeKeys[solidProbeLevelSize][3]!=0) {
+            for(int z=0;z<solidProbeDimensions[2];++z)for(int y=0;y<solidProbeDimensions[1];++y)
+                for(int x=0;x<solidProbeDimensions[0];++x) {
+                    SolidProbeJob key{first[0]+x,first[1]+y,first[2]+z,2};
+                    const auto slot=solidProbeSlot(key);
+                    if(!frame.interiorProbes) {
+                        if(!continuous||previousSolidProbeKeys[slot][3]) {
+                            key[3]=-2;
+                            frame.solidProbeJobs.push_back(key);
+                        }
+                        continue;
+                    }
+                    frame.solidProbeKeys[slot]=key;
+                    if(continuous&&key==previousSolidProbeKeys[slot]&&
+                       delta(previousProbeHistory[slot].light,direction)<=.0025f&&
+                       std::none_of(dirty.begin(),dirty.end(),[&](const Bounds& b) {
+                           for(int axis=0;axis<3;++axis) {
+                               const float p=(float(key[axis])+.5f)*interiorProbeSpacing;
+                               if(p<b.low[axis]||p>b.high[axis])return false;
+                           }
+                           return true;
+                       }))continue;
+                    frame.probeHistory[slot]={frame.solidProbeLight,stats.serial};
+                    frame.solidProbeJobs.push_back(key);
+                    ++stats.solidProbeRefreshed;
+                    ++stats.refreshedLightingProbes;
+                }
+        }
         if(frame.solidProbeJobs.empty())return;
+        // World-space 16 m blocks. The private bank is toroidal, so a
+        // physical slot alone never identifies a reusable lighting result.
+        if(frame.probeInputs&&count&&!memory.pressure&&contextOwner->computed.stats().budget) {
+            static const compute::Registry recipes({
+                {"lighting.solidInputs",2,compute::Scope::World,{}},
+                {"lighting.probeBlock",4,compute::Scope::World,{"lighting.solidInputs"}}
+            });
+            auto content=*frame.probeInputs;
+            content.add(std::as_bytes(std::span(scene.anchor)));
+            content.add(std::as_bytes(std::span(frame.solidProbePointLights)));
+            content.add(std::as_bytes(std::span(frame.solidProbeLight)));
+            std::map<std::array<int32_t,3>,std::vector<SolidProbeJob>> blocks;
+            std::vector<SolidProbeJob> dispatch;
+            for(const auto& job:frame.solidProbeJobs){
+                if(job[3]!=1)dispatch.push_back(job); // invalidation or fine bank
+                else blocks[{job[0]>>2,job[1]>>2,job[2]>>2}].push_back(job);
+            }
+            constexpr auto stride=solidProbeDataBytes/solidProbeCount;
+            static_assert(stride==352);
+            for(auto& [tile,active]:blocks){
+                std::sort(active.begin(),active.end());
+                ContentKey cells;
+                cells.add(std::as_bytes(std::span(active)));
+                auto plan=recipes.plan({"lighting.probeBlock"},[&](const auto& id){
+                    const auto& data=id=="lighting.solidInputs"?content:cells;
+                    return compute::Stamp{{data.digest,data.second},content.digest};
+                });
+                auto& block=frame.probeBlocks.emplace_back();
+                auto key=std::move(plan.jobs.back().key);
+                GpuSharedPage::Ptr page;
+                if(dynamicSharing()&&!contextOwner->computed.contains(key))
+                    page=memory.hub->assetPage(frame.computeFrame,"probe-v3/"+key.value,
+                        {GpuSharedPage::Kind::ProbeBlock,0,0,1,VK_FORMAT_UNDEFINED,64*stride});
+                block.product=contextOwner->computed.acquire<Buffer>(std::move(key),
+                    "lighting.4x4x4.std430.352",[&]{
+                        if(page)return std::make_unique<Buffer>(device,64*stride,page);
+                        return std::make_unique<Buffer>(device,memory,64*stride,
+                            VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,false);
+                    },memory.quality.probeVersions,!page,GpuQualityPlan::Layer::Lighting,memory.quality.priority);
+                if(page&&page->published()&&block.product.needsCompute()){
+                    if(page->replica())block.product.prepared();else block.product.submitted();
+                    ++stats.adoptedProbeBlocks;
+                }
+                frame.computeFrame.batch.use(block.product.get<Buffer>().physical);
+                const bool write=block.product.needsCompute();
+                for(const auto& job:active){
+                    const auto slot=solidProbeSlot(job)*stride;
+                    const auto packed=block.copies.size()*stride;
+                    block.copies.push_back(write?VkBufferCopy{slot,packed,stride}:VkBufferCopy{packed,slot,stride});
+                    if(write)dispatch.push_back(job);
+                    else ++stats.sharedSolidProbes;
+                }
+            }
+            stats.sharedLightingProbes+=stats.sharedSolidProbes;
+            stats.refreshedLightingProbes-=stats.sharedSolidProbes;
+            stats.solidProbeRefreshed-=stats.sharedSolidProbes;
+            frame.solidProbeJobs=std::move(dispatch);
+            if(frame.solidProbeJobs.empty())return;
+        }
         const VkDeviceSize bytes=frame.solidProbeJobs.size()*sizeof(SolidProbeJob);
         ensureBuffer(slot().solidProbeJobs,bytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         std::memcpy(slot().solidProbeJobs->mapped,frame.solidProbeJobs.data(),bytes);
         slot().solidProbeJobs->flush();
         const std::array buffers{query[0],query[1],query[2],VkDescriptorBufferInfo{slot().solidProbeJobs->buffer,0,bytes},
-            VkDescriptorBufferInfo{solidProbeData->buffer,0,solidProbeDataBytes},query[4]};
+            VkDescriptorBufferInfo{solidProbeData->buffer,
+                0,solidProbeDataBytes},query[4]};
         solidProbeCompute->update(0,{},std::span(buffers).first(buffers.size()-size_t(!solidPipelinesBanked)));
     }
 
@@ -3406,7 +4030,11 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         const VkDeviceSize storageBytes=solidBankBytes?2*solidBankBytes:properties.limits.maxStorageBufferRange;
         plan.hardSlots=storageBytes/pageBytes;
         const auto configured=view.solidPageBudgetBytes?view.solidPageBudgetBytes:memory.cacheBudget()/2;
-        plan.softSlots=std::min<size_t>(plan.hardSlots,std::min(configured,memory.cacheBudget()/2)/pageBytes);
+        // Explicit detail views may borrow from the unused part of the
+        // working budget, never from mandatory GPU headroom. The default
+        // split, pressure response and hard descriptor limits still apply.
+        const auto limit=memory.pressure?memory.cacheBudget()/2:memory.cacheBudget()*3/4;
+        plan.softSlots=std::min<size_t>(plan.hardSlots,std::min(configured,limit)/pageBytes);
         stats.solidPageBudgetBytes=plan.softSlots*pageBytes;
         struct Candidate {
             std::string_view object;
@@ -3648,14 +4276,63 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         return plan;
     }
 
+    bool dynamicSharing()const{
+        static const bool enabled=!std::getenv("VSGRAYSIM_NO_DYNAMIC_PAGES");
+        return enabled&&memory.hub&&!productsLink&&!memory.pressure&&memory.hub->sharedPages();
+    }
+
     Buffer& solidPool(const PreparedFrame& frame) const {
         return *(frame.replacementSolidPool?frame.replacementSolidPool:solidCells);
     }
 
+    // First publication has canonical, dense DEM indices. Never change the
+    // base's map after an edit. Reverting a key re-exposes the original slot.
+    bool reservePrivateBricks(const SolidDemandPlan& demand,const SolidPageInputs& pages,size_t aliases,
+                              PreparedFrame& frame,NativeVoxelFrame& stats) {
+        using Table=detail::TerrainResidency;
+        constexpr size_t bytes=sizeof(NativeSolidPage::Cells);
+        if(!solidCells||!solidCells->physical||!solidBankBytes||solidCells->size>solidBankBytes||
+           referenceSolidDirectory||memory.pressure||properties.limits.maxComputeSharedMemorySize<32768||
+           std::getenv("VSGRAYSIM_NO_BRICK_OVERLAY")||std::getenv("VSGRAYSIM_CPU_TERRAIN_SLOTS")||
+           std::getenv("VSGRAYSIM_REFERENCE_TERRAIN_UPLOAD"))return false;
+        auto table=std::make_shared<Table>();
+        table->overlay=true;
+        table->base=uint32_t(solidCells->size/bytes);
+        std::vector<Table::Item> delta;
+        for(const auto& item:pages){
+            if(solidSlots.contains(item.key)||(immutableTerrain&&immutableTerrain->ids.contains(item.key)))continue;
+            if(!table->ids.try_emplace(item.key,uint32_t(delta.size())).second)continue;
+            if(delta.size()>=std::min(memory.quality.overlaySlots,Table::maxPages))return false;
+            delta.push_back({item.key,item.imagePage,1u+256u*item.ordinal,item.raster,item.ordinal,item.page});
+            table->models+=!item.raster;
+        }
+        const auto capacity=std::max<size_t>(privateBricks?privateBricks->size/bytes:0,
+            delta.empty()?0:std::bit_ceil(delta.size()));
+        if(capacity>memory.quality.overlaySlots||capacity*bytes>solidBankBytes||table->base+capacity>demand.softSlots||
+           Table::packetBound(delta,aliases)>properties.limits.maxStorageBufferRange||
+           (table->models&&std::getenv("VSGRAYSIM_CPU_MODEL_SLOTS")))return false;
+        frame.layered=true;
+        frame.privateBricks=privateBricks;
+        if(capacity&&(!privateBricks||privateBricks->size<capacity*bytes))
+            frame.privateBricks=std::make_shared<Buffer>(device,memory,capacity*bytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,false);
+        if(!delta.empty()){
+            table->capacity=uint32_t(capacity);
+            frame.residency=std::move(table);
+            frame.requests=std::move(delta);
+        }
+        stats.solidPagesReused=uint32_t(demand.workingSlots-frame.requests.size());
+        stats.solidPagesResident=uint32_t(solidSlots.size()+(immutableTerrain?immutableTerrain->ids.size():0));
+        stats.solidPoolBytes=solidCells->size+capacity*bytes;
+        stats.solidPoolPeakBytes=stats.solidPoolBytes+
+            (privateBricks&&privateBricks!=frame.privateBricks?privateBricks->size:0);
+        return true;
+    }
+
     void reserveSolidSlots(const SolidDemandPlan& demand,
-                           const SolidPageInputs& pages,
+                           const SolidPageInputs& pages,size_t aliases,
                            PreparedFrame& frame,NativeVoxelFrame& stats) {
         constexpr auto pageBytes=sizeof(NativeSolidPage::Cells);
+        if(reservePrivateBricks(demand,pages,aliases,frame,stats))return;
         const auto required=std::max<size_t>(1,demand.workingSlots);
         const auto oldCapacity=solidCells?size_t(solidCells->size/pageBytes):0;
         const auto maxCapacity=std::min(demand.hardSlots,std::max(required,demand.softSlots));
@@ -3663,9 +4340,15 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         const bool idle=frame.solidLowWaterStart&&stats.serial-frame.solidLowWaterStart>=24;
         const auto oneBank=solidBankBytes?size_t(solidBankBytes/pageBytes):demand.hardSlots;
         const auto capacity=GpuPageTable::capacity(required,oldCapacity,maxCapacity,oneBank,idle);
-        const bool resize=capacity!=oldCapacity;
-        if(resize)frame.replacementSolidPool=std::make_unique<Buffer>(device,memory,capacity*pageBytes,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,false,0,true);
+        // A published bank is immutable, even after its exporting viewport
+        // closes. A projection-only change can continue using its addresses.
+        const bool external=solidCells&&solidCells->physical;
+        const bool detach=external&&(privateBricks||capacity!=oldCapacity||
+            std::any_of(pages.begin(),pages.end(),[&](const auto& p){
+                return p.raster||!solidSlots.contains(p.key);
+            }));
+        const bool resize=capacity!=oldCapacity||detach;
+        if(detach)++stats.solidBankDetaches;
         // Replacing a pool never overlaps its predecessor. An in-place edit
         // may race previous readers, so keep that case on the ordered queue.
         frame.transferSolidPages=contextOwner->transfer&&(resize||!queued);
@@ -3683,8 +4366,21 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             auto table=std::make_shared<Residency>();
             for(const auto& page:pages)if(page.raster&&table->ids.try_emplace(page.key,uint32_t(table->ids.size())).second)
                 frame.requests.push_back({page.key,page.imagePage,1u+256u*page.ordinal,page.raster,page.ordinal});
+            // Prioritize raster pages, then feed authored model chunks to
+            // the same allocator. A key present in both is requested once.
+            // Keep tiny slabs on the existing packed transfer path.
+            if(required*pageBytes>=GpuComputeHub::minimumAssetBytes&&
+               table->ids.size()<Residency::maxPages&&!std::getenv("VSGRAYSIM_CPU_MODEL_SLOTS")){
+                for(const auto& page:pages){
+                    if(page.raster||page.heightGrid||
+                       !table->ids.try_emplace(page.key,uint32_t(table->ids.size())).second)continue;
+                    frame.requests.push_back({page.key,0,0,nullptr,0,page.page});
+                    ++table->models;
+                    if(table->ids.size()==Residency::maxPages)break;
+                }
+            }
             const auto n=table->ids.size();
-            if(n&&n<=Residency::maxPages) {
+            if(n&&n<=Residency::maxPages&&Residency::packetBound(frame.requests,aliases)<=properties.limits.maxStorageBufferRange) {
                 size_t first=demand.workingSlots-n;
                 if(!resize)for(const auto& page:pages) {
                     if(table->ids.contains(page.key))continue;
@@ -3712,6 +4408,32 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             }
             if(!frame.residency)frame.requests.clear();
         }
+        // Cold banks use first-occurrence order for host slots and GPU
+        // logical ordinal order for the independently managed tail.
+        // No pointers, frame numbers or camera pose participate in identity.
+        if(!solidCells&&dynamicSharing()&&capacity*pageBytes>=GpuComputeHub::minimumAssetBytes){
+            ContentKey digest;
+            const std::array root{uint64_t(capacity),uint64_t(pageBytes),
+                uint64_t(frame.residency?frame.residency->base:capacity),uint64_t(frame.requests.size()),
+                uint64_t(frame.residency?frame.residency->models:0)};
+            digest.add(std::as_bytes(std::span(root)));
+            for(const auto& request:frame.requests)digest.add(std::as_bytes(std::span(&request.key,1)));
+            for(const auto& item:pages){
+                digest.add(std::as_bytes(std::span(&item.key,1)));
+                const std::array fields{item.ordinal,item.imagePage,uint32_t(item.heightGrid),uint32_t(item.raster!=nullptr)};
+                digest.add(std::as_bytes(std::span(fields)));
+            }
+            auto shared=memory.hub->assetPage(frame.computeFrame,"solid-bank-v1/"+assetIdentity(digest),
+                {GpuSharedPage::Kind::SolidBank,0,0,1,VK_FORMAT_UNDEFINED,capacity*pageBytes});
+            if(shared){
+                frame.adoptSolid=shared->published();
+                if(frame.adoptSolid)stats.adoptedSolidBytes=shared->allocation();
+                frame.replacementSolidPool=std::make_unique<Buffer>(device,capacity*pageBytes,std::move(shared));
+            }
+        }
+        if(resize&&!frame.replacementSolidPool)
+            frame.replacementSolidPool=std::make_unique<Buffer>(device,memory,capacity*pageBytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,false,0,true);
         const auto devicePage=[&](const ContentKey& key){return frame.residency&&frame.residency->ids.contains(key);};
         uint32_t free=0;
         // Directory order preserves locality. Multiple instances can
@@ -3724,7 +4446,29 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             reserve(key,index,stats.serial);
             busy[index]=true;
             ++stats.solidPagesReused;
-            if(resize)frame.solidPoolCopies.push_back({slot->second.index*pageBytes,index*pageBytes,pageBytes});
+            if(resize){
+                const VkBufferCopy next{slot->second.index*pageBytes,index*pageBytes,pageBytes};
+                auto& copies=frame.solidPoolCopies;
+                if(!copies.empty()&&copies.back().srcOffset+copies.back().size==next.srcOffset&&
+                   copies.back().dstOffset+copies.back().size==next.dstOffset)copies.back().size+=pageBytes;
+                else copies.push_back(next);
+                stats.solidPoolCopyBytes+=pageBytes;
+            }
+        }
+        // The first published DEM partition is a dense prefix. Preserve it
+        // and its private GPU metadata on COW when the partition still fits.
+        // The allocator can now issue only genuinely new raster jobs.
+        if(detach&&frame.residency&&publishedSolidDirectory&&!publishedSolidDirectory->layered){
+            const auto& old=publishedSolidDirectory->lastTerrain();
+            if(old&&old->base==frame.residency->base&&old->capacity==frame.residency->capacity){
+                const auto offset=old->base*pageBytes;
+                const auto bytes=old->ids.size()*pageBytes;
+                if(bytes){
+                    frame.solidPoolCopies.push_back({offset,offset,bytes});
+                    stats.solidPoolCopyBytes+=bytes;
+                    frame.carryTerrain=true;
+                }
+            }
         }
         const auto bound=frame.solidSlots.size()+frame.requests.size();
         const auto available=solidSlots.victims(busy,demand.workingSlots-std::min(demand.workingSlots,bound),
@@ -3747,6 +4491,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             const auto index=available.at(nextSlot++);
             reserve(key,index,stats.serial);
             busy[index]=true;
+            if(frame.adoptSolid){++stats.solidPagesReused;continue;}
             if(heightGrid&&buildOnGpu&&jobs.size()<jobLimit) {
                 if(detail::encodeTerrainBrick(page,index,jobs.emplace_back())) {
                     ++stats.solidPagesUploaded;
@@ -3789,7 +4534,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         stats.solidPagesResident=uint32_t(frame.solidSlots.size());
         stats.solidPoolBytes=capacity*pageBytes;
         stats.solidPoolPeakBytes=(capacity+(resize?oldCapacity:0))*pageBytes;
-        stats.solidPoolCopyBytes=frame.solidPoolCopies.size()*pageBytes;
+        if(detach)stats.solidCowBytes=stats.solidPoolCopyBytes;
     }
 
     void prepareChartResidency(PreparedFrame& frame,uint32_t table) {
@@ -3832,19 +4577,32 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
     void prepareTerrainResidency(PreparedFrame& frame,NativeVoxelFrame& stats,bool sameCut) {
         using Table=detail::TerrainResidency;
         const auto& table=*frame.publishedDirectory->terrain;
-        const auto prior=publishedSolidDirectory&&!frame.replacementSolidPool?
+        const auto prior=publishedSolidDirectory&&(!frame.replacementSolidPool||frame.carryTerrain)&&
+            (!table.overlay||(publishedSolidDirectory->layered&&privateBricks==frame.privateBricks))?
             publishedSolidDirectory->lastTerrain().get():nullptr;
-        auto packet=table.packet(frame.requests,prior,sameCut,stats.terrainElevationBytes,stats.terrainAverageBytes);
+        uint64_t modelPayload=0;
+        auto packet=table.packet(frame.requests,prior,sameCut,stats.terrainElevationBytes,stats.terrainAverageBytes,
+                                 frame.adoptSolid,&modelPayload);
+        stats.solidUploadBytes+=modelPayload;
         if(frame.chartPacketBytes)packet[7]=frame.terrainPlan.packet[0]+1;
         frame.terrainPacketBytes=packet.size()*sizeof(uint32_t);
         if(frame.terrainPacketBytes>properties.limits.maxStorageBufferRange)
             throw std::length_error("native terrain residency packet exceeds storage range");
-        stats.terrainDevicePages=uint32_t(table.ids.size());
-        stats.terrainRequestBytes=frame.terrainPacketBytes-stats.terrainElevationBytes-stats.terrainAverageBytes;
+        stats.modelDevicePages=table.models;
+        stats.terrainDevicePages=uint32_t(table.ids.size())-table.models;
+        stats.terrainRequestBytes=frame.terrainPacketBytes-stats.terrainElevationBytes-stats.terrainAverageBytes-modelPayload;
         stats.solidUploadBytes+=stats.terrainElevationBytes+stats.terrainAverageBytes;
         auto& f=slot();
-        ensureBuffer(f.terrainPacket,std::bit_ceil(frame.terrainPacketBytes),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        const auto packetCapacity=frame.terrainPacketBytes<(1u<<20)?std::bit_ceil(frame.terrainPacketBytes):
+            alignTo(frame.terrainPacketBytes,65536);
+        ensureBuffer(f.terrainPacket,packetCapacity,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         ensureBuffer(f.terrainCommands,Table::indirectBytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+        // The retired frame slot owns both the indirect append cursor
+        // and statistics. No transfer pass or queue wait to clear them.
+        auto* counters=static_cast<uint32_t*>(f.terrainCommands->mapped);
+        std::fill_n(counters,8,0u);
+        counters[1]=counters[2]=1u;
+        f.terrainCommands->flush();
         std::memcpy(f.terrainPacket->mapped,packet.data(),frame.terrainPacketBytes);
         f.terrainPacket->flush();
         if(!terrainCache)terrainCache=std::make_unique<Buffer>(device,memory,Table::cacheBytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,false);
@@ -3860,7 +4618,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         const std::array alloc{src,VkDescriptorBufferInfo{terrainCache->buffer,0,Table::cacheBytes},
             commands,VkDescriptorBufferInfo{f.solidDirectory->buffer,0,frame.solidDirectoryBytes}};
         terrainAllocator->update(0,{},alloc);
-        if(sameCut)return;
+        if(sameCut||frame.adoptSolid)return;
         auto& raster=frame.terrainPool?terrainRaster:terrainUntextured;
         if(!raster) {
             constexpr auto compute=VK_SHADER_STAGE_COMPUTE_BIT;
@@ -3871,7 +4629,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             if(frame.terrainPool)raster=std::make_unique<VulkanComputeDispatch>(device,native_voxel_terrain_raster_comp,b,1);
             else raster=std::make_unique<VulkanComputeDispatch>(device,native_voxel_terrain_raster_comp_nochart,std::span(b).first<3>(),1);
         }
-        const auto& pool=solidPool(frame);
+        const auto& pool=table.overlay?*frame.privateBricks:solidPool(frame);
         const std::array expand{src,commands,VkDescriptorBufferInfo{pool.buffer,0,pool.size}};
         if(frame.terrainPool) {
             const VkDescriptorImageInfo chart{terrainNearestSampler,frame.terrainPool->chartView,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -3898,10 +4656,10 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         // The idle-pool shrink and spare-slot ageing policies still run on the
         // general path. A completed directory is valid only for this exact pool.
         const bool reuseDirectory=cacheDirectory&&publishedSolidDirectory&&
-            demand.workingSlots+spareSolidPages.size()==solidSlots.size()+
+            (publishedSolidDirectory->layered?(!memory.pressure&&publishedSolidDirectory->activeSlots==demand.workingSlots):
+             demand.workingSlots+spareSolidPages.size()==solidSlots.size()+
                 (publishedSolidDirectory->terrain?publishedSolidDirectory->terrain->ids.size():0)&&demand.workingSlots>capacity/4&&
-            capacity<=std::min(demand.hardSlots,std::max(demand.workingSlots,demand.softSlots))&&
-            publishedSolidDirectory->shapesInSceneOrder==shapeOrder;
+            capacity<=std::min(demand.hardSlots,std::max(demand.workingSlots,demand.softSlots)))&&publishedSolidDirectory->shapesInSceneOrder==shapeOrder;
         if(!reuseDirectory)pages.reserve(demand.workingSlots);
         std::vector<SolidInstanceInput> inputs;
         std::vector<std::shared_ptr<const std::vector<uint32_t>>> colorSources;
@@ -3932,8 +4690,22 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         std::vector<ColorSource> terrainSources;
         std::set<const std::vector<uint32_t>*> terrainCharts;
         uint32_t assigned=0;
+        // Admit regional voxel charts too, without splitting a DEM mapping
+        // or displacing the planet's mandatory texture pages. Decide once for
+        // the whole working set so a camera turn cannot re-pack model UVs.
+        bool regional=stats.qualityBudgetMs>0&&capacityPages;
+        if(regional){
+            size_t pagesNeeded=0;
+            std::set<const std::vector<uint32_t>*> unique;
+            for(const auto& s:scene.solids){
+                if(!s.terrain||!s.surfaceTexels||!demand.objects.contains(s.object)||
+                   !unique.insert(s.surfaceTexels.get()).second)continue;
+                pagesNeeded+=(s.surfaceTexels->size()+TerrainPool::pixels-1)/TerrainPool::pixels;
+                if(pagesNeeded>capacityPages){regional=false;break;}
+            }
+        }
         const auto paged=[&](const NativeSolidInstance& s) {
-            return capacityPages&&s.terrain&&s.object.starts_with("earth/");
+            return capacityPages&&s.terrain&&(regional||s.object.starts_with("earth/"));
         };
         for(const auto& solid:scene.solids) {
             if(!solid.surfaceTexels||solid.surfaceTexels->empty()||!demand.objects.contains(solid.object))continue;
@@ -4003,11 +4775,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             colorTiles+=uint32_t(packedColorTileCount(*source));
         }
         if(!terrainSources.empty()) {
-            frame.terrainPool=terrainPool;
-            if(!frame.terrainPool)frame.terrainPool=std::make_shared<Image>(device,memory,
-                VkExtent2D{pageWidth*TerrainPool::size,pageRows*TerrainPool::size},VK_FORMAT_R8G8B8A8_SRGB,
-                VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_STORAGE_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,0,false,true);
-            const auto& extent=frame.terrainPool->extent;
+            const VkExtent2D extent=terrainPool?terrainPool->extent:VkExtent2D{pageWidth*TerrainPool::size,pageRows*TerrainPool::size};
             const auto width=extent.width/TerrainPool::size;
             const auto count=width*(extent.height/TerrainPool::size);
             auto& plan=frame.terrainPlan;
@@ -4018,6 +4786,33 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 properties.limits.maxStorageBufferRange>=TerrainPool::maxSlots*(TerrainPool::bytes+32)+512&&
                 !std::getenv("VSGRAYSIM_REFERENCE_CHART_UPLOAD");
             plan=terrainTextures.prepare(terrainSources,std::min(count,capacityPages),stats.serial,hints,deviceCharts);
+            frame.terrainPool=terrainPool;
+            if(!terrainPool&&deviceCharts&&dynamicSharing()&&!plan.payloads.empty()){
+                ContentKey digest;
+                // The request map is sorted by content. Include each logical
+                // ordinal to disambiguate permutations and duplicate aliases.
+                for(const auto& [key,ordinal]:plan.requests){
+                    digest.add(std::as_bytes(std::span(&key,1)));
+                    digest.add(std::as_bytes(std::span(&ordinal,1)));
+                }
+                auto shared=memory.hub->assetPage(frame.computeFrame,"chart-bank-v1/"+assetIdentity(digest),
+                    {GpuSharedPage::Kind::ChartAtlas,extent.width,extent.height,1,VK_FORMAT_R8G8B8A8_UNORM,uint64_t(count)*TerrainPool::bytes});
+                if(shared){
+                    frame.adoptChart=shared->published();
+                    if(frame.adoptChart){
+                        stats.adoptedChartBytes=shared->allocation();
+                        plan.packet[3]=2; // rebuild only the logical aliases
+                        plan.payloads.clear();
+                    }
+                    frame.terrainPool=std::make_shared<Image>(device,extent,1,std::move(shared));
+                    frame.terrainPool->publishedTiles=uint32_t(plan.requests.size());
+                }
+            }
+            frame.detachChart=terrainPool&&terrainPool->physical&&(!plan.payloads.empty()||!plan.dirty.empty());
+            if(!frame.terrainPool||frame.detachChart)
+                frame.terrainPool=std::make_shared<Image>(device,memory,extent,VK_FORMAT_R8G8B8A8_SRGB,
+                    VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_STORAGE_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,0,false,true);
+            if(frame.detachChart)stats.chartCowBytes=uint64_t(terrainPool->publishedTiles)*TerrainPool::bytes;
             stats.terrainTextureCapacity=uint64_t(count)*TerrainPool::bytes;
             stats.terrainTextureUploads=uint32_t(plan.payloads.size());
             stats.terrainDeviceMapping=deviceCharts;
@@ -4065,6 +4860,19 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             constexpr NativeMatrix identity{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
             input.flags[3]=uint32_t(scene.draws.size()+size_t(&solid-scene.solids.data()))<<2;
             if(solid.pose==identity)input.flags[3]|=2u;
+            // Enter the fine world-space lattice before crossing a model's
+            // shell. Test the local oriented bounds, not its world AABB.
+            if(!frame.interiorProbes&&!solid.terrain&&
+               *std::max_element(solid.dimensions.begin(),solid.dimensions.end())>=32) {
+                const auto& inv=input.inversePose;
+                bool near=true;
+                for(size_t axis=0;axis<3;++axis) {
+                    float p=inv[12+axis]-solid.origin[axis];
+                    for(size_t i=0;i<3;++i)p+=inv[4*i+axis]*view.eye[i];
+                    near&=p>=-1.f&&p<=solid.cellSize*float(solid.dimensions[axis])+1.f;
+                }
+                frame.interiorProbes=near;
+            }
             if(!solid.terrain&&!solid.glass&&facadeShells.contains(solid.object)) {
                 const float base=solid.pose[13]+solid.pose[5]*solid.origin[1];
                 input.glassOptics={0.f,base,base+solid.pose[5]*solid.cellSize*float(solid.dimensions[1]),1.f};
@@ -4119,7 +4927,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 input.previousClip=old->second;
             frame.solidClips.emplace(key,multiplyNativeMatrices(header.cameraClip,solid.pose));
             const auto bounds=instanceBounds(solid.origin,solid.dimensions,solid.cellSize,solid.pose);
-            frame.solidProbeCasters.emplace(key,SolidProbeCaster{bounds,solid.pose});
+            frame.solidProbeCasters.emplace(key,SolidProbeCaster{bounds,solid.pose,input.glassAbsorption,input.glassOptics[0]});
             if(hierarchical) {
                 if(const auto conservative=solidHierarchyBounds(bounds,solid,input.inversePose))
                     hierarchyBounds.push_back(*conservative);
@@ -4131,14 +4939,18 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         // Separate the divergent traversal from the material shader. A full
         // lattice keeps exact visibility for thin solid surfaces, unlike the
         // half-rate orthophoto path which needs planar neighbour witnesses.
-        frame.fullSolar=extent.width>=1280&&extent.width<2560&&demand.workingSlots>=256;
+        const bool promoteSun=stats.passTiers[PassQ::Lighting]&&VkDeviceSize(extent.width)*extent.height*4<=
+            std::min<uint64_t>(memory.cacheBudget()/16,properties.limits.maxStorageBufferRange-solidProbeDataBytes);
+        const auto lampCount=header.pointLightInfo[0];
+        const bool cacheLamps=lampCount&&!std::getenv("VSGRAYSIM_REFERENCE_LOCAL_LIGHTS");
+        frame.fullSolar=cacheLamps||promoteSun||(extent.width>=1280&&extent.width<2560&&demand.workingSlots>=256);
         if((frame.fullSolar||((!colorSources.empty()||frame.terrainPool)&&extent.width>=2560))&&!view.section&&view.layer==NativeVoxelLayer::Combined&&
-           std::max({header.sun[0],header.sun[1],header.sun[2]})>0.f&&
+           (cacheLamps||std::max({header.sun[0],header.sun[1],header.sun[2]})>0.f)&&
            std::getenv("VSGRAYSIM_REFERENCE_SOLID_SUN")==nullptr) {
             frame.solidSunBytes=VkDeviceSize((extent.width+1u)/2u)*((extent.height+1u)/2u)*sizeof(uint32_t);
             if(frame.fullSolar) {
                 frame.solidSunBytes=VkDeviceSize(extent.width)*extent.height*sizeof(uint32_t);
-                // Four FP32 receiver words follow each visibility plane. Do
+                // Four packed receiver words follow the visibility plane. Do
                 // not spend this cache on terrain or sacrifice page residency.
                 if(frame.solidSunBytes*4<=std::min<uint64_t>(32ull<<20,memory.cacheBudget()/16)&&
                    frame.solidSunBytes*5+solidProbeDataBytes<=properties.limits.maxStorageBufferRange&&
@@ -4146,9 +4958,18 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                    std::any_of(inputs.begin(),inputs.end(),[](const auto& in){return !in.flags[1];})) {
                     frame.solidSunBytes*=5;
                     stats.materialFitBytes=frame.solidSunBytes/5*4;
+                    // One RGB10 transmittance per receiver and lamp. The existing
+                    // solar field and its generation/fence own the trailing planes.
+                    const auto extra=frame.solidSunBytes/5*lampCount;
+                    if(cacheLamps&&!memory.pressure&&extra<=std::min<uint64_t>(64ull<<20,memory.cacheBudget()/12)&&
+                       solidProbeDataBytes+frame.solidSunBytes+extra<=properties.limits.maxStorageBufferRange) {
+                        stats.pointVisibilityBytes=extra;
+                        frame.solidSunBytes+=extra;
+                    }
                 }
             }
-            frame.solidSunReach=std::max(4096.f,header.shadowEnds[3]);
+            frame.solarRange={std::max(4096.f,header.shadowEnds[3]),
+                promoteSun?(stats.passTiers[PassQ::Lighting]==2?400.f:180.f):60.f};
             if(solidProbeDataBytes+frame.solidSunBytes>properties.limits.maxStorageBufferRange)frame.solidSunBytes=0;
         }
         frame.solidColorSet=prepareSolidColor(frame,stats,std::move(colorSources),colorTiles,maximumColorAtlasEdge);
@@ -4208,14 +5029,26 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             throw std::runtime_error("native solid frame exceeds Vulkan instance, directory or hit storage range");
         if(reuseDirectory) {
             frame.publishedDirectory=publishedSolidDirectory;
+            frame.layered=publishedSolidDirectory->layered;
+            frame.privateBricks=privateBricks;
             stats.solidDirectoryReused=true;
             stats.solidPagesReused=uint32_t(demand.workingSlots);
             stats.solidPagesResident=uint32_t(solidSlots.size());
-            stats.solidPoolPeakBytes=stats.solidPoolBytes=solidCells->size;
-        } else reserveSolidSlots(demand,pages,frame,stats);
+            stats.solidPoolPeakBytes=stats.solidPoolBytes=solidCells->size+(privateBricks?privateBricks->size:0);
+        } else {
+            reserveSolidSlots(demand,pages,references.size()+displayChunks,frame,stats);
+            if(frame.residency&&publishedSolidDirectory&&publishedSolidDirectory->lastTerrain()&&
+               (!frame.replacementSolidPool||frame.carryTerrain)&&
+               (!frame.layered||privateBricks==frame.privateBricks))
+                frame.residency->retainOrdinals(frame.requests,*publishedSolidDirectory->lastTerrain());
+        }
         const auto& pool=solidPool(frame);
-        const bool banked=solidBankBytes&&pool.size>solidBankBytes;
+        stats.privateBrickBytes=frame.privateBricks?frame.privateBricks->size:0;
+        const bool banked=frame.privateBricks||(solidBankBytes&&pool.size>solidBankBytes);
         prepareSolidPipelines(banked);
+        frame.cachedModel=(classifiedSurfaces[2]||deferredPipelines[3])&&stats.materialFitBytes&&frame.fullSolar&&frame.solidSunBytes&&
+            (!lampCount||stats.pointVisibilityBytes)&&header.sunDirection[3]<=.5f&&
+            scene.weather.surfaceWetness<=.002f&&scene.weather.snowCover<=.002f;
         stats.solidInstances=uint32_t(inputs.size());
         for(uint32_t i=0;i<inputs.size();++i)if(inputs[i].flags[1]==0u) {
             if(frame.singleTarget){frame.singleTarget=0;break;}
@@ -4239,6 +5072,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         gpu.eye[3]=std::bit_cast<float>(uint32_t(brickBounds));
         gpu.lights=header.pointLights;
         if(frame.solidSunBytes) {
+            stats.solarDiskRangeM=frame.solarRange[1];
             gpu.solarVisibility=header.sunDirection;
             gpu.solarVisibility[3]=std::tan(std::clamp(header.atmosphere[2],.0001f,.05f));
             if(frame.fullSolar)gpu.solarVisibility[3]*=-1.f; // negative denotes one entry per pixel
@@ -4250,11 +5084,19 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 key.add(std::as_bytes(std::span(gpu.solarVisibility)));
                 key.add(std::as_bytes(std::span(&frame.solidSunBytes,1)));
                 key.add(std::as_bytes(std::span(gpu.frame).first<2>()));
-                key.add(std::as_bytes(std::span(&frame.solidSunReach,1)));
+                key.add(std::as_bytes(std::span(frame.solarRange)));
+                // Intensity and colour are applied in the resolve. Neither
+                // changes a shadow path. Position, radius and range do.
+                if(stats.pointVisibilityBytes)for(uint32_t i=0;i<lampCount;++i) {
+                    key.add(std::as_bytes(std::span(gpu.lights[i][0])));
+                    key.add(std::as_bytes(std::span(&gpu.lights[i][1][3],1)));
+                }
                 for(size_t i=0;i<inputs.size();++i) {
                     key.add(std::as_bytes(std::span(&shapeOrder.at(i).first,1)));
                     key.add(std::as_bytes(std::span(inputs[i].pose)));
                     key.add(std::as_bytes(std::span(inputs[i].originCell)));
+                    key.add(std::as_bytes(std::span(inputs[i].glassAbsorption)));
+                    key.add(std::as_bytes(std::span(inputs[i].glassOptics)));
                     key.add(std::as_bytes(std::span(inputs[i].flags).subspan<1,2>()));
                 }
                 frame.solarKey=key;
@@ -4263,10 +5105,11 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         frame.solidProbePointLights=gpu.lights;
         if(view.section)if(const auto* solid=nativeSectionTarget(scene,*view.section)) {
             gpu.sectionPlane=nativeSectionPlane(*solid,*view.section);
-            gpu.sectionState[0]=ids.at(solid->object);
+            // Section control bit only. Object attachments always retain the original ID.
+            gpu.sectionState[0]=ids.at(solid->object)|(view.section->occupancy?0x80000000u:0u);
         }
         gpu.sectionState[1]=uint32_t(displayTable);
-        if(banked)gpu.sectionState[2]=uint32_t(solidBankBytes/sizeof(NativeSolidCell));
+        if(banked)gpu.sectionState[2]=uint32_t((frame.privateBricks?pool.size:solidBankBytes)/sizeof(NativeSolidCell));
         if(!hierarchy.empty())gpu.sectionState[3]=uint32_t(directoryWords);
         if(cacheDirectory&&!view.section) {
             // Primary summaries include light coverage. Only a position or
@@ -4285,6 +5128,24 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             for(const auto& shape:shapeOrder)key.add(std::as_bytes(std::span(&shape.first,1)));
             key.add(std::as_bytes(std::span(&frame.primaryRegion,1)));
             frame.primaryKey=key;
+            // The probe shader traces in world space. Neither the camera clip
+            // matrices nor motion history affect this trace. Preserve instance
+            // order, live page content and query layout (including LOD).
+            ContentKey transport;
+            transport.add(std::as_bytes(std::span(gpu.sectionState)));
+            transport.add(std::as_bytes(std::span(gpu.frame).last<2>()));
+            for(size_t i=0;i<inputs.size();++i){
+                const auto& input=inputs[i];
+                transport.add(std::as_bytes(std::span(&shapeOrder.at(i).first,1)));
+                transport.add(std::as_bytes(std::span(input.pose)));
+                transport.add(std::as_bytes(std::span(input.inversePose)));
+                transport.add(std::as_bytes(std::span(input.originCell)));
+                transport.add(std::as_bytes(std::span(input.dimensions)));
+                transport.add(std::as_bytes(std::span(input.flags)));
+                transport.add(std::as_bytes(std::span(input.glassAbsorption)));
+                transport.add(std::as_bytes(std::span(input.glassOptics).first<1>()));
+            }
+            frame.probeInputs=transport;
         }
         std::memcpy(slot().solidInstances->mapped,&gpu,sizeof(gpu));
         std::memcpy(static_cast<std::byte*>(slot().solidInstances->mapped)+sizeof(gpu),inputs.data(),inputs.size()*sizeof(SolidInstanceInput));
@@ -4294,6 +5155,8 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             nextDirectory=std::make_shared<PublishedSolidDirectory>();
             nextDirectory->shapesInSceneOrder=std::move(shapeOrder);
             nextDirectory->terrain=frame.residency;
+            nextDirectory->activeSlots=demand.workingSlots;
+            nextDirectory->layered=frame.layered;
             nextDirectory->dormant=frame.dormant;
             nextDirectory->words.resize(directoryWords);
             nextDirectory->displayTable=displayTable;
@@ -4303,21 +5166,25 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         auto* directory=nextDirectory?nextDirectory->words.data():mappedDirectory;
         size_t displayEntry=baseEntries+displayTable;
         size_t compactEntry=displayEntry+displayChunks;
-        const auto offset=[&](const ContentKey& key) {
-            return frame.solidSlots.at(key).index*NativeSolidPage::cellCount;
+        const auto offset=[&](const ContentKey& key,size_t dst)->uint32_t {
+            if(frame.residency)if(auto it=frame.residency->ids.find(key);it!=frame.residency->ids.end()){
+                frame.residency->patches.push_back({uint32_t(dst),it->second});
+                return 0; // GPU resolves this address before query dispatch
+            }
+            if(frame.layered&&immutableTerrain)
+                if(auto it=immutableTerrain->ids.find(key);it!=immutableTerrain->ids.end())
+                    return (immutableTerrain->base+it->second)*NativeSolidPage::cellCount;
+            return (frame.layered?solidSlots:frame.solidSlots).at(key).index*NativeSolidPage::cellCount;
         };
         for(size_t index=0;index<references.size();++index) {
             const auto& ref=references[index];
             const auto* keys=ref.dense;
-            if(keys&&frame.residency&&frame.residency->ids.contains(keys->front())) {
-                frame.residency->patches.push_back({uint32_t(index),frame.residency->ids.at(keys->front())});
-                directory[index]=0u; // populated on the queue, before every reader
-            } else directory[index]=keys?offset(keys->front()):UINT32_MAX;
+            directory[index]=keys?offset(keys->front(),index):UINT32_MAX;
             if(ref.compact) {
                 // The high bit selects a compact header in this directory.
                 // Cell records still use the shared slot address space.
                 directory[index]=0x80000000u|uint32_t(compactEntry);
-                directory[compactEntry++]=offset(*ref.compactKey)+ref.compact->offset;
+                directory[compactEntry++]=offset(*ref.compactKey,compactEntry)+ref.compact->offset;
                 compactEntry=size_t(std::copy(ref.compact->masksAndRanks.begin(),ref.compact->masksAndRanks.end(),
                     directory+compactEntry)-directory);
             }
@@ -4326,7 +5193,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 if(keys&&keys->size()>1) {
                     directory[references.size()+index]=uint32_t(displayEntry);
                     for(size_t chunk=1;chunk<keys->size();++chunk)
-                        directory[displayEntry++]=offset((*keys)[chunk]);
+                        directory[displayEntry++]=offset((*keys)[chunk],displayEntry);
                 }
             }
         }
@@ -4348,7 +5215,8 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         if(hotDirectory&&frame.publishedDirectory->terrain) {
             // Non-coherent atoms can straddle the changing suffix.
             slot().solidDirectory->invalidate();
-            stats.terrainDevicePages=uint32_t(frame.publishedDirectory->terrain->ids.size());
+            stats.modelDevicePages=frame.publishedDirectory->terrain->models;
+            stats.terrainDevicePages=uint32_t(frame.publishedDirectory->terrain->ids.size())-stats.modelDevicePages;
         }
         if(frame.publishedDirectory&&!hotDirectory)std::memcpy(mappedDirectory,frame.publishedDirectory->words.data(),directoryWords*sizeof(uint32_t));
         if(!hierarchy.empty())std::memcpy(mappedDirectory+directoryWords,hierarchy.data(),hierarchy.size_bytes());
@@ -4358,15 +5226,18 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             std::fill_n(mappedDirectory+textureTable+frame.terrainPlan.mappingWords(),TerrainPool::feedbackWords,0u);
         }
         slot().solidInstances->flush();slot().solidDirectory->flush();
+        if(frame.publishedDirectory&&frame.publishedDirectory->terrain)
+            stats.brickPartitions=frame.publishedDirectory->terrain->groups();
         if(!hotDirectory&&frame.publishedDirectory&&frame.publishedDirectory->terrain)
             prepareTerrainResidency(frame,stats,reuseDirectory);
-        const auto firstRange=banked?solidBankBytes:pool.size;
+        const auto firstRange=banked&&!frame.privateBricks?solidBankBytes:pool.size;
         const std::array binding{
             VkDescriptorBufferInfo{slot().solidInstances->buffer,0,frame.solidInstanceBytes},
             VkDescriptorBufferInfo{slot().solidDirectory->buffer,0,frame.solidDirectoryBytes},
             VkDescriptorBufferInfo{pool.buffer,0,firstRange},
             VkDescriptorBufferInfo{solidHits->buffer,0,frame.solidHitBytes},
-            VkDescriptorBufferInfo{pool.buffer,firstRange,pool.size-firstRange}};
+            frame.privateBricks?VkDescriptorBufferInfo{frame.privateBricks->buffer,0,frame.privateBricks->size}:
+                VkDescriptorBufferInfo{pool.buffer,firstRange,pool.size-firstRange}};
         const std::array primary{binding[0],binding[1],binding[2],binding[3],frame.visibility,binding[4]};
         solidCompute->update(0,{},std::span(primary).first(primary.size()-size_t(!banked)));
         const VkDeviceSize lightingBytes=solidProbeDataBytes+frame.solidSunBytes;
@@ -4379,13 +5250,45 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 break;
             }
         }
+        // A cold camera may inherit world-space transport from a different
+        // projection. Copy-on-first-use keeps the donor writable on later
+        // frames. Never transfer the view-dependent screen visibility suffix.
+        if(!solidProbesInitialized&&reuseDirectory&&!inactiveViews.empty()) {
+            const ProbeBank* donor=nullptr;
+            size_t best=0;
+            for(const auto& [_,peer]:inactiveViews) {
+                if(!peer.solidProbesInitialized||!peer.solidProbeData||peer.solidProbeAnchor!=scene.anchor||
+                   peer.solidProbeRevision!=scene.revision||peer.solidProbeTick>scene.tick)continue;
+                size_t overlap=0;
+                for(const auto& key:peer.previousSolidProbeKeys)if(key[3]==1) {
+                    bool inside=true;
+                    for(unsigned i=0;i<3;++i) {
+                        const auto offset=key[i]-std::floor(header.eye[i]/solidProbeSpacing);
+                        inside&=offset>=-solidProbeDimensions[i]/2&&offset<solidProbeDimensions[i]/2;
+                    }
+                    overlap+=inside;
+                }
+                if(overlap>best){donor=&peer;best=overlap;}
+            }
+            if(donor) {
+                static_cast<ProbeBank&>(*this)=*donor;
+                frame.previousProbeBacking=std::move(solidProbeData);
+                lastSolarKey.reset();
+            }
+        }
         if(!solidProbeData||solidProbeData->size<lightingBytes) {
-            solidProbeData=std::make_shared<Buffer>(device,memory,lightingBytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,false);
-            solidProbesInitialized=false;
+            if(solidProbesInitialized&&solidProbeData&&stats.qualityBudgetMs>0)
+                frame.previousProbeBacking=solidProbeData;
+            solidProbeData=std::make_shared<Buffer>(device,memory,lightingBytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,false);
+            solidProbesInitialized=bool(frame.previousProbeBacking);
+            lastSolarKey.reset();
         }
         frame.lightingBacking=solidProbeData;
         frame.reuseSolar=solidProbesInitialized&&reuseDirectory&&frame.solarKey&&frame.solarKey==lastSolarKey;
+        stats.solarCacheHit=frame.reuseSolar;
         stats.materialFitReused=frame.reuseSolar&&stats.materialFitBytes;
+        stats.pointVisibilityReused=frame.reuseSolar&&stats.pointVisibilityBytes;
         prepareSolidProbes(scene,header,frame,stats,binding);
         if(frame.solidSunBytes) {
             const std::array sunBindings{binding[0],binding[1],binding[2],binding[3],
@@ -4460,7 +5363,13 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         const auto vertices=std::as_bytes(std::span(page.vertices)),indices=std::as_bytes(std::span(page.indices));
         const auto indexOffset=alignTo(vertices.size(),alignof(uint32_t));
         const auto bytes=indexOffset+indices.size();
-        auto buffer=geometryPool.allocate(device,memory,bytes,queued?frames[head].pending->stats.serial:0);
+        auto physical=sharedAsset(frame,key,{GpuSharedPage::Kind::Geometry,0,0,1,VK_FORMAT_UNDEFINED,bytes});
+        auto buffer=physical?std::make_unique<GeometrySlice>(std::make_shared<GeometrySlab>(device,bytes,physical),0,bytes,UINT64_MAX):
+            geometryPool.allocate(device,memory,bytes,queued?frames[head].pending->stats.serial:0);
+        if(physical&&physical->published()){
+            stats.pageUploadBytesSaved+=bytes;
+            return frame.newGeometry.emplace(key,GeometryEntry{std::move(buffer),bounds,indexOffset,uint32_t(page.indices.size())}).first->second;
+        }
         const auto handle=buffer->slab->storage.buffer;
         appendUpload(frame,vertices,handle,buffer->offset,nullptr,true);
         appendUpload(frame,indices,handle,buffer->offset+indexOffset,nullptr,true);
@@ -4469,7 +5378,21 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         return frame.newGeometry.emplace(key,GeometryEntry{std::move(buffer),bounds,indexOffset,uint32_t(page.indices.size())}).first->second;
     }
 
-    TextureEntry allocateTexture(const NativeTexturePage& page) {
+    static std::string assetIdentity(const ContentKey& key){
+        return std::to_string(key.digest)+"-"+std::to_string(key.second);
+    }
+    GpuSharedPage::Ptr sharedAsset(PreparedFrame& frame,const ContentKey& key,const GpuSharedPage::Layout& layout){
+        if(!memory.hub||productsLink||memory.pressure||!memory.hub->sharedPages()||layout.bytes<GpuComputeHub::minimumAssetBytes)return {};
+        // Keep the initial scene and large immutable pages discoverable by
+        // later viewers. Creating an exportable allocation and Unix endpoint
+        // per small LOD page costs more than the DMA when there is no peer.
+        // Do not bypass an outstanding import or alter multi-client policy.
+        if(!frame.computeFrame.cold&&memory.clients<=1&&layout.bytes<(2u<<20)&&
+           frame.computeFrame.prefetch.empty())return {};
+        return memory.hub->assetPage(frame.computeFrame,assetIdentity(key),layout);
+    }
+
+    TextureEntry allocateTexture(const NativeTexturePage& page,PreparedFrame* frame=nullptr,const ContentKey* key=nullptr) {
         const auto format=textureFormat(page.encoding);
         VkFormatProperties features{};
         vkGetPhysicalDeviceFormatProperties(adapter.physical,format,&features);
@@ -4485,6 +5408,11 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         const uint32_t levels=page.maximumMipLevels?std::min(deviceLevels,page.maximumMipLevels):deviceLevels;
         const VkImageUsageFlags usage=VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|
             (levels>1?VK_IMAGE_USAGE_TRANSFER_SRC_BIT:0);
+        if(frame&&key){
+            const auto kind=frame->terrainBindings.contains(*key)?GpuSharedPage::Kind::Terrain:GpuSharedPage::Kind::Texture;
+            if(auto physical=sharedAsset(*frame,*key,{kind,page.width,page.height,levels,format,page.rgba.size()}))
+                return {std::make_unique<Image>(device,VkExtent2D{page.width,page.height},levels,std::move(physical)),linear,++textureIncarnation};
+        }
         auto image=std::make_unique<Image>(device,memory,VkExtent2D{page.width,page.height},format,usage,
             VK_IMAGE_ASPECT_COLOR_BIT,levels,0,true);
         return {std::move(image),linear,++textureIncarnation};
@@ -4496,17 +5424,28 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
     // cursors only after submission. All strips use the same graphics queue.
     void streamOrtho(const NativeVoxelScene& scene,std::span<const DrawDemand> demand,
                      PreparedFrame& frame,NativeVoxelFrame& stats,uint64_t geometryBytes) {
-        constexpr size_t limit=8u<<20;
+        const size_t limit=stats.qualityBudgetMs<=0?8u<<20:
+            (std::array<size_t,3>{6,8,10}[stats.passTiers[PassQ::Ground]]<<20);
         // Share the staging allowance with geometry. Mandatory coarse pages
         // may exceed it, but never stack speculative promotion on such a cut.
         size_t remaining=std::min<uint64_t>(limit,(12u<<20)-std::min<uint64_t>(12u<<20,geometryBytes));
+        // Limit optional strip copies under sustained GPU pressure. Keep
+        // parent pages visible and always allow forward progress on a large
+        // page. A 1 ms quality sentinel must not starve streaming indefinitely.
+        if(stats.qualityBudgetMs>0&&filteredGpuMs>0.) {
+            const double target=std::max(16.,double(stats.qualityBudgetMs));
+            const double scale=std::clamp(1.25-filteredGpuMs/target*.5,.33,1.);
+            remaining=std::min<size_t>(remaining,size_t(limit*scale));
+        }
         // Only charge cold draws that can actually bind a texture. Charging
         // invisible pages here can otherwise starve an entire fixed view.
         std::vector<uint8_t> classified(scene.textures.size());
+        std::vector<float> priority(scene.textures.size());
         for(const auto& item:scene.orthoCovers)if(item.index!=UINT32_MAX)classified.at(item.index)=1;
         for(size_t i=0;i<demand.size();++i) {
             const auto& draw=scene.draws[i];
             if(!demand[i].cameraCandidate&&!(demand[i].shadowMask&&draw.surface[3]>0.f))continue;
+            if(draw.texture!=noTexture)priority[draw.texture]=std::max(priority[draw.texture],demand[i].projectedRadius);
             for(auto index:{draw.texture,draw.normalTexture,draw.surfaceTexture,draw.emissiveTexture}) {
                 if(index==noTexture||classified[index]>=2)continue;
                 const bool managed=classified[index]==1;
@@ -4520,8 +5459,23 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         VkDeviceSize pending=0;
         for(const auto& [key,job]:promotions)pending+=job.page.image->bytes;
         std::set<ContentKey> accepted;
-        for(const auto& [index,cover]:scene.orthoCovers) {
+        // Sort logical pages, not draws. Complete partial transfers first at
+        // comparable coverage. A missing page stays on its own parent cover.
+        std::vector<size_t> order;
+        for(size_t i=0;i<scene.orthoCovers.size();++i){
+            const auto index=scene.orthoCovers[i].index;
             if(index==UINT32_MAX||classified[index]!=2)continue;
+            order.push_back(i);
+            if(stats.qualityBudgetMs>0){
+                const auto key=textureReferences.at(scene.textures[index].get()).second;
+                if(promotions.contains(key))priority[index]*=1.5f;
+            }
+        }
+        if(stats.qualityBudgetMs>0)std::stable_sort(order.begin(),order.end(),[&](auto a,auto b){
+            return priority[scene.orthoCovers[a].index]>priority[scene.orthoCovers[b].index];
+        });
+        for(auto item:order) {
+            const auto& [index,cover]=scene.orthoCovers[item];
             const auto& page=*scene.textures.at(index);
             const auto key=textureReferences.at(&page).second;
             if(textures.contains(key)||accepted.contains(key))continue;
@@ -4568,7 +5522,11 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         frame.touchedTextures.insert(key);
         if(const auto active=textures.find(key);active!=textures.end())return active->second;
         if(const auto pending=frame.newTextures.find(key);pending!=frame.newTextures.end())return pending->second;
-        auto entry=allocateTexture(page);
+        auto entry=allocateTexture(page,&frame,&key);
+        if(entry.image->available()){
+            stats.pageUploadBytesSaved+=page.rgba.size();
+            return frame.newTextures.emplace(key,std::move(entry)).first->second;
+        }
         appendUpload(frame,std::as_bytes(std::span(page.rgba)),VK_NULL_HANDLE,0,entry.image.get());
         ++stats.uploadedTexturePages;
         stats.textureUploadBytes+=page.rgba.size();
@@ -4578,7 +5536,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
     VkDescriptorSet prepareMaterial(PreparedFrame& frame,NativeVoxelFrame& stats,const NativeVoxelScene& scene,
         const std::array<uint32_t,4>& indices,bool terrain=false,bool detailedGround=false) {
         std::array<const NativeTexturePage*,4> pages;
-        const bool anisotropic=terrain&&detailedGround&&terrainDetailSampler!=VK_NULL_HANDLE;
+        const bool anisotropic=terrain&&(detailedGround||stats.passTiers[PassQ::Ground])&&terrainDetailSampler!=VK_NULL_HANDLE;
         MaterialKey key{{},uint8_t(terrain?(anisotropic?2:1):0)};
         auto& textures=key.first;
         for(unsigned i=0;i<pages.size();++i) {
@@ -4691,17 +5649,74 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             spatialCompute=std::make_unique<VulkanComputeDispatch>(device,native_voxel_spatial_comp,bindings,1,2*sizeof(NativeMatrix));
         }
         const bool replaced=!f.spatialNodes||f.spatialNodes->size<data.size_bytes();
-        if(replaced||!f.spatialCoverage||f.spatialCoverage->size<stats.spatialLeaves*sizeof(uint32_t))
+        if((replaced&&!f.lastSpatial)||!f.spatialCoverage||f.spatialCoverage->size<stats.spatialLeaves*sizeof(uint32_t))
             f.projected.reset();
-        ensureBuffer(f.spatialNodes,data.size_bytes(),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         frame.spatialEpoch=spatial.generation();
-        stats.spatialUploadBytes=f.gpuScene.publishNodes(f.spatialNodes->mapped,data,frame.spatialEpoch,replaced);
-        if(stats.spatialUploadBytes)f.spatialNodes->flush();
+        // Only the immutable world-space packets can be shared. Visibility
+        // masks, camera cuts and the history of each view remain private.
+        if(dynamicSharing()&&data.size_bytes()&&data.size_bytes()<=4u*1024*1024){
+            if(f.lastSpatial&&f.snapshotEpoch==frame.spatialEpoch){
+                frame.spatialProduct=f.lastSpatial.retain();
+            }else{
+                frame.spatialNext.assign(data.begin(),data.end());
+                ContentKey content;
+                content.add(std::as_bytes(data));
+                compute::Key key{"spatial-v1/"+assetIdentity(content)};
+                GpuSharedPage::Ptr page;
+                if(!contextOwner->computed.contains(key))
+                    page=memory.hub->assetPage(frame.computeFrame,key.value,
+                        {GpuSharedPage::Kind::SpatialIndex,0,0,1,VK_FORMAT_UNDEFINED,data.size_bytes()});
+                frame.spatialProduct=contextOwner->computed.acquire<Buffer>(std::move(key),
+                    "spatial.std430/"+std::to_string(data.size_bytes()),[&]{
+                        if(page)return std::make_unique<Buffer>(device,data.size_bytes(),page);
+                        return std::make_unique<Buffer>(device,memory,data.size_bytes(),
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,false);
+                    },3,!page);
+                if(page&&page->published()&&frame.spatialProduct.needsCompute()){
+                    if(page->replica())frame.spatialProduct.prepared();else frame.spatialProduct.submitted();
+                }
+            }
+            if(frame.spatialProduct.needsCompute()){
+                // A moved instance updates only dirty ancestors and leaves.
+                // Copy contiguous unchanged runs on the device, without
+                // uploading or reading back the previous GPU packet.
+                const size_t stride=sizeof(data.front());
+                auto unchanged=[&](size_t k){
+                    return f.lastSpatial&&k<f.spatialSnapshot.size()&&
+                        !std::memcmp(&data[k],&f.spatialSnapshot[k],stride);
+                };
+                for(size_t i=0;i<data.size();){
+                    const bool keep=unchanged(i);
+                    const auto start=i++;
+                    while(i<data.size()&&unchanged(i)==keep)++i;
+                    auto& ranges=keep?frame.spatialCopies:frame.spatialWrites;
+                    ranges.push_back({start*stride,start*stride,(i-start)*stride});
+                    if(!keep)stats.spatialUploadBytes+=(i-start)*stride;
+                }
+                if(frame.spatialCopies.size()+frame.spatialWrites.size()>256){
+                    frame.spatialCopies.clear();
+                    frame.spatialWrites={{0,0,data.size_bytes()}};
+                    stats.spatialUploadBytes=data.size_bytes();
+                }
+                if(!frame.spatialCopies.empty()){
+                    frame.spatialSource=f.lastSpatial.retain();
+                    frame.computeFrame.batch.use(frame.spatialSource.get<Buffer>().physical);
+                }
+            }else stats.adoptedSpatialBytes=data.size_bytes();
+            frame.computeFrame.batch.use(frame.spatialProduct.get<Buffer>().physical);
+        }else{
+            ensureBuffer(f.spatialNodes,data.size_bytes(),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            stats.spatialUploadBytes=f.gpuScene.publishNodes(f.spatialNodes->mapped,data,frame.spatialEpoch,replaced);
+            if(stats.spatialUploadBytes)f.spatialNodes->flush();
+        }
         ensureBuffer(f.spatialCoverage,stats.spatialLeaves*sizeof(uint32_t),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         frame.visibility={f.spatialCoverage->buffer,0,stats.spatialLeaves*sizeof(uint32_t)};
 
     }
 
+    VkBuffer spatialBuffer(const PreparedFrame& frame)const{
+        return frame.spatialProduct?frame.spatialProduct.get<Buffer>().buffer:slot().spatialNodes->buffer;
+    }
     static FrameSlot::VisibilityKey visibilityKey(const PreparedFrame& frame) {
         return {frame.spatialEpoch,frame.demandClip,frame.guardClip,frame.demandShadows,frame.demandError,
                 frame.demandExtent.width,frame.demandExtent.height,uint32_t(frame.clusters.size())};
@@ -4747,7 +5762,10 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
     };
 
     void prepare(const NativeVoxelScene& scene,const NativeVoxelView& view,const GpuHeader& header,
-                 const NativeDirectionalShadow& shadow,NativeVoxelFrame& stats,PreparedFrame& frame,FrameJob& uploads) {
+                 const NativeDirectionalShadow& shadow,NativeVoxelFrame& stats,PreparedFrame& frame,FrameJob& uploads,const CompletionSink& sink,DisplaySelection* selection) {
+        frame.computeFrame.cold=stats.serial==1;
+        frame.computeFrame.replicaBudget=memory.quality.replicaBytes;
+        beginProducts(frame,header,scene.timeSeconds);
         CpuStageClock pageIndexClock(profileCpuStages);
         std::erase_if(geometryReferences,[](const auto& entry){return entry.second.first.expired();});
         std::erase_if(textureReferences,[](const auto& entry){return entry.second.first.expired();});
@@ -4798,14 +5816,32 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             textureReferences.try_emplace(page.get(),std::weak_ptr(page),keys[i]);
             lighting.publishTextureKey(page,keys[i].digest,keys[i].second);
         }
+        // Overlap handle delivery with visibility and lighting. A hint never
+        // imports memory, changes the working set or promotes an offscreen page.
+        if(memory.clients>1&&memory.hub&&memory.hub->sharedPages()&&!memory.pressure&&!productsLink){
+            unsigned requests=0;
+            for(auto i:newGeometry){
+                if(requests>=32)break;
+                const auto& page=*scene.geometry[i];
+                const auto bytes=page.vertices.size()*sizeof(page.vertices[0])+page.indices.size()*sizeof(page.indices[0]);
+                if(bytes<GpuComputeHub::minimumAssetBytes||geometry.contains(indexed[i]->key))continue;
+                memory.hub->prefetchAsset(frame.computeFrame,assetIdentity(indexed[i]->key));
+                ++requests;
+            }
+            for(size_t i=0;i<newTextures.size()&&requests<64;++i){
+                if(scene.textures[newTextures[i]]->rgba.size()<GpuComputeHub::minimumAssetBytes||textures.contains(keys[i]))continue;
+                memory.hub->prefetchAsset(frame.computeFrame,assetIdentity(keys[i]));
+                ++requests;
+            }
+        }
         // Keys are now immutable. The lighting owner can integrate probes
         // while this thread chooses visibility, geometry and page uploads.
         // Join on all exits before any reference to the input can expire.
         double lightTime=0.;
         FrameJob lightJob;
-        const auto updateLighting=[this,&scene,&view,&lightTime] {
+        const auto updateLighting=[this,&scene,&view,&lightTime,hybrid=stats.hybridLighting] {
             CpuStageClock timer(profileCpuStages);
-            lighting.update(scene,view);
+            lighting.update(scene,view,hybrid);
             lightTime=timer.lap();
         };
         if(scene.draws.size()>=128) {
@@ -4873,7 +5909,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             const auto mask=spatial.mask(i);
             // Admitted solids own both primary visibility and the shadow
             // projection. Never request the duplicate surface just for depth.
-            if(!mask||solidObjects.contains(draw.object))continue;
+            if(!mask||(solidObjects.contains(draw.object)&&draw.detail!=NativeSurfaceDraw::Detail::FacadeRelief))continue;
             auto& visibility=demand[i];
             visibility.cameraClip=multiplyNativeMatrices(view.viewProjection,draw.pose);
             const auto demandClip=draw.transparent?visibility.cameraClip:multiplyNativeMatrices(demandProjection,draw.pose);
@@ -4898,6 +5934,10 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                     return page==noTexture||pages.costs[pages.geometryToPage[page]].resident;
                 });
             if(visibility.gpuResidentLod)++stats.gpuResidentLodDraws;
+            if(stats.qualityBudgetMs>0&&visibility.cameraCandidate&&draw.terrain){
+                const auto radius=nativeClusterPixelsPerMetre(visibility.cameraClip,sphere,extent)*sphere[3];
+                visibility.projectedRadius=std::isfinite(radius)?radius:float(std::max(extent.width,extent.height));
+            }
             if(visibility.cameraCandidate&&layered&&!useFeedback&&!visibility.gpuResidentLod)
                 visibility.cameraScale=nativeClusterPixelsPerMetre(visibility.cameraClip,sphere,extent);
             float ppm=visibility.cameraScale;
@@ -4935,8 +5975,34 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         if(progressive)budget.uploadBytes=std::min<uint64_t>(budget.uploadBytes,8u<<20);
         stats.geometryUploadBudgetBytes=budget.uploadBytes;
         stats.uploadThrottled=view.frameBudgetMs>0.f&&filteredGpuMs>view.frameBudgetMs&&promotionStalls<3;
-        const auto residency=planNativeClusterStreaming(pages.requests,pages.costs,budget);
-        if(progressive)streamOrtho(scene,demand,frame,stats,residency.uploadBytes);
+        // renderFrom replays the publisher's logical admission, not its
+        // memory accounting: imported slabs and private slabs can have very
+        // different sizes. Keep the same ortho promotion cadence as well.
+        auto residency=planNativeClusterStreaming(pages.requests,pages.costs,budget);
+        auto stagingCharge=residency.uploadBytes;
+        if(selection&&view.frameBudgetMs==0.f) {
+            if(!*selection) {
+                *selection=std::make_shared<NativeDisplaySelection>(NativeDisplaySelection{
+                    extent,view.viewProjection,scene.revision,scene.contentRevision,scene.tick,
+                    demand.size(),residency.admittedTiers,stagingCharge,residency.pendingPromotions});
+            } else {
+                const auto& src=**selection;
+                bool match=src.extent.width==extent.width&&src.extent.height==extent.height&&
+                    src.clip==view.viewProjection&&src.revision==scene.revision&&
+                    src.contentRevision==scene.contentRevision&&src.tick==scene.tick&&
+                    src.draws==demand.size()&&src.tiers.size()==pages.requests.size();
+                for(size_t i=0;match&&i<src.tiers.size();++i)
+                    for(unsigned j=0;j<pages.requests[i].pages.size();++j)
+                        if((src.tiers[i]&(1u<<j))&&pages.requests[i].pages[j]==NativeClusterPageDemand::missingPage)
+                            match=false;
+                if(match&&!memory.pressure) {
+                    residency.admittedTiers=src.tiers;
+                    residency.pendingPromotions=src.pending;
+                    stagingCharge=src.stagedBytes;
+                }
+            }
+        }
+        if(progressive)streamOrtho(scene,demand,frame,stats,stagingCharge);
         if(stats.cpuTiming)stats.cpuTiming->geometryPlanMs=geometryPlanClock.lap();
         stats.plannedGeometryUploadBytes=residency.uploadBytes;
         stats.geometryBudgetOverflow=residency.mandatoryOverflow;
@@ -4996,12 +6062,22 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             std::memcpy(slot().earthResidency->mapped,&blocked,sizeof(blocked));
             slot().earthResidency->flush();
         }
+        CpuStageClock materialClock(profileCpuStages);
         frame.skySet=prepareMaterial(frame,stats,scene,{noTexture,noTexture,noTexture,noTexture});
-        if(lightJob.task.valid())lightJob.join();else updateLighting();
+        deliverReady(sink);
+        if(lightJob.task.valid()) {
+            // A long CPU probe integration must not hold the previous image.
+            // Only check the readback during an existing dependency wait.
+            while(sink&&queued&&lightJob.task.wait_for(std::chrono::milliseconds(1))==std::future_status::timeout)
+                deliverReady(sink);
+            lightJob.join();
+        } else updateLighting();
+        const auto lightWaitMs=materialClock.lap();
         if(stats.cpuTiming)stats.cpuTiming->lightingMs=lightTime;
         const auto lightingSamples=lighting.draws();
         const auto& lightingStats=lighting.stats();
         stats.sharedLightingProbes=lightingStats.sharedProbes;
+        stats.terrainProbesReused=lightingStats.terrainProbesReused;
         stats.pendingLightingProbes=lightingStats.pendingProbes;
         stats.refreshedLightingProbes=lightingStats.refreshedProbes;
         stats.pendingLightingGeometry=lightingStats.pendingGeometry;
@@ -5041,7 +6117,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         };
         const auto bindTile=[&](const NativeSurfaceDraw& draw) -> MaterialSlot {
             ++stats.gpuMaterialInstances;
-            const uint8_t mode=!draw.terrain?0:draw.groundMaterialDetail&&terrainDetailSampler?2:1;
+            const uint8_t mode=!draw.terrain?0:(draw.groundMaterialDetail||stats.passTiers[PassQ::Ground])&&terrainDetailSampler?2:1;
             const std::array indices{draw.texture,draw.normalTexture,draw.surfaceTexture,draw.emissiveTexture};
             std::array<const NativeTexturePage*,4> pages;
             MaterialKey key{{},mode};
@@ -5075,6 +6151,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             return entry->second;
         };
 
+        std::array<uint32_t,18> groundMask{};
         for(size_t i=0;i<scene.draws.size();++i) {
             const auto& draw=scene.draws[i];
             const auto& visibility=demand[i];
@@ -5097,6 +6174,26 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             const auto shadowVisibility=visibility.shadowMask;
             if(!show&&!shadowVisibility)continue;
             const NativeShadowReceiver shadowBounds{fine.bounds.low,fine.bounds.high,draw.pose};
+            if(stats.qualityBudgetMs>0&&show&&draw.terrain){
+                // Union conservative screen bounds; overlapping chunks must
+                // not receive additional budget just because they overlap.
+                const auto& s=localSphere;
+                const auto clip=project(cameraClip,{s[0],s[1],s[2]});
+                float r=visibility.projectedRadius;
+                if(!(r>0))r=nativeClusterPixelsPerMetre(cameraClip,s,extent)*s[3];
+                if(clip[3]<=1.e-4f||!std::isfinite(r)){
+                    groundMask.fill(UINT32_MAX);
+                }else{
+                    const auto bin=[&](int axis,float sign,int n){
+                        const float size=axis?extent.height:extent.width;
+                        return std::clamp((.5f+.5f*clip[axis]/clip[3]+sign*r/size)*n,0.f,float(n));
+                    };
+                    const auto l=uint32_t(bin(0,-1,32)),h=uint32_t(std::ceil(bin(0,1,32)));
+                    const auto bits=uint32_t((uint64_t(1)<<h)-(uint64_t(1)<<l));
+                    const auto end=uint32_t(std::ceil(bin(1,1,18)));
+                    for(auto j=uint32_t(bin(1,-1,18));j<end;++j)groundMask[j]|=bits;
+                }
+            }
             if(show&&draw.terrain&&draw.texture!=noTexture&&memory.returnCache)
                 frame.projectedCharts.emplace_back(uint32_t(i),textureReferences.at(frame.texture(scene,draw.texture)).second);
             if(show&&haveShadowLight&&!draw.vegetationUv)shadowReceivers.push_back(shadowBounds);
@@ -5119,6 +6216,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             data.flags[2]=draw.normalTexture!=noTexture&&!draw.vegetationUv&&!draw.groundBoundary;
             data.flags[3]=draw.terrain?(1u|(draw.groundMaterialDetail<<1u)):0u;
             if(tiled)data.flags[3]|=binding.index<<16u;
+            if(draw.terrain&&draw.groundMaterialDetail==5)data.vegetationUv=draw.woodyProfile;
             if(woody) {
                 data.flags[3]|=4096u;
                 data.vegetationUv=draw.woodyProfile;
@@ -5136,6 +6234,10 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             data.glass={draw.glassAttenuationColor[0],draw.glassAttenuationColor[1],draw.glassAttenuationColor[2],
                 draw.glassThicknessM};
             data.glassOptics={draw.glassAttenuationDistanceM,0.f,0.f,0.f};
+            // Opaque relief has its own physical reveals. Correct the depth
+            // at each shadow tap on its plane without applying atlas relief twice.
+            if(draw.detail==NativeSurfaceDraw::Detail::FacadeRelief)
+                data.glassOptics[3]=float(std::max(1u,draw.groundMaterialDetail));
             // Survey shells only. Never override authored PBR/glass assets.
             // Reuse spare optical lanes to carry the local wall bounds.
             if(!woody&&surveyFacade(draw)) {
@@ -5277,10 +6379,16 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         }
 
         finishTiles();
+        for(auto row:groundMask)stats.passCoverage[PassQ::Ground]+=float(std::popcount(row));
+        const auto bindingsMs=materialClock.lap();
+        stats.passCoverage[PassQ::Ground]/=32.f*18.f;
         if(!frame.clusters.empty()||!solidObjects.empty())prepareSpatial(frame,stats);
         if(!solidObjects.empty()) {
             CpuStageClock solidClock(profileCpuStages);
-            frame.solidArea=solidScreenArea(scene,solidObjects,view,extent,true);
+            const bool mask=extent.width>=512&&!std::getenv("VSGRAYSIM_REFERENCE_PRIMARY_MASK");
+            auto& occupancy=frame.primaryRegion.occupancy;
+            frame.solidArea=solidScreenArea(scene,solidObjects,view,extent,true,mask?&occupancy:nullptr);
+            if(!mask)occupancy.fill(UINT32_MAX);
             prepareSolidTrace(scene,view,header,solidDemand,frame,stats,ids,historyUsable);
             if(stats.cpuTiming)stats.cpuTiming->solidTraceMs=solidClock.lap();
 
@@ -5336,7 +6444,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         // Prefetch is opportunistic. Do not bind off-screen pages or refresh
         // their LRU age on hits. Never source a partially written image.
         constexpr size_t prefetchLimit=8u<<20;
-        if(stats.textureUploadBytes<prefetchLimit&&stats.geometryUploadBytes<(4u<<20)&&memory.cacheBudget()>=256ull<<20)
+        if(!memory.pressure&&stats.textureUploadBytes<prefetchLimit&&stats.geometryUploadBytes<(4u<<20)&&memory.cacheBudget()>=256ull<<20)
             for(const auto& [index,cover]:scene.orthoCovers) {
                 if(index!=UINT32_MAX||!cover||cover->rgba.size()>prefetchLimit-stats.textureUploadBytes)continue;
                 // A known page that was evicted under budget pressure must
@@ -5346,10 +6454,11 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 const auto key=textureKey(cover);
                 textureReferences.emplace(cover.get(),std::pair{std::weak_ptr(cover),key});
                 if(textures.contains(key)||frame.newTextures.contains(key)||promotions.contains(key))continue;
-                prepareTexture(frame,stats,key,*cover);
                 frame.terrainBindings.insert(key);
+                prepareTexture(frame,stats,key,*cover);
             }
         // All upload spans are now fixed. Overlap the copies with shadow planning.
+        const auto spatialMs=materialClock.lap();
         uploads.task=prepareUploads(frame);
         auto frameHeader=header;
         frameHeader.options[1]=((!frame.transparent.empty()||frame.solidGlass)&&view.layer==NativeVoxelLayer::Transmission)||
@@ -5360,6 +6469,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         CpuStageClock shadowClock(profileCpuStages);
         frame.shadowPages=virtualShadows.prepare(shadow,view.viewProjection,shadowReceivers,castRanges);
         frameHeader.shadowPageTable=frame.shadowPages->pageTable;
+        shareVirtualShadows(frame,stats,castRanges,view);
         stats.shadowPagesRequested=frame.shadowPages->requestedPages;
         stats.shadowPagesRedrawn=uint32_t(frame.shadowPages->dirtyPages.size());
         stats.shadowPagesReused=frame.shadowPages->reusedPages;
@@ -5401,9 +6511,16 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             }
             page.casters=std::move(visible);
         }
+        const auto stagingMs=materialClock.lap();
         if(stats.cpuTiming)stats.cpuTiming->shadowPlanMs=shadowClock.lap();
+        if(profileCpuStages)
+            std::fprintf(stderr,"publication %llu wait %.3f bindings %.3f spatial %.3f staging %.3f draws %zu textures %zu geometry %zu strips %llu bytes %llu vertices %llu\n",
+                static_cast<unsigned long long>(stats.serial),lightWaitMs,bindingsMs,spatialMs,stagingMs,
+                scene.draws.size(),newTextures.size(),newGeometry.size(),static_cast<unsigned long long>(stats.terrainStripBytes),
+                static_cast<unsigned long long>(stats.textureUploadBytes),static_cast<unsigned long long>(stats.geometryUploadBytes));
         frame.drawDataBytes=sizeof(GpuHeader)+gpuDraws.size()*sizeof(GpuDraw);
-        frame.frameSet=publishFrameData(frameHeader,scene.timeSeconds,gpuDraws,frame,stats,stars,moon);
+        if(productsLink)productsLink->poll();
+        frame.frameSet=publishFrameData(frameHeader,gpuDraws,frame,stats,stars,moon);
         bindClusterSlots(frame);
         auto& order=slot().opaqueOrder;
         auto& bands=slot().depthBands;
@@ -5517,7 +6634,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         slot().projected.reset();
         if(frame.visibility.buffer&&!stats.gpuCommandsReused) {
             static_assert(offsetof(GpuHeader,shadow)==0&&NativeDirectionalShadow::cascadeCount==4);
-            const std::array descriptors{VkDescriptorBufferInfo{slot().spatialNodes->buffer,0,spatial.gpuPackets().size_bytes()},
+            const std::array descriptors{VkDescriptorBufferInfo{spatialBuffer(frame),0,spatial.gpuPackets().size_bytes()},
                 frame.visibility,VkDescriptorBufferInfo{slot().drawBuffer->buffer,0,sizeof(header.shadow)}};
             spatialCompute->update(0,{},descriptors);
         }
@@ -5529,10 +6646,10 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         if(frame.solidEdgeArea&&tiledSolidEdges(frame))prepareSolidEdgeCompute(frame);
         if(header.precipitation[0]>0.f||header.precipitation[1]>0.f||header.surfaceField.counts[3]||header.surfaceField.counts[0]||
            header.environment.medium[0]>0.f)
-            frame.precipitationSet=prepareSceneDepth(header.surfaceField.counts[0]!=0,header.environment.medium[0]>0.f);
+            frame.precipitationSet=prepareSceneDepth(frame,header.surfaceField.counts[0]!=0,header.environment.medium[0]>0.f);
         if(header.ocean.spectral[1]!=0u)frame.oceanSet=prepareTransmission(true,header.oceanDisturbance.counts[2]!=0u,false,false,header.ocean.spectral[3]!=0u);
         prepareSurfaceQueue(frame,stats);
-        if(computeOcean&&frame.oceanSet)prepareOceanCompute(frame);
+        if(computeOcean&&frame.oceanSet)prepareOceanCompute(frame,frameHeader,stats);
         prepareSolidMedia(frame);
         if(!frame.transparent.empty()) {
             for(auto& draw:frame.transparent) {
@@ -5627,6 +6744,64 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         }
     }
 
+    // Keep page tables and LRU state private. Only exchange the resolved
+    // D32 texels of a bounded batch, including the two-texel page gutter.
+    void shareVirtualShadows(PreparedFrame& frame,NativeVoxelFrame& stats,
+        const std::array<std::span<const NativeShadowCaster>,4>& ranges,const NativeVoxelView& view) {
+        auto& dirty=frame.shadowPages->dirtyPages;
+        if(dirty.empty()||view.section||memory.pressure||contextOwner->viewCount.load()<2||
+           !contextOwner->computed.stats().budget)return;
+        constexpr auto side=NativeShadowPages::stride;
+        constexpr VkDeviceSize bytes=side*side*sizeof(float);
+        ContentKey content;
+        auto add=[&](const auto& value){content.add(std::as_bytes(std::span(&value,1)));};
+        auto include=[&](const NativeShadowCaster& caster){
+            add(caster.content);add(caster.bounds.pose);add(caster.bounds.low);add(caster.bounds.high);
+            add(caster.alphaCutoff);add(caster.alphaMultiplier);
+        };
+        for(const auto& page:dirty) {
+            if(frame.shadowCopies.size()==16)break;
+            const auto& sources=ranges[page.cascade];
+            // Masked and animated foliage stays on the view-local path.
+            if(std::any_of(page.casters.begin(),page.casters.end(),[&](uint32_t i){
+                return i>=sources.size()||sources[i].commandIndex!=i||sources[i].alphaCutoff>0.f||
+                    frame.shadow[page.cascade][i].pipeline!=opaqueShadowPipeline->handle();
+            }))break;
+            add(page.cascade);add(page.clip);add(page.rect.offset);
+            add(uint32_t(page.casters.size()));add(uint32_t(page.voxelCasters.size()));
+            for(auto i:page.casters)include(sources[i]);
+            for(const auto& voxel:page.voxelCasters) {
+                const auto it=std::find_if(sources.begin(),sources.end(),[&](const auto& item){
+                    return item.commandIndex==(voxelCasterTag|voxel.instance);
+                });
+                if(it==sources.end())throw std::logic_error("missing shadow caster stamp");
+                include(*it);add(voxel.scissor);
+            }
+            VkBufferImageCopy copy{};
+            copy.bufferOffset=frame.shadowCopies.size()*bytes;
+            copy.imageSubresource={VK_IMAGE_ASPECT_DEPTH_BIT,0,0,1};
+            copy.imageOffset={page.rect.offset.x,page.rect.offset.y,0};
+            copy.imageExtent={side,side,1};
+            frame.shadowCopies.push_back(copy);
+        }
+        if(frame.shadowCopies.empty())return;
+        const auto count=uint32_t(frame.shadowCopies.size());
+        static const compute::Registry recipes({{"lighting.shadowPages",1,compute::Scope::World,{}}});
+        auto plan=recipes.plan({"lighting.shadowPages"},[&](const auto&){
+            return compute::Stamp{{content.second,count,side,depthFormat},content.digest};
+        });
+        frame.shadowBatch=contextOwner->computed.acquire<Buffer>(std::move(plan.jobs.back().key),
+            "lighting.shadowPages.d32."+std::to_string(count),[&]{
+            return std::make_unique<Buffer>(device,memory,bytes*count,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false);
+        });
+        if(!frame.shadowBatch.needsCompute()){
+            stats.sharedShadowPages=count;
+            frame.shadowPages->reusedPages+=count;
+            dirty.erase(dirty.begin(),dirty.begin()+count);
+        }
+    }
+
     void renderShadow(const PreparedFrame& frame) const {
         beginVoxelRenderScope(command,shadowPass,shadowTarget,{{0,0},shadowExtent});
         VkClearAttachment clear{};
@@ -5685,15 +6860,25 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
     }
 
     uint32_t renderOpaque(const PreparedFrame& frame,const NativeVoxelView& view) const {
-        std::array<VkClearValue,4+lightingSurfaceCount> clear{};
+        std::array<VkClearValue,5+lightingSurfaceCount> clear{};
         clear[3].depthStencil={0.f,0};
         beginVoxelRenderScope(command,opaquePass,opaqueTarget,{{0,0},extent},
-            std::span(clear.data(),screenLighting?clear.size():outputs.size()));
+            std::span(clear.data(),screenLighting?clear.size():outputs.size()+1));
         setViewport(command,extent);
 
+        // Preserve the exact indexed/indirect ranges and the original
+        // reverse-Z tie order. Masked casters perform the same cutout test.
+        const VoxelPipelineMap owners{{
+            {earlyOpaquePipeline->handle(),opaqueOwner->handle()},
+            {surfacePipeline->handle(),maskedOwner->handle()},
+            {grassBladePipeline->handle(),grassOwner->handle()},
+            {tilePipeline?tilePipeline->handle():VK_NULL_HANDLE,tileOwner?tileOwner->handle():VK_NULL_HANDLE}}};
+        recordVoxelOpaqueCommands(command,view.viewProjection,frame.opaque,&owners);
+        if(frame.solidArea)resolveSolid(frame,false,true);
+        vkCmdNextSubpass(command,VK_SUBPASS_CONTENTS_INLINE);
         const auto recorded=recordVoxelOpaqueCommands(command,view.viewProjection,frame.opaque);
         if(opaqueQuery)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,slot().timestamps,opaqueQuery);
-        if(frame.solidArea)resolveSolid(frame,false);
+        if(frame.solidArea&&!deferredMaterials)resolveSolid(frame,false);
         if(opaqueQuery)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,slot().timestamps,opaqueQuery+1);
         // Test the populated depth attachment before integrating sky radiance.
         // Surviving background pixels still carry the clear depth and ID.
@@ -5739,7 +6924,8 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         // A scissored primary pass leaves the other hit records undefined.
         // Keep its tighter rectangle and never scan uninitialised pixels.
         if(!frame.primaryRegion.summaries)return;
-        frame.tileCapacity=stats.surfaceTileCapacity=((extent.width+15)/16)*((extent.height+15)/16);
+        frame.tileCapacity=((extent.width+15)/16)*((extent.height+15)/16);
+        stats.surfaceTileCapacity=((extent.width+7)/8)*((extent.height+7)/8);
         const VkDeviceSize bytes=tileBytes(frame.tileCapacity);
         auto& queue=slot().surfaceQueue;
         if(!queue||queue->size<bytes) {
@@ -5757,7 +6943,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             frame.waterWork=queue->buffer;
             stats.oceanIndirect=true;
         }
-        if(profileGpuPasses)ensureBuffer(slot().surfaceCounts,tileHeader,VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        if(profileGpuPasses||stats.qualityBudgetMs>0)ensureBuffer(slot().surfaceCounts,tileHeader,VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         if(frame.primaryKey) {
             frame.tileKey=frame.primaryKey;
             const uint32_t indirect=uint32_t(frame.waterWork!=VK_NULL_HANDLE);
@@ -5776,7 +6962,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         classifySurfaces->update(0,{},buffers);
     }
 
-    void drawScreenTiles(uint32_t capacity) const {
+    void drawScreenTiles(uint32_t capacity,bool visibility=false,bool cached=false) const {
         if(!capacity) {
             constexpr VkDeviceSize offset=0;
             vkCmdBindVertexBuffers(command,0,1,&skyVertices->buffer,&offset);
@@ -5787,7 +6973,8 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         // Each pixel belongs to exactly one list. Zero counts cost no
         // fragment work and don't require a CPU counter readback.
         for(uint32_t bucket=0;bucket<3;++bucket) {
-            const auto& pipeline=bucket<2&&classifiedSurfaces[bucket]?classifiedSurfaces[bucket]:solidPipeline;
+            const auto& pipeline=visibility?visibilityPipeline:(bucket==1&&cached)?classifiedSurfaces[2]:
+                bucket<2&&classifiedSurfaces[bucket]?classifiedSurfaces[bucket]:solidPipeline;
             vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline->handle());
             const VkDeviceSize offset=tilePlane(capacity,bucket);
             vkCmdBindVertexBuffers(command,0,1,&buffer,&offset);
@@ -5796,15 +6983,44 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         }
     }
 
-    void resolveSolid(const PreparedFrame& frame,bool glass) const {
+    void dispatchVisibleMaterials(VkCommandBuffer cmd,const PreparedFrame& frame) const {
+        const auto targets=allocateSet(resolveTargetsLayout);
+        std::array<VkDescriptorImageInfo,8> images{};
+        images[0]={nearestSampler,visibilityOwners->view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        for(size_t i=0;i<3;++i)images[i+1]={VK_NULL_HANDLE,outputs[i]->view,VK_IMAGE_LAYOUT_GENERAL};
+        for(size_t i=0;i<4;++i)images[i+4]={VK_NULL_HANDLE,surfaceLighting[i]->view,VK_IMAGE_LAYOUT_GENERAL};
+        std::array<VkWriteDescriptorSet,9> writes{};
+        for(uint32_t i=0;i<8;++i)
+            writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,targets,i,0,1,
+                       i?VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,&images[i],nullptr,nullptr};
+        const bool sparse=frame.tileCapacity&&frame.tileCapacity<=properties.limits.maxComputeWorkGroupCount[1]/4u;
+        const VkDescriptorBufferInfo list{sparse?slot().surfaceQueue->buffer:solidHits->buffer,0,
+                                           sparse?tileBytes(frame.tileCapacity):sizeof(uint32_t)};
+        writes[8]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,targets,8,0,1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,nullptr,&list,nullptr};
+        vkUpdateDescriptorSets(device,uint32_t(writes.size()),writes.data(),0,nullptr);
+        const std::array sets{frame.frameSet,frame.solidColorSet,targets,frame.solidSet};
+        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,deferredLayout,0,uint32_t(sets.size()),sets.data(),0,nullptr);
+        // Lists are disjoint by construction. The mixed list must retain
+        // per-pixel classification and the direct path covers scissored views.
+        for(uint32_t bucket=0;bucket<(sparse?3u:1u);++bucket) {
+            const uint32_t mode=!sparse||bucket==2||!deferredPipelines[1]?0u:bucket==1&&frame.cachedModel?3u:bucket+1;
+            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,deferredPipelines[mode]);
+            const std::array params{sparse?frame.tileCapacity:0u,bucket};
+            vkCmdPushConstants(cmd,deferredLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(params),params.data());
+            if(sparse)vkCmdDispatchIndirect(cmd,list.buffer,dispatchOffset+16*(bucket+1));
+            else vkCmdDispatch(cmd,(extent.width+7)/8,(extent.height+7)/8,1);
+        }
+    }
+
+    void resolveSolid(const PreparedFrame& frame,bool glass,bool visibility=false) const {
         vkCmdSetScissor(command,0,1,&*frame.solidArea);
-        const auto& pipeline=glass?solidGlassPipeline:solidPipeline;
+        const auto& pipeline=visibility?visibilityPipeline:glass?solidGlassPipeline:solidPipeline;
         vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline->handle());
         vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_GRAPHICS,solidLayout,0,1,&frame.frameSet,0,nullptr);
         if(!glass)vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_GRAPHICS,solidLayout,1,1,&frame.solidColorSet,0,nullptr);
         if(glass)vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_GRAPHICS,solidLayout,2,1,&frame.transmissionSet,0,nullptr);
         vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_GRAPHICS,solidLayout,3,1,&frame.solidSet,0,nullptr);
-        drawScreenTiles(glass?0:frame.tileCapacity);
+        drawScreenTiles(glass?0:frame.tileCapacity,visibility,frame.cachedModel);
         const VkRect2D full{{0,0},extent};
         vkCmdSetScissor(command,0,1,&full);
     }
@@ -5908,7 +7124,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         }
     }
 
-    NativeFramePlan schedule(const PreparedFrame& frame,const NativeVoxelView& view,const GpuHeader& header,
+    NativeFramePlan schedule(const NativeVoxelScene& scene,PreparedFrame& frame,const NativeVoxelView& view,const GpuHeader& header,
                              NativeVoxelFrame& stats,std::optional<NativeVoxelReadback> readbackMode,
                              const NativeTemporalFrame& history,const std::shared_ptr<ExternalDisplayBuffer>& mirror) const {
         using Access=NativeGraphAccess;
@@ -5969,8 +7185,27 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         drawInputs.push_back({instanceData,0,VK_WHOLE_SIZE,shaderReads,VK_ACCESS_SHADER_READ_BIT,Access::Read});
         std::optional<NativeGraphBufferId> coverage;
         if(frame.solidSet||!frame.clusters.empty()) {
-            const auto nodes=graph.importBuffer({slot().spatialNodes->buffer,spatial.gpuPackets().size_bytes(),
-                VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_WRITE_BIT});
+            const auto nodes=graph.importBuffer({spatialBuffer(frame),spatial.gpuPackets().size_bytes(),
+                frame.spatialProduct?VkPipelineStageFlags(transfer):VkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                frame.spatialProduct?VkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT):VkAccessFlags(VK_ACCESS_HOST_WRITE_BIT)});
+            if(frame.spatialProduct&&frame.spatialProduct.needsCompute()){
+                NativeGraphPass build{"initialize immutable voxel spatial index"};
+                build.buffers.push_back({nodes,0,VK_WHOLE_SIZE,transfer,VK_ACCESS_TRANSFER_WRITE_BIT,Access::Write});
+                if(frame.spatialSource){
+                    auto& source=frame.spatialSource.get<Buffer>();
+                    auto old=graph.importBuffer({source.buffer,source.size,transfer,VK_ACCESS_TRANSFER_WRITE_BIT,true});
+                    build.buffers.push_back({old,0,VK_WHOLE_SIZE,transfer,VK_ACCESS_TRANSFER_READ_BIT,Access::Read});
+                }
+                build.commands=[&frame,dst=spatialBuffer(frame),data=std::as_bytes(spatial.gpuPackets())](VkCommandBuffer cmd){
+                    if(frame.spatialSource)vkCmdCopyBuffer(cmd,frame.spatialSource.get<Buffer>().buffer,dst,
+                        uint32_t(frame.spatialCopies.size()),frame.spatialCopies.data());
+                    for(const auto& range:frame.spatialWrites)
+                        for(size_t offset=0;offset<range.size;offset+=65536)
+                            vkCmdUpdateBuffer(cmd,dst,range.dstOffset+offset,std::min<size_t>(65536,range.size-offset),
+                                              data.data()+range.srcOffset+offset);
+                };
+                graph.addPass(std::move(build));
+            }
             const bool cached=stats.gpuCommandsReused;
             coverage=graph.importBuffer({frame.visibility.buffer,frame.visibility.range,
                 cached?VkPipelineStageFlags(compute):0u,cached?VkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT):0u,cached});
@@ -5988,6 +7223,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         for(const auto* page:frame.touchedGeometry) {
             const auto& slice=*page->memory;
             const auto& slab=slice.slab->storage;
+            frame.computeFrame.batch.use(slab.physical);
             const auto [entry,first]=slabIds.try_emplace(slab.buffer);
             // Active ranges are immutable. Recycled ones have already passed
             // the preceding fence, even if a different range is still in use.
@@ -6000,14 +7236,17 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         }
         for(const auto& [_,page]:frame.newGeometry) {
             const auto& slice=*page.memory;
+            const auto& shared=slice.slab->storage.physical;
+            if(shared&&shared->published())continue;
             copy.buffers.push_back({slabIds.at(slice.slab->storage.buffer),slice.offset,slice.size,transfer,VK_ACCESS_TRANSFER_WRITE_BIT,Access::Write});
         }
 
         std::vector<NativeGraphImageUse> textureInputs;
         for(const auto& key:frame.touchedTextures) {
             const auto fresh=frame.newTextures.find(key);
-            const bool resident=fresh==frame.newTextures.end();
-            const auto& page=resident?textures.at(key):fresh->second;
+            const auto& page=fresh==frame.newTextures.end()?textures.at(key):fresh->second;
+            const bool resident=fresh==frame.newTextures.end()||page.image->available();
+            frame.computeFrame.batch.use(page.image->physical);
             const auto sampled=fragment|VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
             const auto initial=resident?readOnly:contextOwner->transfer?VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:undefined;
             const auto id=image(*page.image,resident?readOnly:undefined,
@@ -6029,15 +7268,45 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         }
         NativeGraphImageId terrainChart;
         if(frame.terrainPool) {
-            const auto id=image(*frame.terrainPool,terrainPool?readOnly:undefined,
-                terrainPool?VkPipelineStageFlags(fragment|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT):0u,terrainPool?VK_ACCESS_SHADER_READ_BIT:0);
+            const bool resident=frame.adoptChart||(terrainPool&&!frame.detachChart);
+            const auto id=image(*frame.terrainPool,resident?readOnly:undefined,
+                resident?VkPipelineStageFlags(fragment|compute):0u,resident?VK_ACCESS_SHADER_READ_BIT:0);
+            frame.computeFrame.batch.use(frame.terrainPool->physical);
+            if(frame.detachChart){
+                // Preserve old hot and dormant physical addresses in a private
+                // atlas. GPU eviction and updates can now run independently.
+                frame.computeFrame.batch.use(terrainPool->physical);
+                const auto old=image(*terrainPool,readOnly,compute|fragment,VK_ACCESS_SHADER_READ_BIT);
+                constexpr auto dst=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                graph.addPass({"detach shared terrain atlas",
+                    {read(old,transferSource,transfer,VK_ACCESS_TRANSFER_READ_BIT),write(id,dst,dst,transfer,VK_ACCESS_TRANSFER_WRITE_BIT)},
+                    {},{},[src=terrainPool->image,out=frame.terrainPool->image,width=terrainPool->extent.width,
+                           count=terrainPool->publishedTiles](VkCommandBuffer cmd){
+                        // Copy full rows plus a possible tail. Unpopulated
+                        // physical slots have no contents worth migrating.
+                        constexpr uint32_t side=TerrainPool::size;
+                        const uint32_t columns=width/side,rows=count/columns;
+                        std::array<VkImageCopy,2> regions{};
+                        uint32_t n=0;
+                        auto rectangle=[&](uint32_t y,uint32_t w,uint32_t h){
+                            auto& region=regions[n++];
+                            region.srcSubresource=region.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+                            region.srcOffset.y=region.dstOffset.y=int32_t(y);
+                            region.extent={w,h,1};
+                        };
+                        if(rows)rectangle(0,width,side*rows);
+                        if(count%columns)rectangle(rows*side,(count%columns)*side,side);
+                        vkCmdCopyImage(cmd,src,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,out,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,n,regions.data());
+                    }});
+                graph.addPass({"release original terrain atlas",{read(old,readOnly,compute,VK_ACCESS_SHADER_READ_BIT)},{},{},{}});
+            }
             terrainChart=id;
             if(!frame.terrainCopies.empty())upload.images.push_back(write(id,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,transfer,VK_ACCESS_TRANSFER_WRITE_BIT));
             textureInputs.push_back(read(id,readOnly,fragment,VK_ACCESS_SHADER_READ_BIT));
         }
         std::optional<NativeGraphBufferId> solidHit;
-        std::optional<NativeGraphBufferId> solidPageBuffer;
+        std::optional<NativeGraphBufferId> solidPageBuffer,privatePageBuffer;
         NativeGraphBufferId instances,directory;
         if(frame.solidSet) {
             instances=graph.importBuffer({slot().solidInstances->buffer,frame.solidInstanceBytes,
@@ -6045,7 +7314,11 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             directory=graph.importBuffer({slot().solidDirectory->buffer,frame.solidDirectoryBytes,
                 VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_WRITE_BIT});
             const auto& pool=solidPool(frame);
-            const bool previous=!frame.replacementSolidPool&&(!solidSlots.empty()||publishedSolidDirectory)&&!frame.transferSolidPages;
+            frame.computeFrame.batch.use(pool.physical);
+            if(frame.privateBricks)privatePageBuffer=graph.importBuffer({frame.privateBricks->buffer,frame.privateBricks->size,
+                compute|fragment,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,true});
+            if(!frame.solidPoolCopies.empty())frame.computeFrame.batch.use(solidCells->physical);
+            const bool previous=frame.adoptSolid||(!frame.replacementSolidPool&&(!solidSlots.empty()||publishedSolidDirectory)&&!frame.transferSolidPages);
             solidPageBuffer=graph.importBuffer({pool.buffer,pool.size,
                 previous?VkPipelineStageFlags(compute|fragment):0u,
                 previous?VkAccessFlags(VK_ACCESS_SHADER_READ_BIT):0u,true});
@@ -6127,26 +7400,27 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             const auto packet=graph.importBuffer({slot().terrainPacket->buffer,frame.terrainPacketBytes,
                 VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_WRITE_BIT});
             const auto cache=graph.importBuffer({terrainCache->buffer,Table::cacheBytes,compute,rw});
-            const auto cmd=graph.importBuffer({slot().terrainCommands->buffer,Table::indirectBytes,0,0,false});
-            graph.addPass({"allocate and retire terrain slots",{},
+            const auto cmd=graph.importBuffer({slot().terrainCommands->buffer,Table::indirectBytes,
+                VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_WRITE_BIT});
+            graph.addPass({"allocate and retire voxel brick slots",{},
                 {{packet,0,VK_WHOLE_SIZE,compute,VK_ACCESS_SHADER_READ_BIT,Access::Read},
                  {cache,0,VK_WHOLE_SIZE,compute,rw,Access::ReadWrite},
                  {directory,0,VK_WHOLE_SIZE,compute,rw,Access::ReadWrite},
-                 {cmd,0,VK_WHOLE_SIZE,compute,VK_ACCESS_SHADER_WRITE_BIT,Access::Write}},
-                {},[this](VkCommandBuffer cb){
+                 {cmd,0,VK_WHOLE_SIZE,compute,rw,Access::ReadWrite}},
+                {},[this,groups=frame.publishedDirectory->terrain->groups()](VkCommandBuffer cb){
                     terrainAllocator->bind(cb);
-                    terrainAllocator->dispatch(cb,0,{1,1,1});
+                    terrainAllocator->dispatch(cb,0,{groups,1,1});
                 }});
-            if(!stats.solidDirectoryReused) {
+            if(!stats.solidDirectoryReused&&!frame.adoptSolid) {
                 auto* raster=frame.terrainPool?terrainRaster.get():terrainUntextured.get();
                 std::vector<NativeGraphImageUse> charts;
                 if(frame.terrainPool)charts.push_back(read(terrainChart,readOnly,compute,VK_ACCESS_SHADER_READ_BIT));
-                graph.addPass({"generate terrain from DEM",std::move(charts),
+                graph.addPass({"publish DEM and authored bricks",std::move(charts),
                     {{packet,0,VK_WHOLE_SIZE,compute,VK_ACCESS_SHADER_READ_BIT,Access::Read},
                      {directory,0,VK_WHOLE_SIZE,compute,VK_ACCESS_SHADER_READ_BIT,Access::Read},
                      {cmd,0,VK_WHOLE_SIZE,compute|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                        VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT,Access::Read},
-                     {*solidPageBuffer,0,VK_WHOLE_SIZE,compute,rw,Access::ReadWrite}},
+                     {privatePageBuffer.value_or(*solidPageBuffer),0,VK_WHOLE_SIZE,compute,rw,Access::ReadWrite}},
                     {},[this,raster](VkCommandBuffer cb){
                         raster->bind(cb);
                         raster->dispatchIndirect(cb,0,slot().terrainCommands->buffer);
@@ -6155,6 +7429,9 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             graph.addPass({"publish terrain allocation counters",{},
                 {{cmd,0,32,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT,Access::Read}},{},{}});
         }
+        if(privatePageBuffer)graph.addPass({"publish private brick addresses",{},
+            {{*privatePageBuffer,0,VK_WHOLE_SIZE,compute|fragment,VK_ACCESS_SHADER_READ_BIT,Access::Read},
+             {directory,0,VK_WHOLE_SIZE,compute|fragment,VK_ACCESS_SHADER_READ_BIT,Access::Read}},{},{}});
         if(!haveShadowAtlas||!frame.shadowPages->dirtyPages.empty()) {
             auto shadowImages=textureInputs;
             shadowImages.push_back({shadowMap,{},depthOutput,
@@ -6168,40 +7445,63 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 [&](VkCommandBuffer){renderShadow(frame);}});
         }
 
+        if(frame.shadowBatch) {
+            auto& batch=frame.shadowBatch.get<Buffer>();
+            const bool produce=frame.shadowBatch.needsCompute();
+            const auto pages=graph.importBuffer({batch.buffer,batch.size,produce?0:VkPipelineStageFlags(transfer),
+                produce?0:VkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),!produce});
+            const auto layout=produce?VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            graph.addPass({produce?"publish virtual shadow tiles":"restore virtual shadow tiles",
+                {{shadowMap,{},transfer,produce?VK_ACCESS_TRANSFER_READ_BIT:VK_ACCESS_TRANSFER_WRITE_BIT,
+                    layout,produce?Access::Read:Access::Write}},
+                {{pages,0,VK_WHOLE_SIZE,transfer,produce?VK_ACCESS_TRANSFER_WRITE_BIT:VK_ACCESS_TRANSFER_READ_BIT,
+                    produce?Access::Write:Access::Read}},{},
+                [this,&frame,produce,layout,buffer=batch.buffer](VkCommandBuffer cmd){
+                    const auto n=uint32_t(frame.shadowCopies.size());
+                    if(produce)vkCmdCopyImageToBuffer(cmd,shadowImage->image,layout,buffer,n,frame.shadowCopies.data());
+                    else vkCmdCopyBufferToImage(cmd,buffer,shadowImage->image,layout,n,frame.shadowCopies.data());
+                }});
+            graph.addPass({"publish local shadow atlas",{read(shadowMap,depthReadOnly,compute|fragment,VK_ACCESS_SHADER_READ_BIT)}});
+        }
+
         const auto volume=graph.importBuffer({localCloudBuffer->buffer,localCloudBuffer->size,
             VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_WRITE_BIT});
-        const auto density=image(*localCloudTexture,localCloudInitialized?readOnly:undefined,
-            localCloudInitialized?VkPipelineStageFlags(compute|fragment):0,localCloudInitialized?VK_ACCESS_SHADER_READ_BIT:0);
+        const auto density=image(frame.densityProduct.get<Image>(),localCloudUpload?undefined:readOnly,
+            localCloudUpload?0:VkPipelineStageFlags(compute|fragment),localCloudUpload?0:VK_ACCESS_SHADER_READ_BIT);
         if(localCloudUpload) {
             graph.addPass({"upload published cloud density",
                 {write(density,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     transfer,VK_ACCESS_TRANSFER_WRITE_BIT)},
                 {{volume,64,VK_WHOLE_SIZE,transfer,VK_ACCESS_TRANSFER_READ_BIT,Access::Read}},{},
-                [this](VkCommandBuffer cmd) {
+                [this,&frame](VkCommandBuffer cmd) {
                     VkBufferImageCopy copy{};
                     copy.bufferOffset=64;
                     copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
                     copy.imageExtent={localCloudShape[0],localCloudShape[1],localCloudShape[2]};
-                    vkCmdCopyBufferToImage(cmd,localCloudBuffer->buffer,localCloudTexture->image,
+                    vkCmdCopyBufferToImage(cmd,localCloudBuffer->buffer,frame.densityProduct.get<Image>().image,
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
                 }});
         }
-        const auto optics=localLightTexture?image(*localLightTexture,localLightValid?readOnly:undefined,
-            localLightValid?VkPipelineStageFlags(compute|fragment):0,localLightValid?VK_ACCESS_SHADER_READ_BIT:0):density;
+        const auto optics=frame.brickProduct?image(frame.brickProduct.get<Image>(),localLightDirty?undefined:readOnly,
+            localLightDirty?0:VkPipelineStageFlags(compute|fragment),localLightDirty?0:VK_ACCESS_SHADER_READ_BIT):density;
         const PublishedCloudResources local{volume,density,optics};
         if(localLightDirty) {
-            graph.addPass({"integrate published cloud brick lighting",{
+            NativeGraphPass pass{"integrate published cloud brick lighting",{
                 read(density,readOnly,compute,VK_ACCESS_SHADER_READ_BIT),
-                {optics,{},compute,VK_ACCESS_SHADER_WRITE_BIT,VK_IMAGE_LAYOUT_GENERAL,
-                    localPartial&&completedLightDirection==localLightDirection?Access::ReadWrite:Access::Write}},
+                {optics,{},compute,VK_ACCESS_SHADER_WRITE_BIT,VK_IMAGE_LAYOUT_GENERAL,Access::Write}},
                 {{volume,0,VK_WHOLE_SIZE,compute,VK_ACCESS_SHADER_READ_BIT,Access::Read}},{},
-                [this](VkCommandBuffer cmd) {
+                [this,partial=bool(frame.priorBricks)](VkCommandBuffer cmd) {
                     localLightDispatch->bind(cmd);
                     std::array push{localLightDirection,localDirtyLo,localDirtyHi};
-                    push[0][3]=localPartial&&completedLightDirection==localLightDirection?1.f:0.f;
+                    push[0][3]=partial?1.f:0.f;
                     localLightDispatch->dispatch(cmd,0,{(localLightShape[0]+3)/4,(localLightShape[1]+3)/4,
                         (localLightShape[2]+3)/4},std::as_bytes(std::span(push)));
-                }});
+                }};
+            if(frame.priorBricks) {
+                const auto prior=image(frame.priorBricks.get<Image>(),readOnly,compute|fragment,VK_ACCESS_SHADER_READ_BIT);
+                pass.images.push_back(read(prior,readOnly,compute,VK_ACCESS_SHADER_READ_BIT));
+            }
+            graph.addPass(std::move(pass));
         }
         if(localCloudUpload||localLightDirty) {
             // The next frame imports these persistent images in sampled layout, including
@@ -6210,36 +7510,53 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             local.read(ready,solidComputeAvailable?VkPipelineStageFlags(compute|fragment):fragment,true);
             graph.addPass(std::move(ready));
         }
-        std::optional<NativeGraphImageUse> cloudTransmittance;
-        if(header.cloudShadowWindow[2]>0.f) {
-            auto resource=cloudShadow->resource();
-            const uint32_t phase=pendingShadow->progressive?pendingShadow->phase:0;
-            if(submittedShadow) {
-                resource.layout=readOnly;
-                resource.stages=fragment|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-                resource.access=VK_ACCESS_SHADER_READ_BIT;
-            }
-            const auto cloudMap=graph.importImage(resource);
-            if(!stats.cloudShadowReused) {
-                constexpr auto outer=NativeCloudShadow::resolution,inner=NativeCloudShadow::localResolution;
-                stats.cloudShadowTilesUpdated=(outer*outer+inner*inner)/(phase>4?128u:(phase?256u:64u));
-                cloudShadow->append(graph,cloudMap,instanceData,local,header.cloudShadowWindow,phase);
-            }
-            cloudTransmittance=read(cloudMap,readOnly,fragment,VK_ACCESS_SHADER_READ_BIT);
-        }
         // One linear radiance field for shells, traced surfaces, glazing
         // and ocean. A single import also orders later compute readers.
+        auto computedResource=[](const GpuComputedResourcePool::Lease& lease){
+            NativeGraphImage resource{lease.get<Image>().image,{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+            if(!lease.needsCompute()){
+                resource.layout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                resource.stages=VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                resource.access=VK_ACCESS_SHADER_READ_BIT;
+            }
+            return resource;
+        };
+        std::optional<NativeGraphImageUse> cloudTransmittance;
+        if(frame.shadowProduct) {
+            const auto& product=frame.shadowProduct;
+            std::optional<NativeGraphImageId> prior;
+            if(frame.previousShadow)prior=graph.importImage(computedResource(frame.previousShadow));
+            const auto cloudMap=graph.computedImage(product.key(),computedResource(product),[&](NativeGraphImageId id){
+                constexpr auto outer=NativeCloudShadow::resolution,inner=NativeCloudShadow::localResolution;
+                const uint32_t phase=prior?pendingShadow->phase:0;
+                stats.cloudShadowTilesUpdated=(outer*outer+inner*inner)/(phase>4?128u:(phase?256u:64u));
+                auto pass=cloudShadow->producer(id,instanceData,local,header.cloudShadowWindow,phase);
+                if(prior)pass.images.push_back(read(*prior,readOnly,compute,VK_ACCESS_SHADER_READ_BIT));
+                return pass;
+            });
+            cloudTransmittance=read(cloudMap,readOnly,fragment,VK_ACCESS_SHADER_READ_BIT);
+        }
         std::optional<NativeGraphImageUse> skyReflection;
         if(header.ocean.spectral[2]!=0u) {
-            const auto reflection=graph.importImage(oceanSky->resource());
-            stats.skyRadianceReused=!oceanSky->dirty();
-            if(oceanSky->dirty())oceanSky->append(graph,reflection,instanceData,local);
+            const auto& sky=frame.skyProduct;
+            stats.skyRadianceUsed=true;
+            stats.skyRadianceReused=!sky.needsCompute();
+            const auto reflection=graph.computedImage(sky.key(),computedResource(sky),
+                [&](NativeGraphImageId id){return oceanSky->producer(id,instanceData,local);});
             skyReflection=read(reflection,readOnly,fragment,VK_ACCESS_SHADER_READ_BIT);
         }
         auto surfaceImages=textureInputs;
         if(skyReflection)surfaceImages.push_back(*skyReflection);
         surfaceImages.push_back(read(shadowMap,depthReadOnly,fragment,VK_ACCESS_SHADER_READ_BIT));
         if(cloudTransmittance)surfaceImages.push_back(*cloudTransmittance);
+        std::vector<NativeGraphImageUse> deferredImages;
+        if(deferredMaterials&&frame.solidArea) {
+            deferredImages=surfaceImages;
+            for(auto& input:deferredImages)input.stages=compute;
+            const auto owners=image(*visibilityOwners,undefined,0,0);
+            surfaceImages.push_back(write(owners,undefined,readOnly,colorOutput,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT));
+            deferredImages.push_back(read(owners,readOnly,compute,VK_ACCESS_SHADER_READ_BIT));
+        }
         for(size_t i=0;i<3;++i)surfaceImages.push_back(write(attachments[i],undefined,transferSource,colorOutput,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT));
         surfaceImages.push_back(write(attachments[3],undefined,transferSource,depthOutput,VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT));
@@ -6260,9 +7577,24 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 return NativeGraphBufferUse{id,0,VK_WHOLE_SIZE,compute,VK_ACCESS_SHADER_READ_BIT,Access::Read};
             };
             const auto probeData=graph.importBuffer({solidProbeData->buffer,solidProbeDataBytes+frame.solidSunBytes,
-                solidProbesInitialized?VkPipelineStageFlags(compute|fragment):0,
-                solidProbesInitialized?VkAccessFlags(VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT):0,
+                solidProbesInitialized?VkPipelineStageFlags(compute|fragment|transfer):0,
+                solidProbesInitialized?VkAccessFlags(VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT):0,
                 solidProbesInitialized});
+            if(frame.previousProbeBacking){
+                // On camera adoption or visibility resize preserve the spatial
+                // probe prefix; dirty cells still pass through normal validation.
+                const auto src=frame.previousProbeBacking->buffer;
+                const auto old=graph.importBuffer({src,solidProbeDataBytes,compute|fragment|transfer,
+                    VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT,true});
+                beforeOpaque.push_back(graph.addPass({"retain world-space lighting probes",{},
+                    {{old,0,solidProbeDataBytes,transfer,VK_ACCESS_TRANSFER_READ_BIT,Access::Read},
+                     {probeData,0,solidProbeDataBytes,transfer,VK_ACCESS_TRANSFER_WRITE_BIT,Access::Write}},
+                    {},[src,dst=solidProbeData->buffer](VkCommandBuffer cmd){
+                        const VkBufferCopy copy{0,0,solidProbeDataBytes};
+                        vkCmdCopyBuffer(cmd,src,dst,1,&copy);
+                    }}));
+                stats.retainedProbeBytes=solidProbeDataBytes;
+            }
             if(!frame.solidProbeJobs.empty()) {
                 const auto jobs=graph.importBuffer({slot().solidProbeJobs->buffer,frame.solidProbeJobs.size()*sizeof(SolidProbeJob),
                     VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_WRITE_BIT});
@@ -6274,6 +7606,30 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                         solidProbeCompute->dispatch(cmd,0,{uint32_t(frame.solidProbeJobs.size()),1,1},
                             std::as_bytes(std::span(frame.solidProbeLight)));
                     }}));
+            }
+            // Restore only valid cells. The dispatch above always handles
+            // missing probes and key invalidations in the private bank.
+            for(bool publish:{false,true}){
+                NativeGraphPass pass{publish?"store lighting blocks":"restore lighting blocks"};
+                for(const auto& block:frame.probeBlocks){
+                    if(block.product.needsCompute()!=publish)continue;
+                    const auto size=block.copies.size()*(solidProbeDataBytes/solidProbeCount);
+                    const auto id=graph.importBuffer({block.product.get<Buffer>().buffer,size,
+                        publish?0u:VkPipelineStageFlags(transfer),publish?0u:VkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),!publish});
+                    pass.buffers.push_back({id,0,size,transfer,publish?VK_ACCESS_TRANSFER_WRITE_BIT:VK_ACCESS_TRANSFER_READ_BIT,
+                        publish?Access::Write:Access::Read});
+                }
+                if(pass.buffers.empty())continue;
+                pass.buffers.push_back({probeData,0,solidProbeDataBytes,transfer,
+                    publish?VK_ACCESS_TRANSFER_READ_BIT:VK_ACCESS_TRANSFER_WRITE_BIT,publish?Access::Read:Access::Write});
+                pass.commands=[publish,bank=solidProbeData->buffer,&frame](VkCommandBuffer cmd){
+                    for(const auto& block:frame.probeBlocks)if(block.product.needsCompute()==publish){
+                        auto shared=block.product.get<Buffer>().buffer;
+                        vkCmdCopyBuffer(cmd,publish?bank:shared,publish?shared:bank,
+                            uint32_t(block.copies.size()),block.copies.data());
+                    }
+                };
+                beforeOpaque.push_back(graph.addPass(std::move(pass)));
             }
             auto traceDirectory=computeRead(directory);
             const bool writeFeedback=frame.solidArea&&!frame.reusePrimary&&!frame.terrainPlan.table.empty();
@@ -6307,7 +7663,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                         solidSunCompute->bind(cmd);
                         const uint32_t group=frame.fullSolar?8:16;
                         solidSunCompute->dispatch(cmd,0,{(extent.width+group-1)/group,(extent.height+group-1)/group,1},
-                            std::as_bytes(std::span(&frame.solidSunReach,1)));
+                            std::as_bytes(std::span(frame.solarRange)));
                     }}));
             for(const auto id:{*solidHit,instances,directory,*solidPageBuffer,probeData})
                 solidResolveInputs.push_back({id,0,VK_WHOLE_SIZE,fragment,VK_ACCESS_SHADER_READ_BIT,Access::Read});
@@ -6324,7 +7680,9 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             if(!cached) {
                 graph.addPass({"initialize surface lists",{},{{work,0,tileHeader,transfer,VK_ACCESS_TRANSFER_WRITE_BIT,Access::Write}},
                     {},[buffer](VkCommandBuffer cmd) {
-                        constexpr VkDrawIndirectCommand commands[5]={{6,0,0,0},{6,0,0,0},{6,0,0,0},{6,0,0,0},{4,0,1,0}};
+                        constexpr VkDrawIndirectCommand commands[8]={{6,0,0,0},{6,0,0,0},{6,0,0,0},{6,0,0,0},
+                            {4,0,1,0},{4,0,1,0},{4,0,1,0},{4,0,1,0}};
+                        static_assert(sizeof(commands)==tileHeader);
                         vkCmdUpdateBuffer(cmd,buffer,0,sizeof(commands),commands);
                     }});
                 const std::array<uint32_t,4> params{(extent.width+7)/8,(extent.height+7)/8,
@@ -6343,7 +7701,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT|VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
                 VK_ACCESS_INDIRECT_COMMAND_READ_BIT|VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,Access::Read};
             opaqueDrawInputs.push_back(*tileDraw);
-            if(profileGpuPasses) {
+            if(profileGpuPasses||stats.qualityBudgetMs>0) {
                 const auto dest=slot().surfaceCounts->buffer;
                 const auto counts=graph.importBuffer({dest,tileHeader,0,0,false});
                 graph.addPass({"sample surface counters",{},
@@ -6395,14 +7753,40 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 stats.sharedAttachmentBytes=uint64_t(extent.width)*extent.height*(formats[0]==VK_FORMAT_R16G16B16A16_SFLOAT?8:16);
         }
         auto composed=surfaces;
+        if(!deferredImages.empty()) {
+            // Preserve non-solid samples in all seven planes. Depth is final
+            // at the end of visibility and is never re-derived from distance.
+            const auto preserve=[&](NativeGraphImageId plane) {
+                deferredImages.push_back({plane,{},compute,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,
+                                          VK_IMAGE_LAYOUT_GENERAL,Access::ReadWrite});
+            };
+            for(size_t i=0;i<3;++i)preserve(attachments[i]);
+            // The external solar layer stays read-only through the solid pass.
+            for(size_t i=0;i<4;++i)preserve(lightingAttachments[i]);
+            auto buffers=solidResolveInputs;
+            buffers.push_back(drawInputs.front());
+            for(auto& b:buffers)b.stages=compute;
+            if(tileDraw) {
+                auto work=*tileDraw;
+                work.stages=compute|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+                work.access=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+                buffers.push_back(work);
+            }
+            composed=graph.addPass({"resolve visible voxel materials",std::move(deferredImages),std::move(buffers),{surfaces},
+                [&](VkCommandBuffer cmd){dispatchVisibleMaterials(cmd,frame);}});
+        }
         if(stats.hybridLighting) {
             const NativeScreenLightingInputs inputs{attachments[0],attachments[3],lightingAttachments[0],lightingAttachments[1],
-                lightingAttachments[2],lightingAttachments[3],background,opaqueSnapshot->image,opaqueSnapshot->view,outputs[0]->image,outputs[0]->view,outputs[3]->view,
-                surfaceLighting[0]->view,surfaceLighting[1]->view,surfaceLighting[2]->view,surfaceLighting[3]->view};
+                lightingAttachments[2],lightingAttachments[3],attachments[2],attachments[1],outputs[2]->view,outputs[1]->view,
+                background,opaqueSnapshot->image,opaqueSnapshot->view,outputs[0]->image,outputs[0]->view,outputs[3]->view,
+                surfaceLighting[0]->view,surfaceLighting[1]->view,surfaceLighting[2]->view,surfaceLighting[3]->view,
+                lightingAttachments[4],surfaceLighting[4]->view};
             composed=screenLighting->append(graph,inputs,composed,
-                {view.viewProjection,header.inverseClip,view.eye,14.f,100.f,view.layer,header.sunDirection,header.sun});
+                {view.viewProjection,header.inverseClip,view.eye,14.f,100.f,view.layer,header.sunDirection,header.sun,activeView,history.allowHistory,
+                 header.pointLightInfo,header.pointLights,header.sky,scene.radiancePatches});
+            stats.worldRadiancePatches=screenLighting->worldPatchCount();
         }
-        if(stats.temporalResolved) {
+        if(stats.temporalResolved&&!upscaling()) {
             composed=temporal->append(graph,{attachments[0],attachments[2],attachments[3],attachments[1],
                 outputs[0]->image,outputs[0]->view,outputs[2]->view,outputs[3]->view,outputs[1]->view},composed,history);
         }
@@ -6501,14 +7885,16 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                     work.access=VK_ACCESS_INDIRECT_COMMAND_READ_BIT|VK_ACCESS_SHADER_READ_BIT;
                     oceanInputs.push_back(work);
                 }
-                const auto waves=image(*waveGrid,haveWaterImages?readOnly:undefined,
-                    haveWaterImages?compute:0,haveWaterImages?VK_ACCESS_SHADER_READ_BIT:0);
                 const auto lobe=image(*sceneLobe,haveWaterImages?general:undefined,
                     haveWaterImages?compute:0,haveWaterImages?VK_ACCESS_SHADER_READ_BIT:0);
-                graph.addPass({"generate ocean spectrum",{write(waves,general,general,compute,VK_ACCESS_SHADER_WRITE_BIT)},
-                    {oceanInputs.front()},{},[this,&frame,pc](VkCommandBuffer cmd) {
-                        spectrumKernel->record(cmd,frame,{512,256},pc,true);
-                    }});
+                const auto& wave=frame.waveProduct;
+                stats.oceanSpectrumReused=!wave.needsCompute();
+                const auto waves=graph.computedImage(wave.key(),computedResource(wave),[&](NativeGraphImageId id){
+                    return NativeGraphPass{"generate ocean spectrum",{write(id,general,general,compute,VK_ACCESS_SHADER_WRITE_BIT)},
+                        {oceanInputs.front()},{},[this,&frame,pc](VkCommandBuffer cmd) {
+                            spectrumKernel->record(cmd,frame,{512,256},pc,true);
+                        }};
+                });
                 const auto spectrumRead=read(waves,readOnly,compute,VK_ACCESS_SHADER_READ_BIT);
                 reflectionImages.push_back(spectrumRead);
                 if(frame.waterWork) {
@@ -6606,6 +7992,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 }});
             auto buffers=solidResolveInputs;
             if(tiledSolidEdges(frame)) {
+                stats.expandedEdgeSampling=stats.passTiers[PassQ::Solid]>0;
                 for(auto& buffer:buffers)buffer.stages=compute;
                 const auto cache=graph.importBuffer({edgeIntersections->buffer,edgeIntersections->size,
                     compute,VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT,true});
@@ -6616,9 +8003,9 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                         read(attachments[3],depthReadOnly,compute,VK_ACCESS_SHADER_READ_BIT),
                         {attachments[0],{},compute,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,
                             VK_IMAGE_LAYOUT_GENERAL,Access::ReadWrite}},std::move(buffers),{snapshot},
-                    [this,area=*frame.solidEdgeArea,target=frame.singleTarget,mode=frame.edgeCacheMode](VkCommandBuffer cmd) {
+                    [this,area=*frame.solidEdgeArea,target=frame.singleTarget,mode=frame.edgeCacheMode,extra=uint32_t(stats.expandedEdgeSampling)](VkCommandBuffer cmd) {
                         const uint32_t x=uint32_t(area.offset.x),y=uint32_t(area.offset.y);
-                        const std::array bounds{x,y,x+area.extent.width,y+area.extent.height,target,mode};
+                        const std::array bounds{x,y,x+area.extent.width,y+area.extent.height,target,mode,extra};
                         solidEdgeCompute->bind(cmd);
                         solidEdgeCompute->dispatch(cmd,0,{(area.extent.width+15u)/16u,(area.extent.height+15u)/16u,1},
                             std::as_bytes(std::span(bounds)));
@@ -6736,7 +8123,15 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         if(stats.gpuDisplayConversion) {
             const bool direct=*readbackMode==NativeVoxelReadback::MappedDisplay;
             const auto pixelBuffer=direct?host:graph.importBuffer({displayPixels->buffer,stats.hostReadbackBytes,0,0,false});
-            auto mapping=std::vector<NativeGraphImageUse>{read(attachments[0],readOnly,compute,VK_ACCESS_SHADER_READ_BIT)};
+            // The upscaled history is the display input. Avoid copying it
+            // back into the smaller opaque attachment or resolving twice.
+            auto colorSource=attachments[0];
+            if(upscaling()) {
+                composed=temporal->append(graph,{attachments[0],attachments[2],attachments[3],attachments[1],
+                    outputs[0]->image,outputs[0]->view,outputs[2]->view,outputs[3]->view,outputs[1]->view},
+                    composed,history,&colorSource);
+            }
+            auto mapping=std::vector<NativeGraphImageUse>{read(colorSource,readOnly,compute,VK_ACCESS_SHADER_READ_BIT)};
             if(overlay)mapping.push_back(read(*overlay,readOnly,compute,VK_ACCESS_SHADER_READ_BIT));
             // The next frame expects the same final auxiliary attachment
             // layouts, even when there is no intermediate device-local copy.
@@ -6754,7 +8149,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                     if(mirror)mirror->acquire(cmd);
                     const auto& outputPipeline=displayCompute[bool(mirror)];
                     outputPipeline->bind(cmd);
-                    outputPipeline->dispatch(cmd,0,{(extent.width+15u)/16u,(extent.height+7u)/8u,1},
+                    outputPipeline->dispatch(cmd,0,{(displayExtent().width+15u)/16u,(displayExtent().height+7u)/8u,1},
                         std::as_bytes(std::span(&display,1)));
                     if(external)external->release(cmd);
                     if(mirror)mirror->release(cmd);
@@ -6829,6 +8224,27 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         return pending.delivery;
     }
 
+    // Keep the public owning-vector contract. Only the worker touches the
+    // mapped slot until the future is consumed; never hand out recycled pixels.
+    void dispatchReadback() {
+        auto& f=slot();
+        auto& p=*f.pending;
+        if(p.readback!=NativeVoxelReadback::DisplayRgba8||!p.stats.gpuDisplayConversion||
+           p.stats.externalDisplay||std::getenv("VSGRAYSIM_SYNC_DISPLAY_READBACK"))return;
+        try {
+            if(!completionWorker)completionWorker.emplace(1);
+            p.packedReadback=completionWorker->submit(VoxelTaskScheduler::Kind::Upload,
+                [dev=device,fence=f.fence,buffer=f.readback,bytes=size_t(p.stats.hostReadbackBytes)] {
+                    require(vkWaitForFences(dev,1,&fence,VK_TRUE,UINT64_MAX),"wait for packed display");
+                    buffer->invalidate();
+                    auto first=static_cast<const uint8_t*>(buffer->mapped);
+                    return std::vector<uint8_t>(first,first+bytes);
+                });
+        } catch(const std::exception&) {
+            // Submission is already live. Fall back to the original collector.
+        }
+    }
+
     void completeReadback(NativeVoxelFrame& output,NativeVoxelReadback mode,float exposure,bool overlays) {
         slot().readback->invalidate();
         const auto* bytes=static_cast<const std::byte*>(slot().readback->mapped);
@@ -6847,7 +8263,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                     return;
                 }
             }
-            output.displayRgba.assign(rgba,rgba+size_t(extent.width)*extent.height*4);
+            output.displayRgba.assign(rgba,rgba+output.hostReadbackBytes);
         }
         else if(formats[0]==VK_FORMAT_R16G16B16A16_SFLOAT) {
             const auto* hdr=bytes+slot().offset[0];
@@ -6903,6 +8319,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                                            milliseconds(inner[1],completions[i])};
                 }
                 timings[i].gpuMs=milliseconds(previous,completions[i]);
+                if(timings[i].name=="resolve visible voxel materials")output.opaqueStagesMs[1]+=timings[i].gpuMs;
                 previous=completions[i];
             }
         }
@@ -6927,7 +8344,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             terrainPool=frame.terrainPool;
             terrainTextures.commit(frame.terrainPlan);
             terrainPoolLastUse=output.serial;
-        } else if(terrainPool&&(output.serial-terrainPoolLastUse>96||terrainPool->bytes>memory.cacheBudget()/8)) {
+        } else if(terrainPool&&(memory.pressure||output.serial-terrainPoolLastUse>96||terrainPool->bytes>memory.cacheBudget()/8)) {
             terrainPool.reset();
             terrainTextures.reset();
         }
@@ -6939,17 +8356,25 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         // Keep recently visible pages for rapid view changes, while never
         // retiring a resource recorded by this frame. All retired pages are
         // released after the queue fence, not after a snapshot edit alone.
-        VkDeviceSize retained=output.solidPoolBytes+(terrainPool?terrainPool->bytes:0);
+        output.terrainCacheBytes=terrainPool?terrainPool->bytes:0;
+        VkDeviceSize retained=output.solidPoolBytes+output.terrainCacheBytes;
         std::map<const GeometrySlab*,size_t> residents;
         for(const auto& [key,value]:geometry) {
             const auto& slab=value.memory->slab;
             if(++residents[slab.get()]==1)retained+=slab->storage.size;
         }
-        for(const auto& [key,value]:textures)retained+=value.image->bytes;
+        for(const auto& [key,value]:textures){
+            retained+=value.image->bytes;
+            (value.terrain?output.terrainCacheBytes:output.textureCacheBytes)+=value.image->bytes;
+        }
         for(auto it=promotions.begin();it!=promotions.end();) {
             const auto last=it->second.page.lastUsed;
-            if(textures.contains(it->first)||output.serial-last>8||(!last&&it->second.rows==0))it=promotions.erase(it);
-            else {retained+=it->second.page.image->bytes;++it;}
+            if((memory.pressure&&last!=output.serial)||textures.contains(it->first)||output.serial-last>8||(!last&&it->second.rows==0))it=promotions.erase(it);
+            else {
+                retained+=it->second.page.image->bytes;
+                output.textureCacheBytes+=it->second.page.image->bytes;
+                ++it;
+            }
         }
         // Local ortho pages are sampled through material descriptors.
         // Let completed GPU projection protect a bounded return set, but
@@ -6976,7 +8401,8 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         else if(cloudRayQueue&&++idleRayFrames>=48)cloudRayQueue.reset();
         output.cloudTransportBytes=cloudTemporal?cloudTemporal->transportBytes():0;
         const auto cloudBytes=output.cloudTransportBytes+(cloudRayQueue?cloudRayQueue->size:0);
-        auto budget=memory.cacheBudget()-std::min<uint64_t>(cloudBytes,memory.cacheBudget());
+        output.lightingCacheBytes=cloudBytes+shadowImage->bytes;
+        auto budget=memory.cacheBudget()-std::min<uint64_t>(output.lightingCacheBytes,memory.cacheBudget());
         if(output.pendingGeometryPromotions)budget-=std::min<VkDeviceSize>(budget/16,12u<<20);
         // Mandatory in-flight resources cannot be evicted. Account for their
         // excess first, otherwise each trim shrinks its own budget on the
@@ -6988,8 +8414,12 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         const auto reserve=protectedView?std::min(memory.returnCache,wanted-std::min(wanted,budget)):0;
         output.pageBudgetBytes=memory.cacheBudget()+reserve;
         budget+=reserve;
+        if(memory.pressure)budget=std::min<VkDeviceSize>(budget,mandatory);
         // Budget pressure always overrides the longer terrain return window.
-        struct UnusedPage {ContentKey key;uint64_t lastUsed;VkDeviceSize bytes;bool texture;unsigned lifetime=24;bool projected=false;};
+        struct UnusedPage {ContentKey key;uint64_t lastUsed;VkDeviceSize bytes;bool texture;unsigned lifetime=24;bool projected=false;unsigned priority=1;};
+        // A borrowed page is cheaper to reacquire than a local upload.
+        // Protect supplier allocations last, after visible/forecast demand.
+        auto priority=[](const GpuSharedPage::Ptr& p){return !p?1u:p->imported()?0u:2u;};
         std::vector<UnusedPage> unused;
         // Free whole cold slabs first. Evicting a slice of a bound slab
         // cannot pay down the byte deficit and only forces a future upload.
@@ -6997,22 +8427,29 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             const auto last=entry.memory->slab->lastDraw;
             if(entry.lastUsed!=output.serial&&(output.serial-entry.lastUsed>24||
                 (retained>budget&&last!=output.serial)))
-                unused.push_back({key,entry.lastUsed,entry.memory->size,false,24,last==output.serial});
+                unused.push_back({key,entry.lastUsed,entry.memory->size,false,24,last==output.serial,priority(entry.memory->slab->storage.physical)});
         }
         for(const auto& [key,entry]:textures) {
             const unsigned lifetime=entry.terrain?96:24;
             if(entry.lastUsed!=output.serial&&(retained>budget||output.serial-entry.lastUsed>lifetime))
                 unused.push_back({key,entry.lastUsed,entry.image->bytes,true,lifetime,
-                    entry.terrain&&entry.projected&&output.serial-entry.projected<=48});
+                    entry.terrain&&entry.projected&&output.serial-entry.projected<=48,priority(entry.image->physical)});
         }
         if(retained>budget)
             std::sort(unused.begin(),unused.end(),[](const auto& left,const auto& right){
                 if(left.projected!=right.projected)return !left.projected;
+                if(left.priority!=right.priority)return left.priority<right.priority;
+                if(left.lastUsed==right.lastUsed)return left.bytes>right.bytes;
                 return left.lastUsed<right.lastUsed;
             });
         for(const auto& page:unused) {
             if(retained<=budget&&output.serial-page.lastUsed<=page.lifetime)continue;
-            if(page.texture) {retained-=page.bytes;textures.erase(page.key);++output.retiredTexturePages;}
+            if(page.texture) {
+                (textures.at(page.key).terrain?output.terrainCacheBytes:output.textureCacheBytes)-=page.bytes;
+                retained-=page.bytes;
+                textures.erase(page.key);
+                ++output.retiredTexturePages;
+            }
             else {
                 const auto* slab=geometry.at(page.key).memory->slab.get();
                 if(!--residents.at(slab))retained-=slab->storage.size;
@@ -7022,6 +8459,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         }
 
         output.residentPageBytes=retained;
+        output.geometryCacheBytes=retained-output.terrainCacheBytes-output.textureCacheBytes;
         promotionStalls=output.pendingGeometryPromotions&&!output.uploadedGeometryPages?
             std::min(3u,promotionStalls+1):0u;
         serial=output.serial;
@@ -7031,7 +8469,11 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         previousDraws=std::move(frame.previousDraws);
         previousSolidClips=std::move(frame.solidClips);
         if(frame.solidSet) {
-            if(frame.replacementSolidPool)solidCells=std::move(frame.replacementSolidPool);
+            if(frame.replacementSolidPool){
+                solidCells=std::move(frame.replacementSolidPool);
+                immutableTerrain=solidCells->physical?frame.residency:nullptr;
+            }
+            privateBricks=frame.privateBricks;
             if(output.solidDirectoryReused) {
                 // Active slots share a generation timestamp. A few cold pages
                 // left by a view switch must not rebuild the entire directory
@@ -7044,7 +8486,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                     return true;
                 });
                 output.solidPagesResident=uint32_t(solidSlots.size());
-            } else {
+            } else if(!frame.layered) {
                 solidSlots=std::move(frame.solidSlots);
                 spareSolidPages=std::move(frame.spareSolidPages);
                 solidDirectorySerial=output.serial;
@@ -7071,7 +8513,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             spareSolidPages.clear();
             solidDirectorySerial=solidDirectoryLastUsed=0;
             publishedSolidDirectory.reset();
-            solidCells.reset();
+            solidCells.reset();privateBricks.reset();immutableTerrain.reset();
             solidHits.reset();
             lastPrimaryKey.reset();
             slot().solidDirectory.reset();
@@ -7081,15 +8523,47 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         }
     }
 
-    void submitFrame(const NativeVoxelScene& scene,const NativeVoxelView& view,
+    void deliverReady(const CompletionSink& sink) {
+        if(!sink||!queued)return;
+        // Reap only on this renderer's owner thread. Both the selected slot
+        // and its command buffer must be restored before recording continues.
+        const auto recording=selectedSlot;
+        try {
+            auto previous=collectFor(0);
+            selectSlot(recording);
+            if(previous)sink(std::move(*previous));
+        } catch(...) {
+            selectSlot(recording);
+            throw;
+        }
+    }
+
+    void submitFrame(const NativeVoxelScene& scene,const NativeVoxelView& camera,
                      std::optional<NativeVoxelReadback> readbackMode={},bool sampleGpu=false,
-                     std::shared_ptr<ExternalDisplayBuffer> external={},std::shared_ptr<ExternalDisplayBuffer> mirror={}) {
+                     std::shared_ptr<ExternalDisplayBuffer> external={},std::shared_ptr<ExternalDisplayBuffer> mirror={},
+                     const CompletionSink& sink={},DisplaySelection* selection=nullptr) {
         if(poisoned)throw std::runtime_error("native voxel device is unusable after a submission failure");
         CpuStageClock clock(profileCpuStages);
         if(queued==frames.size())throw std::logic_error("voxel frame queue full");
-        if(view.section!=previousSection)clearHistory();
+        if(camera.section!=previousSection)clearHistory();
+        std::optional<NativeVoxelView> jittered;
+        std::array<float,2> jitter{};
+        if(upscaling()) {
+            if(readbackMode!=NativeVoxelReadback::DisplayRgba8||camera.layer!=NativeVoxelLayer::Combined)
+                throw std::invalid_argument("upscaling requires combined display readback");
+            // Centred rotated grid. Offset clip XY by W so depth and the
+            // projective transform retain their original precision.
+            constexpr float offsets[4][2]={{-.375f,.125f},{.125f,.375f},{.375f,-.125f},{-.125f,-.375f}};
+            const auto& phase=offsets[reconstructionPhase%4];
+            jitter={phase[0]/extent.width,phase[1]/extent.height};
+            auto& m=jittered.emplace(camera).viewProjection;
+            for(unsigned i=0;i<16;i+=4) {
+                m[i]+=2*jitter[0]*m[i+3];m[i+1]+=2*jitter[1]*m[i+3];
+            }
+        }
+        const auto& view=jittered?*jittered:camera;
         selectSlot(nextSlot());
-        memory.beginFrame();
+        memory.beginFrame(view.resourcePriority,uint64_t(extent.width)*extent.height,solidSlots.size());
         VoxelFrameContext::Recording recording(selectedSlot,queued?&frames[head]:nullptr);
         validateNativeVoxelScene(scene,false);
         const auto finite=[](const auto& values) {
@@ -7207,6 +8681,16 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         const bool continuousGrassTime=haveOutput&&historyAnchor==scene.anchor&&
             scene.timeSeconds>=historySeconds&&scene.timeSeconds-historySeconds<1.5;
         header.previousGrassWind=continuousGrassTime?previousGrassWind:header.grassWind;
+        // Only the phase varies over a stationary wind interval. One
+        // normalized basis feeds shadow, geometry and motion-vector draws.
+        auto basis=[](const auto& w) {
+            const float strength=std::sqrt(w[0]*w[0]+w[1]*w[1]);
+            if(strength<.0001f)return std::array<float,4>{};
+            return std::array{w[0]/strength,w[1]/strength,strength,0.f};
+        };
+        header.grassBasis=basis(header.grassWind);
+        header.previousGrassBasis=header.previousGrassWind==header.grassWind?
+            header.grassBasis:basis(header.previousGrassWind);
         header.precipitationOptics=nativePrecipitationOptics(view.fogExtinction,scene.weather.rainMmHour,
             scene.weather.snowMmHour,scene.weather.cloudBaseM,scene.weather.cloudTopM);
         if(view.layer==NativeVoxelLayer::Combined) {
@@ -7244,7 +8728,6 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 header.precipitationOptics[0]+header.precipitationOptics[1],view.fogHeightM,
                 view.eye[1]+float(scene.anchor[2]),w.cloudBaseM,w.cloudTopM,lunarShadow};
             auto& env=header.environment;
-            env.air=nature::AtmosphereRuntime::earth();
             env.cloud=nature::CloudRuntime::profile(conditions);
             env.lighting=nature::EnvironmentLighting::project(conditions);
             if(view.layer==NativeVoxelLayer::Combined&&localLightDispatch)
@@ -7272,6 +8755,19 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         pendingFrame->ownerView=activeView;
         pendingFrame->mirror=mirror;
         stats.sharedSceneOutput=bool(mirror);
+        const bool interactive=timestampBits&&view.layer==NativeVoxelLayer::Combined&&!view.section;
+        pendingFrame->qualityTicket=adaptive.select(interactive?view.frameBudgetMs:0.f,
+                                                    memory.quality.priority,memory.pressure);
+        stats.qualityTier=pendingFrame->qualityTicket.tier;
+        stats.qualityBudgetMs=pendingFrame->qualityTicket.budgetMs;
+        pendingFrame->passTicket=passQuality.select(stats.qualityBudgetMs,memory.quality.priority,memory.pressure);
+        stats.passTiers=pendingFrame->passTicket.tier;
+        stats.passBudgets=pendingFrame->passTicket.allowance;
+        if(pendingFrame->passTicket.active){
+            header.waterCounts[1]=1+stats.passTiers[PassQ::Ground];
+            header.waterCounts[2]=1+stats.passTiers[PassQ::Ocean];
+            header.waterCounts[3]=(1+stats.passTiers[PassQ::Solid])|(uint32_t(stats.passTiers[PassQ::Clouds])<<8u);
+        }
         if(profileCpuStages)stats.cpuTiming.emplace();
         pendingFrame->anchor=scene.anchor;
         pendingFrame->eye=view.eye;
@@ -7283,7 +8779,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         pendingFrame->grassWind=header.grassWind;
         pendingFrame->exposure=view.exposure;
         pendingFrame->readback=readbackMode;
-        stats.extent=extent;
+        stats.extent=displayExtent();
         stats.serial=serial+1;
         stats.revision=scene.revision;
         stats.contentRevision=scene.contentRevision;
@@ -7336,7 +8832,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             // Keep the current-frame guide/curvature gates active, then trace
             // one checkerboard parity; silhouettes and thin filaments that do
             // not pass the guide tests still execute the exact pixel integral.
-            stats.cloudCheckerboard=!reference&&stats.cloudTemporalResolved&&
+            stats.cloudCheckerboard=stats.passTiers[PassQ::Clouds]<2&&!reference&&stats.cloudTemporalResolved&&
                 (guide?(stats.cloudTemporalResolved||localInView||spatialFlight||
                     (stats.cloudHistoryReused&&((elapsed>0.&&(closeViews||continuousSnapshots))||pausedView))):
                     (spatialFlight||stats.cloudHistoryReused||pausedView));
@@ -7345,6 +8841,12 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 guide?std::min(cloudTemporal->transportCapacity(memory.cacheBudget()/8),uint32_t(header.cloudOrigin[3])):0u};
         }
         stats.cloudVisibleObjects=uint32_t(header.cloudOrigin[3]);
+        if(stats.cloudVisibleObjects&&pendingFrame->passTicket.active){
+            unsigned occupied=0;
+            for(auto& x:header.cloudScreenColumns)for(auto& y:header.cloudScreenRows)
+                occupied+=((x[0]&y[0])|(x[1]&y[1]))!=0;
+            stats.passCoverage[PassQ::Clouds]=float(occupied)/(header.cloudScreenColumns.size()*header.cloudScreenRows.size());
+        }
         stats.cloudFieldObjects=header.cloudHistorySampling[3];
         for(uint32_t slot=0;slot<stats.cloudFieldObjects;++slot)
             stats.cloudCoarseLightObjects+=(header.cloudLightBlockers[slot]>>16u)&1u;
@@ -7368,12 +8870,14 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         auto& frame=pendingFrame->pages;
         const bool hasOpaque=(view.traceSolidVoxels&&!scene.solids.empty())||
             std::any_of(scene.draws.begin(),scene.draws.end(),[](const auto& draw){return !draw.transparent;});
-        stats.temporalResolved=bool(temporal)&&hasOpaque&&view.layer==NativeVoxelLayer::Combined;
+        stats.temporalResolved=bool(temporal)&&(hasOpaque||upscaling())&&view.layer==NativeVoxelLayer::Combined;
         stats.hybridLighting=bool(screenLighting)&&hasOpaque&&(view.layer==NativeVoxelLayer::Combined||
             view.layer==NativeVoxelLayer::Indirect||view.layer==NativeVoxelLayer::Specular);
         if(stats.cpuTiming)stats.cpuTiming->setupMs=clock.lap();
         FrameJob uploads;
-        prepare(scene,view,header,shadow,stats,frame,uploads);
+        const bool historyInFlight=queued!=0;
+        prepare(scene,view,header,shadow,stats,frame,uploads,sink,selection);
+        deliverReady(sink);
         if(stats.hybridLighting)ensureHdrScratch();
         if(cloudTemporal&&stats.cloudFieldObjects)stats.cloudFieldUpdates=cloudTemporal->dirtyTransportSlots();
         if(stats.cpuTiming)stats.cpuTiming->prepareMs=clock.lap();
@@ -7397,7 +8901,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             historyAnchor==scene.anchor&&historyContent==scene.contentRevision&&historyRevision<=scene.revision&&historyTick<=scene.tick&&
             historySeconds<=scene.timeSeconds&&scene.timeSeconds-historySeconds<3.&&previousObjects==stats.objects&&
             previousPointLights==header.pointLights&&
-            delta(view.sunlight,previousSun)<.18f&&delta(view.skyLight,previousSky)<.10f,true};
+            delta(view.sunlight,previousSun)<.18f&&delta(view.skyLight,previousSky)<.10f,true,jitter,lastJitter};
         stats.oceanCompute=frame.computeWater;
         stats.waterShoal=header.surfaceField.counts[0]&1u;
         stats.waterGpuSteps=header.surfaceField.counts[0]?oceanWakeField->stepCount():0;
@@ -7437,12 +8941,15 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             background.command(active.computeCommand);
             background.signal(active.computeReady);
         }
-        const auto plan=schedule(frame,view,header,stats,readbackMode,temporalState,mirror);
+        const auto plan=schedule(scene,frame,view,header,stats,readbackMode,temporalState,mirror);
+        auto& shared=frame.computeFrame.batch;
+        for(auto* product:{&frame.skyProduct,&frame.waveProduct,&frame.shadowProduct,&frame.previousShadow})
+            if(*product)shared.use(product->get<Image>().physical);
         recordTransfer(plan,frame,stats);
         const bool measureFrame=timestampBits&&(readbackMode.has_value()||sampleGpu||view.frameBudgetMs>0.f);
         stats.culledPasses=plan.culledPasses();
         pendingFrame->timestamped=measureFrame;
-        if(measureFrame&&profileGpuPasses) {
+        if(measureFrame&&(profileGpuPasses||stats.qualityBudgetMs>0)) {
             stats.gpuPassTimings.reserve(plan.passes().size()+streamingPlan.passes().size());
             if(!stats.asyncEarth)for(const auto& pass:streamingPlan.passes())stats.gpuPassTimings.push_back({pass.name});
             for(const auto& pass:plan.passes())stats.gpuPassTimings.push_back({pass.name});
@@ -7460,8 +8967,9 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         // including frames without a shadow page update.
         vkCmdPushConstants(command,layout,VK_SHADER_STAGE_VERTEX_BIT,0,
                            sizeof(view.viewProjection),view.viewProjection.data());
-        if(queued)slot().orderHistory();
-        else if(!frame.solidPoolCopies.empty()||std::any_of(frame.uploads.begin(),frame.uploads.end(),
+        shared.barrier(command,adapter.graphics,true);
+        if(historyInFlight)slot().orderHistory();
+        else if(!frame.probeBlocks.empty()||!frame.solidPoolCopies.empty()||std::any_of(frame.uploads.begin(),frame.uploads.end(),
                 [](const auto& u){return !u.onTransfer&&!u.image;})) {
             // Reallocated slabs may alias a completed DMA upload through a
             // different VkBuffer. Include transfer writes in the new scope.
@@ -7481,6 +8989,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             queryBase+=uint32_t(streamingPlan.passes().size());
         }
         plan.record(command,passQueries,queryBase);
+        shared.barrier(command,adapter.graphics,false);
         if(measureFrame)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,slot().timestamps,1);
         require(vkEndCommandBuffer(command),"end native voxel frame");
         if(stats.cpuTiming)stats.cpuTiming->recordMs=clock.lap();
@@ -7496,22 +9005,74 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             batches.graphics.signal(surface->ready());
         }
         if(!background.empty())batches.graphics.wait(active.computeReady,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        ++active.queueEpoch;
+        VoxelFrameContext::QueueValues transferValues,computeValues,graphicsValues;
+        const auto graphics=graphicsValues.bind(batches.graphics.arguments(),active);
+        const auto compute=computeValues.bind(background.arguments(),active);
         if(!batches.transfer.empty())
-            require(contextOwner->submitTransfer(batches.transfer.arguments()),"submit voxel page transfer");
+            require(contextOwner->submitTransfer(transferValues.bind(batches.transfer.arguments(),active)),"submit voxel page transfer");
         if(!background.empty()) {
-            const auto status=contextOwner->submitCompute(background.arguments());
+            const auto status=contextOwner->submitCompute(compute);
             if(status!=VK_SUCCESS) {
                 poisoned=true;
                 contextOwner->waitIdle();
                 require(status,"submit async Earth streaming");
             }
         }
-        const auto submitted=contextOwner->submit(batches.graphics.arguments(),slot().fence);
+        const auto submitted=(shared.size()||!frame.computeFrame.copies.empty())?memory.hub->submit(frame.computeFrame,graphics,slot().fence):
+            contextOwner->submit(graphics,slot().fence);
+        stats.localPageHits=frame.computeFrame.localHits;
+        stats.importedGeometryPages=frame.computeFrame.geometryImports;
+        stats.importedTerrainPages=frame.computeFrame.terrainImports;
+        stats.importedTexturePages=frame.computeFrame.textureImports;
+        stats.sharedPageCount=shared.size();
+        stats.pageTimelineWaits=shared.waits();
+        stats.readReplicaBytes=frame.computeFrame.replicaBytes;
+        stats.readReplicaWaits=frame.computeFrame.copyWaits;
+        stats.readReplicaBudget=memory.quality.replicaBytes;
+        stats.weatherCacheVersions=memory.quality.weatherVersions;
+        stats.probeCacheVersions=memory.quality.probeVersions;
+        stats.assetWaitUs=uint32_t(frame.computeFrame.assetWait.count());
         if(submitted!=VK_SUCCESS) {
             poisoned=true;
-            if(stats.transferQueueBytes||!background.empty())contextOwner->waitIdle();
+            if(stats.transferQueueBytes||!background.empty()||frame.computeFrame.copyWaits)contextOwner->waitIdle();
         }
         require(submitted,"submit native voxel frame");
+        frame.airColumns.submitted();frame.scattering.submitted();
+        frame.densityProduct.submitted();
+        frame.brickProduct.submitted();
+        densityHistory=frame.densityProduct.retain();
+        brickHistory=frame.brickProduct?frame.brickProduct.retain():GpuComputedResourcePool::Lease{};
+        frame.spatialProduct.submitted();
+        if(frame.spatialProduct){
+            if(!frame.spatialNext.empty())active.spatialSnapshot=std::move(frame.spatialNext);
+            active.snapshotEpoch=frame.spatialEpoch;
+            active.lastSpatial=frame.spatialProduct.retain();
+        }else{
+            active.lastSpatial={};
+            active.spatialSnapshot.clear();
+        }
+        frame.shadowBatch.submitted();
+        for(auto& block:frame.probeBlocks)block.product.submitted();
+        frame.shadowProduct.submitted();
+        if(frame.shadowProduct)shadowHistory=frame.shadowProduct.retain();
+        frame.skyProduct.submitted();
+        frame.waveProduct.submitted();
+        if(!productsLink&&memory.hub){
+            memory.hub->submitted(frame.computeFrame);
+            stats.autoExportsTotal=memory.hub->served();
+            stats.discoveryFallbacks=frame.computeFrame.fallbacks;
+            stats.asyncRequests=frame.computeFrame.requests;
+            stats.readyOnArrival=frame.computeFrame.ready;
+            stats.discoveryWaitUs=uint32_t(frame.computeFrame.waitSpent.count());
+        }
+        stats.computeClients=memory.clients;
+        stats.globalComputeBudgetBytes=memory.hub?memory.hub->cap():0;
+        if(productsLink&&productsLink->sender()){
+            exchangeProduct(frame,stats,GpuProductChannel::Sky,frame.skyProduct,true);
+            exchangeProduct(frame,stats,GpuProductChannel::Waves,frame.waveProduct,true);
+            exchangeProduct(frame,stats,GpuProductChannel::Shadow,frame.shadowProduct,true);
+        }
         if(stats.externalDisplay)stats.externalDisplay->submitted();
         if(mirror)mirror->submitted();
         if(stats.cpuTiming)stats.cpuTiming->submitMs=clock.lap();
@@ -7526,18 +9087,16 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             previousFog={header.cameraClip,{view.eye[0],view.eye[1],view.eye[2],header.environment.medium[1]},
                 {header.precipitationTravel[0],header.precipitationTravel[1],0.f,header.precipitation[2]}};
         }
-        localCloudInitialized=true;
         localCloudUpload=false;
         localDensityChanged=false;
         localPartial=false;
-        if(localLightDirty) {
-            completedLightDirection=localLightDirection;
-            localLightValid=true;
-        }
+        if(brickHistory)completedLightDirection=localLightDirection;
         // Publish the logical state only after successful submission.
         // The next submission consumes these histories through orderHistory.
         VoxelFrameContext::Recording publishing(selectedSlot,&slot());
         auto& finished=slot().pending;
+        if(upscaling()){++reconstructionPhase;lastJitter=jitter;}
+        dispatchReadback();
         if(!haveOutput)detail::checkpointPipelineCache(device);
         haveOutput=true;
         colorReadStage=!finished->readback?VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT:
@@ -7554,7 +9113,11 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             else cloudTemporal->reset();
             previousCloudFrame=std::move(finished->cloudFrame);
         }
-        if(stats.hybridLighting)screenLighting->commit();
+        if(stats.hybridLighting) {
+            stats.radianceHistoryBound=screenLighting->priorBound();
+            screenLighting->commit();
+        }
+        else if(screenLighting)screenLighting->invalidate();
         haveWaterHistory=frame.computeWater;
         if(frame.computeWater) {
             previousWaterClip=header.cameraClip;
@@ -7563,7 +9126,6 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             waterIndex^=1;
             haveWaterImages=true;
         }
-        if(header.ocean.spectral[2])oceanSky->commit();
         if(oceanWakeField) {
             if(frame.oceanSet&&header.oceanDisturbance.counts[2])oceanWakeField->commit();
             else oceanWakeField->invalidate();
@@ -7583,7 +9145,15 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             scratchLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         else if(stats.hybridLighting)scratchLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         commit(frame,finished->anchor,stats);
+        const auto products=contextOwner->computed.stats();
+        stats.computedResidentBytes=products.resident;
+        stats.computedBudgetBytes=products.budget;
         const auto usage=contextOwner->allocator.stats();
+        const auto residency=contextOwner->allocator.budget(contextOwner->viewCount.load());
+        stats.globalResidentBytes=residency.globalBytes;
+        stats.globalResidencyLimit=residency.globalLimit;
+        stats.residencyMembers=residency.members;
+        stats.residencyPressure=residency.pressure;
         stats.gpuAllocatedBytes=usage.liveBytes;
         stats.gpuReservedBytes=usage.reservedBytes;
         stats.gpuPeakReservedBytes=usage.peakReservedBytes;
@@ -7617,13 +9187,22 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         auto finished=std::move(slot().pending);
         head=(head+1)%frames.size();
         --queued;
+        contextOwner->computed.retireFrame();
         auto& frame=finished->pages;
         auto& stats=finished->stats;
+        // Large model packets are normally cold-only. Drop their mapped
+        // staging after the owning fence, keeping the actual brick pool and
+        // patch counters alive. Small incremental packets stay slot-local.
+        if(slot().terrainPacket&&slot().terrainPacket->size>(8ull<<20))
+            slot().terrainPacket.reset();
         if(stats.cpuTiming)stats.cpuTiming->fenceWaitMs=clock.lap();
-        if(profileGpuPasses&&frame.tileCapacity) {
+        uint32_t coveredGroups=0;
+        if((profileGpuPasses||stats.qualityBudgetMs>0)&&frame.tileCapacity) {
             slot().surfaceCounts->invalidate();
             const auto* counts=static_cast<const uint32_t*>(slot().surfaceCounts->mapped);
+            coveredGroups=counts[19];
             stats.solidTileClasses={counts[1],counts[9],counts[13]};
+            if(frame.cachedModel)stats.cachedModelTiles=counts[9];
             stats.solidTilesSubmitted=counts[1]+counts[9]+counts[13];
             stats.oceanTilesSubmitted=counts[5];
             if(stats.oceanIndirect)stats.oceanWorkgroups=counts[16]*counts[17]*counts[18];
@@ -7647,17 +9226,18 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             stats.terrainTextureUploads=actual;
             stats.terrainTextureBytes=actual*TerrainPool::bytes;
         }
-        if(stats.terrainDevicePages) {
+        if(stats.terrainDevicePages||stats.modelDevicePages) {
             // Reused prefix still owns the same counters in this frame slot.
             slot().terrainCommands->invalidate();
             const auto* counters=static_cast<const uint32_t*>(slot().terrainCommands->mapped);
-            stats.terrainDeviceMisses=frame.terrainPacketBytes?counters[0]:0;
+            stats.modelDeviceMisses=frame.terrainPacketBytes?counters[5]:0;
+            stats.terrainDeviceMisses=frame.terrainPacketBytes?counters[0]-stats.modelDeviceMisses:0;
             stats.generatedTerrainBricks+=stats.terrainDeviceMisses;
             stats.terrainBuildInputBytes+=stats.terrainElevationBytes+stats.terrainAverageBytes;
             stats.terrainDeviceEvicted=frame.terrainPacketBytes?counters[3]:0;
             stats.terrainDeviceResident=counters[4];
-            stats.solidPagesUploaded+=stats.terrainDeviceMisses;
-            if(!stats.solidDirectoryReused)stats.solidPagesReused+=stats.terrainDevicePages-counters[0];
+            stats.solidPagesUploaded+=stats.terrainDeviceMisses+stats.modelDeviceMisses;
+            if(!stats.solidDirectoryReused)stats.solidPagesReused+=stats.terrainDevicePages+stats.modelDevicePages-counters[0];
             stats.solidPagesResident+=counters[4];
             stats.solidPagesEvicted+=stats.terrainDeviceEvicted;
         }
@@ -7713,11 +9293,42 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             stats.cloudRaysIntegrated=values[3];
             std::copy_n(values+5,stats.cloudRayReasons.size(),stats.cloudRayReasons.begin());
         }
-        if(finished->delivery.valid())stats.mappedDisplay=finished->delivery.get().pixels;
+        if(finished->packedReadback.valid())stats.displayRgba=finished->packedReadback.get();
+        else if(finished->delivery.valid())stats.mappedDisplay=finished->delivery.get().pixels;
         else if(finished->readback&&!stats.externalDisplay)completeReadback(stats,*finished->readback,finished->exposure,frame.overlayCount!=0);
         if(stats.cpuTiming)stats.cpuTiming->readbackMs=clock.lap();
         if(finished->timestamped)completeGpuTiming(stats);
-        if(stats.gpuMs>0.)filteredGpuMs=filteredGpuMs>0.?std::lerp(filteredGpuMs,stats.gpuMs,.18):stats.gpuMs;
+        auto& history=finished->ownerView==activeView?static_cast<NativeViewHistory&>(*this):
+            inactiveViews.at(finished->ownerView);
+        history.adaptive.complete(finished->qualityTicket,stats.gpuMs);
+        if(finished->passTicket.active&&stats.gpuMs>0){
+            // Conservative projected occupancy, without a second full-screen reduction.
+            auto& area=stats.passCoverage;
+            auto ratio=[&](uint32_t n){return frame.tileCapacity?std::min(1.f,float(n)/frame.tileCapacity):1.f;};
+            if(frame.solidArea)area[PassQ::Solid]=stats.surfaceTileCapacity?float(coveredGroups)/stats.surfaceTileCapacity:1.f;
+            if(frame.oceanSet)area[PassQ::Ocean]=stats.oceanIndirect?ratio(stats.oceanTilesSubmitted):1.f;
+            if(stats.solidTilesSubmitted) {
+                const float weight=area[PassQ::Solid]/stats.solidTilesSubmitted;
+                area[PassQ::Ground]=std::max(weight*stats.solidTileClasses[0],
+                    area[PassQ::Ground]*(1.f-weight*stats.solidTileClasses[1]));
+            }
+            area[PassQ::Lighting]=std::max(area[PassQ::Solid],area[PassQ::Ground]);
+            auto& cost=stats.passCosts;
+            cost[PassQ::Ground]=float(stats.opaqueStagesMs[0]);
+            cost[PassQ::Solid]=float(stats.opaqueStagesMs[1]);
+            for(const auto& t:stats.gpuPassTimings){
+                const auto& name=t.name;
+                if(name.find("cloud")!=std::string::npos)cost[PassQ::Clouds]+=t.gpuMs;
+                else if(name.find("ocean")!=std::string::npos)cost[PassQ::Ocean]+=t.gpuMs;
+                else if(name=="target edge subpixel coverage")cost[PassQ::Solid]+=t.gpuMs;
+                else if(name.find("lighting")!=std::string::npos||name.find("shadow")!=std::string::npos||
+                        name.find("solar")!=std::string::npos||name.find("probe")!=std::string::npos)
+                    cost[PassQ::Lighting]+=t.gpuMs;
+            }
+            history.passQuality.retire(finished->passTicket,float(stats.gpuMs),cost,area);
+        }
+        if(stats.gpuMs>0.)history.filteredGpuMs=history.filteredGpuMs>0.?
+            std::lerp(history.filteredGpuMs,stats.gpuMs,.18):stats.gpuMs;
         auto result=std::move(stats);
         finished.reset();
         if(result.cpuTiming)result.cpuTiming->retireMs=clock.lap();
@@ -7740,7 +9351,13 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         if(!queued)return {};
         if(!frames[head].pending->readback)throw std::logic_error("cannot poll presentation as readback");
         const auto start=std::chrono::steady_clock::now();
-        const auto status=waitOldest(timeoutNs);
+        const auto& owner=frames[head].pending;
+        const auto ready=[timeoutNs](const auto& result){
+            return !result.valid()||result.wait_for(std::chrono::nanoseconds(timeoutNs))==std::future_status::ready;
+        };
+        if(timeoutNs!=UINT64_MAX&&(!ready(owner->packedReadback)||!ready(owner->delivery)))return {};
+        const bool worker=owner->packedReadback.valid()||owner->delivery.valid();
+        const auto status=waitOldest(worker&&timeoutNs!=UINT64_MAX?0:timeoutNs);
         if(status==VK_NOT_READY||status==VK_TIMEOUT)return {};
         if(status==VK_ERROR_DEVICE_LOST)poisoned=true;
         require(status,"poll native voxel readback");
@@ -7829,7 +9446,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         } else {
             if(temporal){
                 next.temporal=std::make_unique<NativeTemporalResolve>(adapter.physical,device,formats[0]);
-                next.temporal->resize(extent);
+                next.temporal->resize(displayExtent());
             }
             if(cloudTemporal){
                 next.cloudTemporal=std::make_unique<NativeCloudTemporal>(adapter.physical,device,formats[0]);
@@ -7861,10 +9478,14 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         clearHistory();
     }
     void clearHistory() {
+        reconstructionPhase=0;lastJitter={};
+        shadowHistory={};
         submittedShadow.reset();
         mediumContinuous=false;
         haveWaterHistory=false;
         filteredGpuMs=0.;
+        adaptive.reset();
+        passQuality.reset();
         promotionStalls=0;
         previousDraws.clear();
         previousSolidClips.clear();
@@ -7885,6 +9506,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         surfacePipeline.reset();
         for(auto& f:frames)vkDestroyDescriptorPool(device,f.tablePool,nullptr);
         tilePipeline.reset();
+        opaqueOwner.reset();maskedOwner.reset();grassOwner.reset();tileOwner.reset();
         earlyOpaquePipeline.reset();
         grassBladePipeline.reset();
         skyPipeline.reset();
@@ -7921,6 +9543,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         vkDestroyRenderPass(device,oceanPass,nullptr);
         vkDestroyRenderPass(device,overlayPass,nullptr);
         vkDestroySampler(device,linearSampler,nullptr);
+        vkDestroyDescriptorSetLayout(device,resolveTargetsLayout,nullptr);
         vkDestroySampler(device,nearestSampler,nullptr);
         vkDestroySampler(device,terrainSampler,nullptr);
         vkDestroySampler(device,terrainDetailSampler,nullptr);
@@ -7932,6 +9555,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
     VulkanAdapter adapter;
     detail::NativeVoxelSpatialIndex spatial;
     std::shared_ptr<VoxelDeviceContext> contextOwner;
+    std::unique_ptr<GpuProductChannel> productsLink;
     // Only the rendering thread accesses this list. A consumer returning
     // its last lease makes the backing buffer eligible without a callback.
     std::array<std::shared_ptr<Buffer>,2> retiredReadbacks{};
@@ -7943,7 +9567,9 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
     std::unique_ptr<VulkanComputeDispatch> chartAllocator,chartPublish;
     VkDevice device;
     DeviceMemory memory;
-    VkExtent2D extent{};
+    VkExtent2D extent{},upscaleExtent{};
+    bool upscaling() const {return upscaleExtent.width!=0;}
+    VkExtent2D displayExtent() const {return upscaling()?upscaleExtent:extent;}
     VkPhysicalDeviceProperties properties{};
     std::string name;
     std::array<FrameSlot,VoxelFrameContext::count> frames;
@@ -7962,9 +9588,19 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
     VkImageLayout scratchLayout=VK_IMAGE_LAYOUT_UNDEFINED;
     VkPipelineStageFlags colorReadStage=0;
     bool haveShadowAtlas=false;
+    bool deferredMaterials=false;
+    VkDescriptorSetLayout resolveTargetsLayout=VK_NULL_HANDLE;
+    VkPipelineLayout deferredLayout=VK_NULL_HANDLE;
+    std::array<VkPipeline,4> deferredPipelines{};
     bool solidComputeAvailable=false,solidPipelinesBanked=false,packetTrace=false;
     VkDeviceSize solidBankBytes=0;
 
+    VkFormat ownerFormat=VK_FORMAT_R32_UINT;
+    std::span<const uint32_t> visibilityShader(std::span<const uint32_t> draw,
+                                               std::span<const uint32_t> primitive) const {
+        return ownerFormat==VK_FORMAT_R32G32_UINT?primitive:draw;
+    }
+    std::unique_ptr<Image> visibilityOwners;
     std::array<std::unique_ptr<Image>,4> outputs;
     std::array<std::unique_ptr<Image>,lightingSurfaceCount> surfaceLighting;
     std::array<VkFormat,4> formats{VK_FORMAT_UNDEFINED,VK_FORMAT_R32_UINT,VK_FORMAT_R32G32B32A32_SFLOAT,depthFormat};
@@ -7972,26 +9608,28 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
     std::unique_ptr<OceanKernel> oceanKernel,solidOceanKernel;
     std::unique_ptr<VulkanGraphicsPipeline> oceanPublishPipeline;
     std::unique_ptr<OceanKernel> spectrumKernel,reflectionKernel,solidReflectionKernel;
-    std::unique_ptr<Image> oceanPixels,waveGrid,sceneLobe;
+    std::unique_ptr<Image> oceanPixels,sceneLobe;
     bool computeOcean=false;
     std::unique_ptr<Image> shadowImage,opaqueSnapshot,depthSnapshot;
     std::unique_ptr<Image> displayOverlay;
+    ContentKey residentDensity;
     std::shared_ptr<const PublishedCloudVolume> residentCloud;
     std::unique_ptr<Buffer> localCloudBuffer;
     std::unique_ptr<Image> mediumGrid;
     std::unique_ptr<VulkanComputeDispatch> mediumDispatch;
     bool mediumValid=false; // shared integrated grid layout
-    std::unique_ptr<Image> localCloudTexture,localLightTexture;
+    GpuComputedResourcePool::Lease densityHistory,brickHistory;
     std::unique_ptr<VulkanComputeDispatch> localLightDispatch,cloudBackdropDispatch;
     std::unique_ptr<Image> cloudBackdrop;
     std::array<float,4> localLightDirection{},completedLightDirection{};
     std::array<float,4> localDirtyLo{},localDirtyHi{};
     bool localDensityChanged=true,localPartial=false;
-    bool localLightValid=false,localLightDirty=false,localInView=false;
+    bool localLightDirty=false,localInView=false;
+    GpuComputedResourcePool::Lease shadowHistory;
     std::optional<ShadowSnapshot> submittedShadow,pendingShadow;
     std::array<uint32_t,3> localLightShape{};
     std::array<uint32_t,3> localCloudShape{};
-    bool localCloudFilter=false,localCloudInitialized=false,localCloudUpload=false;
+    bool localCloudFilter=false,localCloudUpload=false;
     std::unique_ptr<Buffer> skyVertices;
     std::unique_ptr<Buffer> displayPixels;
     std::array<std::unique_ptr<VulkanComputeDispatch>,2> displayCompute;
@@ -7999,6 +9637,8 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
     uint32_t idleRayFrames=0;
     std::unique_ptr<VulkanComputeDispatch> classifySurfaces,oceanBoundsDispatch;
     std::unique_ptr<Buffer> solidCells;
+    std::shared_ptr<Buffer> privateBricks;
+    std::shared_ptr<const detail::TerrainResidency> immutableTerrain;
     std::shared_ptr<Buffer> solidHits;
     detail::NativeSolidInstanceHierarchy solidInstanceHierarchy;
     std::vector<std::shared_ptr<const std::vector<uint32_t>>> solidColorSources;
@@ -8020,10 +9660,11 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
     VkDescriptorSetLayout solidReadLayout=VK_NULL_HANDLE;
     std::unique_ptr<VulkanGraphicsPipeline> surfacePipeline,skyPipeline,shadowPipeline,transparentPipeline,cloudPipeline,oceanPipeline,exhaustPipeline;
     std::unique_ptr<VulkanGraphicsPipeline> earlyOpaquePipeline,grassBladePipeline;
+    std::unique_ptr<VulkanGraphicsPipeline> opaqueOwner,maskedOwner,grassOwner,tileOwner;
     std::unique_ptr<VulkanGraphicsPipeline> opaqueShadowPipeline;
     std::unique_ptr<VulkanGraphicsPipeline> cloudTracePipeline,cloudGuidePipeline,cloudGuidedPipeline,precipitationPipeline,overlayPipeline;
-    std::array<std::unique_ptr<VulkanGraphicsPipeline>,2> classifiedSurfaces;
-    std::unique_ptr<VulkanGraphicsPipeline> solidPipeline,solidGlassPipeline,solidOceanPipeline,solidShadowPipeline;
+    std::array<std::unique_ptr<VulkanGraphicsPipeline>,3> classifiedSurfaces;
+    std::unique_ptr<VulkanGraphicsPipeline> visibilityPipeline,solidPipeline,solidGlassPipeline,solidOceanPipeline,solidShadowPipeline;
     std::unique_ptr<VulkanGraphicsPipeline> solidEdgePipeline,solidOpaqueEdgePipeline;
     std::unique_ptr<Buffer> edgeIntersections;
     bool lastEdgeCached=false;
@@ -8063,8 +9704,6 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
     std::map<ContentKey,Promotion> promotions;
     std::unordered_map<const NativeGeometryPage*,std::pair<std::weak_ptr<const NativeGeometryPage>,GeometryReference>> geometryReferences;
     std::unordered_map<const NativeTexturePage*,std::pair<std::weak_ptr<const NativeTexturePage>,ContentKey>> textureReferences;
-    double filteredGpuMs=0.;
-    uint32_t promotionStalls=0;
     uint64_t serial=0,activeView=0;
     std::map<uint64_t,NativeViewHistory> inactiveViews;
     std::unique_ptr<NativeVoxelPresentation> presentation;
@@ -8077,8 +9716,8 @@ NativeVoxelRenderer::NativeVoxelRenderer(VkExtent2D extent,float expectedExposur
     :NativeVoxelRenderer(extent,VoxelDeviceContext::defaultInstance(),{},expectedExposure) {}
 NativeVoxelRenderer::NativeVoxelRenderer(VkExtent2D extent,std::shared_ptr<VulkanInstance> instance,
     std::shared_ptr<VulkanSurface> surface,float expectedExposure):impl_(std::make_unique<Impl>(extent,std::move(instance),std::move(surface),expectedExposure)) {}
-NativeVoxelRenderer::NativeVoxelRenderer(VkExtent2D extent,DisplayWorker)
-    :impl_(std::make_unique<Impl>(extent,VoxelDeviceContext::defaultInstance(),nullptr,1.f,VulkanWorkload::Display)) {}
+NativeVoxelRenderer::NativeVoxelRenderer(VkExtent2D extent,DisplayWorker worker)
+    :impl_(std::make_unique<Impl>(extent,VoxelDeviceContext::defaultInstance(),nullptr,1.f,VulkanWorkload::Display,worker.presentationExtent)) {}
 NativeVoxelRenderer::~NativeVoxelRenderer()=default;
 
 NativeVoxelFrame NativeVoxelRenderer::render(const NativeVoxelScene& scene,const NativeVoxelView& view,NativeVoxelReadback readbackMode) {
@@ -8091,6 +9730,16 @@ std::shared_future<NativeDisplayCompletion> NativeVoxelRenderer::displayCompleti
 
 void NativeVoxelRenderer::enqueue(const NativeVoxelScene& scene,const NativeVoxelView& view,NativeVoxelReadback mode) {
     impl_->enqueue(scene,view,mode);
+}
+void NativeVoxelRenderer::enqueuePipelined(const NativeVoxelScene& scene,const NativeVoxelView& view,
+                                             NativeVoxelReadback mode,const CompletionSink& sink) {
+    if(impl_->queued&&!impl_->frames[impl_->head].pending->readback)impl_->finishPresentation();
+    impl_->submitFrame(scene,view,mode,false,{},{},sink);
+}
+void NativeVoxelRenderer::enqueueDisplay(const NativeVoxelScene& scene,const NativeVoxelView& view,
+                                         DisplaySelection& selection,const CompletionSink& sink) {
+    if(impl_->queued&&!impl_->frames[impl_->head].pending->readback)impl_->finishPresentation();
+    impl_->submitFrame(scene,view,NativeVoxelReadback::DisplayRgba8,false,{},{},sink,&selection);
 }
 std::shared_ptr<ExternalDisplayBuffer> NativeVoxelRenderer::createExternalDisplay() {
     if(!impl_->solidComputeAvailable||std::endian::native!=std::endian::little||
@@ -8141,6 +9790,18 @@ uint64_t NativeVoxelRenderer::terrainImageryBudgetBytes() const {
     return context.allocator.pageBudget(context.viewCount.load())*3/8;
 }
 
+void NativeVoxelRenderer::connectProducts(int socket,bool publisher) {
+    if(impl_->queued)throw std::logic_error("drain GPU queue before reconnect");
+    impl_->productsLink=socket<0?nullptr:std::make_unique<GpuProductChannel>(socket,publisher);
+}
+void NativeVoxelRenderer::prewarmProducts() {
+    if(!impl_->contextOwner->computed.stats().budget)return;
+    PreparedFrame seed;
+    NativeVoxelFrame stats;
+    impl_->prepareOpticalTables(seed,stats);
+    seed.airColumns.submitted();
+    seed.scattering.submitted();
+}
 foundation::DeviceId NativeVoxelRenderer::deviceId() const {return impl_->contextOwner->deviceId();}
 const std::string& NativeVoxelRenderer::deviceName() const {return impl_->name;}
 

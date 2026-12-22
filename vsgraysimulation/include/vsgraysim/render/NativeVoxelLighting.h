@@ -32,7 +32,7 @@ struct NativeVoxelLightingStats {
     // lighting budget.  This is a streaming fallback, not a physics change.
     uint32_t pendingGeometry=0; // CPU lighting only, GPU draw remains available
     uint32_t deferredGeometry=0, deferredTriangles=0;
-    uint32_t sharedProbes=0;
+    uint32_t sharedProbes=0,terrainProbesReused=0;
     uint32_t invalidatedProbes=0, refreshedProbes=0, residentProbes=0, pendingProbes=0;
 };
 
@@ -46,6 +46,8 @@ public:
     // The caller supplies the same validated snapshot used for GPU drawing.
     // Output holds one entry per scene.draws in the same order until update.
     void update(const NativeVoxelScene&,const NativeVoxelView&);
+    // Only the hybrid renderer resolves facade microgeometry in screen space.
+    void update(const NativeVoxelScene&,const NativeVoxelView&,bool screenRelief);
     std::span<const NativeDrawLighting> draws() const;
     const NativeVoxelLightingStats& stats() const;
     void reset();

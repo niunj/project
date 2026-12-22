@@ -8,31 +8,49 @@
 // one of the four 8x8 quadrants, Y indexes a non-empty water tile.
 layout(local_size_x=8,local_size_y=8) in;
 layout(std430,binding=0) readonly buffer Primary {NativePackedSolidHit hits[];};
-layout(std430,binding=1) buffer Output {uvec4 draw[5];float tiles[];};
+layout(std430,binding=1) buffer Output {uvec4 draw[8];float tiles[];};
 layout(push_constant) uniform Params {uvec2 groups; uint base; uint sea;} pc;
+
+// Allocate at most four children per parent. Dense homogeneous parents
+// retain one draw. Split silhouettes without shading three empty quadrants.
+void emitSurface(uint flags,uint capacity,uvec2 pixel,float side) {
+    uint material=flags&12u;
+    uint bucket=material==4u?0u:material==8u?1u:2u;
+    uint header=bucket==0u?0u:bucket+1u;
+    // Keep the dispatch ABI independent of VkDrawIndirectCommand.firstVertex.
+    atomicAdd(draw[5u+bucket].y,1u);
+    uint base=3u*(bucket*capacity*4u+atomicAdd(draw[header].y,1u));
+    tiles[base]=float(pixel.x);
+    tiles[base+1u]=float(pixel.y);
+    tiles[base+2u]=side;
+}
 
 void main() {
     uvec2 origin=gl_GlobalInvocationID.xy*2u;
     if(any(greaterThanEqual(origin,pc.groups)))return;
-    uint flags=0u;
+    uvec4 children=uvec4(0);
+    uint flags=0u,occupied=0u;
     for(uint i=0u;i<4u;++i) {
         uvec2 p=origin+uvec2(i&1u,i>>1u);
-        if(all(lessThan(p,pc.groups)))flags|=hits[pc.base+p.y*pc.groups.x+p.x].surface;
+        if(all(lessThan(p,pc.groups)))children[i]=hits[pc.base+p.y*pc.groups.x+p.x].surface;
+        flags|=children[i];
+        occupied+=children[i]&1u;
     }
     uint capacity=((pc.groups.x+1u)/2u)*((pc.groups.y+1u)/2u);
-    if((flags&1u)!=0u) {
-        uint material=flags&12u;
-        uint bucket=material==4u?0u:material==8u?1u:2u;
-        uint header=bucket==0u?0u:bucket+1u;
-        uint base=3u*(bucket*capacity+atomicAdd(draw[header].y,1u));
-        tiles[base]=float(origin.x*8u);
-        tiles[base+1u]=float(origin.y*8u);
-        tiles[base+2u]=16.;
+    if(occupied!=0u) {
+        if(occupied==4u&&(flags&12u)!=12u)emitSurface(flags,capacity,origin*8u,16.);
+        else for(uint i=0u;i<4u;++i) {
+            if((children[i]&1u)!=0u)
+                emitSurface(children[i],capacity,(origin+uvec2(i&1u,i>>1u))*8u,8.);
+        }
+        // The dispatch padding counts covered 8x8 groups, independent of the
+        // number of indirect commands. No change to water dispatch dimensions.
+        atomicAdd(draw[4].w,occupied);
     }
     if((flags&2u)!=0u&&pc.sea!=0u) {
         uint index=atomicAdd(draw[1].y,1u);
         if(pc.sea==2u) {
-            uint base=3u*(3u*capacity+index);
+            uint base=3u*(12u*capacity+index);
             tiles[base]=float(origin.x*8u);
             tiles[base+1u]=float(origin.y*8u);
             tiles[base+2u]=16.;

@@ -37,14 +37,14 @@ vec3 nativeGroundDetail(vec2 coordinate,float scale,float footprint) {
 vec3 nativeMeadowWave(vec2 root,float footprint) {
     float envelope=1.-smoothstep(.38,1.85,footprint);
     if(envelope<=0.)return vec3(0);
-    vec2 bend=grassWindBend(voxelFrame.grassWind,root,.5,1.);
+    vec2 bend=grassWindBend(voxelFrame.grassWind,voxelFrame.grassBasis,root,.5,1.);
     // The two bands represent small fans and larger patches. Resolve lit
     // tips separately from sheltered hollows as the blade geometry recedes.
     vec3 tuft=nativeGroundDetail(root-.12*bend,.41,footprint);
     const mat2 turn=mat2(.8,-.6,.6,.8);
     vec2 centre=turn*(root-bend*(.046+.055*tuft.x));
     vec3 fans=nativeGroundDetail(centre,.137,footprint);
-    float lay=length(bend)-.54*length(voxelFrame.grassWind.xy);
+    float lay=length(bend)-.54*voxelFrame.grassBasis.z;
     vec2 tilt=bend*(.44+.27*tuft.x);
     float ripple=.43*lay+.24*tuft.x+.44*fans.x;
     vec2 slope=.17*tuft.yz+.28*(transpose(turn)*fans.yz);
@@ -343,9 +343,160 @@ void nativeNaturalGroundRelief(vec3 position,vec3 face,float footprint,float soi
     surface.x*=1.0-rock*clamp(.038-.18*tone,.0,.13);
 }
 
+// A DEM and a nadir photo do not measure vertical faces. Fade the stretched
+// photo into a world-space rock field as the projection becomes singular.
+// Coarse relief and its gradients use the same filtered signal at tile edges.
+float nativeBiomeMaterial(vec3 p,vec3 face,vec3 up,float pixel,vec4 weights,bool hasSurveyAtlas,bool modeled,
+                          inout vec3 base,inout vec3 surface,inout vec3 normal,inout float meanLength) {
+    float grade=clamp(dot(face,up),0.,1.);
+    float cliff=1.-smoothstep(.31,.82,grade);
+    float glacial=weights.g*smoothstep(.015,.16,base.b-base.r);
+    float rock=max(weights.b,cliff*(1.-.68*weights.g))*(1.-.84*glacial);
+    float snow=weights.g*(1.-.72*cliff*(1.-glacial));
+    float sand=weights.r*(1.-rock);
+    float green=weights.a*(1.-cliff);
+    surface=vec3(1.,.76+.13*green+.09*sand,0.);
+    vec3 bump=vec3(0.);
+    if(rock>.01) {
+        vec2 along=vec2(.82*p.x+.57*p.z,p.y);
+        vec3 mass=nativeGroundDetail(along,12.,pixel);
+        vec3 crossBed=nativeGroundDetail(vec2(.57*p.x-.82*p.z,p.y+.4*along.x),4.1,pixel);
+        vec3 bed=nativeGroundDetail(vec2(along.x*.74,p.y+mass.x*2.5+.23*along.x+crossBed.x),2.2,pixel);
+        vec3 fracture=nativeGroundDetail(vec2(p.x-.68*p.z,p.y)+vec2(bed.x,crossBed.x),.71,pixel);
+        float value=dot(base,vec3(.2126,.7152,.0722));
+        vec3 stone=vec3(1.,.987,.953)*(.078+.22*min(.48,value));
+        // Vertical walls have almost no plan-view texture footprint.
+        // Break the orthophoto streaks with joints in cliff coordinates.
+        vec3 joint=groundJoint((along+vec2(1.7*crossBed.x,2.4*mass.x))*vec2(.48,.83),pixel);
+        float exposed=cliff*rock;
+        // Limit how much nadir colour can leak onto a vertical face.
+        // Blend two independent vertical projections in the local chart.
+        float axis=face.x*face.x/max(.0001,dot(face.xz,face.xz));
+        vec3 sx=nativeGroundDetail(p.zy*vec2(.74,1.)+crossBed.x,2.6,pixel);
+        vec3 sz=nativeGroundDetail(p.xy*vec2(.89,1.)+mass.x,2.2,pixel);
+        float cleft=mix(sz.x,sx.x,axis);
+        base=mix(base,stone*(1.+.33*joint.x+.48*cleft),exposed);
+        bump+=.21*exposed*mix(vec3(sz.y,sz.z,0.),vec3(0.,sx.z,sx.y),axis);
+        bump+=.15*exposed*vec3(.82*joint.y,joint.z,.57*joint.y);
+        base*=1.+rock*(.35*mass.x+.22*bed.x+.23*fracture.x+.28*crossBed.x);
+        bump+=rock*(.15*vec3(.82*mass.y,mass.z,.57*mass.y)+
+              .14*vec3(.57*crossBed.y,crossBed.z,-.82*crossBed.y)+
+              .14*vec3(.61*bed.y,bed.z,.42*bed.y)+.12*vec3(fracture.y,fracture.z,-.68*fracture.y));
+        nativeNaturalGroundRelief(p,face,pixel,0.,rock,vec3(0),vec3(0),base,surface,bump);
+    }
+    if(sand>.01) {
+        // Elongated wind ripples, phase-warped with a band-limited crest field.
+        // The prevailing direction is fixed in the chart. A change in the
+        // current gust must not rotate existing ripples around the origin.
+        vec2 wind=vec2(.8,.6);
+        vec2 q=vec2(dot(p.xz,wind),dot(p.xz,vec2(-wind.y,wind.x)));
+        vec3 drift=nativeGroundDetail(q,9.,pixel);
+        vec3 scallop=nativeGroundDetail(q*vec2(1.,.36)+drift.x,1.8,pixel);
+        vec2 warped=q+vec2(1.15*drift.x+.32*scallop.x,.62*drift.x);
+        vec3 ripple=nativeGroundDetail(warped*vec2(1.,.17),.155,pixel);
+        vec3 broken=nativeGroundDetail(vec2(warped.x+.26*warped.y,.31*warped.y),.108,pixel);
+        float ridge=mix(ripple.x,broken.x,smoothstep(-.36,.38,scallop.x));
+        // Wind sorts sand into short, discontinuous, overlapping crests.
+        // Fade the periodic lobe before its narrow lee side becomes subpixel.
+        float phase=26.*warped.x+1.3*broken.x;
+        float patchWeight=smoothstep(-.39,.21,drift.x+.52*scallop.x)*(1.-smoothstep(.024,.078,pixel));
+        float crest=patchWeight*(cos(phase)+.28*cos(2.*phase+.8));
+        if(modeled) {
+            // Cross-dune transport folds around terrain. Use a continuous
+            // height signal instead of scattering independent sand meshes.
+            vec3 gust=nativeGroundDetail(q*vec2(.65,1.12),3.6,pixel);
+            vec3 slip=nativeGroundDetail(q*vec2(.6,.24)+scallop.x,1.45,pixel);
+            float trail=warped.x+.62*gust.x+.25*slip.x+.28*p.y;
+            float windward=clamp(.6+dot(face.xz,wind),0.,1.);
+            float breakUp=smoothstep(-.35,.29,scallop.x+.6*gust.x);
+            float secondary=cos(18.*trail+3.2*slip.x+.8*q.y);
+            float primary=cos(25.*trail+1.6*ripple.x);
+            crest=mix(primary+.23*cos(50.*trail+.6),secondary,breakUp)
+                *(.48+.52*windward)*(1.-smoothstep(.022,.102,pixel));
+            base*=1.+sand*(.15*slip.x+.14*gust.x+.052*crest);
+            bump.xz+=sand*.064*vec2(-wind.y,wind.x)*crest*(gust.z+slip.z);
+        }
+        vec3 grit=nativeGroundDetail(p.xz,.038,pixel);
+        base*=mix(vec3(1),vec3(1.08,1.,.88),sand)*(1.+sand*(.105*drift.x+.092*scallop.x+.045*ridge+.023*crest+.14*grit.x));
+        bump.xz+=sand*(wind*(.037*ripple.y+.025*broken.y+.039*scallop.y+.074*crest)+.046*grit.yz);
+    }
+    if(snow>.01) {
+        vec3 drift=nativeGroundDetail(p.xz+vec2(.15,.26)*p.y,5.7,pixel);
+        vec3 grain=nativeGroundDetail(p.xz+drift.x,.55,pixel);
+        float ice=smoothstep(.015,.18,base.b-base.r)*(1.-smoothstep(.72,.96,grade));
+        vec3 firn=mix(vec3(.77,.835,.90),vec3(.23,.49,.62),ice);
+        base=mix(base,firn,.35*snow)*(1.+snow*(.093*drift.x+.065*grain.x));
+        surface.y=mix(surface.y,mix(.83,.32,ice),snow);
+        bump.xz+=snow*(.068*drift.yz+.052*grain.yz);
+        if(modeled) {
+            // Strata follow the face through ice cuts and steep firn slopes.
+            vec2 section=vec2(.72*p.x-.69*p.z,p.y+.23*p.x+.18*p.z);
+            vec3 layers=nativeGroundDetail(section*vec2(.22,1.)+drift.x*1.3,1.42,pixel);
+            vec3 crust=nativeGroundDetail(section*vec2(.48,1.)+layers.x,.31,pixel);
+            float streak=snow*(.31+.69*max(cliff,ice));
+            base*=1.+streak*(.33*layers.x+.25*crust.x);
+            bump+=streak*vec3(.12*layers.y,.17*layers.z+.08*crust.z,-.11*layers.y);
+        }
+    }
+    if(green>.01) {
+        vec3 leaves=nativeGroundDetail(p.xz,.73,pixel);
+        base*=1.+green*.25*leaves.x;
+        bump.xz+=green*.12*leaves.yz;
+        if(modeled&&pixel<.64) {
+            vec3 duff=nativeGroundDetail(p.xz+leaves.x*.13,1.55,pixel);
+            vec3 debris=nativeGroundDetail(p.xz*vec2(.72,1.)+duff.x*.16,.18,pixel);
+            float amount=green*(1.-smoothstep(.18,.64,pixel));
+            float dry=smoothstep(.07,.48,duff.x+.18*debris.x);
+            base*=mix(vec3(1.),vec3(1.17,.91,.71),amount*dry)
+                  *(1.+amount*(.33*duff.x+.28*debris.x));
+            bump.xz+=amount*(.1*duff.yz+.083*debris.yz);
+        }
+    }
+#ifdef NATIVE_VOXEL_SURVEY_DETAIL_GLSL
+    if(hasSurveyAtlas) {
+        float bare=(1.-green)*(1.-snow)*(1.-rock)*(1.-sand);
+        float luma=dot(base,vec3(.2126,.7152,.0722));
+        float spread=max(max(base.r,base.g),base.b)-min(min(base.r,base.g),base.b);
+        float pavement=bare*(1.-smoothstep(.15,.43,spread/max(.06,luma)))*smoothstep(.90,.996,grade);
+        float concrete=pavement*smoothstep(.15,.34,luma);
+        vec3 macroBump=bump;
+        surveyRelief(p,face,pixel,rock,clamp(bare-pavement+.17*sand,0.,1.),pavement-concrete,
+                     concrete,green,0.,base,surface,bump);
+        if(bare>.02&&pixel<.42) {
+            // The aggregate must fade before individual normals sparkle at
+            // grazing angles. Retain the broader, metre-scale tonal variation.
+            vec3 grain=bump-macroBump;
+            bump-=grain*bare*(1.-.54*inversesqrt(1.+12.*dot(grain,grain)));
+            surface.y=mix(surface.y,max(surface.y,.79),bare);
+            float weight=bare*(1.-smoothstep(.12,.42,pixel));
+            vec4 gravel=surveyLayer(p.xz,vec2(0,1),10.4,pixel);
+            vec4 cement=surveyLayer(p.xz,vec2(1),8.5,pixel);
+            vec4 grit=mix(gravel,cement,concrete);
+            base*=1.+weight*clamp(grit.r*1.32,-.27,.25);
+        }
+        if(rock>.05&&pixel<.48) {
+            // Resolve strata at an intermediate scale after the grain mip fades.
+            vec3 w=pow(abs(face),vec3(4.));
+            w/=max(.001,w.x+w.y+w.z);
+            vec4 a=surveyLayer(p.zy+vec2(3.7,1.2),vec2(0),19.,pixel);
+            vec4 b=surveyLayer(p.xy,vec2(0),16.,pixel);
+            float k=rock*(1.-smoothstep(.12,.48,pixel));
+            base*=1.+k*clamp(1.6*(w.x*a.r+w.z*b.r),-.46,.49);
+            bump-=.46*k*(vec3(0.,a.b,a.g)*w.x+vec3(b.g,b.b,0.)*w.z);
+        }
+    }
+#endif
+    bump*=voxelFrame.groundResponse.y;
+    normal=nativeUnit(normal-bump+face*dot(face,bump),face);
+    meanLength=min(meanLength,1.-.04*rock*smoothstep(.10,.60,pixel));
+    nativeWetShore(p,pixel,green,1.,base,surface);
+    return nativeWeatherCoating(p,face,up,pixel,green,1.,vec2(0.),base,surface,normal);
+}
+
+#ifndef NATIVE_SOLID_COMPUTE
 float nativeSurveyGroundMaterial(vec3 position,vec3 face,vec3 up,vec2 dx,vec2 dy,vec4 profile,
                                   uint profileVersion,vec3 viewDirection,vec3 clearance,float natural,
-                                  float surfaceFootprint,
+                                  float surfaceFootprint,vec4 standChart,
                                   inout vec3 base,inout vec3 surface,inout vec3 normal,inout float meanLength) {
     // A grazing pixel can be long along the road while still resolving
     // transverse grain. Retain one additional octave for that footprint.
@@ -380,6 +531,16 @@ float nativeSurveyGroundMaterial(vec3 position,vec3 face,vec3 up,vec2 dx,vec2 dy
     float coarse=1.0-smoothstep(.030,.095,footprint);
     vec2 bump=block.yz*(.043+.055*grass)+chip.yz*(.085+.07*asphalt+.14*grass-.047*concrete)
               +fine.yz*coarse*(.075+.11*asphalt+.09*grass-.041*concrete);
+    if(voxelFrame.waterCounts.y>=2u&&footprint<.19){
+        // Infill the scale gap between survey blocks and aggregate. Do not
+        // bake directional lighting into the aerial colour or repaint markings.
+        float exposed=(1.-grass)*(1.-paint);
+        vec3 aggregate=nativeGroundDetail(chart+block.x*.052,.26,footprint);
+        vec3 mineral=nativeGroundDetail(chart+aggregate.x*.018,.042,footprint);
+        bump+=exposed*(.061*aggregate.yz+.043*mineral.yz);
+        base*=1.+exposed*(.101*aggregate.x+.086*mineral.x);
+        surface.y=clamp(surface.y+exposed*(.066*mineral.x-.055*aggregate.x),0.,1.);
+    }
     bump*=1.0-.65*paint;
     if(profileVersion>=2u) {
         // Asphalt gets surface relief at a different scale from the original
@@ -435,10 +596,59 @@ float nativeSurveyGroundMaterial(vec3 position,vec3 face,vec3 up,vec2 dx,vec2 dy
     if(profileVersion==5u) {
         surveyRelief(position,face,surfaceFootprint,rock,soil,asphalt,concrete,grass,paint,base,surface,tangentBump);
         procedural=smoothstep(.018,.079,surfaceFootprint);
+        if(standChart.x>0.&&surfaceFootprint<1.25&&textureSize(emissiveMap,0).y*2==textureSize(emissiveMap,0).x*5) {
+            vec2 address=position.xz*standChart.xy+standChart.zw;
+            if(all(greaterThan(address,vec2(.001,.801)))&&all(lessThan(address,vec2(.999)))) {
+                vec4 forest=textureLod(emissiveMap,address,0.);
+                float path=smoothstep(.04,.36,min(clearance.x,clearance.y))*
+                    (1.-clamp(asphalt+concrete+paint+rock,0.,1.));
+                float cover=forest.r*path*(1.-smoothstep(.44,1.25,surfaceFootprint));
+                if(cover>.004) {
+                    vec3 pocket=nativeGroundDetail(chart,.59,footprint);
+                    float edge=clamp(cover+cover*(1.-cover)*pocket.x*1.38,0.,1.);
+                    vec3 pigment=mix(vec3(.088,.058,.027),vec3(.073,.041,.018),forest.b);
+                    float micro=1.-smoothstep(.011,.064,surfaceFootprint);
+                    vec4 duff=surveyLayer(chart,vec2(1,3),3.15,surfaceFootprint);
+                    vec4 under=surveyLayer(vec2(-chart.y,chart.x)+.31,vec2(0,2),1.3,surfaceFootprint);
+                    under.gb=vec2(under.b,-under.g);
+                    vec4 soilBed=mix(duff,under,clamp(.19+.38*forest.b+.22*pocket.x,.08,.73));
+                    // A short parallax step on the residual. Clamp grazing
+                    // incidence and never offset a surveyed road or wall UV.
+                    vec2 parallax=viewDirection.xz*(soilBed.r*.024*micro/max(.36,abs(viewDirection.y)));
+                    vec4 top=surveyLayer(chart+parallax,vec2(1,3),3.15,surfaceFootprint);
+                    soilBed=mix(soilBed,top,.42*micro);
+                    float fall=clamp(.29*pocket.x+micro*1.83*soilBed.r,-.60,.78);
+                    base=mix(base,mix(base,pigment,.64)*(1.+fall),edge);
+                    surface.x*=1.-edge*(.19*forest.g+.15*forest.a);
+                    surface.y=mix(surface.y,clamp(soilBed.a,.63,.98),edge*.77);
+                    tangentBump.xz-=edge*(.11*pocket.yz+micro*.87*soilBed.gb);
+                }
+            }
+        }
     }
 #endif
     if(max(soil,rock)*procedural>.01)nativeNaturalGroundRelief(position,face,surfaceFootprint,soil*procedural,rock*procedural,chip,fine,
         base,surface,tangentBump);
+    // Short, crossing fibres in the thatch between stems. Derive slopes
+    // from the same height as the cavity term, with the chain rule for the
+    // two anisotropic charts. Keep survey hardscape and rock untouched.
+    float organic=clamp(grass+.58*soil,0.,1.)*(1.-max(rock,max(concrete,asphalt)));
+    organic*=smoothstep(.03,.26,min(clearance.x,clearance.y))*(1.-smoothstep(.008,.033,surfaceFootprint));
+    if(organic>.01) {
+        const mat2 warp=mat2(.8,.6,-.6,.8);
+        const mat2 crossWarp=mat2(-.28,.96,-.96,-.28);
+        vec2 stretch=vec2(1.,.23);
+        vec3 a=nativeGroundDetail(stretch*(warp*chart)+vec2(2.8,-5.),.014,surfaceFootprint);
+        vec3 b=nativeGroundDetail(stretch*(crossWarp*chart),.022,surfaceFootprint);
+        float mixA=smoothstep(-.26,.26,block.x+.31*chip.x);
+        vec2 slope=mix(transpose(crossWarp)*(b.yz*stretch),transpose(warp)*(a.yz*stretch),mixA);
+        float bed=mix(b.x,a.x,mixA);
+        float recess=1.-smoothstep(-.37,.04,bed);
+        tangentBump+=vec3(slope.x,0,slope.y)*(.31*organic);
+        surface.x*=1.-.29*organic*recess;
+        surface.y=mix(surface.y,.94,organic*recess);
+        base*=1.+organic*(.43*bed+smoothstep(.19,.47,bed)*vec3(.24,.081,-.079));
+    }
     tangentBump*=voxelFrame.groundResponse.y;
     normal=nativeUnit(normal-tangentBump+face*dot(tangentBump,face),face);
     base*=1.0+(1.0-.84*paint)*(block.x*(.086+.125*grass)+
@@ -449,4 +659,5 @@ float nativeSurveyGroundMaterial(vec3 position,vec3 face,vec3 up,vec2 dx,vec2 dy
     return nativeWeatherCoating(position,face,up,footprint,grass,1.0,vec2(0,.30*(1.0-profile.a)),base,surface,normal);
 }
 
+#endif
 #endif

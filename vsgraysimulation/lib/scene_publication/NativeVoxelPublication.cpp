@@ -603,7 +603,8 @@ const render::NativeVoxelScene& NativeVoxelPublication::update(VoxelSceneSnapsho
         while(selected!=wanted.end()&&*selected<id)++selected;
         if(selected==wanted.end())break;
         if(*selected!=id||!object.volume)continue;
-        if(!state.snapshot&&wanted.size()>=8&&object.volume->cellCount()<=262144) {
+        const bool localDetail=id!=selectedSolid&&detail::hasLocalDisplayRegion(object);
+        if(!localDetail&&!state.snapshot&&wanted.size()>=8&&object.volume->cellCount()<=262144) {
             initialSolids.push_back({&object,candidate.solids.size(),{}});
             candidate.solids.emplace_back();
             continue;
@@ -618,6 +619,11 @@ const render::NativeVoxelScene& NativeVoxelPublication::update(VoxelSceneSnapsho
         // Section coordinates refer to the authoritative cell lattice.
         candidate.solids.push_back(detail::publishSolid(object,displayPose(object,*next,candidate.weather),old,
             previous!=state.scene.solids.end()&&previous->object==id?&*previous:nullptr,stats,id!=selectedSolid));
+        if(localDetail) {
+            const auto inner=previous!=state.scene.solids.end()&&previous->object==id?std::next(previous):state.scene.solids.end();
+            candidate.solids.push_back(detail::publishSolid(object,candidate.solids.back().pose,old,
+                inner!=state.scene.solids.end()&&inner->object==id?&*inner:nullptr,stats,true,true));
+        }
     }
     if(!initialSolids.empty()) {
         // Terrain and building costs differ by orders of magnitude. Claim

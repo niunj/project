@@ -4,6 +4,7 @@
 #include <vsgraysim/model_sdk/SceneModel.h>
 #include <vsgraysim/model_packages/equipment/sonar/DepthSounder.h>
 #include <map>
+#include <vsgraysim/model_packages/equipment/maritime_radar/PreviewWaveform.h>
 #include <optional>
 namespace vsgraysim::earth {
 // A configured physical sensor, separate from vehicle/console appearance.
@@ -32,6 +33,8 @@ struct VoxelEquipmentSpec {
     std::optional<Visual> visual;
     std::string mountObject; // optional object-local rigid mount, follows fragments only by explicit id
     std::string mountId;     // optional named platform-local frame
+    model_packages::PreviewWaveform previewWaveform;
+    std::string referenceObject; // explicit truth-assisted line of sight, never a measured track
 };
 rockyenv::sensor::GpuAperture voxelEquipmentAperture(const VoxelEquipmentSpec&,const VoxelSceneSnapshot&);
 struct VoxelEquipmentPlatform {
@@ -66,6 +69,7 @@ public:
     VoxelEquipmentRuntime(VoxelScene&,VoxelEquipmentConfig,rockyenv::sensor::SensorDevicePtr sharedDevice=nullptr,bool startOnline=true);
     VoxelEquipmentRuntime(VoxelSceneReader,VoxelEquipmentConfig,rockyenv::sensor::SensorDevicePtr sharedDevice=nullptr,bool startOnline=true);
     ~VoxelEquipmentRuntime();
+    void retune(const VoxelEquipmentSpec&);
     void advanceMeasurements(); // caller advances scene once; no independent display/sensor worlds
     struct Statistics {uint64_t published=0,rejectedWindows=0;double sensorMs=0;rockyenv::sensor::GpuSensorRuntime::Statistics gpu;};
     Statistics statistics()const;

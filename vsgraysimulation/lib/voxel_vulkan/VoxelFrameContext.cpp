@@ -5,7 +5,8 @@ thread_local uint32_t VoxelFrameContext::index=0;
 thread_local VoxelFrameContext* VoxelFrameContext::last=nullptr;
 VoxelFrameContext::Recording::Recording(uint32_t i,VoxelFrameContext* f):saved(index),previous(last){index=i;last=f;}
 VoxelFrameContext::Recording::~Recording(){index=saved;last=previous;}
-void VoxelFrameContext::initialize(VkDevice dev,uint32_t family,uint32_t transferFamily) {
+void VoxelFrameContext::initialize(VkDevice dev,uint32_t family,uint32_t transferFamily,bool timeline) {
+    timelineEnabled=timeline;
     device=dev;
     VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pool.flags=VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
@@ -22,7 +23,8 @@ void VoxelFrameContext::initialize(VkDevice dev,uint32_t family,uint32_t transfe
         throw std::runtime_error("allocate voxel frame commands");
     if(transferFamily!=VK_QUEUE_FAMILY_IGNORED&&transferFamily!=family) {
         pool.queueFamilyIndex=transferFamily;
-        VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,nullptr,VK_SEMAPHORE_TYPE_TIMELINE,0};
+        VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,timelineEnabled?&type:nullptr};
         if(vkCreateCommandPool(device,&pool,nullptr,&transferPool)!=VK_SUCCESS||
            vkCreateSemaphore(device,&semaphore,nullptr,&transferReady)!=VK_SUCCESS)
             throw std::runtime_error("create voxel transfer arena");
@@ -35,7 +37,8 @@ void VoxelFrameContext::initializeCompute(uint32_t family) {
     VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pool.flags=VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
     pool.queueFamilyIndex=family;
-    VkSemaphoreCreateInfo sem{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,nullptr,VK_SEMAPHORE_TYPE_TIMELINE,0};
+    VkSemaphoreCreateInfo sem{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,timelineEnabled?&type:nullptr};
     if(vkCreateCommandPool(device,&pool,nullptr,&computePool)!=VK_SUCCESS||
        vkCreateSemaphore(device,&sem,nullptr,&computeReady)!=VK_SUCCESS)
         throw std::runtime_error("create async compute arena");
@@ -45,6 +48,20 @@ void VoxelFrameContext::initializeCompute(uint32_t family) {
     info.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     if(vkAllocateCommandBuffers(device,&info,&computeCommand)!=VK_SUCCESS)
         throw std::runtime_error("allocate async compute commands");
+}
+VkSubmitInfo VoxelFrameContext::QueueValues::bind(VkSubmitInfo batch,const VoxelFrameContext& slot) {
+    if(!slot.timelineEnabled||(!batch.waitSemaphoreCount&&!batch.signalSemaphoreCount))return batch;
+    auto value=[&](VkSemaphore handle){
+        return handle&&(handle==slot.transferReady||handle==slot.computeReady)?slot.queueEpoch:uint64_t(0);
+    };
+    waits.resize(batch.waitSemaphoreCount);
+    signals.resize(batch.signalSemaphoreCount);
+    for(unsigned i=0;i<waits.size();++i)waits[i]=value(batch.pWaitSemaphores[i]);
+    for(unsigned i=0;i<signals.size();++i)signals[i]=value(batch.pSignalSemaphores[i]);
+    info={VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,batch.pNext,
+          batch.waitSemaphoreCount,waits.data(),batch.signalSemaphoreCount,signals.data()};
+    batch.pNext=&info;
+    return batch;
 }
 VkResult VoxelFrameContext::wait(uint64_t timeout) {
     if(!active)return VK_SUCCESS;

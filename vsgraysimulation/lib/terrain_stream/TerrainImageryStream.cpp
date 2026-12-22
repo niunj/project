@@ -1,4 +1,10 @@
+#include <vsgraysim/engine/ComputedResources.h>
+#include <vsgraysim/scene_runtime/NativeContentKey.h>
 #include "GroundDetails.h"
+#include "ProceduralLayer.h"
+#include "FacadeRelief.h"
+#include <bit>
+#include <vsgraysim/terrain_runtime/SurveyRing.h>
 #include <vsgraysim/vegetation_runtime/TreePart.h>
 #include <vsgraysim/terrain_runtime/TerrainRuntime.h>
 #include <vsgraysim/terrain/TerrainImageryStream.h>
@@ -10,6 +16,7 @@
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
 #define STBI_MAX_DIMENSIONS 4096
 #include <stb_image.h>
 #include <nlohmann/json.hpp>
@@ -18,6 +25,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <future>
 #include <map>
@@ -40,7 +48,12 @@ constexpr unsigned mediumTier=1,detailTier=2,highTier=3;
 
 // Shared only by siblings forked from the same immutable manifest.
 // Do not retain a decoded page after every camera has evicted it.
+using DecodeJob=std::shared_future<Texture>;
 struct DecodedPage {
+    // Submission never waits for the decoder holding mutex. The last
+    // interested camera releases the result when it consumes its future.
+    std::mutex submission;
+    std::weak_ptr<DecodeJob> job;
     std::mutex mutex;
     std::weak_ptr<const NativeTexturePage> texture;
 };
@@ -51,13 +64,15 @@ struct ImageSource {
     uint64_t bytes() const {return uint64_t(width)*height*4u;}
 };
 
-ImageSource inspect(std::filesystem::path path) {
+ImageSource inspect(std::filesystem::path path,bool requireAlpha=false) {
     int width=0,height=0,channels=0;
     const auto filename=path.string();
     if(!stbi_info(filename.c_str(),&width,&height,&channels)||width<2||height<2||
        width>STBI_MAX_DIMENSIONS||height>STBI_MAX_DIMENSIONS||(channels!=3&&channels!=4)||
        stbi_is_16_bit(filename.c_str()))
-        throw std::invalid_argument("terrain imagery needs a local 8-bit RGB or RGBA PNG: "+filename);
+        throw std::invalid_argument("terrain imagery needs a local 8-bit RGB or RGBA PNG/JPEG: "+filename);
+    if(requireAlpha&&channels!=4)
+        throw std::invalid_argument("biome coverage requires four independent channels: "+filename);
     return {std::move(path),uint32_t(width),uint32_t(height)};
 }
 
@@ -66,17 +81,27 @@ Texture decode(const ImageSource& source,NativeTextureEncoding encoding=NativeTe
     std::lock_guard guard(source.decoded->mutex);
     if(auto resident=source.decoded->texture.lock();resident&&resident->encoding==encoding)return resident;
     const auto path=source.path.string();
-    std::unique_ptr<stbi_uc,decltype(&stbi_image_free)> pixels(
-        stbi_load(path.c_str(),&width,&height,&channels,STBI_rgb_alpha),stbi_image_free);
-    if(!pixels||width!=int(source.width)||height!=int(source.height))
-        throw std::runtime_error("terrain imagery cannot decode or changed extent: "+path);
     NativeTexturePage page;
     page.width=source.width;
     page.height=source.height;
     page.encoding=encoding;
-    page.rgba.assign(pixels.get(),pixels.get()+source.bytes());
-    if(ortho&&encoding==NativeTextureEncoding::Srgb&&std::max(width,height)>=1024)
-        resolveOrthoDetail(page.rgba,page.width,page.height);
+    const bool sharpen=ortho&&encoding==NativeTextureEncoding::Srgb&&std::max(page.width,page.height)>=1024;
+    const auto variant=std::to_string(page.width)+"x"+std::to_string(page.height)+
+        (encoding==NativeTextureEncoding::Srgb?"/srgb":"/linear");
+    auto build=[&]{
+        std::unique_ptr<stbi_uc,decltype(&stbi_image_free)> pixels(
+            stbi_load(path.c_str(),&width,&height,&channels,STBI_rgb_alpha),stbi_image_free);
+        if(!pixels||width!=int(source.width)||height!=int(source.height))
+            throw std::runtime_error("terrain imagery cannot decode or changed extent: "+path);
+        sdk::Resources::Bytes rgba(pixels.get(),pixels.get()+source.bytes());
+        if(sharpen)resolveOrthoDetail(rgba,page.width,page.height);
+        return rgba;
+    };
+    // Keep small pages on the existing lightweight path.
+    if(source.bytes()<65536)page.rgba=build();
+    else page.rgba=sdk::Resources::shared().reuse(
+        {sharpen?"terrain.ortho":"texture.rgba8",sharpen?"stb+ortho":"stb",variant,1,
+         {{ortho&&encoding==NativeTextureEncoding::Srgb?"imagery":"texture",source.path}},source.bytes()},build);
     auto result=publishNativeTexturePage(std::move(page));
     source.decoded->texture=result;
     return result;
@@ -84,12 +109,27 @@ Texture decode(const ImageSource& source,NativeTextureEncoding encoding=NativeTe
 
 // Small linear material mips cover a cold region until all rows arrive.
 // Never use an albedo proxy for ORM or boundary data.
-Texture materialCover(const Texture& page,CoverKind kind) {
+Texture materialCover(const Texture& page,CoverKind kind,const ImageSource& source) {
     if(!page||std::max(page->width,page->height)<=96)return page;
     const auto scale=(std::max(page->width,page->height)+95u)/96u;
     NativeTexturePage mip{(page->width+scale-1)/scale,(page->height+scale-1)/scale,{},page->encoding};
-    mip.rgba.resize(size_t(mip.width)*mip.height*4);
-    reduceMaterial(page->rgba,page->width,page->height,mip.rgba,scale,kind);
+    // The clearance minimum, coverage mean and roughness RMS are not
+    // interchangeable, even for byte-identical source images.
+    static const compute::Registry recipes({
+        {"terrain.materialCover",1,compute::Scope::Persistent,{}}
+    });
+    const auto identity=render::detail::textureKey(page);
+    auto plan=recipes.plan({"terrain.materialCover"},[&](const auto&){
+        return compute::Stamp{{identity.digest,identity.second,page->width,page->height,
+            uint64_t(kind),scale,uint64_t(page->encoding)}};
+    });
+    const size_t bytes=size_t(mip.width)*mip.height*4;
+    auto recipe=sdk::persistentComputation(plan.jobs.back(),"terrain.materialCover",{{"texture",source.path}},bytes);
+    mip.rgba=sdk::Resources::shared().reuse(recipe,[&]{
+        sdk::Resources::Bytes out(bytes);
+        reduceMaterial(page->rgba,page->width,page->height,out,scale,kind);
+        return out;
+    });
     return publishNativeTexturePage(std::move(mip));
 }
 
@@ -123,11 +163,99 @@ Part partFor(size_t draw,const NativeGeometryPage& page) {
 
 }
 
+// Display-only survey continuation. Immutable pages, including the replacement
+// extent, are shared between cameras. Physics still sees the original survey.
+struct SurveyBackdrop {
+    NativeEarthSettings::ChartSurface boundary;
+    std::array<Texture,4> colour;
+    std::array<std::vector<std::shared_ptr<const NativeGeometryPage>>,4> pages;
+    SurveyBackdrop(const nlohmann::json& spec,const std::filesystem::path& root,const NativeVoxelScene& seed) {
+        using Surface=NativeEarthSettings::ChartSurface;
+        const auto radii=spec.at("radii_m").get<std::vector<float>>();
+        const auto cols=spec.at("columns").get<unsigned>();
+        const auto rows=unsigned(radii.size());
+        if(spec.at("format")!="survey-ring-v1"||cols<3||cols>2049||rows<2||rows>1025||
+           spec.at("sides").size()!=4||uint64_t(cols)*rows>500000)
+            throw std::invalid_argument("invalid survey backdrop");
+        const auto r=radii.back();
+        auto edges=std::make_shared<Surface::EdgeProfiles>();
+        boundary=Surface{nativeEarthChart(seed.anchor),-r,r,-r,r,-20000.,std::min(1800.,r*.25),
+                         spec.at("revision").get<uint64_t>(),edges};
+        uint64_t bytes=0;
+        std::array<std::vector<float>,4> heights;
+        for(unsigned side=0;side<4;++side) {
+            const auto& s=spec.at("sides").at(side);
+            auto source=inspect(root/s.at("colour").get<std::string>());
+            bytes+=source.bytes();
+            if(bytes>(48ull<<20))throw std::invalid_argument("survey backdrop exceeds texture limit");
+            colour[side]=decode(source,NativeTextureEncoding::Srgb,false);
+            auto& samples=heights[side];
+            samples.resize(cols*rows);
+            std::ifstream input(root/s.at("heights").get<std::string>(),std::ios::binary);
+            static_assert(sizeof(float)==4 && std::endian::native==std::endian::little);
+            if(!input.read(reinterpret_cast<char*>(samples.data()),samples.size()*sizeof(float))||
+               input.peek()!=std::char_traits<char>::eof())throw std::invalid_argument("invalid survey heights");
+            if(side>=2)for(unsigned x=0;x<2;++x)for(unsigned j=0;j<rows;++j) {
+                auto& at=samples[j*cols+x*(cols-1)];
+                float shared=heights[x][j*cols+(side-2)*(cols-1)];
+                if(std::abs(at-shared)>.01f)throw std::invalid_argument("disconnected survey corners");
+                at=shared;
+            }
+            const auto grid=surveySide(side,cols,radii,samples);
+            auto& edge=(*edges)[side];
+            for(unsigned i=0;i<cols;++i) {
+                const auto& v=grid[(rows-1)*cols+i];
+                edge.push_back({v.position[1],v.normal});
+            }
+            constexpr unsigned step=64;
+            for(unsigned y=0;y<rows-1;y+=step)for(unsigned x=0;x<cols-1;x+=step) {
+                const auto w=std::min(step,cols-1-x),h=std::min(step,rows-1-y);
+                auto page=std::make_shared<NativeGeometryPage>();
+                page->vertices.reserve((w+1)*(h+1));
+                page->indices.reserve(w*h*6);
+                for(unsigned j=y;j<=y+h;++j)for(unsigned i=x;i<=x+w;++i) {
+                    const auto& p=grid[j*cols+i];
+                    const auto uv=[](unsigned k,unsigned n,unsigned pixels){
+                        return (.5f+float(k)/(n-1)*(pixels-1))/pixels;
+                    };
+                    page->vertices.push_back({p.position,p.normal,{uv(i,cols,source.width),uv(j,rows,source.height)}});
+                    if(i==x+w||j==y+h)continue;
+                    const unsigned a=(j-y)*(w+1)+i-x,b=a+w+1;
+                    if(side==1||side==2)page->indices.insert(page->indices.end(),{a,a+1,b,b,a+1,b+1});
+                    else page->indices.insert(page->indices.end(),{a,b,a+1,b,b+1,a+1});
+                }
+                page->sphere=nativePageSphere(*page);
+                pages[side].push_back(std::move(page));
+            }
+        }
+    }
+    void append(NativeVoxelScene& scene) const {
+        for(unsigned side=0;side<4;++side) {
+            NativeSurfaceDraw draw;
+            draw.object="survey-context-"+std::to_string(side);
+            draw.terrain=true;
+            draw.groundMaterialDetail=8; // distant survey, anisotropic albedo, no material map
+            draw.surface={1,.85f,0,0};
+            draw.texture=uint32_t(scene.textures.size());
+            scene.textures.push_back(colour[side]);
+            for(const auto& page:pages[side]) {
+                draw.geometry=uint32_t(scene.geometry.size());
+                scene.geometry.push_back(page);
+                scene.draws.push_back(draw);
+            }
+        }
+    }
+};
+
 struct TerrainImageryStream::State {
+    std::shared_ptr<const SurveyBackdrop> backdrop;
+    std::shared_ptr<const ProceduralLayer> procedural;
+    std::shared_ptr<const FacadeRelief> facades;
     struct Level {
         std::optional<ImageSource> source;
         Texture texture;
-        std::future<Texture> pending;
+        std::shared_ptr<DecodeJob> pending;
+        uint64_t prediction=0;
         Level()=default;
         Level(const Level& other):source(other.source),texture(other.texture){}
         Level(Level&&)=default;
@@ -151,6 +279,7 @@ struct TerrainImageryStream::State {
     std::array<double,4> anchor;
     size_t seedTextures=0;
     Texture turfDetail,surfaceDetail;
+    std::array<float,4> standChart{};
     GroundDetails details;
     std::map<size_t,StoneCache> stones;
     uint64_t serial=0,bytes=0,budget=maxSelectedBudget;
@@ -165,6 +294,24 @@ TerrainImageryStream::TerrainImageryStream(const NativeVoxelScene& seed,const st
     if(document.at("format")!="vsgraysim-terrain-imagery-v1"||document.at("anchor").get<decltype(seed.anchor)>()!=seed.anchor)
         throw std::invalid_argument("terrain imagery manifest and scene must share a geodetic chart");
     state_->anchor=seed.anchor;
+    if(document.contains("facade_relief")&&!std::getenv("VSGRAYSIM_DISABLE_FACADE_RELIEF"))
+        state_->facades=std::make_shared<FacadeRelief>(manifest.parent_path()/document.at("facade_relief").get<std::string>(),seed,
+            [](const auto& path,NativeTextureEncoding encoding){
+                const auto image=inspect(path);
+                if(image.width>2048||image.height>2048)throw std::invalid_argument("oversize facade atlas");
+                return decode(image,encoding,false);
+            });
+    if(document.contains("procedural_world")) {
+        state_->procedural=std::make_shared<ProceduralLayer>(
+            manifest.parent_path()/document.at("procedural_world").get<std::string>(),seed.anchor,
+            [](const auto& path){
+                auto image=inspect(path);
+                if(image.width>1024||image.height>1024)throw std::invalid_argument("oversize procedural texture");
+                return decode(image,NativeTextureEncoding::Srgb,false);
+            });
+    }
+    if(document.contains("survey_ring"))
+        state_->backdrop=std::make_shared<SurveyBackdrop>(document.at("survey_ring"),manifest.parent_path(),seed);
     if(auto catalog=document.find("tree_observations_path");catalog!=document.end())
         state_->details.readTrees(manifest.parent_path()/catalog->get<std::string>(),seed.anchor);
     if(auto extra=document.find("display_crowns_path");extra!=document.end())
@@ -263,15 +410,21 @@ TerrainImageryStream::TerrainImageryStream(const NativeVoxelScene& seed,const st
                 throw std::invalid_argument("intermediate terrain imagery dimensions must be between medium and full pages");
             tile.tiers[detailTier].source=std::move(detail);
         }
-        if(asset.contains("ground_orm_path")) {
-            const auto source=inspect(manifest.parent_path()/asset.at("ground_orm_path").get<std::string>());
+        const bool biome=asset.contains("biome_weights_path");
+        if(biome&&(asset.contains("ground_orm_path")||asset.contains("ground_boundary_path")||
+                   asset.contains("ground_material_profile")))
+            throw std::invalid_argument("biome weights and legacy ground profiles share the same texture slot");
+        if(biome||asset.contains("ground_orm_path")) {
+            const auto source=inspect(manifest.parent_path()/asset.at(biome?"biome_weights_path":"ground_orm_path").get<std::string>(),biome);
             constexpr uint64_t groundBudget=48ULL<<20u;
             if(source.bytes()>groundBudget-groundBytes)
                 throw std::invalid_argument("terrain ground material exceeds its 48 MiB residency budget");
             tile.ground=decode(source,NativeTextureEncoding::Linear);
-            tile.groundCover=materialCover(tile.ground,CoverKind::Surface);
+            tile.groundCover=materialCover(tile.ground,biome?CoverKind::LinearCoverage:CoverKind::Surface,source);
             const auto profile=asset.value("ground_material_profile",0);
-            tile.groundMaterialDetail=profile>=1&&profile<=4?uint32_t(profile):0u;
+            // Profile 6 is a linear RGBA coverage map (sand, snow, outcrop, foliage).
+            // It does not change voxel occupancy or physical material assignments.
+            tile.groundMaterialDetail=biome?6u:(profile>=1&&profile<=4?uint32_t(profile):0u);
             groundBytes+=source.bytes();
         }
         if(asset.contains("ground_boundary_path")) {
@@ -281,7 +434,7 @@ TerrainImageryStream::TerrainImageryStream(const NativeVoxelScene& seed,const st
                source.bytes()>boundaryBudget-boundaryBytes)
                 throw std::invalid_argument("invalid terrain boundary page or 40 MiB boundary budget exceeded");
             tile.groundBoundary=decode(source,NativeTextureEncoding::Linear);
-            tile.boundaryCover=materialCover(tile.groundBoundary,CoverKind::Clearance);
+            tile.boundaryCover=materialCover(tile.groundBoundary,CoverKind::Clearance,source);
             boundaryBytes+=source.bytes();
         }
         tile.tiers[0].texture=seed.textures[tile.proxy];
@@ -320,22 +473,47 @@ TerrainImageryStream::TerrainImageryStream(const NativeVoxelScene& seed,const st
             state_->details.prepareShrubs(tile,tile.groundBoundary.get(),tile.object);
             tile.structuredShrubs=state_->details.plants.size()>count;
             const auto& image=*tile.vegetation;
-            for(const auto& p:tile.vegetationPatches) {
-                const auto column=[&](float x){return std::clamp(int((x-b[0])/(b[2]-b[0])*image.width),0,int(image.width)-1);};
-                const auto row=[&](float z){return std::clamp(int((z-b[1])/(b[3]-b[1])*image.height),0,int(image.height)-1);};
-                bool shrub=false,turf=false;
-                for(int z=row(p[1]);!(shrub&&turf)&&z<=row(p[1]+p[3]);++z)
-                    for(int x=column(p[0]);x<=column(p[0]+p[2]);++x) {
-                        const auto texel=(size_t(z)*image.width+size_t(x))*4;
-                        shrub|=image.rgba[texel+3]>=45u;
-                        turf|=image.rgba[texel+2]>=112u&&image.rgba[texel+3]<38u;
+            if(!tile.vegetationPatches.empty()) {
+                // Classify after crown clipping. Equal source files with
+                // different neighbouring trees can yield different masks.
+                auto id=render::detail::textureKey(tile.vegetation);
+                id.add(std::as_bytes(std::span(b)));
+                id.add(std::as_bytes(std::span(tile.vegetationPatches)));
+                static const compute::Registry recipes({
+                    {"terrain.coverClasses",1,compute::Scope::Persistent,{}}
+                });
+                const auto patches=tile.vegetationPatches.size();
+                auto plan=recipes.plan({"terrain.coverClasses"},[&](const auto&){
+                    return compute::Stamp{{id.digest,id.second,patches}};
+                });
+                auto recipe=sdk::persistentComputation(plan.jobs.back(),"terrain.coverClasses",
+                    {{"texture",source.path}},patches);
+                auto classes=sdk::Resources::shared().reuse(recipe,[&]{
+                    sdk::Resources::Bytes result;
+                    result.reserve(patches);
+                    for(const auto& p:tile.vegetationPatches) {
+                        const auto column=[&](float x){return std::clamp(int((x-b[0])/(b[2]-b[0])*image.width),0,int(image.width)-1);};
+                        const auto row=[&](float z){return std::clamp(int((z-b[1])/(b[3]-b[1])*image.height),0,int(image.height)-1);};
+                        bool shrub=false,turf=false;
+                        for(int z=row(p[1]);!(shrub&&turf)&&z<=row(p[1]+p[3]);++z)
+                            for(int x=column(p[0]);x<=column(p[0]+p[2]);++x) {
+                                const auto texel=(size_t(z)*image.width+size_t(x))*4;
+                                shrub|=image.rgba[texel+3]>=45u;
+                                turf|=image.rgba[texel+2]>=112u&&image.rgba[texel+3]<38u;
+                            }
+                        result.push_back(uint8_t(shrub)|(uint8_t(turf)<<1));
                     }
-                tile.shrubPatches.push_back(shrub);
-                tile.turfPatches.push_back(turf);
+                    return result;
+                });
+                for(auto label:classes) {
+                    tile.shrubPatches.push_back(label&1);
+                    tile.turfPatches.push_back(label&2);
+                }
             }
             vegetationBytes+=source.bytes();
         }
     }
+    state_->details.resolveOptics();
     for(auto& [name,tile]:tiles)state_->tiles.push_back(std::move(tile));
     if(state_->tiles.empty())throw std::invalid_argument("terrain imagery has no drawable tiles");
     if(const auto detail=document.find("surface_detail_path");detail!=document.end()) {
@@ -343,6 +521,26 @@ TerrainImageryStream::TerrainImageryStream(const NativeVoxelScene& seed,const st
         if(source.width!=2176||source.height!=2176)
             throw std::invalid_argument("surface detail requires four 1024px charts with 32px gutters");
         state_->surfaceDetail=decode(source,NativeTextureEncoding::Linear);
+        // One linear binding for the two chart banks. A v1 survey can opt
+        // in via its sibling atlas, without re-authoring its voxel pages.
+        const auto natural=document.find("natural_detail_path");
+        const auto path=natural==document.end()?source.path.parent_path()/"natural-v1.png":
+            manifest.parent_path()/natural->get<std::string>();
+        if(natural!=document.end()||(source.path.filename()=="surface-v1.png"&&std::filesystem::is_regular_file(path))) {
+            const auto extra=inspect(path);
+            if(extra.width!=source.width||extra.height!=source.height)
+                throw std::invalid_argument("natural detail must match survey chart layout");
+            auto bank=decode(extra,NativeTextureEncoding::Linear);
+            NativeTexturePage page;
+            page.width=source.width;
+            page.height=source.height+extra.height;
+            page.encoding=NativeTextureEncoding::Linear;
+            page.rgba.reserve(source.bytes()+extra.bytes());
+            for(const auto& part:{state_->surfaceDetail,bank})
+                page.rgba.insert(page.rgba.end(),part->rgba.begin(),part->rgba.end());
+            state_->standChart=state_->details.appendStandChart(page);
+            state_->surfaceDetail=publishNativeTexturePage(std::move(page));
+        }
     }
     if(vegetationBytes) {
         if(const auto detail=document.find("turf_microstructure_path");detail!=document.end()) {
@@ -355,6 +553,13 @@ TerrainImageryStream::TerrainImageryStream(const NativeVoxelScene& seed,const st
 }
 
 TerrainImageryStream::~TerrainImageryStream()=default;
+void TerrainImageryStream::waitForDecodes() const {
+    for(auto& tile:state_->tiles)for(auto& level:tile.tiers)
+        if(level.pending)level.pending->wait();
+}
+void TerrainImageryStream::configureBackdrop(NativeEarthSettings& settings) const {
+    if(state_->backdrop)settings.localTerrain.assign(1,state_->backdrop->boundary);
+}
 
 std::unique_ptr<TerrainImageryStream> TerrainImageryStream::createView() const {
     if(state_->serial)throw std::logic_error("camera history cannot be used as an imagery baseline");
@@ -383,6 +588,20 @@ TerrainImageryStream::Stats TerrainImageryStream::apply(NativeVoxelScene& frame,
     float turn=0.f;
     for(auto i:{3,7,11})turn+=std::abs(view.viewProjection[i]-state.lastClip[i]);
     const bool cut=state.serial&&(travel>40.f||turn>.28f);
+    // Project a short segment of the current trajectory. Rotate about
+    // the eye, not the world origin. This prediction is only a priority
+    // hint for idle work, never part of visible LOD selection.
+    const bool predict=nonblocking&&state.serial&&!cut&&(travel>.01f||turn>.001f);
+    auto forecast=view.viewProjection;
+    if(predict){
+        const float steps=std::min({8.f,64.f/std::max(.01f,travel),.35f/std::max(.001f,turn)});
+        for(int row=0;row<4;++row)for(int axis=0;axis<3;++axis){
+            const auto index=axis*4+row;
+            const float delta=steps*(forecast[index]-state.lastClip[index]);
+            forecast[index]+=delta;
+            forecast[12+row]-=delta*eye[axis]+forecast[index]*steps*(eye[axis]-state.lastEye[axis]);
+        }
+    }
     state.lastEye=eye;
     state.lastClip=view.viewProjection;
     ++state.serial;
@@ -399,17 +618,30 @@ TerrainImageryStream::Stats TerrainImageryStream::apply(NativeVoxelScene& frame,
         stats.decodedBytes+=bytes;
         state.bytes+=bytes;
     };
-    for(auto& tile:state.tiles)for(auto& tier:tile.tiers)if(tier.pending.valid()) {
-        if(tier.pending.wait_for(std::chrono::seconds(0))!=std::future_status::ready) {++jobs;continue;}
-        try {admit(tier,tier.pending.get());}
+    for(auto& tile:state.tiles)for(auto& tier:tile.tiers)if(tier.pending) {
+        if(tier.pending->wait_for(std::chrono::seconds(0))!=std::future_status::ready) {++jobs;continue;}
+        auto job=std::move(tier.pending);
+        try {admit(tier,job->get());}
         catch(const std::exception&) {tier.failed=true;}
     }
     const auto enqueueDecode=[&](State::Level& level) {
-        if(jobs>=maximumJobs||level.failed||level.texture||!level.source||level.pending.valid())return;
+        if(jobs>=maximumJobs||level.failed||level.texture||!level.source||level.pending)return;
+        auto& shared=*level.source->decoded;
+        std::lock_guard guard(shared.submission);
+        if(auto job=shared.job.lock()){
+            level.pending=std::move(job);
+            ++stats.mergedDecodes;
+            ++jobs;
+            return;
+        }
         static VoxelTaskScheduler decoders(maximumJobs);
-        level.pending=decoders.trySubmit(VoxelTaskScheduler::Kind::Terrain,
+        auto work=decoders.trySubmit(VoxelTaskScheduler::Kind::Terrain,
             [source=*level.source]{return decode(source,NativeTextureEncoding::Srgb);});
-        if(level.pending.valid())++jobs;
+        if(work.valid()){
+            level.pending=std::make_shared<DecodeJob>(work.share());
+            shared.job=level.pending;
+            ++jobs;
+        }
     };
     struct Request {size_t index;float priority;unsigned tier,allowed=0;};
     std::vector<Request> requests;
@@ -423,7 +655,10 @@ TerrainImageryStream::Stats TerrainImageryStream::apply(NativeVoxelScene& frame,
         auto& tile=state.tiles[i];
         // A new view must select the same priority set regardless of the
         // last camera's hysteresis or which PNGs happened to finish first.
-        if(cut)tile.previous=tile.demotionFrames=0;
+        if(cut){
+            tile.previous=tile.demotionFrames=0;
+            tile.tiers[mediumTier].prediction=0;
+        }
         ProjectedCoverage coverage;
         for(const auto& part:tile.parts) {
             auto& draw=frame.draws.at(part.draw);
@@ -456,17 +691,19 @@ TerrainImageryStream::Stats TerrainImageryStream::apply(NativeVoxelScene& frame,
                 draw.surface[0]=draw.surface[1]=1.f;
                 draw.surface[2]=tile.groundMaterialDetail?0.f:1.f;
                 draw.groundMaterialDetail=tile.groundMaterialDetail;
-                // Profile 5 reuses the otherwise empty fourth slot for shared
+                // Profiles 5, 7 and 9 reuse the otherwise empty fourth slot for shared
                 // detail. Do not displace an authored light map or change the
                 // fixed descriptor layout of non-terrain draws.
-                if(state.surfaceDetail&&tile.groundMaterialDetail==4&&draw.emissiveTexture==UINT32_MAX&&
+                if(state.surfaceDetail&&(tile.groundMaterialDetail==4||tile.groundMaterialDetail==6)&&draw.emissiveTexture==UINT32_MAX&&
                    selectedBudget>=(64ull<<20)&&coverage.pixels>=256.f) {
                     if(detailAtlas==UINT32_MAX) {
                         detailAtlas=uint32_t(frame.textures.size());
                         frame.textures.push_back(state.surfaceDetail);
                     }
                     draw.emissiveTexture=detailAtlas;
-                    draw.groundMaterialDetail=5;
+                    // Ground and wood use mutually exclusive material lanes.
+                    if(tile.groundMaterialDetail==4)draw.woodyProfile=state.standChart;
+                    draw.groundMaterialDetail=state.procedural&&tile.groundMaterialDetail==6?9u:tile.groundMaterialDetail+1;
                 }
                 if(boundaries[i]!=UINT32_MAX) {
                     draw.normalTexture=boundaries[i];
@@ -535,7 +772,10 @@ TerrainImageryStream::Stats TerrainImageryStream::apply(NativeVoxelScene& frame,
         unsigned chosen=0;
         if(!nonblocking&&request.allowed) {
             auto& level=tile.tiers[request.allowed];
-            if(!level.texture)admit(level,level.pending.valid()?level.pending.get():decode(*level.source));
+            if(!level.texture){
+                auto job=std::move(level.pending);
+                admit(level,job?job->get():decode(*level.source));
+            }
             chosen=request.allowed;
         } else if(request.allowed) {
             // Keep a resident intermediate while its higher-resolution page
@@ -567,6 +807,8 @@ TerrainImageryStream::Stats TerrainImageryStream::apply(NativeVoxelScene& frame,
         if(chosen&&chosen!=tile.presented)stats.reboundBytes+=tile.tiers[chosen].source->bytes();
         auto& selected=tile.tiers[chosen];
         tile.presented=chosen;
+        if(selected.prediction&&state.serial-selected.prediction<=24&&!cut)++stats.predictedHits;
+        selected.prediction=0;
         selected.touched=state.serial;
         frame.textures[offset+request.index]=selected.texture;
         if(nonblocking) {
@@ -585,15 +827,29 @@ TerrainImageryStream::Stats TerrainImageryStream::apply(NativeVoxelScene& frame,
     // Warm compact intermediate coverage during idle decoder time only.
     // Limit residency to the spare CPU budget and never prefetch high tiers.
     // This works for arbitrary turns without knowing the future flight path.
-    if(nonblocking&&selectedBudget&&jobs==0&&stats.pendingPages==0) {
-        uint64_t spare=cacheBudget-maxSelectedBudget;
-        for(auto& tile:state.tiles) {
+    if(nonblocking&&selectedBudget>=64ull<<20&&!jobs&&!stats.pendingPages&&!cut) {
+        State::Level* best=nullptr;
+        float largest=0;
+        for(auto& tile:state.tiles){
             auto& medium=tile.tiers[mediumTier];
-            if(!medium.source||medium.source->bytes()>spare)continue;
-            spare-=medium.source->bytes();
-            if(!medium.texture&&state.bytes+medium.source->bytes()<=cacheBudget) {
-                enqueueDecode(medium);
-                if(jobs)break;
+            if((tile.lastVisible==state.serial&&tile.presented)||
+               !medium.source||medium.failed||medium.texture||
+               medium.source->bytes()>cacheBudget-maxSelectedBudget||
+               state.bytes+medium.source->bytes()>cacheBudget)continue;
+            float priority=0;
+            if(predict)for(auto& part:tile.parts){
+                const auto clip=multiplyNativeMatrices(forecast,frame.draws[part.draw].pose);
+                const auto cover=projectedCoverage(part.low,part.high,std::max(part.uvSpan[0],part.uvSpan[1]),clip,width,height);
+                if(cover.pixels>std::max(tile.tiers[0].texture->width,tile.tiers[0].texture->height))
+                    priority+=cover.priority;
+            }
+            if(!best||priority>largest){largest=priority;best=&medium;}
+        }
+        if(best&&(!predict||largest>0)){
+            enqueueDecode(*best);
+            if(best->pending&&largest>0){
+                best->prediction=state.serial;
+                ++stats.predictedPages;
             }
         }
     }
@@ -629,6 +885,20 @@ TerrainImageryStream::Stats TerrainImageryStream::apply(NativeVoxelScene& frame,
                                              boundaries[request.index],state.turfDetail);
     }
     for(auto& tile:state.tiles)if(tile.lastVisible!=state.serial)tile.meadow.clear();
+    // A ready forecast enters the GPU's existing spare-bandwidth queue
+    // ahead of generic warm-up. UINT32_MAX never binds it to a draw.
+    if(predict&&selectedBudget>=64ull<<20&&!stats.pendingPages){
+        State::Level* next=nullptr;
+        for(auto& tile:state.tiles){
+            auto& m=tile.tiers[mediumTier];
+            if(tile.lastVisible==state.serial||!m.texture||!m.prediction||state.serial-m.prediction>8)continue;
+            if(!next||m.prediction>next->prediction)next=&m;
+        }
+        if(next){
+            frame.orthoCovers.push_back({UINT32_MAX,next->texture});
+            ++stats.predictedGpuHints;
+        }
+    }
     // Spend spare bandwidth on immutable local cover, independent of route.
     // Never decode or request a high-resolution page outside the frustum.
     if(selectedBudget>=64ull<<20&&state.turfDetail)frame.orthoCovers.push_back({UINT32_MAX,state.turfDetail});
@@ -648,7 +918,11 @@ TerrainImageryStream::Stats TerrainImageryStream::apply(NativeVoxelScene& frame,
         if(state.bytes<=cacheBudget)break;
         state.bytes-=tier->texture->rgba.size();
         tier->texture.reset();
+        tier->prediction=0;
     }
+    if(state.facades&&selectedBudget>=(32ull<<20))state.facades->append(frame,view);
+    if(state.procedural)state.procedural->append(frame,view);
+    if(state.backdrop)state.backdrop->append(frame);
     stats.cacheBytes=state.bytes;
     stats.prepareMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
     return stats;

@@ -1,0 +1,40 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_voxel_world_frame.glsl"
+#include "native_voxel_world_trace.glsl"
+layout(local_size_x=32) in;
+layout(rgba16f,set=0,binding=1) uniform writeonly image2D exchangeField;
+void main(){
+    int i=int(gl_GlobalInvocationID.x);
+    if(i>=int(screenFrame.worldOriginCount.w))return;
+    NativeRadiancePatch receiver=screenFrame.patches[i];
+    vec3 p=receiver.centreRadius.xyz;
+    vec3 sun=screenFrame.sun.xyz;
+    float vis=screenFrame.sun.w>.5?0.:localVisibility(p,13.*sun,i,-1);
+    vec3 sum=vec3(0.);
+    float total=0.;
+    // One diffuse exchange between finite patches before gathering into
+    // the receiver lattice. No dependence on previous frames or view depth.
+    for(int j=0;j<int(screenFrame.worldOriginCount.w);j++) {
+        if(i==j)continue;
+        NativeRadiancePatch s=screenFrame.patches[j];
+        vec3 d=s.centreRadius.xyz-p;
+        float d2=dot(d,d);
+        if(d2<.01||d2>=169.)continue;
+        vec3 l=d*inversesqrt(d2);
+        float recv=receiver.axis.w<0.?.42:max(0.,dot(receiver.axis.xyz,l));
+        bool crown=s.axis.w<0.;
+        float emit=crown?.44:max(0.,-dot(s.axis.xyz,l));
+        float area=crown?3.14159*s.axis.x*s.axis.z:4.*s.axis.w*s.centreRadius.w;
+        float weight=recv*emit*area/(area+3.14159*d2)*s.albedoOpacity.w;
+        if(weight<.001)continue;
+        weight*=localVisibility(p,d,i,j)*(1.-smoothstep(8.,13.,sqrt(d2)));
+        float cosine=crown?.18:max(0.,dot(sun,s.axis.xyz));
+        if(screenFrame.sun.w>.5)cosine=0.;
+        if(cosine>0.&&weight>.001)cosine*=localVisibility(s.centreRadius.xyz,13.*sun,j,-1);
+        vec3 light=.55*screenFrame.localSky.rgb+screenFrame.incident.rgb*(cosine/3.14159);
+        sum+=weight*clamp(s.albedoOpacity.rgb,vec3(0.),vec3(.92))*light;
+        total+=weight;
+    }
+    imageStore(exchangeField,ivec2(i,0),vec4(clamp(sum/max(1.,total),vec3(0.),vec3(32000.)),vis));
+}

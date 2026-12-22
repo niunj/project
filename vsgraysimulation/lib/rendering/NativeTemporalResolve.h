@@ -37,8 +37,9 @@ public:
     NativeTemporalResolve& operator=(const NativeTemporalResolve&)=delete;
 
     void resize(VkExtent2D);
+    VkImageView nextColorView() const;
     NativeGraphPassId append(NativeFrameGraph&,const NativeTemporalInputs&,
-                             NativeGraphPassId after,const NativeTemporalFrame& state);
+                             NativeGraphPassId after,const NativeTemporalFrame& state,NativeGraphImageId* presentation=nullptr);
     void commit() noexcept;
     void reset() noexcept;
 

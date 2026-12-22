@@ -13,7 +13,16 @@ public:
     VoxelFrameContext()=default;
     VoxelFrameContext(const VoxelFrameContext&)=delete;
     ~VoxelFrameContext();
-    void initialize(VkDevice,uint32_t family,uint32_t transferFamily=VK_QUEUE_FAMILY_IGNORED);
+    void initialize(VkDevice,uint32_t family,uint32_t transferFamily=VK_QUEUE_FAMILY_IGNORED,bool timeline=false);
+    // Borrowed storage for one immediate submission. Binary display and
+    // encoder semaphores keep value 0 in a mixed batch.
+    struct QueueValues {
+        VkTimelineSemaphoreSubmitInfo info{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        std::vector<uint64_t> waits,signals;
+        VkSubmitInfo bind(VkSubmitInfo,const VoxelFrameContext&);
+    };
+    uint64_t queueEpoch=0;
+    bool timelineEnabled=false;
     void initializeCompute(uint32_t family);
     VkCommandPool computePool{};
     VkCommandBuffer computeCommand{};

@@ -66,7 +66,8 @@ void main() {
             if(!sameSurface(sampleSurface,neighbours[j]))continue;
             if(neighbours[j].depth+depthTolerance(blockerDepth)<blockerDepth)continue;
             vec2 span=vec2(positions[j]-pixel)-offset;
-            float weight=max(0.0,1.75-length(span));
+            float weight=edgeWitnessWeight(span,sampleSurface.solidDistance-neighbours[j].solidDistance,
+                sampleSurface.solid==0u?1.:max(.015*sampleSurface.solidDistance,1.35*view.instances[sampleSurface.solid-1u].originCell.w));
             radiance+=texelFetch(sceneColor,positions[j],0).rgb*weight;
             support+=weight;
         }

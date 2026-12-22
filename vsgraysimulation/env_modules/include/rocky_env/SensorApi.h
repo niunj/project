@@ -11,6 +11,7 @@
 #define ROCKY_ENV_SENSOR_API_H
 
 #include <algorithm>
+#include <array>
 #include <complex>
 #include <cmath>
 #include <cstdint>
@@ -105,6 +106,9 @@ struct EnvAnswer {
     double thermal_air_delta_k = 0.0;
     double thermal_wetness = 0.0;
     double thermal_scene_seconds = 0.0;
+    // Header (active, datum height, temperature K, reserved), then 6 altitudes x
+    // 8 ranges of (optical depth, thermal source fraction) in the band UBO.
+    std::array<float,100> spectral_path{};
     /// 沿路径透过率 τ(R) = exp(-σ·R_km)
     static double transmittance(double sigma_per_km, double range_m);
 };

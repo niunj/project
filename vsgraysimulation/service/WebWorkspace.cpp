@@ -183,7 +183,7 @@ Json validatedCamera(const Json& camera, bool modelView) {
     const bool workspace = mode == "workspace";
     if ((!workspace && mode != "tb" && mode != "area" && mode != "scene" && mode != "globe") || !std::isfinite(yaw) ||
         std::abs(yaw) > 360 || !std::isfinite(pitch) || std::abs(pitch) > 89 ||
-        !std::isfinite(zoom) || zoom < (workspace ? .004 : .25) || zoom > (workspace ? 1600 : 4) ||
+        !std::isfinite(zoom) || zoom < ((workspace || (mode == "scene" && camera.contains("focus_m"))) ? .004 : .25) || zoom > (workspace ? 1600 : 4) ||
         !std::isfinite(panX) || !std::isfinite(panY) || std::abs(panX) > 4 || std::abs(panY) > 4)
         throw WorkspaceError{400, "invalid_camera", "视口相机参数超出范围"};
     Json result = {{"preset", mode == "area" ? "tb" : mode}, {"yaw_deg", yaw}, {"pitch_deg", pitch},
@@ -300,7 +300,7 @@ Json validatePositions(const Json& items, const Json& positions) {
 
 void appendDeployedObject(Json& items, const Json& action) {
     items.push_back({{"id",action.at("id")},{"role","target"},{"position_m",action.at("position").at("local_m")},
-                     {"editable",true},{"label",action.value("name",action.at("model").get<std::string>())}});
+                     {"editable",!action.contains("route")},{"label",action.value("name",action.at("model").get<std::string>())}});
 }
 
 Json localPosition(const Json& position, const Json& anchor) {
@@ -396,10 +396,10 @@ struct WebWorkspace::View {
     Clock::time_point used = Clock::now();
 };
 
-WebWorkspace::WebWorkspace(QString projectRoot, QString scratch, const ModelLibrary& models, scheduling::ResourceScheduler& scheduler)
+WebWorkspace::WebWorkspace(QString projectRoot, QString scratch, const ModelLibrary& models, scheduling::ResourceScheduler& scheduler, QString account)
     : root_(std::move(projectRoot)), scratch_(std::move(scratch)),
       renderer_(QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("../app/vsgraysim_web_view")),
-      drafts_(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/layouts"), models_(models), scheduler_(scheduler) {}
+      drafts_(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + (account.isEmpty()?QString("/layouts"):"/users/"+account+"/layouts")), models_(models), scheduler_(scheduler) {}
 
 WebWorkspace::~WebWorkspace() {
     for(auto& [key,v]:views_){v->ready.reset();v->worker->close();}
@@ -492,6 +492,8 @@ WebWorkspace::Json WebWorkspace::composeLayout(const QString& topic, const std::
             {"collaboration_base",stored.value("collaboration_base",current)},
             {"field_versions",stored.value("field_versions",Json::object())},
             {"last_edit",stored.value("last_edit",Json(nullptr))},
+            {"sensor_budget",16 - std::min<size_t>(16,source.equipmentDocument.is_object() ?
+                source.equipmentDocument.value("equipment",Json::array()).size():0)},
             {"added_target_budget",64 - std::min(size_t(64),platforms)},
             {"environment",{{"ocean",scene.is_object() && scene.contains("ocean")}}},
             {"positions",stored.at("positions")},
@@ -516,7 +518,11 @@ WebWorkspace::Json WebWorkspace::save(const QString& topic, const std::string& p
                 const auto id = action.at("id").get<std::string>();
                 fields.insert("placement/" + id + "/definition");
                 fields.insert("placement/" + id + "/position");
-            } else fields.insert("placement/" + action.at("object").get<std::string>() + "/position");
+            } else {
+                const auto prefix="placement/" + action.at("object").get<std::string>();
+                if (action.at("op") != "place") fields.insert(prefix + "/definition");
+                if (action.at("op") != "attach_sensor") fields.insert(prefix + "/position");
+            }
         }
     } else if (data.contains("position_updates")) {
         if (data.contains("positions"))
@@ -680,8 +686,51 @@ WebWorkspace::Json WebWorkspace::previewDeployment(Json layout, const Json& plan
     const auto models = catalog.is_object() ? catalog.at("models") : Json::object();
     for (auto& action : actions) {
         const auto op = action.at("op").get<std::string>();
+        if (op == "route" || op == "attach_sensor") {
+            const auto id=action.at("object").get<std::string>();
+            auto target=std::find_if(deployments.begin(),deployments.end(),
+                [&](const Json& entry){ return entry.at("id")==id; });
+            if (target==deployments.end())
+                throw WorkspaceError{400,"deployment_target","请先在当前草稿添加目录模型"};
+            if (op=="route") {
+                Json last;
+                double elapsed=0;
+                for (auto& point : action.at("points")) {
+                    const auto xyz=localPosition(point,layout.at("geo_anchor"));
+                    for(const auto& value:xyz) if(std::abs(value.get<double>())>1e6)
+                        throw WorkspaceError{400,"route_bounds","航点超出场景坐标范围"};
+                    if (!last.is_null()) {
+                        double squared=0;
+                        for(size_t i=0;i<3;++i) {
+                            const auto delta=xyz.at(i).get<double>()-last.at(i).get<double>();
+                            squared+=delta*delta;
+                        }
+                        const auto dt=std::sqrt(squared)/action.at("speed_mps").get<double>();
+                        elapsed+=dt;
+                        if (dt<.0015 || elapsed>86400.)
+                            throw WorkspaceError{400,"route_interval","航点过近或航线超过一天"};
+                    }
+                    last=xyz;
+                    point={{"local_m",xyz}};
+                }
+                (*target)["route"]=action;
+                (*target)["position"]=action.at("points").front();
+                positions.erase(id);
+                for(auto& item:objects) if(item.at("id")==id) {
+                    item["position_m"]=target->at("position").at("local_m");
+                    item["editable"]=false;
+                }
+            } else {
+                const auto profile=action.at("profile").get<std::string>();
+                if (!catalog.at("sensors").contains(profile) ||
+                    !models.at(target->at("model").get<std::string>()).contains("mounts"))
+                    throw WorkspaceError{400,"sensor_profile","传感器或平台挂点不可用"};
+                (*target)["sensors"].push_back(action);
+            }
+            continue;
+        }
         if (op != "add_target" && op != "place")
-            throw WorkspaceError{400,"unsupported_plan","网页部署支持添加目录模型和移动目标"};
+            throw WorkspaceError{400,"unsupported_plan","支持添加、移动目录模型、设置航线和挂载传感器"};
         const auto position = localPosition(action.at("position"),layout.at("geo_anchor"));
         if (std::any_of(position.begin(),position.end(),[](const Json& value){ return std::abs(value.get<double>()) > 1e6; }))
             throw WorkspaceError{400,"deployment_position","坐标超出工程可编辑范围"};
@@ -695,7 +744,7 @@ WebWorkspace::Json WebWorkspace::previewDeployment(Json layout, const Json& plan
             const auto model = action.at("model").get<std::string>();
             if (!models.contains(model) || !QFileInfo(QDir(root_).filePath(QString::fromStdString(
                     models.at(model).at("source").at("path").get<std::string>()))).isFile())
-                throw WorkspaceError{400,"deployment_model","目录模型不可用。可选择 survey-vessel、skywalker-x8 或 3dr-iris"};
+                throw WorkspaceError{400,"deployment_model","目录模型不可用，请检查部署目录中的型号和模型文件"};
             auto entry = action;
             if (!entry.contains("name")) entry["name"] = models.at(model).at("label");
             appendDeployedObject(objects,entry);
@@ -704,6 +753,13 @@ WebWorkspace::Json WebWorkspace::previewDeployment(Json layout, const Json& plan
             positions[action.at("object").get<std::string>()] = position;
         }
     }
+    size_t sensors=0, routes=0;
+    for(const auto& entry:deployments) {
+        if(entry.contains("sensors")) sensors+=entry.at("sensors").size();
+        if(entry.contains("route")) ++routes;
+    }
+    if(sensors>layout.at("sensor_budget").get<size_t>() || deployments.size()+routes+sensors>64)
+        throw WorkspaceError{400,"deployment_limit","超出场景传感器或部署操作数量上限"};
     validatePositions(objects,positions);
     layout["preview_plan"] = std::move(validated);
     return layout;
@@ -711,8 +767,18 @@ WebWorkspace::Json WebWorkspace::previewDeployment(Json layout, const Json& plan
 
 WebWorkspace::Json WebWorkspace::deployment(const Json& layout) const {
     if (layout.at("deployments").empty()) return nullptr;
+    auto actions=Json::array();
+    for(auto entry:layout.at("deployments")) {
+        const auto route=entry.value("route",Json(nullptr));
+        const auto sensors=entry.value("sensors",Json::array());
+        entry.erase("route");
+        entry.erase("sensors");
+        actions.push_back(std::move(entry));
+        if (!route.is_null()) actions.push_back(route);
+        for(const auto& sensor:sensors) actions.push_back(sensor);
+    }
     return {{"catalog",QDir(root_).filePath("config/deployment/catalog.json").toStdString()},
-            {"plan",{{"format",scene_deployment::format},{"actions",layout.at("deployments")}}}};
+            {"plan",{{"format",scene_deployment::format},{"actions",std::move(actions)}}}};
 }
 
 WebWorkspace::Json WebWorkspace::bindModel(const QString& topic, const std::string& project, const std::string& revision,

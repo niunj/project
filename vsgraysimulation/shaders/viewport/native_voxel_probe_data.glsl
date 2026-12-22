@@ -2,7 +2,9 @@
 #define NATIVE_VOXEL_PROBE_DATA_GLSL
 
 const ivec3 nativeProbeDimensions=ivec3(8,4,8);
-const int nativeProbeCount=8*4*8;
+const int nativeProbeLevelSize=8*4*8;
+const int nativeProbeCount=2*nativeProbeLevelSize;
+const float nativeInteriorSpacing=.5;
 const float nativeProbeSpacing=4.0;
 const float nativeProbeRange=18.0;
 const int nativeProbeRays=16;
@@ -12,7 +14,7 @@ const vec3 nativeProbeAxis[6]=vec3[6](vec3(1,0,0),vec3(-1,0,0),vec3(0,1,0),
 struct NativeVoxelProbe {
     ivec4 key; // world lattice coordinates, validity
     vec4 diffuse[6]; // local lamps + emission, open fraction
-    vec4 solarTransfer[6]; // one-bounce cosine, BRDF and visibility
+    vec4 solarTransfer[6]; // three-bounce cosine, BRDF and visibility
     vec4 skyTransfer[6];
     vec2 distanceMoments[6];
 };

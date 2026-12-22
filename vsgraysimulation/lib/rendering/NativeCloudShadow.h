@@ -27,16 +27,15 @@ public:
     // Phase 0 refreshes the entire atlas. Phases 1..4 select disjoint
     // 8x8 tiles in a 2x2 repeating pattern on both cascades. Phases 5 and 6
     // refresh complementary checkerboards for faster evolving clouds.
-    NativeGraphImage resource() const;
-    VkDescriptorImageInfo sampled() const;
+    VkDescriptorImageInfo sampled(VkImageView) const;
 
     // Update the compute binding only after previous uses of the frame buffer
     // and the compute descriptor set have completed.
-    void prepare(const VkDescriptorBufferInfo&,const PublishedCloudBindings&);
+    void prepare(const VkDescriptorBufferInfo&,const PublishedCloudBindings&,VkImageView,const VkDescriptorImageInfo&);
 
     // window = (minimum X, minimum Z, square span, reference Y), in metres.
     // A zero span disables marching and writes unit transmittance.
-    NativeGraphPassId append(NativeFrameGraph&,NativeGraphImageId,NativeGraphBufferId,const PublishedCloudResources&,
+    NativeGraphPass producer(NativeGraphImageId,NativeGraphBufferId,const PublishedCloudResources&,
         const std::array<float,4>& window,uint32_t phase) const;
 
 private:

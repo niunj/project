@@ -84,6 +84,7 @@ public:
     void configure(std::filesystem::path globalCatalog,const nlohmann::json& sky={},const nlohmann::json& clouds={},
                    const nlohmann::json& ocean={});
     NativeEarthViewFrame prepare(const NativeEarthViewRequest&);
+    void waitForSurfacePrewarm() const;
 
 private:
     struct State;

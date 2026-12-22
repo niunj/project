@@ -7,6 +7,7 @@ namespace vsgraysim::render {
 struct PublishedCloudBindings {
     VkDescriptorBufferInfo field;
     VkDescriptorImageInfo density,optics;
+    VkDescriptorBufferInfo columns,scattering;
 };
 
 struct PublishedCloudResources {

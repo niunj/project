@@ -215,6 +215,12 @@ bool nativeCloudGuide(ivec2 pixel,ivec2 size,out vec4 color,out vec4 motion) {
         // opacity bound remains independent of exposure and scene colour.
         lightTolerance+=.028*cmin.rgb*smoothstep(.008,.11,cmin.a);
     }
+    if((voxelFrame.waterCounts.w>>8u)==1u){
+        // Spend the intermediate tier on thin rims and high HDR gradients.
+        float tighten=mix(.65,.94,smoothstep(.01,.45,cmin.a));
+        alphaTolerance*=tighten;
+        lightTolerance*=tighten;
+    }
     if(error.a>alphaTolerance || any(greaterThan(error.rgb,lightTolerance)))return refineRay(5u);
     color=cubic;
     if(!compatibleMotion) {

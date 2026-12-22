@@ -124,6 +124,14 @@ void PanelProcessor::run(){
                 }else if(input.type==SensorType::VIS&&input.vis){
                     const auto& f=*input.vis;common(f,f.width,f.height);out.values=f.intensity;
                     out.fovRadians=f.fov;out.exposureSeconds=f.exposure_time;
+                    // Keep units and acquisition settings attached to the frame that finished processing.
+                    out.colorPreview=f.hasLinearRgb()||(f.camera&&!f.camera->srgb.empty());
+                    if(f.camera){
+                        out.cameraProduct=true;
+                        out.adcBits=f.camera->adc_bits;
+                        out.analogGain=f.camera->analog_gain;
+                        out.exposureSamples=f.camera->exposure_samples;
+                    }
                 }
                 else if(input.type==SensorType::SAR&&input.sar){
                     const auto& f=*input.sar;common(f,f.range_samples,f.azimuth_samples);

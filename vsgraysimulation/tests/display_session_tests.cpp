@@ -5,6 +5,8 @@
 #include "CfarProcessor.h"
 #include "vsgraysim/broker/EquipmentInfo.h"
 #include "vsgraysim/broker/SensorProductCodec.h"
+#include <vsgraysim/broker/SimDataBroker.h>
+#include <QTabWidget>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
@@ -86,6 +88,7 @@ void captureRadarDisplays(const QString& directory) {
     require(mode->currentIndex()==1,"P0 should default to I/Q traces");
     photo(radarPanel.get(),QStringLiteral("脉冲 I/Q · 合成回波验收"),"pulse-iq-curves.png");
     mode->setCurrentIndex(0);settle(radarPanel.get(),marine.get());
+    radarPanel->findChild<QTabWidget*>("radarMapTabs")->setCurrentIndex(0);
     photo(radarPanel.get(),QStringLiteral("海事 PPI · 合成回波验收"),"marine-ppi-a-scope.png");
     auto imaging=fixture(6202,SensorType::SAR,"illustrative ISAR display fixture");
     auto panel=createPanelFor(SensorType::SAR);
@@ -210,9 +213,15 @@ int main(int argc,char** argv) {
             auto radarPanel=createPanelFor(SensorType::RADAR); settle(radarPanel.get(),&radar);
             require(labelContains(radarPanel.get(),QStringLiteral("距离包络")),"radar did not default to the range profile");
             auto* radarMode=radarPanel->findChild<QComboBox*>("radarPlotMode");require(radarMode,"radar plot mode missing");
+            auto* tabs=radarPanel->findChild<QTabWidget*>("radarMapTabs");
+            require(tabs && tabs->count()==3 && tabs->currentWidget()->isAncestorOf(radarMode),"signal view not selected");
+            tabs->setCurrentIndex(0);
+            require(tabs->currentWidget()->isAncestorOf(radarPanel->findChild<vsgraysim::gui::PpiDisplay*>())
+                    && !tabs->currentWidget()->isAncestorOf(radarMode),"PPI and signal controls overlap");
+            tabs->setCurrentIndex(2);
             radarMode->setCurrentIndex(2);settle(radarPanel.get(),&radar);
             require(labelContains(radarPanel.get(),QStringLiteral("Doppler")),"RD axes missing");
-            auto* rdView=radarPanel->findChild<vsgraysim::gui::ScrollableImageView*>(); require(rdView && !rdView->pixelText(0,0).isEmpty(),"RD readout missing");
+            auto* rdView=radarPanel->findChild<vsgraysim::gui::ScrollableImageView*>("radarMatrix"); require(rdView && rdView->pixelText && !rdView->pixelText(0,0).isEmpty(),"RD readout missing");
             radarPanel->tick(nullptr); require(rdView->pixelText(0,0).isEmpty(),"unbound radar panel retained previous product"); settle(radarPanel.get(),&radar);
             auto* ppi=radarPanel->findChild<vsgraysim::gui::PpiDisplay*>();
             require(ppi&&ppi->echoBearingCount()==1,"initial observed bearing missing");

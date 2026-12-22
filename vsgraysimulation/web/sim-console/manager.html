@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>仿真任务管理</title>
+<script type="module" src="/src/manager.ts"></script>
+</head>
+<body>
+<header><strong>仿真任务管理</strong><nav><a href="/workspace">工作空间</a><a href="/design">场景设计</a><a id="sim" href="/simulation">仿真主控</a><a id="display" href="/display">显控</a></nav>
+<span id="connection" role="status"></span><button id="logout" hidden>切换账号</button></header>
+<main>
+<div class="heading"><h1>我的仿真</h1><span id="node">正在连接</span></div>
+<div class="overview" id="resources"></div>
+<div class="workspace">
+<aside><h2>运行实例</h2><div id="runs"></div><h2 class="subhead">计算节点</h2><div id="fleet"></div><h2 class="subhead">异常与恢复</h2><div id="alerts"></div></aside>
+<section>
+<h2 id="title">选择运行实例</h2>
+<div id="metrics"></div>
+<div id="actions">
+<button data-op="play">运行</button><button data-op="pause">暂停</button><button data-op="step">单步</button>
+<button data-op="checkpoint">保存检查点</button><button data-op="stop">停止实例</button><button data-op="recover">从检查点恢复</button>
+</div>
+<p id="feedback" role="status"></p>
+<div class="trend"><div><b>计算周期 P95</b><small id="range"></small></div><canvas width="600" height="58" id="trend" aria-label="最近计算周期 P95 趋势"></canvas></div>
+<div class="toolrow"><h2>计算任务</h2><input id="task-search" type="search" placeholder="查找任务或节点" aria-label="查找任务或节点"></div>
+<div id="topology" aria-label="任务依赖"></div><div id="inspection" role="status"></div>
+<div id="equipment-actions" hidden>
+  <label for="equipment-task">装备任务</label><select id="equipment-task"></select>
+  <button data-task="auto">按需</button><button data-task="start">持续运行</button>
+  <button data-task="stop">停用</button><button data-task="restart">重启</button>
+  <span id="task-detail" role="status"></span>
+</div>
+<div class="scroll"><table><thead><tr><th>任务</th><th>类型</th><th>模式 / 并行度</th><th>状态</th><th>进程</th><th>周期 ms</th><th>P95 ms</th><th>累计</th><th>每秒</th></tr></thead><tbody id="tasks"></tbody></table></div>
+<p>按 1 倍速推进，负载过高时允许落后。运行控制作用于整个实例。按需模式跟随显控和后台使用者。持续运行不依赖显控，停用会暂停该装备的全部采样。阶段按工作项计数，P95 统计每步该阶段的总耗时。</p>
+</section>
+</div>
+</main>
+</body></html>

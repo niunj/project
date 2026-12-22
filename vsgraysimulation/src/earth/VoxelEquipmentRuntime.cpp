@@ -1,4 +1,5 @@
 #include <vsgraysim/earth/VoxelEquipmentRuntime.h>
+#include <vsgraysim/model_packages/stations/SensorSettings.h>
 #include <vsgraysim/earth/VoxelOcean.h>
 #include "VoxelEquipmentEnvironment.h"
 #include "VoxelVisibleCameraProduct.h"
@@ -154,7 +155,17 @@ GpuAperture voxelEquipmentAperture(const VoxelEquipmentSpec& spec,const VoxelSce
         aperture.forward={forward.x,forward.y,forward.z};
         aperture.up={up.x,up.y,up.z};
     }
-    if(spec.mountObject.empty())return aperture;
+    auto point=[&]{
+        if(spec.referenceObject.empty())return aperture;
+        const auto& ref=scene.objects.at(spec.referenceObject);
+        const auto delta=glm::dvec3(ref.pose(scene.tick,scene.fixedStep)[3])-aperture.position;
+        if(glm::length(delta)<1.e-6)return aperture;
+        aperture.forward=glm::normalize(delta);
+        const glm::dvec3 axis=std::abs(aperture.forward.y)<.999?glm::dvec3(0,1,0):glm::dvec3(0,0,1);
+        aperture.up=glm::normalize(axis-aperture.forward*glm::dot(axis,aperture.forward));
+        return aperture;
+    };
+    if(spec.mountObject.empty())return point();
     const auto& body=scene.objects.at(spec.mountObject);
     const auto matrix=body.pose(scene.tick,scene.fixedStep);
     model_sdk::RigidMount mount{};
@@ -163,7 +174,7 @@ GpuAperture voxelEquipmentAperture(const VoxelEquipmentSpec& spec,const VoxelSce
         for(size_t col=0;col<3;++col)mount.rotation[row][col]=matrix[col][row];
     }
     applyMount(aperture,mount);
-    return aperture;
+    return point();
 }
 
 namespace {
@@ -232,7 +243,36 @@ VoxelEquipmentConfig VoxelEquipmentConfig::parse(const json& j,const std::string
         if(item.contains("detector")){const auto& d=item.at("detector");fields(d,{"integration_ms","pixel_pitch_um","qe","netd_mk","well_ke","read_noise_e","bits"});p.detector.integration_ms=number(d,"integration_ms",8,.001,s.sensor.period_seconds*1000);p.detector.pixel_pitch_um=number(d,"pixel_pitch_um",15,.1,100);p.detector.qe=number(d,"qe",.7,0,1);p.detector.netd_mk=number(d,"netd_mk",50,0,1e5);p.detector.well_ke=number(d,"well_ke",20000,1,1e9);p.detector.read_noise_e=number(d,"read_noise_e",80,0,1e6);p.detector.bits=integer(d,"bits",14,1,24);}
         if (hasCamera) p.visibleCamera = parseVisibleCamera(item.at("camera_model"),p,s.sensor.output);
         if(item.contains("electronics")){const auto& e=item.at("electronics");fields(e,{"agc_low_pct","agc_high_pct","gamma"});p.electronics.agc_low_pct=number(e,"agc_low_pct",.002,0,.999);p.electronics.agc_high_pct=number(e,"agc_high_pct",.998,.001,1);if(p.electronics.agc_low_pct>=p.electronics.agc_high_pct)throw std::invalid_argument("AGC percentile order");p.electronics.gamma=number(e,"gamma",1,.1,8);}
-        if(coherent){const auto& r=item.at("radar");fields(r,{"lambda_m","prf_hz","cpi_pulses","pulse_width_s","bandwidth_hz","range_min_m","range_max_m","n_fast","beam_width_rad","sample_rate_hz","transmit_power_w","receiver_noise_iq_rms","terrain_layer","propagation"});RadarChainParams q;q.width=p.width;q.height=p.height;q.lambda=number(r,"lambda_m",.03,.001,10);q.prf=number(r,"prf_hz",100,1,1e6);q.cpi_pulses=integer(r,"cpi_pulses",8,2,256);q.n_fast=integer(r,"n_fast",256,16,4096);if((q.cpi_pulses&(q.cpi_pulses-1))||(q.n_fast&(q.n_fast-1)))throw std::invalid_argument("radar FFT sizes must be powers of two");if(std::abs(q.cpi_pulses/q.prf-s.sensor.period_seconds)>1e-9)throw std::invalid_argument("this radar backend uses contiguous CPI; period_seconds must equal cpi_pulses/prf_hz");q.bandwidth_hz=number(r,"bandwidth_hz",30e6,1,1e10);q.sample_rate_hz=RadarSampling::make(q.bandwidth_hz,number(r,"sample_rate_hz",q.bandwidth_hz,1,1e10)).rate_hz;q.pulse_width_s=number(r,"pulse_width_s",1/q.sample_rate_hz,1e-10,1/q.prf);if(std::abs(q.pulse_width_s*q.sample_rate_hz-1)>1e-6)throw std::invalid_argument("this backend synthesizes impulse-equivalent echoes; pulse_width_s must equal 1/sample_rate_hz (long chirps are not generated)");q.range_min_m=number(r,"range_min_m",0,0,1e6);q.range_max_m=number(r,"range_max_m",1000,q.range_min_m+.001,1e6);if(q.range_max_m>q.range_min_m+(q.n_fast-1)*299792458./(2*q.sample_rate_hz))throw std::invalid_argument("radar range gate exceeds physical fast-time samples");q.beam_width_rad=number(r,"beam_width_rad",.1,.001,3.14);q.transmit_power_w=number(r,"transmit_power_w",1,0,1e12);q.receiver_noise_iq_rms=number(r,"receiver_noise_iq_rms",band=="RADAR"&&s.sensor.echo_only?.015:0.,0,1e6);if(2*q.range_min_m/RadarSampling::lightSpeed+q.n_fast/q.sample_rate_hz>1/q.prf)throw std::invalid_argument("radar receive window exceeds one PRI");q.terrain_footprint=r.value("terrain_layer",!sar);q.fov_h_deg=p.fov_deg;q.fov_v_deg=2*std::atan(std::tan(p.fov_deg*3.141592653589793/360)*p.height/p.width)*180/3.141592653589793;
+        if(coherent){const auto& r=item.at("radar");fields(r,{"lambda_m","prf_hz","cpi_pulses","pulse_width_s","bandwidth_hz","range_min_m","range_max_m","n_fast","beam_width_rad","sample_rate_hz","transmit_power_w","receiver_noise_iq_rms","terrain_layer","propagation","preview_waveform"});RadarChainParams q;q.width=p.width;q.height=p.height;q.lambda=number(r,"lambda_m",.03,.001,10);q.prf=number(r,"prf_hz",100,1,1e6);q.cpi_pulses=integer(r,"cpi_pulses",8,2,256);q.n_fast=integer(r,"n_fast",256,16,4096);if((q.cpi_pulses&(q.cpi_pulses-1))||(q.n_fast&(q.n_fast-1)))throw std::invalid_argument("radar FFT sizes must be powers of two");if(std::abs(q.cpi_pulses/q.prf-s.sensor.period_seconds)>1e-9)throw std::invalid_argument("this radar backend uses contiguous CPI; period_seconds must equal cpi_pulses/prf_hz");q.bandwidth_hz=number(r,"bandwidth_hz",30e6,1,1e10);q.sample_rate_hz=RadarSampling::make(q.bandwidth_hz,number(r,"sample_rate_hz",q.bandwidth_hz,1,1e10)).rate_hz;q.pulse_width_s=number(r,"pulse_width_s",1/q.sample_rate_hz,1e-10,1/q.prf);
+            if(r.contains("preview_waveform")) {
+                if(sar||stage!="P0"||r.contains("propagation"))throw std::invalid_argument("waveform preview requires P0 coastal radar");
+                const auto& wave=r.at("preview_waveform");
+                const auto kind=wave.at("kind").get<std::string>();
+                using Wave=model_packages::PreviewWaveform;
+                if(kind=="lfm") {
+                    fields(wave,{"kind","samples"});
+                    s.previewWaveform=Wave::chirp(integer(wave,"samples",0,2,q.n_fast),q.bandwidth_hz/q.sample_rate_hz);
+                } else if(kind=="phase_code") {
+                    fields(wave,{"kind","chips","samples_per_chip"});
+                    const auto& chips=wave.at("chips");
+                    if(!chips.is_array()||chips.size()>256)throw std::invalid_argument("invalid phase chips");
+                    std::vector<int> signs;
+                    for(const auto& chip:chips) {
+                        if(!chip.is_number_integer()||(chip!=1&&chip!=-1))throw std::invalid_argument("invalid binary chip");
+                        signs.push_back(chip.get<int>());
+                    }
+                    const auto samples=integer(wave,"samples_per_chip",0,1,q.n_fast);
+                    if(std::abs(q.bandwidth_hz*samples/q.sample_rate_hz-1.)>1e-6)
+                        throw std::invalid_argument("phase preview uses chip rate as nominal bandwidth");
+                    s.previewWaveform=Wave::binary(signs,samples);
+                } else throw std::invalid_argument("unknown coastal waveform");
+                const auto count=s.previewWaveform.samples.size();
+                if(count>q.n_fast||count/q.sample_rate_hz>1./q.prf||
+                   (r.contains("pulse_width_s")&&std::abs(q.pulse_width_s*q.sample_rate_hz-count)>1e-6))
+                    throw std::invalid_argument("inconsistent preview pulse width or capture window");
+                q.pulse_width_s=count/q.sample_rate_hz;
+            } else if(std::abs(q.pulse_width_s*q.sample_rate_hz-1)>1e-6)throw std::invalid_argument("this backend synthesizes impulse-equivalent echoes; pulse_width_s must equal 1/sample_rate_hz (long chirps are not generated)");
+            q.range_min_m=number(r,"range_min_m",0,0,1e6);q.range_max_m=number(r,"range_max_m",1000,q.range_min_m+.001,1e6);if(q.range_max_m>q.range_min_m+(q.n_fast-1)*299792458./(2*q.sample_rate_hz))throw std::invalid_argument("radar range gate exceeds physical fast-time samples");q.beam_width_rad=number(r,"beam_width_rad",.1,.001,3.14);q.transmit_power_w=number(r,"transmit_power_w",1,0,1e12);q.receiver_noise_iq_rms=number(r,"receiver_noise_iq_rms",band=="RADAR"&&s.sensor.echo_only?.015:0.,0,1e6);if(2*q.range_min_m/RadarSampling::lightSpeed+q.n_fast/q.sample_rate_hz>1/q.prf)throw std::invalid_argument("radar receive window exceeds one PRI");q.terrain_footprint=r.value("terrain_layer",!sar);q.fov_h_deg=p.fov_deg;q.fov_v_deg=2*std::atan(std::tan(p.fov_deg*3.141592653589793/360)*p.height/p.width)*180/3.141592653589793;
             if(const auto propagation=r.find("propagation");propagation!=r.end()){
                 fields(*propagation,{"model","one_way_loss_db_per_km","receiver_voltage_gain"});
                 const auto model=propagation->at("model").get<std::string>();
@@ -418,19 +458,35 @@ VoxelEquipmentRuntime::VoxelEquipmentRuntime(VoxelScene& scene,VoxelEquipmentCon
 VoxelEquipmentRuntime::VoxelEquipmentRuntime(VoxelSceneReader scene,VoxelEquipmentConfig config,rockyenv::sensor::SensorDevicePtr device,bool startOnline):scene_(std::move(scene)),config_(std::move(config)){
     if(config_.visualOnly)throw std::invalid_argument("visual-only topic has no measurement runtime");
     if(SimDataBroker::instance().isServerOnline())throw std::runtime_error("a local broker data source is already online");
+    for(const auto& s:config_.equipment)if(!s.previewWaveform.samples.empty())
+        throw std::invalid_argument("coastal preview waveform cannot run on the impulse GPU backend");
     std::vector<GpuSensorSpec> specs;for(const auto& s:config_.equipment){if(EquipmentRegistry::instance().findById(s.sensor.id))throw std::invalid_argument("equipment id already registered");if(!s.mountObject.empty()&&!scene_.snapshot()->objects.count(s.mountObject))throw std::invalid_argument("equipment mount object is missing");specs.push_back(s.sensor);}
     for(const auto& p:config_.platforms)if(!scene_.snapshot()->objects.count(p.object))throw std::invalid_argument("equipment platform scene object is missing: "+p.object);
     sensors_=std::make_unique<VoxelSensorSession>(scene_,specs,device,"equipment-runtime");
     for(const auto& s:config_.equipment)SimDataBroker::instance().resetEquipmentChannel(s.sensor.id);SimDataBroker::instance().serverOnline(startOnline);for(const auto& s:config_.equipment)EquipmentRegistry::instance().registerEquipment(s.equipment);
 }
 VoxelEquipmentRuntime::~VoxelEquipmentRuntime(){sensors_.reset();for(const auto& s:config_.equipment){EquipmentRegistry::instance().unregisterEquipment(s.sensor.id);SimDataBroker::instance().unsubscribe(s.sensor.id);}SimDataBroker::instance().serverOnline(false);}
+void VoxelEquipmentRuntime::retune(const VoxelEquipmentSpec& next){
+    for(auto& current:config_.equipment)if(current.sensor.id==next.sensor.id){
+        auto receiver=next.sensor;
+        // Long envelopes use a noiseless impulse response, then add noise at receiver output.
+        if(receiver.radar&&!next.previewWaveform.samples.empty()){
+            receiver.radar->receiver_noise_iq_rms=0;
+            receiver.radar->pulse_width_s=1./receiver.radar->sample_rate_hz;
+        }
+        sensors_->retune(receiver);
+        current=next;
+        return;
+    }
+    throw std::invalid_argument("receiver is not assigned to this worker");
+}
 void VoxelEquipmentRuntime::advanceMeasurements(){
     auto begin=std::chrono::steady_clock::now();auto& broker=SimDataBroker::instance();auto& registry=EquipmentRegistry::instance();
     ControlCommand command;while(broker.pollControl(&command)){} // power state is acknowledged atomically by broker; no unimplemented gain/mode claims
     auto find=[&](uint32_t id)->const VoxelEquipmentSpec&{for(const auto& s:config_.equipment)if(s.sensor.id==id)return s;throw std::logic_error("unknown product equipment id");};
     auto aperture=[&](uint32_t id,double t){
         const auto& spec=find(id);
-        if(spec.mountObject.empty()&&!spec.scan)return spec.aperture;
+        if(spec.mountObject.empty()&&!spec.scan&&spec.referenceObject.empty())return spec.aperture;
         return voxelEquipmentAperture(spec,*scene_.sample(t));
     };
     auto environment=[&](uint32_t id,double t,const BandSpec& band) {
@@ -450,7 +506,7 @@ void VoxelEquipmentRuntime::advanceMeasurements(){
             f.carrier_hz=product.carrier_hz;f.prf=product.prf;f.sample_rate_hz=product.sample_rate_hz;
             f.range_min=product.range_min_m;f.range_resolution=299792458./(2*r.bandwidth_hz);
             f.altitude_m=llh.z;accepted=broker.publishSar(f);
-        }else if(s.sensor.radar){RadarFrame f;common(f);const auto& r=*s.sensor.radar;f.resize(product.width,product.height);if(product.iq.size()!=f.rd_map.size())throw std::runtime_error("radar product shape mismatch");f.rd_map=std::move(product.iq);f.carrier_hz=product.carrier_hz;f.prf=product.prf;f.coherent_pulses=r.cpi_pulses;f.sample_rate_hz=product.sample_rate_hz;f.range_min=product.range_min_m;f.range_max=r.range_max_m;f.range_resolution=299792458./(2*r.bandwidth_hz);f.velocity_resolution=r.lambda*r.prf/(2*r.cpi_pulses);f.pulse_width=r.pulse_width_s;f.bandwidth=r.bandwidth_hz;
+        }else if(s.sensor.radar){stations::shapeEcho(product,s);RadarFrame f;common(f);const auto& r=*s.sensor.radar;f.resize(product.width,product.height);if(product.iq.size()!=f.rd_map.size())throw std::runtime_error("radar product shape mismatch");f.rd_map=std::move(product.iq);f.carrier_hz=product.carrier_hz;f.prf=product.prf;f.coherent_pulses=r.cpi_pulses;f.sample_rate_hz=product.sample_rate_hz;f.range_min=product.range_min_m;f.range_max=r.range_max_m;f.range_resolution=299792458./(2*r.bandwidth_hz);f.velocity_resolution=r.lambda*r.prf/(2*r.cpi_pulses);f.pulse_width=r.pulse_width_s;f.bandwidth=r.bandwidth_hz;
             const auto ecefDirection=localToWorld*glm::dvec4(a.forward,0.);
             const glm::dvec3 dir{ecefDirection.x,ecefDirection.y,ecefDirection.z};
             const auto east=simcore::geo::nativegeo::geoEast(llh.x,llh.y);
@@ -647,6 +703,18 @@ nlohmann::json voxelEquipmentPlatformTelemetry(const VoxelEquipmentConfig& confi
             {"yaw",std::fmod(yaw/radians+360,360)},{"pitch",pitch/radians},{"roll",roll/radians},{"sim_time",state->timeSeconds()},{"latitude",llh.x},{"longitude",llh.y},{"altitude_m",llh.z},
             {"flight_control",{{"available",false},{"mode",object.body.motion},{"reason","voxel rigid-body pose telemetry only; no flight dynamics controller attached"}}}});
         auto& telemetry=out.back();
+        // Project onto the tangent plane at the actual fix, including grid rotation.
+        namespace geo=simcore::geo::nativegeo;
+        const auto east=geo::geoEast(llh.x,llh.y);
+        const auto north=glm::cross(geo::geoUp(llh.x,llh.y),east);
+        const auto bearing=[&](const glm::dvec3& local){
+            const auto direction=glm::dvec3(geo::makeEnuToWorldMatrix(state->anchor)*glm::dvec4(local,0.));
+            return std::fmod(360.+std::atan2(glm::dot(direction,east),glm::dot(direction,north))/radians,360.);
+        };
+        if(!locked)telemetry["heading_deg"]=bearing(-glm::dvec3(m[2]));
+        if(std::hypot(velocity.x,velocity.z)>1.e-6)telemetry["course_deg"]=bearing(velocity);
+        if(object.poseTrack)telemetry["route_state"]=state->timeSeconds()<object.poseTrack->front().seconds?"waiting":
+            state->timeSeconds()<object.poseTrack->back().seconds?"tracking":object.poseTrack->back().loiterRadius?"loiter":"hold";
         const auto sample=model_packages::platformRuntime(model->family).sample({
             sceneTime(*state),sdkVector(position),sdkVector(velocity),pitch/radians,roll/radians});
         if(sample.surface) {

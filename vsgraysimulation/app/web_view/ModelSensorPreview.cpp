@@ -5,6 +5,7 @@
 #include <vsgraysim/earth/VoxelSensorSession.h>
 #include <vsgraysim/model_sdk/ModelExperiment.h>
 #include <rocky_env/RadarSampling.h>
+#include <rocky_env/SensorApi.h>
 #include <QPainter>
 #include <QPainterPath>
 #include <QObject>
@@ -151,6 +152,17 @@ ModelSensorPreview::ModelSensorPreview(const Json& specification) {
         spec.profile.fov_deg=36.;
         spec.profile.band=BandSpec::make(imageBand(band_));
         spec.profile.detector.integration_ms=5;
+        if (band_=="MWIR" || band_=="LWIR") {
+            // Stable blackbody-equivalent endpoints across camera angles.
+            // Only the display curve changes, not the measured P0 samples.
+            BandRadianceLut lut;
+            if (!lut.build(spec.profile.band)) throw std::runtime_error("invalid thermal preview band");
+            windowLow_=lut.exitance(285.f)/3.141592653589793;
+            windowMid_=lut.exitance(300.f)/3.141592653589793;
+            windowHigh_=lut.exitance(333.f)/3.141592653589793;
+            spec.profile.width=768;
+            spec.profile.height=512;
+        }
     }
     scene_->setPaused(false);
     sensors_=std::make_unique<earth::VoxelSensorSession>(*scene_,std::vector{spec});
@@ -209,10 +221,18 @@ QImage ModelSensorPreview::image(const glm::dvec3& direction,const glm::dmat4& i
                     product.rgba[pixel+channel]+=std::max(0.f,illuminated.rgba[pixel+channel]-ambient[pixel+channel]);
         }
     }
-    const float reference=band.type==BandType::SWIR ? 4.f :
-        float(bandExitance(band.lambda_min,band.lambda_max,band.type==BandType::MWIR?400.:320.)/
-              3.14159265358979323846);
-    const auto tone=[&](double value) { return std::log1p(10.*std::max(0.,value)/reference)/std::log(81.); };
+    const bool thermal=windowLow_>0. && windowHigh_>windowLow_;
+    const double lowSpan=thermal?std::log(windowMid_/windowLow_):1.;
+    const double highSpan=thermal?std::log(windowHigh_/windowMid_):1.;
+    constexpr double swirRef=4.;
+    const auto tone=[&](double value) {
+        if (thermal) {
+            const auto logRelative=std::log(std::max(value,windowLow_)/windowMid_);
+            return .5+.5*logRelative/(value<windowMid_?lowSpan:highSpan);
+        }
+        return std::log1p(10.*std::max(0.,value)/swirRef)/std::log(81.);
+    };
+    double tempLow=std::numeric_limits<double>::infinity(),tempHigh=0.;
     QImage measurement(product.width,product.height,QImage::Format_RGB32);
     double low=std::numeric_limits<double>::infinity(), high=0.;
     size_t hits=0;
@@ -232,6 +252,10 @@ QImage ModelSensorPreview::image(const glm::dvec3& direction,const glm::dmat4& i
                 };
                 line[x]=qRgb(channel(pixel[0]),channel(pixel[1]),channel(pixel[2]));
             } else line[x]=thermalColor(tone(value)).rgb();
+            if (thermal && std::isfinite(pixel[1]) && pixel[1]>0) {
+                tempLow=std::min(tempLow,double(pixel[1]));
+                tempHigh=std::max(tempHigh,double(pixel[1]));
+            }
             low=std::min(low,value);
             high=std::max(high,value);
             ++hits;
@@ -253,9 +277,9 @@ QImage ModelSensorPreview::image(const glm::dvec3& direction,const glm::dmat4& i
             painter.drawLine(862,168+i,883,168+i);
         }
         setText(painter,17,quiet);
-        painter.drawText(897,174,QString::number(reference*8,'g',3));
-        painter.drawText(897,313,QString::number(reference*.8,'g',3));
-        painter.drawText(897,452,"0");
+        painter.drawText(897,174,QString::number(thermal?windowHigh_:swirRef*8,'g',3));
+        painter.drawText(897,313,QString::number(thermal?windowMid_:swirRef*.8,'g',3));
+        painter.drawText(897,452,QString::number(windowLow_,'g',3));
         painter.drawText(851,476,"W/(m²·sr)");
     }
     setText(painter,19,ink);
@@ -266,6 +290,9 @@ QImage ModelSensorPreview::image(const glm::dvec3& direction,const glm::dmat4& i
     auto detail=visible ? QObject::tr("方位 %1°   ·   仰角 %2°   ·   固定曝光")
         : QObject::tr("方位 %1°   ·   仰角 %2°   ·   固定波段色标   ·   热辐射查表 150–1500 K");
     detail=detail.arg(azimuth,0,'f',1).arg(elevation,0,'f',1);
+    if (thermal && tempLow<=tempHigh)
+        detail=QObject::tr("方位 %1°   ·   仰角 %2°   ·   固定辐亮度色标   ·   模型表温 %3 至 %4 °C")
+            .arg(azimuth,0,'f',1).arg(elevation,0,'f',1).arg(tempLow-273.15,0,'f',1).arg(tempHigh-273.15,0,'f',1);
     if (lampTest) detail+=QObject::tr("   ·   %1 盏灯").arg(lampCount);
     painter.drawText(46,650,detail);
     return bitmap;

@@ -1,6 +1,7 @@
 #pragma once
 #include "VoxelSurfaceAppearance.h"
 #include <optional>
+#include <vector>
 #include <string>
 
 namespace vsgraysim::earth {
@@ -48,6 +49,6 @@ glm::dmat4 voxelImportTransform(const VoxelModelConfig&);
 NativeModelBake bakeMesh(const ImportedVoxelMesh&,const VoxelModelConfig&);
 }
 NativeModelBake bakeNativeFile(const std::string& path,const VoxelModelConfig& config={});
-std::string modelSourceVersion(const std::string& path);
+std::string modelSourceVersion(const std::string& path,std::vector<std::string>* sidecars=nullptr);
 std::string voxelMeshSourcePath(const std::string& path);
 }

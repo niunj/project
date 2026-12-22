@@ -6,6 +6,7 @@
 #include "SimulationControlWindow.h"
 #include "SimulationWorkerClient.h"
 #include "SimulationServicePanel.h"
+#include <QScrollArea>
 #include "vsgraysim/core/ScenarioClockConfig.h"
 
 #include "AssetBrowserWidget.h"
@@ -283,7 +284,14 @@ void SimulationControlWindow::connectSimulationService(const QUrl& endpoint, con
     engine_worker_ = std::make_unique<SimulationWorkerClient>(this);
     engine_worker_->setObjectName("simulation_engine_supervisor");
     auto* devices = new SimulationServicePanel(*engine_worker_, endpoint, run, dock);
-    dock->setWidget(devices);
+    devices->locate=[this](double x,double y,double z){
+        const auto& anchor=preview_viewport_->context().anchor;
+        preview_viewport_->focusViewOn(simcore::geo::nativegeo::localToECEF(anchor,glm::dvec3{x,y,z}));
+    };
+    auto* scroll=new QScrollArea(dock);
+    scroll->setWidgetResizable(true);
+    scroll->setWidget(devices);
+    dock->setWidget(scroll);
     addDockWidget(Qt::LeftDockWidgetArea, dock);
     engine_worker_->changed = [this, devices](const auto& status) {
         acceptWorkerStatus(status);
@@ -301,9 +309,11 @@ void SimulationControlWindow::acceptWorkerStatus(const nlohmann::json& s) {
     playing_=s.value("running",false);sim_time_=s.value("sim_time",0.);frames_=s.value("frames",size_t(0));
     service_online_=sim_inited_&&s.value("state",std::string())!="stopped";
     backend_description_=tr("独立后台 GPU 体素多装备 · PID %1").arg(s.value("pid",0));
-    if(s.contains("tasks")){
+    // Online sessions use the dedicated manager. The local worker still has
+    // an embedded inspector and some event-driven tasks have no fixed period.
+    if(!service_dock_ && s.contains("tasks")){
         if(!task_pool_table_){auto* dock=new QDockWidget(tr("后台进程池与任务监控"),this);dock->setObjectName("simulation_task_pool");task_pool_table_=new QTableWidget(dock);task_pool_table_->setColumnCount(7);task_pool_table_->setHorizontalHeaderLabels({tr("任务 / 装备"),tr("任务类型"),tr("状态"),tr("PID"),tr("计算资源"),tr("周期 s"),tr("推进 / 产品数")});task_pool_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);task_pool_table_->horizontalHeader()->setStretchLastSection(true);dock->setWidget(task_pool_table_);addDockWidget(Qt::RightDockWidgetArea,dock);}
-        const auto& rows=s.at("tasks");task_pool_table_->setRowCount(int(rows.size()));for(int row=0;row<int(rows.size());++row){const auto& t=rows[row];const QString cells[]={QString::fromStdString(t.value("name",t.at("id").get<std::string>())),QString::fromStdString(t.at("type").get<std::string>()),QString::fromStdString(t.at("state").get<std::string>()),QString::number(t.value("pid",0)),QString::fromStdString(t.at("backend").get<std::string>()),QString::number(t.at("period_seconds").get<double>(),'f',3),QString::number(t.value("published",uint64_t(0)))};for(int column=0;column<7;++column){auto* item=task_pool_table_->item(row,column);if(!item){item=new QTableWidgetItem;task_pool_table_->setItem(row,column,item);}item->setText(cells[column]);}}
+        const auto& rows=s.at("tasks");task_pool_table_->setRowCount(int(rows.size()));for(int row=0;row<int(rows.size());++row){const auto& t=rows[row];const QString cells[]={QString::fromStdString(t.value("name",t.at("id").get<std::string>())),QString::fromStdString(t.at("type").get<std::string>()),QString::fromStdString(t.at("state").get<std::string>()),QString::number(t.value("pid",0)),QString::fromStdString(t.value("backend","—")),t.contains("period_seconds")&&t.at("period_seconds").is_number()?QString::number(t.at("period_seconds").get<double>(),'f',3):QStringLiteral("—"),QString::number(t.value("published",uint64_t(0)))};for(int column=0;column<7;++column){auto* item=task_pool_table_->item(row,column);if(!item){item=new QTableWidgetItem;task_pool_table_->setItem(row,column,item);}item->setText(cells[column]);}}
         if(s.contains("process_pool"))task_pool_table_->setToolTip(QString::fromStdString(s.at("process_pool").dump(2)+"\n任务类型能力：\n"+s.value("task_types",nlohmann::json::array()).dump(2)));
     }
     setPlaybackEnabled(sim_inited_&&!s.contains("pending_seq")&&!s.value("unresponsive",false));equipment_registered_=sim_inited_;
@@ -329,7 +339,7 @@ void SimulationControlWindow::acceptWorkerStatus(const nlohmann::json& s) {
     else if(!sim_inited_)statusBar()->showMessage(tr("后台载入：%1").arg(QString::fromStdString(s.value("stage",std::string("starting")))));
     else statusBar()->showMessage(tr("后台%1 · 数值整步 %2 ms · 已确认命令 %3").arg(playing_?tr("运行"):tr("暂停")).arg(s.value("worker_tick_ms",0.),0,'f',1).arg(s.value("ack",0)));
     if(act_record_)act_record_->setEnabled(false);if(act_replay_)act_replay_->setEnabled(false);
-    if(sb_earth_)sb_earth_->setText(tr("台北新数据 · 后台真值 · 只读显示"));
+    if(sb_earth_)sb_earth_->setText(tr("场景地形 · 后台真值 · 只读显示"));
     updateDistMonitor();
     updateStatusLabels();
 }

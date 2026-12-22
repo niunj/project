@@ -124,12 +124,12 @@ static void graphAndSpace() {
     }
 }
 
-static void classifiedTiles() {
-    NativeVoxelRenderer renderer({528,288});
-    auto view=nativePerspectiveView({0,0,0},{0,0,-1},1.1f,528.f/288.f,.04f,20.f);
+static void classifiedTiles(uint32_t width) {
+    NativeVoxelRenderer renderer({width,288});
+    auto view=nativePerspectiveView({0,0,0},{0,0,-1},1.1f,float(width)/288.f,.04f,20.f);
     view.layer=NativeVoxelLayer::BaseColor;
     NativeVoxelScene scene;
-    // The join is eight pixels into a tile. Both pages use the same cell
+    // The join is aligned at 528, four pixels into a child at 536. Same cell
     // encoding: only the instance material flag distinguishes them.
     for(unsigned i=0;i<2;++i) {
         auto& solid=scene.solids.emplace_back();
@@ -143,17 +143,54 @@ static void classifiedTiles() {
         solid.pages={page};
     }
     const auto both=renderer.render(scene,view);
+    if(both.hybridLighting&&!std::getenv("VSGRAYSIM_FRAGMENT_VOXEL_MATERIALS")&&
+       std::getenv("VSGRAYSIM_REQUIRE_DEFERRED_VOXELS"))
+        check(std::any_of(both.gpuPassTimings.begin(),both.gpuPassTimings.end(),
+            [](const auto& t){return t.name=="resolve visible voxel materials";}),
+            "missing visibility-driven compute resolve");
     const auto [terrain,model,mixed]=both.solidTileClasses;
-    check(terrain&&model&&mixed&&terrain+model+mixed==both.solidTilesSubmitted&&
+    check(terrain&&model&&(width==536?mixed>0:mixed==0)&&terrain+model+mixed==both.solidTilesSubmitted&&
           both.solidTilesSubmitted<=both.surfaceTileCapacity,"missing or duplicated deferred tile class");
-    check(both.rgba[4*(144*528+128)+1]>both.rgba[4*(144*528+128)]&&
-          both.rgba[4*(144*528+400)]>both.rgba[4*(144*528+400)+1],"incorrect class colour");
+    check(both.rgba[4*(144*width+128)+1]>both.rgba[4*(144*width+128)]&&
+          both.rgba[4*(144*width+400)]>both.rgba[4*(144*width+400)+1],"incorrect class colour");
     scene.solids.front().terrain=false;
     ++scene.revision;
     ++scene.contentRevision;
     const auto models=renderer.render(scene,view);
     check(models.solidTileClasses[1]&&models.solidTileClasses[0]==0&&models.solidTileClasses[2]==0,
           "stale terrain classification after a material change");
+}
+
+static void cachedModelTiles() {
+    NativeVoxelRenderer renderer({1280,384});
+    auto view=nativePerspectiveView({0,0,0},{0,0,-1},1.1f,1280.f/384.f,.04f,80.f);
+    NativeVoxelScene scene;
+    // A gap in the middle, two large visible models and a mix of glossy
+    // and diffuse finishes. Keep enough distinct bricks for the full fit.
+    for(unsigned side=0;side<2;++side) {
+        auto& solid=scene.solids.emplace_back();
+        solid.object=side?"east":"west";
+        solid.origin={side?2.f:-8.4f,-1.6f,-12.f};
+        solid.dimensions={64,32,32};
+        solid.cellSize=.1f;
+        for(unsigned brick=0;brick<128;++brick) {
+            auto page=std::make_shared<NativeSolidPage>();
+            const auto color=0xff604000u|(side<<7)|brick;
+            page->cells.fill({color,127u<<16,brick%2?0x01ff0050u:0x01ff00c0u,0.f,127u<<16});
+            solid.pages.push_back(std::move(page));
+        }
+    }
+    const auto dry=renderer.render(scene,view);
+    const auto centre=192*1280+640;
+    check(dry.depth[centre]==0&&dry.depth[centre-164]>0&&dry.depth[centre+164]>0,
+          "disjoint primary coverage lost a model or filled the gap");
+    check(dry.solidTileClasses[1]>0&&dry.cachedModelTiles==dry.solidTileClasses[1]&&dry.materialFitBytes,
+          "full-rate compute material cache not consumed by model tiles");
+    scene.weather.surfaceWetness=.8f;
+    ++scene.revision;
+    const auto wet=renderer.render(scene,view);
+    check(!wet.cachedModelTiles&&dry.depth==wet.depth&&dry.objectIds==wet.objectIds&&!wet.solidUploadBytes,
+          "wet model retained dry specialization or changed geometry");
 }
 
 static void frames() {
@@ -216,6 +253,26 @@ static void frames() {
         auto ready=primary.collectFor(250000);
         check((ready?std::move(*ready):primary.collect()).rgba==reference.back().rgba,"last frame mismatch");
         check(!primary.tryCollect()&&!primary.collectFor(1000),"empty FIFO returned stale pixels");
+        // Prepare a successor while a completed frame is still owned by
+        // the device. The callback and normal collect must deliver each
+        // ticket exactly once, in order, including all auxiliary planes.
+        {
+            std::vector<NativeVoxelFrame> mailbox;
+            const auto send=[&](NativeVoxelFrame&& f){mailbox.push_back(std::move(f));};
+            primary.enqueue(scene,view,NativeVoxelReadback::MappedDisplay);
+            const auto delivery=primary.displayCompletion();
+            if(delivery.valid())delivery.wait();
+            auto changed=scene;
+            ++changed.tick;
+            ++changed.revision;
+            primary.enqueuePipelined(changed,view,NativeVoxelReadback::AllAttachments,send);
+            if(delivery.valid())check(mailbox.size()==1,"completed image blocked by successor");
+            while(mailbox.size()<2)mailbox.push_back(primary.collect());
+            check(mailbox[0].tick==scene.tick&&mailbox[1].tick==changed.tick&&
+                  mailbox[1].serial==mailbox[0].serial+1&&mailbox[1].depth==reference.back().depth&&
+                  mailbox[1].objectIds==reference.back().objectIds&&!primary.tryCollect(),
+                  "pipelined readback lost FIFO order or recycled an active slot");
+        }
         // After more than the general 24-frame grace period the first
         // terrain image must still be physically resident, not just decoded.
         auto ground=scene;
@@ -563,7 +620,11 @@ static void frames() {
 int main(int argc,char** argv)try {
     if(argc==2&&std::string_view(argv[1])=="jobs")jobs();
     else if(argc==2&&std::string_view(argv[1])=="graph")graphAndSpace();
-    else if(argc==2&&std::string_view(argv[1])=="tiles")classifiedTiles();
+    else if(argc==2&&std::string_view(argv[1])=="tiles") {
+        classifiedTiles(528);
+        classifiedTiles(536);
+        cachedModelTiles();
+    }
     else frames();
     return 0;
 } catch(const std::exception& e) {

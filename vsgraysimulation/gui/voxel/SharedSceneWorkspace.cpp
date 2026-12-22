@@ -1,3 +1,4 @@
+#include "../ServiceSession.h"
 #include "SharedSceneWorkspace.h"
 #include "ModelLibraryDialog.h"
 
@@ -173,6 +174,7 @@ private:
     QNetworkReply* request(const QByteArray& method, const QString& path, const QByteArray& data = {},
                            const QByteArray& after = {}) {
         QNetworkRequest request(endpoint_.resolved(QUrl(path)));
+        ::vsgraysim::gui::authorizeServiceSession(request);
         request.setTransferTimeout(5000);
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
         if (!session_.isEmpty()) request.setRawHeader("X-Client-Id",session_);
@@ -302,7 +304,7 @@ private:
         auto* composer = new QHBoxLayout;
         input_ = new QPlainTextEdit(editorPage_);
         input_->setObjectName("sharedDeploymentInstruction");
-        input_->setPlaceholderText(tr("添加 survey-vessel 编号 survey-02 到 (25, 0, 30) 米"));
+        input_->setPlaceholderText(tr("凯库拉可输入“多速率仿真示例”、“飞机雷达示例”或“船舶雷达示例”，也可输入部署 JSON"));
         input_->setAccessibleName(tr("智能部署指令"));
         input_->setFixedHeight(48);
         preflight_ = new QPushButton(tr("预检"),editorPage_);
@@ -580,6 +582,14 @@ private:
                 QStringList lines;
                 for (const auto& action : value.at("plan").at("actions")) {
                     const auto id = text(action,action.at("op")=="add_target" ? "id" : "object");
+                    if(action.at("op")=="route"){
+                        lines << tr("%1 · %2 个航点 · %3 m/s").arg(id).arg(action.at("points").size()).arg(action.at("speed_mps").get<double>());
+                        continue;
+                    }
+                    if(action.at("op")=="attach_sensor"){
+                        lines << tr("%1 · 挂载 %2").arg(id,text(action,"profile"));
+                        continue;
+                    }
                     const auto p = action.at("position").at("local_m");
                     lines << tr("%1 → %2 / %3 / %4 m").arg(id)
                         .arg(p[0].get<double>()).arg(p[1].get<double>()).arg(p[2].get<double>());
@@ -633,7 +643,18 @@ private:
             api("GET","/projects",nullptr,[this](const Json& value,int status) {
                 if (status != 200) { catalogStatus_->setText(text(value,"message")); return; }
                 const auto projects = value.at("projects");
-                if (projects != projects_) { projects_ = projects; list(projects_); }
+                if (projects != projects_) {
+                    const bool first=projects_.is_null();
+                    projects_ = projects; list(projects_);
+                    const auto args=QCoreApplication::arguments();
+                    if(first && args.contains("--project") && args.contains("--revision")){
+                        for(const auto& p:projects_)
+                            if(text(p,"project_id")==args.value(args.indexOf("--project")+1)&&
+                               text(p,"published_revision_id")==args.value(args.indexOf("--revision")+1)){
+                                openProject(p);break;
+                            }
+                    }
+                }
             });
             return;
         }

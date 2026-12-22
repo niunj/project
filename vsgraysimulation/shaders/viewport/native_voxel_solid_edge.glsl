@@ -116,6 +116,16 @@ EdgeSurface edgeRay(vec2 uv,uint instances[edgeInstanceCapacity],uint count,floa
 const ivec2 edgeTaps[9]=ivec2[9](ivec2(0),ivec2(-1,0),ivec2(1,0),ivec2(0,-1),ivec2(0,1),
     ivec2(-1,-1),ivec2(1,-1),ivec2(-1,1),ivec2(1,1));
 
-const vec2 edgeOffsets[8]=vec2[8](vec2(-.375,-.125),vec2(.125,-.375),
-    vec2(.375,.125),vec2(-.125,.375),vec2(-.4375,.0625),
-    vec2(-.0625,-.4375),vec2(.4375,-.0625),vec2(.0625,.4375));
+// Each quartet is centred. Together the eight taps occupy distinct
+// rows and columns and cover the corners missed by an axial second ring.
+const vec2 edgeOffsets[8]=vec2[8](vec2(-.3125,-.0625),vec2(.0625,-.3125),
+    vec2(.3125,.0625),vec2(-.0625,.3125),vec2(-.4375,.1875),
+    vec2(-.1875,-.4375),vec2(.4375,-.1875),vec2(.1875,.4375));
+
+// Compact reconstruction in linear HDR. Rejecting unmatched interfaces
+// precedes this filter, so a foreground edge cannot bleed into a pane.
+float edgeWitnessWeight(vec2 span,float distanceDelta,float tolerance) {
+    float w=max(0.,1.-dot(span,span)/3.0625);
+    float d=distanceDelta/max(tolerance,1.e-5);
+    return w*w/(1.+4.*d*d);
+}

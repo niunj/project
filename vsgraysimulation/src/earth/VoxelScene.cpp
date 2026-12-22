@@ -1,3 +1,4 @@
+#include <vsgraysim/engine/Resources.h>
 #include <vsgraysim/asset_runtime/Budget.h>
 #include <vsgraysim/asset_runtime/File.h>
 #include <vsgraysim/voxel/Snapshot.h>
@@ -10,8 +11,10 @@
 #include <vsgraysim/earth/VoxelOcean.h>
 #include "VoxelTerrain.h"
 #include "VoxelSensorMaterials.h"
+#include "ScientificMaterial.h"
 #include "VoxelModelWorker.h"
 #include <vsgraysim/earth/SceneTasks.h>
+#include <vsgraysim/task_runtime/InstanceTasks.h>
 #include "VoxelTerrainPhysics.h"
 #include "VoxelModelVoxelizer.h"
 #include "VoxelDynamics.h"
@@ -130,7 +133,23 @@ TrackSample samplePoseTrack(const VoxelSceneObject& object,double seconds) {
     if(seconds<frames.front().seconds)return hold(frames.front());
     const auto next=std::upper_bound(frames.begin(),frames.end(),seconds,
         [](double t,const VoxelPoseKeyframe& key){return t<key.seconds;});
-    if(next==frames.end())return hold(frames.back());
+    if(next==frames.end()) {
+        const auto& end=frames.back();
+        if(!end.loiterRadius)return hold(end);
+        const auto& previous=frames[frames.size()-2];
+        auto tangent=end.position-previous.position;
+        tangent.y=0.;
+        const double length=glm::length(tangent);
+        const double speed=length/(end.seconds-previous.seconds);
+        tangent/=length;
+        const glm::dvec3 right{-tangent.z,0.,tangent.x};
+        const double rate=speed/end.loiterRadius;
+        const double angle=std::remainder(rate*(seconds-end.seconds),2.*glm::pi<double>());
+        const double s=std::sin(angle),c=std::cos(angle);
+        const auto position=end.position+end.loiterRadius*(s*tangent+(1.-c)*right);
+        const auto rotation=spatial::rotation(-angle,glm::dvec3{0.,1.,0.})*spatial::rotation(end.rotation);
+        return {spatial::translation(position)*rotation,speed*(c*tangent+s*right),{0.,-rate,0.}};
+    }
     const auto& before=*std::prev(next);
     const double duration=next->seconds-before.seconds;
     const double u=(seconds-before.seconds)/duration;
@@ -140,8 +159,8 @@ TrackSample samplePoseTrack(const VoxelSceneObject& object,double seconds) {
     const auto angular=simcore::bodyAngularVelocity(before.rotation,next->rotation,duration);
     return {spatial::translation(translation)*spatial::rotation(rotation),(next->position-before.position)/duration,angular};
 }
-glm::dmat4 environmentalPose(const VoxelSceneSnapshot& scene,const VoxelSceneObject& object,double seconds){
-    auto pose=samplePoseTrack(object,seconds).pose;
+glm::dmat4 environmentalPose(const VoxelSceneSnapshot& scene,const VoxelSceneObject& object,double seconds,const TrackSample* prediction=nullptr){
+    auto pose=prediction?prediction->pose:samplePoseTrack(object,seconds).pose;
     const auto bounds=object.localBounds();
     const auto extent=bounds.max-bounds.min;
     double roll=0.,pitch=0.;
@@ -183,24 +202,52 @@ glm::dmat4 environmentalPose(const VoxelSceneSnapshot& scene,const VoxelSceneObj
     }
     return pose*spatial::rotation(roll,D{0,0,1})*spatial::rotation(pitch,D{1,0,0});
 }
-void synchronizePoseTracks(VoxelSceneSnapshot& scene) {
-    for(auto& [id,object]:scene.objects)if(object.poseTrack){
-        const double time=scene.timeSeconds();
-        auto sample=samplePoseTrack(object,time);
-        if(object.motionResponse!=VoxelMotionResponse::None){
-            const double lead=std::min(.01,scene.fixedStep*.5);
-            sample.pose=environmentalPose(scene,object,time);
-            glm::dvec3 before,after,scale;glm::dquat a,b;
-            spatial::decompose(environmentalPose(scene,object,time-lead),before,a,scale);
-            spatial::decompose(environmentalPose(scene,object,time+lead),after,b,scale);
-            sample.velocity=(after-before)/(2.*lead);
-            sample.angularVelocity=simcore::bodyAngularVelocity(a,b,2.*lead);
-        }
+void applyEnvironment(const VoxelSceneSnapshot& scene,const VoxelSceneObject& object,double time,TrackSample& sample) {
+    const double lead=std::min(.01,scene.fixedStep*.5);
+    const auto left=samplePoseTrack(object,time-lead), right=samplePoseTrack(object,time+lead);
+    const auto base=glm::dmat3(sample.pose);
+    sample.pose=environmentalPose(scene,object,time,&sample);
+    const auto before=environmentalPose(scene,object,time-lead,&left);
+    const auto after=environmentalPose(scene,object,time+lead,&right);
+    // Difference only the local disturbance. The analytic trajectory already
+    // supplies the correct one-sided velocity and turn rate at a waypoint.
+    sample.velocity.y+=((after[3][1]-right.pose[3][1])-(before[3][1]-left.pose[3][1]))/(2.*lead);
+    const auto a=glm::quat_cast(glm::transpose(glm::dmat3(left.pose))*glm::dmat3(before));
+    const auto b=glm::quat_cast(glm::transpose(glm::dmat3(right.pose))*glm::dmat3(after));
+    sample.angularVelocity+=base*simcore::bodyAngularVelocity(a,b,2.*lead);
+}
+void synchronizePoseTracks(VoxelSceneSnapshot& scene,tasks::InstanceTasks* executor=nullptr) {
+    const double time=scene.timeSeconds();
+    auto commit=[&](VoxelSceneObject& object,const TrackSample& sample) {
         object.basePose=sample.pose;
         object.motionOriginTick=scene.tick;
         object.velocity=sample.velocity;
         object.angularVelocity=sample.angularVelocity;
+    };
+    if(!executor) {
+        for(auto& [id,object]:scene.objects)if(object.poseTrack) {
+            auto sample=samplePoseTrack(object,time);
+            if(object.motionResponse!=VoxelMotionResponse::None)applyEnvironment(scene,object,time,sample);
+            commit(object,sample);
+        }
+        return;
     }
+    // Workers may read the candidate, but only the scene owner writes poses.
+    std::vector<VoxelSceneObject*> tracks;
+    std::vector<size_t> responses;
+    for(auto& [id,object]:scene.objects)if(object.poseTrack) {
+        if(object.motionResponse!=VoxelMotionResponse::None)responses.push_back(tracks.size());
+        tracks.push_back(&object);
+    }
+    std::vector<TrackSample> samples(tracks.size());
+    executor->run(tasks::Stage::Motion,tracks.size(),[&](size_t i){
+        samples[i]=samplePoseTrack(*tracks[i],time);
+    });
+    executor->run(tasks::Stage::Environment,responses.size(),[&](size_t k){
+        const auto i=responses[k];
+        applyEnvironment(scene,*tracks[i],time,samples[i]);
+    });
+    for(size_t i=0;i<tracks.size();++i)commit(*tracks[i],samples[i]);
 }
 void budgets(VoxelSceneSnapshot& scene) {
     asset::SceneBudget::count(scene.objects);
@@ -217,7 +264,7 @@ void budgets(VoxelSceneSnapshot& scene) {
     }
     synchronizePoseTracks(scene);
     synchronizeVoxelRotorPoses(scene);
-    size_t cells=0,vertices=0,earthBytes=0;
+    size_t cells=0,vertices=0,earthBytes=0,modelBytes=0;
     std::set<const VoxelEarthPatch*> patches;
     std::set<const EarthSurfaceSnapshot*> imagerySurfaces;
     for(auto& [id,o]:scene.objects) {
@@ -225,7 +272,9 @@ void budgets(VoxelSceneSnapshot& scene) {
         const auto& surface=o.surface();
         cells+=o.volume->cellCount();vertices+=surface.vertices().size();
         // Instances of the same immutable surface share its CPU imagery.
-        if(imagerySurfaces.insert(&surface).second)earthBytes+=surface.imagery_rgba.size();
+        if(imagerySurfaces.insert(&surface).second)
+            (o.earth ? earthBytes : modelBytes)+=surface.imagery_rgba.size();
+        if(modelBytes>128ULL*1024*1024)throw std::invalid_argument("voxel scene exceeds 128 MiB model imagery budget");
         if(o.earth&&patches.insert(o.earth.get()).second)earthBytes+=o.earth->residentBytes();
         if(earthBytes>128ULL*1024*1024)throw std::invalid_argument("voxel scene exceeds 128 MiB Earth height/imagery budget");
         if(!o.collision)o.collision=std::make_shared<VoxelTerrainPhysics>(o.volume);
@@ -311,7 +360,8 @@ VoxelSceneObject objectImpl(const json& j,const fs::path& directory,Cache& cache
         cacheKey=result.provenance.dump();
         // Do not open model payloads on the parent when using isolation.
         const bool isolated=source.value("isolate_import",policy.value("isolate_prepare",false));
-        const auto generation=isolated?std::string():modelSourceVersion(resolved.string());
+        std::vector<std::string> sidecars;
+        const auto generation=isolated?std::string():modelSourceVersion(resolved.string(),&sidecars);
         cacheKey+="|"+generation;
         if(config.displayGlass)cacheKey+="|"+asset::File(result.provenance.at("display_glass_map").at("path").get<std::string>()).version;
         auto found=cache.find(cacheKey);if(found!=cache.end()){result.volume=found->second;if(result.volume->appearance()&&!j.value("material",json::object()).contains("color_rgba"))result.material["color_rgba"]={1,1,1,1};validateVoxelBody(result,j,false);return result;}
@@ -319,7 +369,25 @@ VoxelSceneObject objectImpl(const json& j,const fs::path& directory,Cache& cache
             const auto timeout=unsigned(integer(source.value("import_timeout_ms",policy.value("timeout_ms",300000)),600000,"import timeout"));if(timeout<100)throw std::invalid_argument("import timeout must be 100..600000 ms");
             result.volume=isolatedVoxelModel(resolved.string(),config,source.value("import_worker",policy.value("worker",std::string())),timeout);
         }else {
-            result.volume=voxelizeFile(resolved.string(),config).terrain;
+            auto bake=[&]{return voxelizeFile(resolved.string(),config).terrain;};
+            // Cache the immutable, unedited local volume only. Live occupancy,
+            // per-instance materials and body state remain snapshot-owned.
+            auto& resources=sdk::Resources::shared();
+            if(result.role=="structure"&&resolved.extension()==".obj"&&resources.enabled()){
+                sdk::Computation recipe{"voxel.building","obj-volume-cbor",cacheKey,1,{{"building",resolved}}};
+                for(const auto& name:sidecars)
+                    recipe.inputs.push_back({fs::path(name).extension()==".mtl"?"material":"texture",name});
+                if(config.displayGlass)recipe.inputs.push_back({"texture",config.displayGlass->path});
+                auto bytes=resources.reuse(recipe,[&]() -> sdk::Resources::Bytes {
+                    result.volume=bake();
+                    const auto& a=result.volume->appearance();
+                    // Bound temporary checkpoint encoding for very large models.
+                    if(result.volume->cellCount()>500000||(a&&(a->patches.size()>32000||
+                       a->rgba.size()>(4u<<20)||a->corners.size()>50000)))return {};
+                    return json::to_cbor(result.volume->encodeVolume());
+                });
+                if(!result.volume)result.volume=VoxelTerrain::decodeVolume(json::from_cbor(bytes));
+            }else result.volume=bake();
             if(modelSourceVersion(resolved.string())!=generation)
                 throw std::runtime_error("model dependencies changed during voxelization: "+resolved.string());
         }
@@ -366,7 +434,14 @@ std::shared_ptr<const std::vector<VoxelPoseKeyframe>> parsePoseTrack(const json&
             number(q[2],-1.,1.,"pose key quaternion"));
         if(std::abs(glm::length(rotation)-1.)>1e-6)
             throw std::invalid_argument("pose key quaternion must be normalized");
-        track->push_back({time,triple(key.at("position_m"),"pose key position"),rotation});
+        const auto position=triple(key.at("position_m"),"pose key position");
+        const double radius=number(key.value("loiter_radius_m",0.),0.,1.e6,"loiter radius");
+        if(radius>0.){
+            if(radius<1.||track->size()+1!=keys.size())throw std::invalid_argument("loiter requires a final key and radius >= 1 m");
+            const auto delta=position-track->back().position;
+            if(std::hypot(delta.x,delta.z)<1.e-6)throw std::invalid_argument("loiter requires a horizontal approach");
+        }
+        track->push_back({time,position,rotation,radius});
     }
     return track;
 }
@@ -417,6 +492,7 @@ VoxelSceneObject object(const json& j,const fs::path& directory,Cache& cache,uin
     if(!checkpoint) {
         out.provenance.erase("foliage_wind");
         out.provenance.erase("visual_voxel_subdivision");
+        out.provenance.erase("visual_detail_region");
         out.provenance.erase("native_voxel_surface");
         out.provenance.erase("visual_surface_texels");
         out.provenance.erase("visual_surface_fine_texels");
@@ -471,6 +547,19 @@ VoxelSceneObject object(const json& j,const fs::path& directory,Cache& cache,uin
             throw std::invalid_argument("visual voxel subdivision requires a supported source-clipped grid and a factor of 1, 2, 4 or 8");
         out.provenance["visual_voxel_subdivision"]=subdivision;
     }
+    if(visualMetadata.contains("visual_detail_region")) {
+        const auto& region=visualMetadata.at("visual_detail_region");
+        const auto lower=triple(region.at("min_m"),"detail minimum");
+        const auto upper=triple(region.at("max_m"),"detail maximum");
+        const auto base=out.provenance.value("visual_voxel_subdivision",1u);
+        const auto factor=uint32_t(integer(region.at("subdivision"),
+            detail::maximumVisualVoxelSubdivision,"detail subdivision"));
+        if(base<2||factor<=base||!detail::validVisualVoxelSubdivision(factor)||
+           !detail::supportsVisualVoxelSubdivision(out.volume->dimensions(),factor)||
+           !glm::all(glm::lessThan(lower,upper)))
+            throw std::invalid_argument("visual_detail_region requires ordered bounds and a finer supported display grid");
+        out.provenance["visual_detail_region"]=region;
+    }
     if(visualMetadata.contains("foliage_wind")) {
         const auto& wind=visualMetadata.at("foliage_wind");
         if(!wind.is_object()||out.role=="terrain"||out.body.motion!="static"||out.body.fracture)
@@ -483,14 +572,49 @@ VoxelSceneObject object(const json& j,const fs::path& directory,Cache& cache,uin
             {"sway_deg",number(wind.value("sway_deg",4.),0.,35.,"foliage sway")},
             {"flutter_hz",number(wind.value("flutter_hz",1.2),0.,12.,"foliage flutter")}};
     }
+    if(!checkpoint&&j.contains("scientific_material")) {
+        const auto authored=j.value("material",json::object());
+        const auto& mapping=j.at("scientific_material");
+        if(mapping.contains("opaque_diffuse_ir")&&(authored.contains("eps_mwir")||authored.contains("eps_lwir")))
+            throw std::invalid_argument("explicit band emissivity conflicts with opaque_diffuse_ir");
+        if(mapping.contains("sample")&&authored.contains("rho_tv"))
+            throw std::invalid_argument("explicit rho_tv conflicts with scientific_material");
+        out.provenance["scientific_material"]=detail::bindReference(j.at("scientific_material"),
+            out.material,!out.earth&&!out.volume->appearance()&&!j.value("material",json::object()).contains("color_rgba"));
+    }
+    if(!checkpoint&&j.contains("scientific_landcover")&&(!out.earth||j.contains("sensor_materials")))
+        throw std::invalid_argument("scientific_landcover requires Earth without a custom sensor palette");
     if(j.contains("sensor_materials"))out.sensorMaterials=VoxelSensorMaterials::load(j.at("sensor_materials"),*out.volume,out.material,checkpoint);
     else if (!checkpoint && out.earth) {
         const auto mode = j.at("source").value("thermal_landcover",std::string());
-        if (!mode.empty()) {
-            if (mode != "rgb-inferred-v1") throw std::invalid_argument("unsupported Earth thermal classification");
+        const bool spectral=j.contains("scientific_landcover");
+        if (!mode.empty()||spectral) {
+            if (!mode.empty() && mode != "rgb-inferred-v1" && mode != "rgb-inferred-v2") throw std::invalid_argument("unsupported Earth thermal classification");
             auto chart = out.earth->inferredThermalMaterials(*out.volume,out.material.at("temperature_k").get<double>());
+            if(mode=="rgb-inferred-v2") {
+                if(spectral) throw std::invalid_argument("subcell thermal inference cannot replace scientific landcover");
+                // All subcell mixtures start at the same reference air temperature.
+                // The five cover types differ in emissivity, solar gain, inertia and drying.
+                for(auto& entry:chart.at("palette")) entry["temperature_k"]=out.material.at("temperature_k");
+            }
+            if(spectral) {
+                const auto& rules=j.at("scientific_landcover");
+                if(!rules.is_object()||rules.empty())throw std::invalid_argument("missing scientific landcover rules");
+                auto& records=out.provenance["scientific_landcover"];
+                for(auto& item:chart.at("palette")) {
+                    const auto label=item.at("name").get<std::string>();
+                    if(mode.empty())item=json{{"name",label}};
+                    if(rules.contains(label)) {
+                        if(rules.at(label).contains("opaque_diffuse_ir")&&!item.contains("temperature_k"))
+                            item["temperature_k"]=out.material.at("temperature_k");
+                        records[label]=detail::bindReference(rules.at(label),item,false);
+                        records[label]["assignment"]="rgb-inferred-v1";
+                    }
+                }
+                if(records.size()!=rules.size())throw std::invalid_argument("unknown scientific landcover class");
+            }
             out.sensorMaterials = VoxelSensorMaterials::load(chart,*out.volume,out.material);
-            out.provenance["thermal_classification"] = "rgb-inferred-v1";
+            if(!mode.empty())out.provenance["thermal_classification"] = mode;
         }
     }
     const auto paint=checkpoint?out.provenance.value("visual_paint",json::array()):j.value("visual_paint",json::array());
@@ -525,6 +649,8 @@ json encodedObject(const VoxelSceneObject& o,const std::string& earthRef) {
             keys.push_back({{"seconds",key.seconds},{"position_m",{key.position.x,key.position.y,key.position.z}},
                 {"rotation_xyzw",{key.rotation.x,key.rotation.y,key.rotation.z,key.rotation.w}}});
     }
+    if(o.poseTrack&&o.poseTrack->back().loiterRadius)
+        result["pose_track"].back()["loiter_radius_m"]=o.poseTrack->back().loiterRadius;
     if(o.rotor) {
         const auto& d=*o.rotor;
         result["rotor_drive"]={{"carrier",d.carrier},{"pivot_m",{d.pivot.x,d.pivot.y,d.pivot.z}},
@@ -859,6 +985,14 @@ void VoxelScene::edit(const json& commands,uint64_t revision,VoxelSceneSnapshotP
         const auto id=identity(command.at("object"));auto found=next->objects.find(id);
         if(found==next->objects.end())throw std::invalid_argument("unknown voxel edit object: "+id);
         if(kind=="remove"){next->objects.erase(found);topology=true;}
+        else if(kind=="scientific_material") {
+            auto& o=found->second;
+            if(o.sensorMaterials)throw std::invalid_argument("uniform scientific binding conflicts with a spatial palette");
+            auto record=detail::bindReference(command.at("binding"),o.material,!o.earth&&!o.volume->appearance());
+            o.provenance["scientific_material"]=std::move(record);
+            o.provenance["sensor_properties_source"]="scientific-reference";
+            topology=true;
+        }
         else if(kind=="place" || kind=="material" || kind=="sensor_materials" || kind=="target_properties") {
             auto& object = found->second;
             const bool targetProperties = kind=="target_properties";
@@ -883,10 +1017,22 @@ void VoxelScene::edit(const json& commands,uint64_t revision,VoxelSceneSnapshotP
                     values=std::move(merged);
                 }
                 object.material = material(values);
+                if(object.provenance.contains("scientific_material")){
+                    auto& binding=object.provenance["scientific_material"];
+                    if(object.material.at("rho_tv")!=binding.at("rho_tv")){
+                        object.provenance.erase("scientific_material");
+                        object.provenance["sensor_properties_source"]="user-authored";
+                    } else if(command.at("material").contains("color_rgba")||!command.value("merge",false)){
+                        binding.erase("illuminant");
+                        binding["display_color"]=false;
+                    }
+                }
                 topology = true;
             }
             if (kind=="sensor_materials" || (targetProperties && command.contains("sensor_materials"))) {
                 const auto& value = command.at("sensor_materials");
+                object.provenance.erase("scientific_landcover");
+                object.provenance.erase("thermal_classification");
                 object.sensorMaterials = value.is_null() ? nullptr :
                     VoxelSensorMaterials::load(value, *object.volume, object.material);
                 topology = true;
@@ -894,6 +1040,13 @@ void VoxelScene::edit(const json& commands,uint64_t revision,VoxelSceneSnapshotP
         }
         else if(kind=="pose_track") {
             found->second.poseTrack=parsePoseTrack(command.at("keys"));
+            if(command.contains("motion_response")) {
+                const auto response=command.at("motion_response").get<std::string>();
+                if(response!="waves"&&response!="gusts"&&response!="none")
+                    throw std::invalid_argument("unknown track environment response");
+                found->second.motionResponse=response=="waves"?VoxelMotionResponse::Waves:
+                    response=="gusts"?VoxelMotionResponse::Gusts:VoxelMotionResponse::None;
+            }
         }
         else if(kind=="sensor_paint") {
             auto& o=found->second;
@@ -908,6 +1061,7 @@ void VoxelScene::edit(const json& commands,uint64_t revision,VoxelSceneSnapshotP
                     throw std::invalid_argument("spectral paint requires optical/thermal/radar properties only");
                 radarEdited|=patch.contains("radar");
             }
+            const auto initialMaterial=o.material;
             auto base=o.material;
             json radarFallback;
             if(o.earth && radarEdited){
@@ -918,8 +1072,10 @@ void VoxelScene::edit(const json& commands,uint64_t revision,VoxelSceneSnapshotP
                     {"sigma0_db",parameters.at("sar_c_params").at("sigma0_db")}};
                 if(!base.contains("radar"))base["radar"]=radarFallback;
             }
-            if(patches.size()==1 && patches[0].at("region").is_null() && !o.sensorMaterials){
-                const auto& patch=patches[0].at("material");
+            // Keep the object defaults and the per-cell chart in agreement.
+            // Whole-object edits update both; local edits never leak into defaults.
+            for(const auto& entry:patches)if(entry.at("region").is_null()){
+                const auto& patch=entry.at("material");
                 auto merged=base;
                 merged.update(patch);
                 if(base.contains("radar")&&patch.contains("radar")){
@@ -928,10 +1084,15 @@ void VoxelScene::edit(const json& commands,uint64_t revision,VoxelSceneSnapshotP
                     merged["radar"]=std::move(radar);
                 }
                 o.material=material(merged);
-            } else {
+                base=o.material;
+                if(patch.contains("rho_tv"))o.provenance.erase("scientific_material");
+            }
+            if(o.sensorMaterials || patches.size()!=1 || !patches[0].at("region").is_null()) {
                 auto chart=o.sensorMaterials?o.sensorMaterials:VoxelSensorMaterials::load(
-                    {{"palette",json::array({json::object()})}},*o.volume,o.material);
+                    {{"palette",json::array({json::object()})}},*o.volume,initialMaterial);
                 o.sensorMaterials=chart->paint(*o.volume,patches,radarFallback);
+                for(const auto& entry:patches)if(entry.at("material").contains("rho_tv"))
+                    o.provenance.erase("scientific_landcover");
             }
             o.provenance["sensor_properties_source"]="user-authored";
             topology=true;
@@ -995,6 +1156,9 @@ void VoxelScene::cancel(uint64_t sequence) {
     if(found==pending.end())throw std::invalid_argument("unknown pending voxel event");pending.erase(found);
 }
 VoxelScene::Advance VoxelScene::advanceTo(double seconds,uint32_t budget) {
+    return advanceTo(seconds,budget,nullptr);
+}
+VoxelScene::Advance VoxelScene::advanceTo(double seconds,uint32_t budget,tasks::InstanceTasks* executor,const MotionStep& motion) {
     impl_->own();if(!std::isfinite(seconds)||seconds<0||!budget||budget>1024)throw std::invalid_argument("invalid voxel advance target/budget");
     const auto initial=snapshot();const double ticks=std::floor(seconds/initial->fixedStep+1e-8);
     if(ticks>maxTick||ticks<double(initial->tick))throw std::invalid_argument("voxel scene cannot rewind; restore a checkpoint");
@@ -1003,8 +1167,12 @@ VoxelScene::Advance VoxelScene::advanceTo(double seconds,uint32_t budget) {
     if(impl_->paused){result.pendingSteps=target-initial->tick;return result;}
     while(result.steps<budget&&snapshot()->tick<target) {
         auto next=std::make_shared<VoxelSceneSnapshot>(*snapshot());voxel::advance(*next,true,false);
-        synchronizePoseTracks(*next);
-        impl_->dynamics.step(*snapshot(),*next);result.buoyancyMs+=impl_->dynamics.buoyancyMs;result.waterDragMs+=impl_->dynamics.waterDragMs;result.waterMs+=impl_->dynamics.waterMs;
+        synchronizePoseTracks(*next,executor);
+        if(motion)motion(*snapshot(),*next);
+        auto physics=[&](size_t){impl_->dynamics.step(*snapshot(),*next);};
+        if(executor)executor->run(tasks::Stage::Physics,1,physics);
+        else physics(0);
+        result.buoyancyMs+=impl_->dynamics.buoyancyMs;result.waterDragMs+=impl_->dynamics.waterDragMs;result.waterMs+=impl_->dynamics.waterMs;
         synchronizeVoxelRotorPoses(*next);
         size_t consumed=0;bool changed=false;
         for(const auto& e:impl_->pending) {

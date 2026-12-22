@@ -127,3 +127,9 @@ python3 tools/earth/review_ground_cover.py "$VIEWER" "$OUTPUT/close" --baseline 
 python3 tools/earth/review_ground_cover.py "$VIEWER" "$OUTPUT" --baseline "$PREVIOUS" \
   --shots turf grassRim scrub thicket grove forest stand spray meadowPull distantWind scrubPull grovePull forestPull pinePull
 ```
+
+## P21 自然地表材质与树冠光程
+
+- 清单的 `natural_detail_path` 与 `surface_detail_path` 配套，指向 `models/Terrain/Materials/natural-v1.png`。旧清单使用标准 `surface-v1.png` 时可自动发现同目录的自然地表图集。两者合并为一张 2176 × 4352 的线性显示纹理，沿用原有材质槽，两个视口共享页。只提供基础图集时继续支持 2176 × 2176。额外四张图约增加 18.06 MiB 未计 mip 的 RGBA8 驻留。使用显式路径时缺失或尺寸错误会报错。
+- 资产清单 `natural-v1.json` 记录 Poly Haven 作者、来源、尺寸和输入 SHA-256。按其 inputs.file 保存三组输入通道，使用 `tools/earth/bake_surface_detail.cpp` 文件头的编译命令，再执行 `/tmp/pack <输入目录> models/Terrain/Materials/natural-v1.png --natural`。四种图的采样跨度分别为 1.30、2.51、3.00 和 3.15 米。保留影像底色，混合高频亮度、法线斜率和粗糙度。碎石比例、林地底色混合来自地表类别、坡度与明度估计。已生成的林下覆盖几何额外采样林地材质，无需单独上传。
+- 树冠实体与远景层片使用同一旋转尺度。沿朝天和朝光的椭球弦分五段积分，滤掉小于像素足迹的空隙。体积光程与归一化光程混合，限制高树过暗。跨树遮挡仍使用林分光学数据。局部 GPU 探针提供林下天空遮蔽和反弹。上述变化均限于可见光显示。

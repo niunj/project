@@ -177,7 +177,7 @@ std::optional<double> intersectHeight(const NativeSolidCell& cell,DVec p,DVec st
 
 std::optional<NativeVoxelQueryHit> sampleCap(
     const NativeSolidInstance& instance,size_t index,IVec dimensions,IVec brickDimensions,
-    const Ray& ray,double cut,DVec normal) {
+    const Ray& ray,double cut,DVec normal,bool occupancy) {
     const double size=instance.cellSize;
     auto point=pointAt(ray,cut);
     IVec coordinate{},brick{},local{};
@@ -192,8 +192,12 @@ std::optional<NativeVoxelQueryHit> sampleCap(
     if (!page) return std::nullopt;
     auto cell=page->cells[cellIndex(local)];
     const uint32_t flags=cell.surface>>24;
-    if ((flags&NativeSolidCell::Occupied)==0 || (flags&(NativeSolidCell::Thin|NativeSolidCell::Glass))!=0)
-        return std::nullopt;
+    if ((flags&NativeSolidCell::Occupied)==0) return std::nullopt;
+    if (occupancy) {
+        cell.surface|=16u<<24;
+        return NativeVoxelQueryHit{index,unsignedCoordinates(coordinate),cell,float(cut),true};
+    }
+    if ((flags&(NativeSolidCell::Thin|NativeSolidCell::Glass))!=0) return std::nullopt;
     if(flags&NativeSolidCell::HeightPatch) {
         for(size_t axis=0;axis<3;++axis)point[axis]=point[axis]/size-double(coordinate[axis]);
         if(heightOffset(heightCoefficients(cell),point)>0.)return {};
@@ -295,7 +299,7 @@ std::optional<NativeVoxelQueryHit> traceInstance(
             if (side<0) return std::nullopt;
         } else {
             const double cut=-side/speed;
-            if (cut>=begin && cut<end) cap=sampleCap(instance,index,dimensions,brickDimensions,ray,cut,normal);
+            if (cut>=begin && cut<end) cap=sampleCap(instance,index,dimensions,brickDimensions,ray,cut,normal,section->occupancy);
             if (speed>0) begin=std::max(begin,cut);
             if (speed<0 || cap) end=std::min(end,cut);
             if (end<=begin) return cap;
@@ -344,6 +348,35 @@ std::optional<NativeVoxelQueryHit> traceInstance(
     return cap;
 }
 
+}
+
+std::optional<NativeVec3> nativeOccupiedSpan(const NativeSolidInstance& instance,
+                                             std::array<uint32_t,3> coordinate) {
+    if(!(instance.cellSize>0.f)||!std::isfinite(instance.cellSize))return {};
+    IVec dimensions{},bricks{},start{};
+    for(size_t i=0;i<3;++i) {
+        dimensions[i]=instance.dimensions[i];
+        bricks[i]=(dimensions[i]+edge-1)/edge;
+        start[i]=coordinate[i];
+    }
+    const auto occupied=[&](IVec p) {
+        if(!inside(p,dimensions))return false;
+        const auto* page=readBrick(instance,bricks,{p[0]/edge,p[1]/edge,p[2]/edge});
+        if(!page)return false;
+        const auto& cell=page->cells[cellIndex({p[0]%edge,p[1]%edge,p[2]%edge})];
+        return ((cell.surface>>24)&NativeSolidCell::Occupied)!=0;
+    };
+    if(!occupied(start))return {};
+    NativeVec3 result{};
+    for(size_t axis=0;axis<3;++axis) {
+        uint32_t count=1;
+        for(int step:{-1,1}) {
+            auto p=start;
+            for(p[axis]+=step;occupied(p);p[axis]+=step)++count;
+        }
+        result[axis]=instance.cellSize*float(count);
+    }
+    return result;
 }
 
 std::optional<NativeVoxelQueryHit> nativeQuerySolid(

@@ -23,7 +23,7 @@ include(NativeCloudSolver.cmake)
 file(GLOB native_voxel_includes CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../shaders/viewport/native_voxel*.glsl")
 foreach(shader IN ITEMS native_voxel.vert native_voxel.frag native_voxel_hybrid.frag native_voxel_sky.frag
     native_voxel_opaque.frag native_voxel_opaque_hybrid.frag
-        native_voxel_shadow_ray.vert native_voxel_solid_shadow.frag
+        native_voxel_shadow_ray.vert native_voxel_solid_shadow.frag native_voxel_visibility.frag native_voxel_mask.frag native_voxel_owner.frag
         native_voxel_shadow.vert native_voxel_shadow.frag native_voxel_transparent.frag
         native_voxel_cloud.frag native_voxel_exhaust.frag native_voxel_sea.frag native_voxel_sea_solid.frag
         native_voxel_ocean_spectrum.comp native_voxel_sea_reflection.comp native_voxel_sea_solid_reflection.comp
@@ -33,10 +33,10 @@ foreach(shader IN ITEMS native_voxel.vert native_voxel.frag native_voxel_hybrid.
         native_voxel_temporal16.comp native_voxel_temporal32.comp native_voxel_cloud_shadow.comp native_voxel_medium.comp native_voxel_published_light.comp native_voxel_cloud_backdrop.comp
         native_voxel_cloud_classify.comp native_voxel_cloud_integrate.comp
         native_voxel_cloud_trace.frag native_voxel_cloud_guide.frag native_voxel_cloud_guided.frag native_voxel_cloud_transport.comp native_voxel_cloud_diffusion.comp native_voxel_cloud_temporal16.comp native_voxel_cloud_temporal32.comp
-        native_voxel_earth_queue.comp native_voxel_earth_demand.comp native_voxel_terrain_build.comp native_voxel_terrain_residency.comp native_voxel_chart_allocate.comp native_voxel_chart_publish.comp native_voxel_terrain_raster.comp native_voxel_spatial.comp native_voxel_clusters.comp native_voxel_screen16.comp native_voxel_screen32.comp native_voxel_ocean_sky.comp
+        native_voxel_earth_queue.comp native_voxel_earth_demand.comp native_voxel_terrain_build.comp native_voxel_terrain_residency.comp native_voxel_chart_allocate.comp native_voxel_chart_publish.comp native_voxel_terrain_raster.comp native_voxel_spatial.comp native_voxel_clusters.comp native_voxel_world_density.comp native_voxel_world_exchange.comp native_voxel_world_radiance.comp native_voxel_screen16.comp native_voxel_screen32.comp native_voxel_ocean_sky.comp
         native_voxel_shallow.comp native_voxel_breaker_splat.comp native_voxel_breaker_density.comp native_voxel_ocean_wake.comp native_voxel_ocean_bounds.comp native_voxel_surface_queue.comp native_voxel_solid.comp native_voxel_solid_sun.comp native_voxel_solid_resolve.frag native_voxel_solid_edge.frag
         native_voxel_solid_edge.comp
-        native_voxel_solid_hybrid.frag native_voxel_solid_glass.frag native_voxel_probes.comp
+        native_voxel_solid_hybrid.frag native_voxel_solid_deferred.comp native_voxel_solid_glass.frag native_voxel_probes.comp
         scene_depth_reduce.comp)
     set(input "${CMAKE_CURRENT_SOURCE_DIR}/../../shaders/viewport/${shader}")
     string(MAKE_C_IDENTIFIER "${shader}" identifier)
@@ -59,7 +59,7 @@ foreach(shader IN ITEMS native_voxel.vert native_voxel.frag native_voxel_hybrid.
     if(shader STREQUAL "native_voxel_solid_edge.frag")
         list(APPEND variants "${identifier}_opaque" "${identifier}_opaque_banked")
     endif()
-    if(shader STREQUAL "native_voxel_solid_edge.comp")
+    if(shader STREQUAL "native_voxel_solid_edge.comp" OR shader STREQUAL "native_voxel_solid_deferred.comp")
         list(APPEND variants "${identifier}_hdr32" "${identifier}_hdr32_banked")
     endif()
     if(shader STREQUAL "native_voxel_solid.comp")
@@ -68,12 +68,22 @@ foreach(shader IN ITEMS native_voxel.vert native_voxel.frag native_voxel_hybrid.
     if(shader STREQUAL "native_voxel_display.comp")
         list(APPEND variants "${identifier}_dual")
     endif()
+    # PrimitiveID requires the optional Vulkan geometryShader feature, even
+    # without a geometry stage. Keep a draw-only variant for mobile devices.
+    if(shader MATCHES "^native_voxel(_opaque)?(_hybrid)?[.]frag$|^native_voxel_(mask|owner)[.]frag$")
+        set(primitive_variants ${variants})
+        list(TRANSFORM primitive_variants APPEND "_primitive")
+        list(APPEND variants ${primitive_variants})
+    endif()
     foreach(variant IN LISTS variants)
         set(definitions)
         if(variant STREQUAL "native_voxel_display_comp_dual")
             list(APPEND definitions -DNATIVE_DISPLAY_DUAL=1)
         endif()
-        if(variant MATCHES "_tiles$")
+        if(variant MATCHES "_primitive$")
+            list(APPEND definitions -DNATIVE_PRIMITIVE_OWNER=1)
+        endif()
+        if(variant MATCHES "_tiles(_primitive)?$")
             list(APPEND definitions -DNATIVE_EARTH_IMAGES=16)
         endif()
         if(variant STREQUAL "native_voxel_terrain_raster_comp_nochart")
@@ -96,6 +106,11 @@ foreach(shader IN ITEMS native_voxel.vert native_voxel.frag native_voxel_hybrid.
         endif()
         if(variant STREQUAL "native_voxel_sky_frag_hybrid")
             list(APPEND definitions -DNATIVE_HYBRID_LIGHTING=1)
+        endif()
+        # Keep exactly the same leaf/grass alpha code as the main pass.
+        # Remove all colour-only expressions from its coverage specialization.
+        if(shader STREQUAL "native_voxel_mask.frag")
+            list(APPEND definitions -Os)
         endif()
         set(output "${CMAKE_CURRENT_BINARY_DIR}/${variant}.h")
         add_custom_command(OUTPUT "${output}"
@@ -138,6 +153,9 @@ if(BUILD_TESTING)
     add_executable(sim_native_weather_gpu_tests ../../tests/native_weather_gpu_tests.cpp)
     target_link_libraries(sim_native_weather_gpu_tests PRIVATE vsgraysim_voxel_vulkan)
     add_test(NAME render_native_weather_gpu COMMAND sim_native_weather_gpu_tests)
+    add_test(NAME render_computed_views COMMAND sim_native_weather_gpu_tests --computed-views)
+    set_tests_properties(render_computed_views PROPERTIES SKIP_RETURN_CODE 77
+        FAIL_REGULAR_EXPRESSION "Validation Error:|SYNC-HAZARD-")
     set_tests_properties(render_native_weather_gpu PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(sim_native_voxel_lighting_tests ../../tests/native_voxel_lighting_tests.cpp)
     target_link_libraries(sim_native_voxel_lighting_tests PRIVATE vsgraysim_voxel_vulkan)
@@ -148,6 +166,10 @@ if(BUILD_TESTING)
     add_executable(sim_native_voxel_query_tests ../../tests/native_voxel_query_tests.cpp)
     target_link_libraries(sim_native_voxel_query_tests PRIVATE vsgraysim_spatial vsgraysim_voxel_vulkan)
     add_test(NAME render_native_voxel_query COMMAND sim_native_voxel_query_tests)
+    add_test(NAME render_dynamic_page_ipc COMMAND sim_native_voxel_query_tests --dynamic-ipc)
+    add_test(NAME render_sharded_residency COMMAND sim_native_voxel_query_tests --sharded)
+    set_tests_properties(render_dynamic_page_ipc render_sharded_residency PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
+        FAIL_REGULAR_EXPRESSION "Validation Error:|SYNC-HAZARD-")
     add_test(NAME render_native_voxel_query_gpu COMMAND sim_native_voxel_query_tests
         "${CMAKE_CURRENT_BINARY_DIR}/native-query-captures")
     set_tests_properties(render_native_voxel_query_gpu PROPERTIES SKIP_RETURN_CODE 77

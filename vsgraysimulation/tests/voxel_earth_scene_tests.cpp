@@ -1,5 +1,7 @@
-#include <vsgraysim/scene_adapter/GeoFrame.h>
-#include <vsgraysim/earth/VoxelSceneDisplay.h>
+#if VOXEL_EARTH_TEST_PUBLICATION
+#include <vsgraysim/earth/NativeVoxelPublication.h>
+#endif
+#include <sstream>
 #include "voxel_earth_fixture.h"
 #include <vsgraysim/earth/VoxelScene.h>
 #include <vsgraysim/earth/VoxelSceneSensors.h>
@@ -7,11 +9,8 @@
 #include <vsgraysim/earth/VoxelOcean.h>
 #include <vsgraysim/earth/EarthDataService.h>
 #include "../src/earth/VoxelDynamics.h"
+#include "../src/earth/VoxelSensorMaterials.h"
 #include "../src/earth/VoxelTerrain.h"
-#include <vsg/core/Array.h>
-#include <vsg/core/Array2D.h>
-#include <vsg/nodes/StateGroup.h>
-#include <vsg/nodes/VertexIndexDraw.h>
 #include <iostream>
 #include <cmath>
 #include <unistd.h>
@@ -21,37 +20,148 @@ namespace {
 using namespace vsgraysim::earth;using json=nlohmann::json;namespace fs=std::filesystem;
 void require(bool yes,const char* message){if(!yes)throw std::runtime_error(message);}
 template<class F>void rejects(F f,const char* message){bool failed=false;try{f();}catch(const std::exception&){failed=true;}require(failed,message);}
+std::string coordinates(glm::dvec3 v) {
+    std::ostringstream s;s<<'('<<v.x<<','<<v.y<<','<<v.z<<')';return s.str();
+}
 void compare(VoxelScene& scene,glm::dvec3 origin,glm::dvec3 direction,double limit=30) {
     auto query=scene.raycast(origin,direction,limit),physics=scene.rigidRaycast(origin,direction,limit);
     require(bool(query)==bool(physics),"Earth canonical ray/Bullet hit mask mismatch");
     if(query) {
         if(query->object!=physics->object||std::abs(query->distance-physics->distance)>=.002) {
-            std::cerr<<"distance diagnostic canonical="<<query->object<<':'<<query->distance<<" Bullet="<<physics->object<<':'<<physics->distance<<" origin="<<simcore::toScene(origin)<<" ray="<<simcore::toScene(direction)<<'\n';
+            std::cerr<<"distance diagnostic canonical="<<query->object<<':'<<query->distance<<" Bullet="<<physics->object<<':'<<physics->distance<<" origin="<<coordinates(origin)<<" ray="<<coordinates(direction)<<'\n';
             throw std::runtime_error("Earth canonical ray/Bullet distance mismatch");
         }
         // Bullet's convex cast reports a support normal for moving boxes;
         // triangle terrain normals have a tighter geometric tolerance.
         const double normalTolerance=scene.snapshot()->objects.at(query->object).body.motion=="dynamic"?.01:.003;
         if(glm::length(query->normal-physics->normal)>=normalTolerance) {
-            std::cerr<<"normal diagnostic object="<<query->object<<" origin="<<simcore::toScene(origin)<<" ray="<<simcore::toScene(direction)<<" canonical="<<simcore::toScene(query->normal)<<" Bullet="<<simcore::toScene(physics->normal)<<" distance="<<query->distance<<'\n';
+            std::cerr<<"normal diagnostic object="<<query->object<<" origin="<<coordinates(origin)<<" ray="<<coordinates(direction)<<" canonical="<<coordinates(query->normal)<<" Bullet="<<coordinates(physics->normal)<<" distance="<<query->distance<<'\n';
             throw std::runtime_error("Earth canonical ray/Bullet normal mismatch");
         }
     }
 }
 void consumers(VoxelScene& scene) {
-    const auto snapshot=scene.snapshot();const auto display=makeVoxelSceneDisplay(*snapshot);const auto sensor=makeVoxelSceneSensorData(snapshot);
+    const auto snapshot=scene.snapshot();
+    const auto sensor=makeVoxelSceneSensorData(snapshot);
+#if VOXEL_EARTH_TEST_PUBLICATION
+    NativeVoxelPublication publication;
+    const auto& display=publication.update(snapshot);
+#endif
     for(const auto& instance:sensor.instances) {
         const auto& object=snapshot->objects.at(instance.id);const auto& surface=object.surface();
-        auto group=display.placements.at(instance.id)->children.at(0).cast<vsg::StateGroup>();
-        auto draw=group->children.at(0).cast<vsg::VertexIndexDraw>();auto measured=instance.geometry;
-        require(draw&&measured,"Earth canonical display/sensor draws missing");
-        auto a=draw->arrays[0]->data.cast<vsg::vec3Array>();const auto* b=&measured->positions;
-        require(a->size()==surface.vertices().size()&&a->size()==b->size(),"Earth display/sensor vertex count mismatch");
-        for(size_t i=0;i<a->size();++i)require(simcore::toBody((*a)[i])==(*b)[i]&&(*a)[i]==vsg::vec3(simcore::toScene(surface.vertices()[i])),"Earth display/sensor use different canonical positions");
-        require(draw->indexCount==measured->indices.size()&&draw->indexCount==surface.indices().size(),"Earth display/sensor topology mismatch");
+        const auto& measured=*instance.geometry;
+        require(measured.positions.size()==surface.vertices().size(),"sensor vertex count mismatch");
+        for(size_t i=0;i<measured.positions.size();++i)
+            require(measured.positions[i]==glm::vec3(surface.vertices()[i]),"canonical sensor position mismatch");
+        require(measured.indices==surface.indices(),"sensor topology mismatch");
+#if VOXEL_EARTH_TEST_PUBLICATION
+        // Native pages compact and reorder blocks. Compare the full oriented
+        // triangle multiset across all fine pages rather than their local IDs.
+        using Face=std::array<std::array<float,3>,3>;
+        std::vector<Face> expected,actual;
+        for(size_t i=0;i<measured.indices.size();i+=3) {
+            Face face;
+            for(int j=0;j<3;++j) {
+                auto p=measured.positions.at(measured.indices[i+j]);
+                face[j]={p.x,p.y,p.z};
+            }
+            expected.push_back(face);
+        }
+        for(const auto& draw:display.draws)if(draw.object==instance.id){
+            const auto& page=*display.geometry.at(draw.geometry);
+            for(size_t i=0;i<page.indices.size();i+=3) {
+                Face face;
+                for(int j=0;j<3;++j)face[j]=page.vertices.at(page.indices.at(i+j)).position;
+                actual.push_back(face);
+            }
+        }
+        std::sort(expected.begin(),expected.end());std::sort(actual.begin(),actual.end());
+        require(actual==expected,"native fine pages and sensor geometry differ");
+#endif
     }
     for(double z:{-2.2,-.2,1.7})for(double x:{-2.7,-.4,2.3})compare(scene,{x,8,z},{0,-1,0});
     compare(scene,{-10,-.3,.3},{1,0,0});compare(scene,{.3,-10,.2},{0,1,0});compare(scene,{10,8,10},{0,-1,0});
+}
+void sciencePanel() {
+    auto doc=json::parse(R"({"format":"voxel-scene-v1","fixed_step_seconds":0.02,
+        "objects":[{"id":"panel","source":{"type":"box","dimensions":[3,3,3],"cell_size_m":1},
+        "material":{"density_kg_m3":2300,"rho_swir":0.38,"eps_lwir":0.93},
+        "scientific_material":{"sample":"road.concrete","display_color":true}}]})");
+    auto scene=VoxelScene::load(doc);
+    const auto& o=scene->snapshot()->objects.at("panel");
+    const auto sensor=makeVoxelSceneSensorData(scene->snapshot());
+    require(std::abs(sensor.materials.at(0).rho_tv-.27690948)<1e-6&&
+            std::abs(sensor.materials.at(0).rho_swir-.38)<1e-6&&
+            std::abs(sensor.materials.at(0).eps_lwir-.93)<1e-6,"inconsistent sensor projections");
+    require(o.material.at("density_kg_m3")==2300&&std::abs(o.material.at("color_rgba")[0].get<double>()-.32407969)<1.e-6,
+            "science display or density incorrect");
+    auto cp=scene->checkpoint();
+    require(VoxelScene::load(cp)->checkpoint()==cp,"spectral checkpoint lost its provenance");
+    const auto volume=o.volume;
+    scene->edit(json::array({{{"kind","scientific_material"},{"object","panel"},
+                 {"binding",{{"sample","road.asphalt"}}}}}),scene->snapshot()->revision);
+    require(scene->snapshot()->objects.at("panel").volume==volume&&
+            std::abs(makeVoxelSceneSensorData(scene->snapshot()).materials.at(0).rho_tv-.090063974)<1.e-6,
+            "rebind changed geometry or failed to update the sensor");
+    scene->edit(json::array({{{"kind","material"},{"object","panel"},{"merge",true},
+                 {"material",{{"rho_tv",.32}}}}}),scene->snapshot()->revision);
+    require(!scene->snapshot()->objects.at("panel").provenance.contains("scientific_material"),
+            "authored reflectance inherited a scientific label");
+    auto& binding=doc["objects"][0]["scientific_material"];
+    binding["mode"]="strict";
+    rejects([&]{VoxelScene::load(doc);},"strict mode accepted an uncalibrated sample");
+    binding["mode"]="engineering";
+    auto ir=doc;
+    ir["objects"][0]["scientific_material"]={{"opaque_diffuse_ir","sand.ottawa.ir"}};
+    rejects([&]{VoxelScene::load(ir);},"explicit band assignment overwritten");
+    ir["objects"][0]["material"].erase("eps_lwir");
+    auto thermal=VoxelScene::load(ir);
+    const auto& mat=thermal->snapshot()->objects.at("panel");
+    require(mat.material.at("eps_lwir")!=mat.material.at("eps_mwir")&&
+            mat.provenance.at("scientific_material").at("ir_projection").at("grade")=="inferred",
+            "IR estimate missing or mislabeled");
+    require(VoxelScene::load(thermal->checkpoint())->checkpoint()==thermal->checkpoint(),"lost IR provenance");
+    binding["release"]="stale";
+    rejects([&]{VoxelScene::load(doc);},"stale scientific release accepted");
+}
+
+void scienceCoast(const fs::path& project) {
+    auto doc=json::parse(std::ifstream(project));
+    size_t buildings=0,terrain=0;
+    for(auto& o:doc["objects"]){
+        if(o.at("role")=="structure"){
+            o["scientific_material"]={{"sample","road.concrete"}};
+            ++buildings;
+        }else if(o.at("role")=="terrain"){
+            o["scientific_landcover"]={
+                {"tree cover",{{"sample","tree.pine"}}},{"low vegetation",{{"sample","grass.cheatgrass"}}},
+                {"built / bright mineral",{{"sample","road.concrete"}}},{"inferred open water",{{"sample","water.coastal"}}}};
+            ++terrain;
+        }
+    }
+    auto scene=VoxelScene::load(doc,project.string());
+    auto snapshot=scene->snapshot();
+    size_t assigned=0,classified=0;
+    std::set<std::string> releases;
+    for(const auto& [id,o]:snapshot->objects){
+        if(o.role=="structure"){
+            require(std::abs(o.material.at("rho_tv").get<double>()-.27690948)<1.e-6,"wrong TV in building");
+            releases.insert(o.provenance.at("scientific_material").at("release"));
+            ++assigned;
+        }else if(o.role=="terrain"){
+            require(o.sensorMaterials&&o.sensorMaterials->palette().size()==5,"missing scientific surface map");
+            const auto& entry=o.sensorMaterials->palette().at(2);
+            require(std::abs(entry.at("rho_tv").get<double>()-.11363450637)<1e-6&&
+                    entry.at("temperature_k")==o.material.at("temperature_k"),"TV classification changed thermal state");
+            releases.insert(o.provenance.at("scientific_landcover").at("low vegetation").at("release"));
+            for(auto& run:o.sensorMaterials->encode().at("cell_runs").get<json::array_t>())
+                if(run.at(2)!=0)classified+=run.at(1).get<size_t>();
+        }
+    }
+    require(assigned==buildings&&buildings&&terrain&&assigned+terrain==snapshot->objects.size()&&
+            releases.size()==1&&classified>0,"incomplete science bindings");
+    std::cout<<"PASS Kaikoura sample proxies (not site measurements), structures="<<assigned
+             <<" terrain="<<terrain<<" assigned surface cells="<<classified<<" release="<<*releases.begin()<<'\n';
 }
 void coastWaterMask(const fs::path& root){
 #if VOXEL_EARTH_TEST_RASTER
@@ -222,6 +332,8 @@ void indexedTerrainContacts(const fs::path& root) {
 }
 }
 int main(int argc,char** argv)try {
+    if(argc==3&&std::string(argv[1])=="--science-coast"){scienceCoast(fs::absolute(argv[2]));return 0;}
+    sciencePanel();
     if(argc==3&&std::string(argv[1])=="--write-fixture"){earth_fixture::create(fs::absolute(argv[2]));return 0;}
     std::string pattern="/tmp/vsgraysim_earth_scene_XXXXXX";auto* scratch=mkdtemp(pattern.data());if(!scratch)throw std::runtime_error("scratch allocation");const fs::path root=scratch;
     try {

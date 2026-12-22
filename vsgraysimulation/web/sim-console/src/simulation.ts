@@ -1,4 +1,7 @@
 import './style.css';
+import {watchMonitor} from './monitor';
+import {operationPanel} from './operations';
+import { motionText } from './run-data';
 import { EarthViewport } from './earth-view';
 import { ApiError, BrowserSession, element, installPanelToggle } from './client';
 import type { Project } from './design-panel';
@@ -31,6 +34,22 @@ let selectedRun = new URLSearchParams(location.search).get('run') ?? '';
 const leases = new Map<string, string>();
 let scope = 0, lastRenew = 0, working = false, polling = false;
 let controls: Surface['prescribed_controls'] = {};
+const operations=operationPanel(client,()=>run,notify);
+const follow=element<HTMLButtonElement>('follow');
+let observing=0,tracking=false,loaded='';
+function track(on:boolean){
+  tracking=on;follow.setAttribute('aria-pressed',String(on));follow.textContent=on?'停止跟随':'跟随平台';
+}
+function locate(id:number){
+  const p=run?.platforms?.find(item=>item.platform_id===id);
+  if(!p?.position)return;
+  observing=id;
+  if(controls[id])platform.value=String(id);
+  speed.max=String(controls[platform.value]?.max_speed_mps??0);
+  earth.focus(p.position);
+}
+element('locate').onclick=()=>locate(observing);
+follow.onclick=()=>{track(!tracking);if(tracking)locate(observing);};
 let appliedRadioMode='';
 installPanelToggle();
 
@@ -46,6 +65,9 @@ function notify(error: unknown) {
 function resetScope() {
   for (const id of leases.values()) void call('/leases/' + id, 'DELETE').catch(() => {});
   leases.clear();
+  observing=0;track(false);
+  earth.clear();
+  element('session-tools').hidden=true;
   ++scope;
 }
 
@@ -87,10 +109,19 @@ async function acquire(current: Run, kind: LeaseKind, id?: number) {
   return lease_id;
 }
 
+function updateClockButtons() {
+  for (const node of playback.querySelectorAll<HTMLButtonElement>('[data-clock]')) {
+    node.hidden = node.dataset.clock === 'recover' ? run?.state !== 'fault' : run?.state === 'fault';
+    node.disabled = working || !run || run.state === 'stopped' || (!run.initialized && run.state !== 'fault') ||
+      (node.dataset.clock === 'step' && run.state !== 'paused');
+  }
+}
+
 async function runCommand(path: string, kind: LeaseKind, args: object, id?: number) {
   const current = run;
   if (!current || working) return;
   working = true;
+  updateClockButtons();
   try {
     const lease = await acquire(current, kind, id);
     const { job_id } = await call<{ job_id: string }>('/runs/' + current.run_id + path, 'POST', {
@@ -110,19 +141,38 @@ async function runCommand(path: string, kind: LeaseKind, args: object, id?: numb
     if (selectedRun !== current.run_id) return;
     throw new Error('等待后台确认超时');
   } catch (error) { notify(error); }
-  finally { working = false; }
+  finally {
+    if (client.account && kind === 'run_control' && current.run_id === selectedRun) {
+      const lease = leases.get(kind);
+      leases.delete(kind);
+      if (lease) await call('/leases/' + lease, 'DELETE').catch(() => {});
+    }
+    working = false;
+    updateClockButtons();
+  }
 }
 
 function updatePlatforms(surface: Surface) {
   const rows = surface.platforms.map(p => {
     const lines = ['#' + p.platform_id];
-    if (typeof p.yaw === 'number' && typeof p.speed === 'number')
-      lines[0] += ` · 姿态航向 ${p.yaw.toFixed(1)}° · ${p.speed.toFixed(2)} m/s`;
+    lines[0] += ' · '+motionText(p);
     if (typeof p.latitude === 'number' && typeof p.longitude === 'number')
       lines.push(`${p.latitude.toFixed(6)}°, ${p.longitude.toFixed(6)}°`);
-    return row(p.name, lines.join('\n'));
+    const entry=row(p.name, lines.join('\n'));
+    entry.tabIndex=0;entry.setAttribute('role','button');entry.dataset.platform=String(p.platform_id);
+    entry.setAttribute('aria-pressed',String(observing===p.platform_id));
+    entry.onclick=()=>locate(p.platform_id);
+    entry.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();locate(p.platform_id);}};
+    return entry;
   });
-  element('platforms').replaceChildren(...rows);
+  const parent=element('platforms');
+  if(rows.length!==parent.childElementCount||rows.some((r,i)=>r.dataset.platform!==(parent.children[i] as HTMLElement).dataset.platform))
+    parent.replaceChildren(...rows);
+  else rows.forEach((r,i)=>{
+    const old=parent.children[i];
+    old.setAttribute('aria-pressed',r.getAttribute('aria-pressed')!);
+    if(old.textContent!==r.textContent)old.replaceChildren(...Array.from(r.childNodes));
+  });
   controls = surface.prescribed_controls;
   const options = surface.platforms.filter(p => controls[p.platform_id]).map<[string, string]>(p => [String(p.platform_id), p.name]);
   updateChoices(platform, options);
@@ -130,14 +180,17 @@ function updatePlatforms(surface: Surface) {
   speed.max = String(controls[platform.value]?.max_speed_mps ?? 0);
 }
 
-async function poll() {
+async function sync(runs:Run[]) {
   if (polling) return;
   polling = true;
   try {
-    if (!client.id) {
-      await client.open();
+    if(loaded!==client.id){
+      const clientId=client.id;
+      if(loaded){resetScope();run=undefined;}
       projects = (await call<{ projects: Project[] }>('/projects')).projects;
-      if (projects[0]) earth.show('simulation/' + projects[0].project_id, {
+      if(client.id!==clientId)return;
+      loaded=clientId;
+      if (!selectedRun && projects[0]) earth.show('simulation/' + projects[0].project_id, {
         project_id: projects[0].project_id, published_revision_id: projects[0].published_revision_id
       }, 'tb');
       projectList.replaceChildren(...projects.map(project => {
@@ -156,7 +209,7 @@ async function poll() {
         return node;
       }));
     }
-    const { runs } = await call<{ runs: Run[] }>('/runs');
+
     if (connection.dataset.online === 'false') feedback.textContent = '';
     connection.textContent = '服务在线'; connection.dataset.online = 'true';
     const expected = selectedRun;
@@ -173,19 +226,28 @@ async function poll() {
       return;
     }
     if (run && run.generation_id !== current.generation_id) resetScope();
+    const host=current.access?.role==='owner';
+    if(run?.access?.revision!==current.access?.revision){
+      for(const key of leases.keys())if(key.startsWith('platform_control')&&!current.prescribed_controls?.[key.slice(16)])leases.delete(key);
+    }
     run = current;
+    operations(current);
+    playback.hidden=!host;
+    if(!current.platforms?.some(p=>p.platform_id===observing)){
+      observing=current.platforms?.[0]?.platform_id??0;
+      track(false);
+    }
     title.textContent = projects.find(project => project.project_id === current.project_id)?.name ?? expected;
     const cloud=current.local_cloud;
     status.textContent = `${expected} · ${stateLabels[current.state] ?? current.state} · 第 ${current.clock.tick} 步 · ${current.clock.sim_time_s.toFixed(2)} s` + (cloud ? ` · 局部云场 v${cloud.revision} · 场步 ${cloud.field_tick} · 中心液水 ${(1000*cloud.centre_liquid_kg_m3).toPrecision(4)} g/m³` : '');
-    closeRun.hidden = current.state !== 'stopped' && current.state !== 'fault';
-    for (const node of playback.querySelectorAll<HTMLButtonElement>('[data-clock]')) {
-      node.hidden = node.dataset.clock === 'recover' ? current.state !== 'fault' : current.state === 'fault';
-      node.disabled = (!current.initialized && current.state !== 'fault') || (node.dataset.clock === 'step' && current.state !== 'paused') ||
-        (node.dataset.clock === 'stop' && current.state === 'stopped');
-    }
+    closeRun.hidden = !host || current.state !== 'stopped' && current.state !== 'fault';
+    updateClockButtons();
     detail.hidden = !current.initialized;
     if (current.error) feedback.textContent = current.error;
-    if (!current.initialized) return;
+    if(!current.initialized||current.state==='stopped'){
+      if(!detail.hidden||element('earth').dataset.renderer)earth.clear();
+      detail.hidden=true;return;
+    }
     earth.show('run/' + current.run_id + '/' + current.generation_id, {
       run_id: current.run_id, expected_generation_id: current.generation_id
     }, 'tb',true,current.geo_anchor,!!current.radio_validation,!!current.local_cloud);
@@ -196,16 +258,28 @@ async function poll() {
       if (empty || appliedRadioMode!==current.radio_validation.mode) radioMode.value=current.radio_validation.mode;
       appliedRadioMode=current.radio_validation.mode;
     } else {radioMode.replaceChildren();appliedRadioMode='';}
+    const target=current.platforms?.find(p=>p.platform_id===observing)?.position;
+    follow.disabled=element<HTMLButtonElement>('locate').disabled=!target;
+    if(tracking&&(!target||!earth.follow(target)))track(false);
     earth.setMarkers((current.platforms??[]).flatMap(platform=>platform.latitude!==undefined && platform.longitude!==undefined
-      ? [{name:platform.name,position:geographic(platform.latitude,platform.longitude,platform.altitude_m??0),world:true}] : []));
+      ? [{name:platform.name,position:geographic(platform.latitude,platform.longitude,platform.altitude_m??0),world:true,select:()=>locate(platform.platform_id)}] : []));
 
     const marker = scope;
     updatePlatforms({ platforms: current.platforms ?? [], prescribed_controls: current.prescribed_controls ?? {} });
     openDisplay.href = tabDisplay.href = runUrl('/display', current.run_id);
     const units = current.equipment ?? [];
-    element('equipment-status').replaceChildren(...(units.length ? units.map(unit =>
-      row(unit.name, (equipmentLabels[unit.kind] ?? unit.kind ?? '装备') + (unit.powered ? ' · 在役' : ' · 断电')))
-      : [row('暂无装备', '')]));
+    const list=element('equipment-status'),key=JSON.stringify([current.run_id,units.map(u=>[u.id,u.name,u.kind,u.powered])]);
+    if(list.dataset.key!==key){
+      list.dataset.key=key;
+      list.replaceChildren(...(units.length?units.map(unit=>{
+        const entry=row(unit.name,(equipmentLabels[unit.kind]??unit.kind??'装备')+(unit.powered?' · 在役':' · 断电'));
+        const open=document.createElement('a');open.textContent='独立显控 ↗';
+        open.href=runUrl('/display',current.run_id)+'&equipment='+unit.id;open.target='_blank';
+        // Same-origin tab inherits sessionStorage so credentials never enter the URL.
+        open.rel='opener';
+        entry.append(open);return entry;
+      }):[row('暂无装备','')]));
+    }
     await acquire(current, 'world');
     if (marker !== scope) return;
     if (Date.now() - lastRenew > 4000) {
@@ -228,6 +302,7 @@ closeRun.addEventListener('click', async () => {
   const current = run;
   if (!current || working) return;
   working = true;
+  updateClockButtons();
   try {
     for (let attempt = 0; attempt < 12; ++attempt) {
       try {
@@ -241,7 +316,7 @@ closeRun.addEventListener('click', async () => {
     }
     throw new Error('后台正在关闭，请稍后重试');
   } catch (error) { notify(error); }
-  finally { working = false; }
+  finally { working = false; updateClockButtons(); }
 });
 course.addEventListener('submit', event => {
   event.preventDefault();
@@ -250,6 +325,9 @@ course.addEventListener('submit', event => {
     command_id: 'set_prescribed_course', arguments: { heading_deg: heading.valueAsNumber, speed_mps: speed.valueAsNumber }
   }, id);
 });
-platform.addEventListener('change', () => { speed.max = String(controls[platform.value]?.max_speed_mps ?? 0); });
-void poll();
-setInterval(() => void poll(), 450);
+platform.addEventListener('change', () => { locate(Number(platform.value));speed.max = String(controls[platform.value]?.max_speed_mps ?? 0); });
+watchMonitor(client,data=>void sync(data.runs),online=>{
+  if(!online){
+    for(const id of ['playback','session-tools','detail','runs','projects'])element(id).inert=true;
+  }else for(const id of ['playback','session-tools','detail','runs','projects'])element(id).inert=false;
+},'control');

@@ -1,0 +1,44 @@
+{
+  "format": "scene-deployment-v1",
+  "actions": [
+    {
+      "op": "add_target",
+      "id": "ship",
+      "model": "survey-vessel",
+      "position": {
+        "local_m": [
+          500,
+          0,
+          -535
+        ]
+      }
+    },
+    {
+      "op": "route",
+      "object": "ship",
+      "points": [
+        {
+          "local_m": [
+            500,
+            0,
+            -535
+          ]
+        },
+        {
+          "local_m": [
+            500,
+            0,
+            -465
+          ]
+        }
+      ],
+      "speed_mps": 3
+    },
+    {
+      "op": "attach_sensor",
+      "object": "ship",
+      "profile": "coastal-pulse-preview",
+      "name": "ship-radar"
+    }
+  ]
+}

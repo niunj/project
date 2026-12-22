@@ -19,6 +19,7 @@ public:
     void setControlState(bool enabled,double throttle,double elevator,double aileron,double rudder);
     void cancelInteraction();
     void setPayloadSession(EquipmentSession*);
+    void setSummaryMode(bool);
     void setPanelLighting(double value);
     bool interacting()const{return !drag_.isEmpty();}
     QPoint controlPosition(const QString& id)const;
@@ -27,6 +28,7 @@ public:
     std::function<void()> interactionStarted;
     std::function<void(QString)> statusChanged;
 protected:
+    bool event(QEvent*) override;
     void paintEvent(QPaintEvent*)override;
     void resizeEvent(QResizeEvent*)override;
     void mousePressEvent(QMouseEvent*)override;
@@ -43,6 +45,8 @@ private:
     QPointF normalized(const QPointF&)const;
     void dragTo(const QPointF&);
     void drawInstrument(QPainter&,const CockpitInstrument&);
+    bool summary_=false;
+    void drawSummary(QPainter&);
     void drawTelemetry(QPainter&);
     void drawControls(QPainter&);
     CockpitProfile profile_;

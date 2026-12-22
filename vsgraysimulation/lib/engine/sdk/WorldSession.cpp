@@ -1,11 +1,37 @@
 #include "State.h"
+#include <vsgraysim/earth/EarthDataService.h>
+#ifdef VOXEL_SDK_GIS_DIR
+#include <dlfcn.h>
+#include <filesystem>
+#include <cstdlib>
+#endif
 #include <vsgraysim/earth/VoxelOcean.h>
 #include <vsgraysim/world/WorldAssets.h>
 #include <cmath>
 #include <algorithm>
 namespace vsgraysim::sdk {
 using engine::Json;
-World::World():state_(std::make_unique<State>()){}
+void configureSurveyData() {
+    static const bool configured=[] {
+        Json options=Json::object();
+#ifdef VOXEL_SDK_GIS_DIR
+        Dl_info module{};
+        if(dladdr(reinterpret_cast<const void*>(&configureSurveyData),&module)&&module.dli_fname) {
+            namespace fs=std::filesystem;
+            const auto data=(fs::absolute(module.dli_fname).parent_path()/VOXEL_SDK_GIS_DIR).lexically_normal();
+            if(fs::is_regular_file(data/"proj"/"proj.db"))options["proj_data"]=(data/"proj").string();
+            if(fs::is_directory(data/"gdal"))options["gdal_data"]=(data/"gdal").string();
+        }
+        // Honour hosts that configure only the older PROJ_LIB name.
+        if(!std::getenv("PROJ_DATA"))
+            if(const auto* path=std::getenv("PROJ_LIB"))options["proj_data"]=path;
+#endif
+        earth::EarthDataService::configureLocalSources(options);
+        return true;
+    }();
+    (void)configured;
+}
+World::World():state_(std::make_unique<State>()){configureSurveyData();}
 World::World(std::unique_ptr<State> s):state_(std::move(s)){}
 World::~World()=default;
 World World::pin() const {

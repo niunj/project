@@ -39,6 +39,12 @@ public:
         if (!streams_.emplace(id,Stream{cadence,cadence.first_index,0}).second)
             throw std::invalid_argument("duplicate sensor runtime id");
     }
+    void setExposure(uint32_t id, TimePoint exposure) {
+        auto& cadence=streams_.at(id).cadence;
+        if(cadence.contiguous_windows || exposure<=0 || exposure>cadence.timeline.at(1))
+            throw std::invalid_argument("invalid exposure for fixed cadence");
+        cadence.exposure=exposure;
+    }
     std::vector<Measurement> advanceTo(TimePoint target, std::size_t batch_limit=1024) {
         if (target<0 || (started_ && target<target_) || !batch_limit)
             throw std::invalid_argument("invalid sensor runtime advance");

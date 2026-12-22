@@ -3,10 +3,10 @@
 
 // All three strata use the same advected fronts. Phases wrap at 2*pi,
 // so use only integer multiples, including for the previous motion sample.
-vec2 grassWindBend(vec4 wind,vec2 root,float leafSeed,float flexibility) {
-    float strength=length(wind.xy);
+vec2 grassWindBend(vec4 wind,vec4 basis,vec2 root,float leafSeed,float flexibility) {
+    float strength=basis.z;
     if(strength<.0001)return vec2(0);
-    vec2 dir=wind.xy/strength,side=vec2(-dir.y,dir.x);
+    vec2 dir=basis.xy,side=vec2(-dir.y,dir.x);
     float x=dot(root,dir),z=dot(root,side);
     float main=.91*x+.73*sin(.68*z+.17*x)-wind.z;
     float ripple=2.16*x+.86*sin(1.72*z-.35*x)-2.*wind.z;

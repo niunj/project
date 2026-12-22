@@ -1,30 +1,33 @@
 #version 450
-// One bounded workgroup is the sole writer of the renderer's persistent
+// Each workgroup is the sole writer of one 1024-slot partition of the
 // physical table. No host query, GPU spin lock or unbounded probing.
 layout(local_size_x=128) in;
 layout(std430,binding=0) readonly buffer Packet {uint src[];};
 struct Entry {uvec4 key; uint age; uint previous; uint pad0; uint pad1;};
 layout(std430,binding=1) coherent buffer Cache {Entry slots[];};
-layout(std430,binding=2) writeonly buffer Commands {uint cmd[];};
-layout(std430,binding=3) writeonly buffer Directory {uint address[];};
+layout(std430,binding=2) buffer Commands {uint cmd[];};
+layout(std430,binding=3) buffer Directory {uint address[];};
 shared uvec4 keys[1024];
 shared uint age[1024],resolved[1024],victim[1024];
 // 30.5 KiB including the key table. Reuse the links as the replacement
 // queue after every lane has reserved its live pages.
 shared uint head[512],freePrefix[128];
-shared uint misses,evicted,resident,needsSlots;
+shared uint misses,evicted,resident,needsSlots,modelMisses,jobBase;
 uint bucket(uvec4 key){return (key.x^key.y^key.z^key.w)&511u;}
 void main(){
     uint i=gl_LocalInvocationIndex;
-    uint base=src[0],cap=src[1],count=src[2];
+    bool overlay=(src[0]&0x80000000u)!=0u;
+    uint group=gl_WorkGroupID.x,start=group*1024u;
+    uint base=src[0]&0x7fffffffu,cap=min(1024u,src[1]-start);
+    uint count=min(1024u,max(src[2],start)-start);
     bool reset=src[3]!=0u,same=src[5]!=0u;
-    if(i==0u){misses=0u;evicted=0u;resident=0u;needsSlots=0u;}
+    if(i==0u){modelMisses=0u;misses=0u;evicted=0u;resident=0u;needsSlots=0u;}
     for(uint j=i;j<512u;j+=128u)head[j]=0xffffffffu;
     barrier();
     for(uint j=i;j<cap;j+=128u){
-        age[j]=reset?0u:slots[j].age;
+        age[j]=reset?0u:slots[start+j].age;
         if(!same) {
-            keys[j]=reset?uvec4(0):slots[j].key;
+            keys[j]=reset?uvec4(0):slots[start+j].key;
             if(age[j]!=0u)victim[j]=atomicExchange(head[bucket(keys[j])],j);
         }
     }
@@ -32,9 +35,9 @@ void main(){
     // Reserve every hit before replacing any page. Keys are unique in
     // the packet, including when multiple views of a chart alias a page.
     for(uint j=i;j<count;j+=128u){
-        uint at=same?0x80000000u|j:src[8u+j];
+        uint at=same?0x80000000u|j:src[8u+start+j];
         uint found=0xffffffffu;
-        if((at&0x80000000u)!=0u)found=slots[at&1023u].previous;
+        if((at&0x80000000u)!=0u)found=slots[start+(at&1023u)].previous;
         else if(!reset){
             uvec4 key=uvec4(src[at],src[at+1],src[at+2],src[at+3]);
             for(uint k=head[bucket(key)];k!=0xffffffffu;k=victim[k])
@@ -48,6 +51,9 @@ void main(){
     // Empty before cold, oldest before warm, slot number breaks age ties.
     // Ages saturate well before the 22-bit order field wraps.
     if(needsSlots!=0u){
+        // One atomic reservation per nonempty shard. An imported bank
+        // rebuilds only metadata and must never schedule a payload write.
+        if(i==0u&&src[3]!=2u)jobBase=atomicAdd(cmd[0],needsSlots);
         // Stable free list, eight adjacent physical slots per lane. The
         // common case (camera motion within the reserve) needs no sorting.
         uint bits=0u;
@@ -88,35 +94,44 @@ void main(){
             }
         }
         for(uint j=i;j<count;j+=128u)if(resolved[j]==0xffffffffu){
-            uint index=atomicAdd(misses,1u);
+            // Deterministic cold mapping also allows cross-process adoption of
+            // the generated bank while retaining a per-view GPU page table.
+            uint index=reset?j:atomicAdd(misses,1u);
             uint physical=victim[index]&1023u;
             if(age[physical]!=0u)atomicAdd(evicted,1u);
-            uint at=src[8u+j];
+            uint at=src[8u+start+j];
             keys[physical]=uvec4(src[at],src[at+1],src[at+2],src[at+3]);
             age[physical]=0xffffffffu;
             resolved[j]=physical;
-            cmd[8u+2u*index]=at;
-            cmd[9u+2u*index]=base+physical;
+            if(src[3]!=2u) {
+                uint job=jobBase+index;
+                cmd[8u+2u*job]=at;
+                if(src[at+7u]==0u)atomicAdd(modelMisses,1u);
+                cmd[9u+2u*job]=(overlay?0u:base)+start+physical;
+            }
         }
         barrier();
     }
     for(uint j=i;j<cap;j+=128u){
-        if(!same)slots[j].key=keys[j];
+        if(!same)slots[start+j].key=keys[j];
         uint a=age[j];
         if(a!=0u)atomicAdd(resident,1u);
-        slots[j].age=a==0u?0u:a==0xffffffffu?1u:min(a+1u,4194301u);
-        if(j<count)slots[j].previous=resolved[j];
+        slots[start+j].age=a==0u?0u:a==0xffffffffu?1u:min(a+1u,4194301u);
+        if(j<count)slots[start+j].previous=resolved[j];
     }
-    for(uint j=i;j<src[4];j+=128u){
-        bool packed=src[6]!=0u;
-        uint at=8u+(same?0u:count)+(packed?j:2u*j);
+    bool packed=src[6]!=0u;
+    uint stride=packed?1u:2u,offset=8u+(same?0u:src[2]);
+    uint first=src[1]>1024u?src[offset+group]:offset;
+    uint end=src[1]>1024u?src[offset+group+1u]:offset+src[4]*stride;
+    for(uint at=first+stride*i;at<end;at+=128u*stride){
         uint dst=packed?src[at]>>10u:src[at];
         uint id=packed?src[at]&1023u:src[at+1u];
-        address[dst]=512u*(base+resolved[id]);
+        address[dst]+=512u*(base+start+resolved[id]);
     }
     barrier();
     if(i==0u){
-        cmd[0]=misses; cmd[1]=1u; cmd[2]=1u;
-        cmd[3]=evicted; cmd[4]=resident;
+        atomicAdd(cmd[3],evicted);
+        atomicAdd(cmd[4],resident);
+        atomicAdd(cmd[5],modelMisses);
     }
 }

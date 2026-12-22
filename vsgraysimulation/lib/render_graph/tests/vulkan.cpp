@@ -121,7 +121,7 @@ int main() try {
     constexpr auto transfer=VK_PIPELINE_STAGE_TRANSFER_BIT;
     constexpr uint32_t pattern=0xab1234cd;
     graph.addPass({"upload",{},{{data,0,4,transfer,VK_ACCESS_TRANSFER_WRITE_BIT,A::Write}}, {},
-        [&](auto cmd){vkCmdFillBuffer(cmd,f.buffer,0,4,pattern);},false,NativeGraphQueue::Transfer});
+        [&](auto cmd){vkCmdUpdateBuffer(cmd,f.buffer,0,sizeof(pattern),&pattern);},false,NativeGraphQueue::Transfer});
     graph.addPass({"copy",{},{{data,0,4,transfer,VK_ACCESS_TRANSFER_READ_BIT,A::Read},
         {data,4,4,transfer,VK_ACCESS_TRANSFER_WRITE_BIT,A::Write}}, {},
         [&](auto cmd){const VkBufferCopy region{0,4,4};vkCmdCopyBuffer(cmd,f.buffer,f.buffer,1,&region);}});

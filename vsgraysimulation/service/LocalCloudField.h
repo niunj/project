@@ -19,7 +19,10 @@ public:
                     std::filesystem::path directory, std::string generation);
     ~LocalCloudField();
     void advance(const CloudTick&);
-    const nlohmann::json& publish();
+    // Keep at most one immutable display volume in flight. publish() is a
+    // barrier by default, including pause, single step and shutdown.
+    void stageDisplay();
+    const nlohmann::json& publish(bool allowPending=false);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

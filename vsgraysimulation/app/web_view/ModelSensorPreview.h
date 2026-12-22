@@ -29,6 +29,7 @@ private:
     std::unique_ptr<earth::VoxelSensorSession> sensors_;
     std::string band_, product_;
     nlohmann::json defaultPose_;
+    double windowLow_=0., windowMid_=0., windowHigh_=0.;
     double span_=0., radarDistance_=0., frequencyGhz_=0.;
     glm::dvec3 aim_;
     std::array<glm::dvec3,8> corners_;

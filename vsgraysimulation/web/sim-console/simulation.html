@@ -15,22 +15,42 @@
   <header class="glass topbar">
     <div class="brand"><span class="brand-mark" aria-hidden="true">V</span><div><strong>VSG 仿真主控</strong><small>运行会话与在线装备</small></div></div>
     <nav aria-label="应用入口">
+      <a href="/workspace">工作空间</a>
       <a id="tab-design" href="/design">场景设计</a>
       <a id="tab-simulation" aria-current="page" href="/simulation">仿真主控</a>
       <a id="tab-display" href="/display">显控</a>
+      <a href="/manager">任务管理</a>
     </nav>
     <div class="top-actions"><span id="connection">连接中</span><button id="toggle-panels" type="button" aria-pressed="false">隐藏面板</button></div>
   </header>
 
   <main id="simulation" class="workspace" aria-label="仿真主控">
     <aside class="glass dock dock-left">
-      <div class="panel-section"><h2>场景工程</h2><div id="projects" class="choices"></div></div>
+      <details class="panel-section"><summary>从工程启动</summary><div id="projects" class="choices"></div></details>
       <div class="panel-section"><h2>运行会话</h2><div id="runs" class="choices"></div></div>
+      <section id="session-tools" hidden>
+        <div class="panel-section">
+          <div class="section-title"><h2>协作席位</h2><span id="my-seat"></span></div>
+          <form id="invite-seat" class="op-form" hidden>
+            <input id="member" required maxlength="48" aria-label="协作账号" placeholder="同服务账号">
+            <select id="assignment" aria-label="授权范围"></select>
+            <button>分配席位</button>
+          </form>
+          <div id="members"></div>
+        </div>
+        <div class="panel-section">
+          <div class="section-title"><h2>事件时间线</h2><span>最近 12 条</span></div>
+          <form id="mark-event" class="op-form"><input required maxlength="120" id="note" placeholder="在当前步添加备注"><button>标记</button></form>
+          <ol id="event-list" aria-live="polite"></ol>
+          <form id="archive" class="op-form" hidden><input id="archive-name" required maxlength="64" placeholder="暂停后输入归档名"><button>归档</button></form>
+        </div>
+      </section>
     </aside>
     <aside class="glass dock dock-right" id="detail" hidden>
       <section class="panel-section">
         <h2>平台状态</h2>
         <div id="platforms" class="rows"></div>
+        <div class="version-actions"><button id="locate">定位所选</button><button id="follow" aria-pressed="false">跟随平台</button></div>
         <form id="course" hidden>
           <label for="platform">操控平台</label><select id="platform"></select>
           <div class="coord-inputs">
@@ -57,6 +77,7 @@
         <button data-clock="play" type="button" class="primary" disabled><span aria-hidden="true">▶</span> 运行</button>
         <button data-clock="pause" type="button" disabled>暂停</button>
         <button data-clock="step" type="button" disabled>单步</button>
+        <button data-clock="checkpoint" type="button" disabled>保存检查点</button>
         <button data-clock="stop" type="button" disabled>停止</button>
         <button data-clock="recover" type="button" hidden>恢复检查点</button>
         <button id="close-run" type="button" hidden>关闭会话</button>
@@ -67,17 +88,17 @@
 
   <div id="view-tools" class="glass view-tools" aria-label="地球相机">
     <button type="button" data-preset="globe" aria-pressed="true" title="地球 (Home)">地球</button>
-    <button type="button" data-preset="tb" aria-pressed="false" title="局部地形 (End)">局部地形 TB</button>
+    <button type="button" data-preset="tb" aria-pressed="false" title="局部地形 (End)">局部地形</button>
     <span class="tool-divider"></span>
     <button type="button" data-zoom="out" aria-label="缩小">−</button>
     <button type="button" data-zoom="in" aria-label="放大">＋</button>
     <input id="view-zoom" type="range" min="-2" max="2" step=".02" value="0" aria-label="视距">
     <button type="button" id="reset-camera" aria-label="重置相机" title="重置相机">↺</button>
-    <button type="button" id="toggle-earth-renderer" title="切换 WebGPU 与 VSG 地球视图">VSG 视图</button>
+    <button type="button" id="toggle-earth-renderer" title="切换 WebGPU 与服务端视图">服务端视图</button>
   </div>
 
   <footer class="glass statusbar">
-    <span id="data-source">台北 · Sentinel-2B 10 m · GLO-30 DSM</span>
+    <span id="data-source">工程地形 · WGS84</span>
     <span id="render-status" aria-live="off">等待 Vulkan 帧</span>
     <span>拖动旋转 · Shift 拖动平移 · 滚轮缩放</span>
   </footer>

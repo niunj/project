@@ -1,5 +1,6 @@
 #include "GpuPageExchange.h"
 #include "GpuPageTable.h"
+#include "VoxelFrameContext.h"
 #include <iostream>
 #include <fstream>
 #include <vsgraysim/asset_runtime/File.h>
@@ -18,7 +19,32 @@ template<class F> void rejects(F f) {
 asset::PageVersion version(unsigned i,unsigned n) {
     return asset::PageVersion::fromKey({asset::Kind::Voxel,"tile",std::to_string(n),"cells",i});
 }
+void queueValues() {
+    // Synthetic handles, no Vulkan device needed. Check both mixed batches
+    // and the binary-only path used on devices without timeline support.
+    VoxelFrameContext slot;
+    slot.transferReady=VkSemaphore(1);
+    slot.computeReady=VkSemaphore(2);
+    slot.queueEpoch=19;
+    VkSemaphore waits[]={VkSemaphore(3),slot.transferReady,slot.computeReady};
+    VkSemaphore signals[]={slot.computeReady,VkSemaphore(4)};
+    VkSubmitInfo batch{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    batch.waitSemaphoreCount=3;
+    batch.pWaitSemaphores=waits;
+    batch.signalSemaphoreCount=2;
+    batch.pSignalSemaphores=signals;
+    VoxelFrameContext::QueueValues values;
+    check(!values.bind(batch,slot).pNext,"binary-only queue received timeline values");
+    slot.timelineEnabled=true;
+    auto info=values.bind(batch,slot);
+    check(info.pNext==&values.info&&values.waits==std::vector<uint64_t>{0,19,19}&&
+          values.signals==std::vector<uint64_t>{19,0},"mixed queue values");
+    ++slot.queueEpoch;
+    values.bind(batch,slot);
+    check(values.info.pWaitSemaphoreValues[2]==20,"stale frame epoch");
+}
 void policy() {
+    queueValues();
     rejects([]{VoxelDeviceContext::acquire({},{});});
     GpuPageTable live;
     live.prepare(5,4);
@@ -34,6 +60,13 @@ void policy() {
     const auto hot=VoxelGpuAllocator::planBudget(8ull<<30,0,80ull<<20,2);
     check(cold.working==256ull<<20&&cold.retention>0&&!cold.pressure&&hot.pressure&&
           hot.working==40ull<<20&&!hot.retention,"live budget adjustment");
+    const auto ample=VoxelGpuAllocator::planResidency(cold,1ull<<30,7ull<<30,2,2,6ull<<30);
+    const auto scarce=VoxelGpuAllocator::planResidency(cold,6ull<<30,7ull<<30,2,2,6ull<<30);
+    const auto excess=VoxelGpuAllocator::planResidency(cold,8ull<<30,7ull<<30,2,2,6ull<<30);
+    const auto busy=VoxelGpuAllocator::planResidency(cold,1ull<<30,7ull<<30,2,2,1ull<<30);
+    check(ample.working==512ull<<20&&!ample.pressure&&scarce.working==cold.working&&
+          scarce.retention<ample.retention&&busy.working==cold.working&&excess.pressure&&
+          !excess.retention&&excess.working==cold.working,"cross-view residency planning");
 }
 using Offer=GpuPageExchange::Offer;
 using Fds=std::array<int,3>;

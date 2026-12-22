@@ -18,6 +18,7 @@ layout(push_constant) uniform NativeTemporalControl {
     vec2 jitterDelta;
     uint historyValid;
     uint compareObjectIds;
+    vec2 currentJitter;
 } temporal;
 
 vec3 ycocg(vec3 rgb) {
@@ -36,12 +37,53 @@ bool matchesDepth(float value,float expected) {
     return value>0.0&&expected>0.0&&abs(value-expected)<=max(4.e-8,max(value,expected)*.012);
 }
 
-vec3 temporalBlend(ivec2 pixel,ivec2 size,vec3 current,float depth,uint objectId) {
+vec3 temporalBlend(ivec2 pixel,ivec2 size,vec3 current,float depth,uint objectId,vec2 location,ivec2 grid,float confidence) {
     vec4 motion=texelFetch(currentMotion,pixel,0);
     // Signed private tags preserve motion validity. Resolve only partial
     // silhouettes, with a small symmetric correction for holes in a crown.
     bool crown=abs(motion.w)>=4.&&abs(motion.w)<5.5;
+    bool reveal=abs(abs(motion.w)-3.5)<.01;
     bool wet=abs(motion.w)>=6.;
+    if(reveal) {
+        // Roof lips and window frames share the building ID. A depth-only
+        // test misses most of the steps. Estimate coverage from a short run
+        // along the edge. A straight, axis-aligned edge has zero correction.
+        const ivec2 offsets[4]=ivec2[4](ivec2(1,0),ivec2(-1,0),ivec2(0,1),ivec2(0,-1));
+        float centre=ycocg(current).x;
+        float best=0.,support=0.;
+        vec3 adjacent=vec3(0);
+        ivec2 axis=ivec2(0);
+        for(int i=0;i<4;++i) {
+            ivec2 q=clamp(pixel+offsets[i],ivec2(0),size-1);
+            vec3 tap=texelFetch(currentColor,q,0).rgb;
+            if(!finiteRadiance(tap))continue;
+            float contrast=abs(ycocg(tap).x-centre);
+            if(contrast<=best)continue;
+            float z=texelFetch(currentDepth,q,0).r;
+            bool stepZ=abs(z-depth)>.003*depth||texelFetch(currentObject,q,0).r!=objectId;
+            if(!stepZ&&contrast<max(.016,.26*centre))continue;
+            best=contrast;
+            adjacent=tap;
+            axis=offsets[i];
+        }
+        if(best>max(.008,.072*centre)) {
+            ivec2 tangent=ivec2(-axis.y,axis.x);
+            float delta=ycocg(adjacent).x-centre;
+            for(int side=-1;side<=1;side+=2) {
+                float crossing=0.;
+                for(int k=1;k<=3;++k) {
+                    ivec2 q=clamp(pixel+side*k*tangent,ivec2(0),size-1);
+                    vec3 tap=texelFetch(currentColor,q,0).rgb;
+                    if(!finiteRadiance(tap))continue;
+                    float match=smoothstep(.25,.84,(ycocg(tap).x-centre)/delta);
+                    crossing=max(crossing,match*(1.33-.33*float(k)));
+                }
+                support=max(support,crossing);
+            }
+            // Work in scene-linear space, limiting HDR leakage on a thin trim.
+            current=mix(current,min(adjacent,current*2.5+.17),.365*support);
+        }
+    }
     if(crown || depth==0. || wet) {
         vec3 sum=vec3(0);
         float total=0.,leafSupport=0.;
@@ -111,10 +153,9 @@ vec3 temporalBlend(ivec2 pixel,ivec2 size,vec3 current,float depth,uint objectId
     if(temporal.historyValid==0u||objectId==0u||!(depth>0.0))return current;
     if(motion.w<.5||motion.z<=0.0||any(isnan(motion))||any(isinf(motion)))return current;
 
-    vec2 location=(vec2(pixel)+.5)/vec2(size);
     vec2 velocity=motion.xy+temporal.jitterDelta;
-    vec2 previousPixel=(location+velocity)*vec2(size)-.5;
-    if(any(lessThan(previousPixel,vec2(-.5)))||any(greaterThanEqual(previousPixel,vec2(size)-.5)))return current;
+    vec2 previousPixel=(location+velocity)*vec2(grid)-.5;
+    if(any(lessThan(previousPixel,vec2(-.5)))||any(greaterThanEqual(previousPixel,vec2(grid)-.5)))return current;
     ivec2 topLeft=ivec2(floor(previousPixel));
     vec2 fraction=fract(previousPixel);
     vec3 history=vec3(0);
@@ -123,7 +164,7 @@ vec3 temporalBlend(ivec2 pixel,ivec2 size,vec3 current,float depth,uint objectId
     // the previous silhouette into a newly visible background or object.
     for(int y=0;y<=1;++y)for(int x=0;x<=1;++x) {
         ivec2 tap=topLeft+ivec2(x,y);
-        if(any(lessThan(tap,ivec2(0)))||any(greaterThanEqual(tap,size)))continue;
+        if(any(lessThan(tap,ivec2(0)))||any(greaterThanEqual(tap,grid)))continue;
         float depthAtTap=uintBitsToFloat(texelFetch(priorDepth,tap,0).r);
         if(!matchesDepth(depthAtTap,motion.z))continue;
         if(temporal.compareObjectIds!=0u&&texelFetch(priorObject,tap,0).r!=objectId)continue;
@@ -169,28 +210,59 @@ vec3 temporalBlend(ivec2 pixel,ivec2 size,vec3 current,float depth,uint objectId
     float sparkle=deviation.x/max(.08,mean.x);
     float stability=1.0-.55*smoothstep(.30,.85,sparkle);
     float blend=mix(.91,.47,smoothstep(.3,13.0,pixelSpeed))*smoothstep(.12,.80,weight)*reactive*stability;
-    if(crown||wet) {
+    // An off-centre source sample should replace less of a resolved
+    // output pixel. Invalid depth, object and disocclusion taps never vote.
+    if(any(notEqual(grid,size)))blend=mix(blend,min(.945,blend+.19*reactive*weight),1.-confidence);
+    if(crown||wet||reveal) {
         // A valid previous sample of a fine moving leaf or reflective film
         // still has value when the footprint straddles a high-contrast edge.
         // Never relax depth or identity checks for newly revealed pixels.
-        float retain=mix(.76,.39,smoothstep(.4,9.,pixelSpeed));
+        float retain=crown?mix(.87,.44,smoothstep(.45,6.,pixelSpeed)):
+                           mix(.76,.39,smoothstep(.4,9.,pixelSpeed));
         blend=max(blend,retain*smoothstep(.24,.85,weight)*reactive);
     }
     return max(vec3(0),mix(current,rgbFromYCoCg(clamped),blend));
 }
 
 void main() {
-    ivec2 pixel=ivec2(gl_GlobalInvocationID.xy);
-    ivec2 size=imageSize(nextColor);
-    if(any(greaterThanEqual(pixel,size)))return;
+    ivec2 dst=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 grid=imageSize(nextColor);
+    if(any(greaterThanEqual(dst,grid)))return;
+    ivec2 size=textureSize(currentColor,0);
+    vec2 location=(vec2(dst)+.5)/vec2(grid);
+    vec2 source=(location+temporal.currentJitter)*vec2(size)-.5;
+    ivec2 pixel=clamp(ivec2(floor(source+.5)),ivec2(0),size-1);
     vec4 current=texelFetch(currentColor,pixel,0);
     if(!finiteRadiance(current.rgb))current.rgb=vec3(0);
     float depth=texelFetch(currentDepth,pixel,0).r;
     uint objectId=texelFetch(currentObject,pixel,0).r;
-    current.rgb=temporalBlend(pixel,size,max(current.rgb,vec3(0)),depth,objectId);
-    imageStore(nextColor,pixel,current);
-    imageStore(nextDepth,pixel,uvec4(floatBitsToUint(depth),0u,0u,0u));
-    imageStore(nextObject,pixel,uvec4(objectId,0u,0u,0u));
+    float confidence=1.;
+    if(any(notEqual(size,grid))) {
+        // Reconstruct on the presentation grid, with a subpixel sample
+        // sequence from the actual camera projection. Metadata is never
+        // bilinearly interpolated across foreground/background boundaries.
+        ivec2 base=ivec2(floor(source));
+        vec2 f=fract(source);
+        vec3 filtered=vec3(0);
+        float total=0.;
+        for(int j=0;j<2;++j)for(int i=0;i<2;++i) {
+            ivec2 q=clamp(base+ivec2(i,j),ivec2(0),size-1);
+            float w=(i==0?1.-f.x:f.x)*(j==0?1.-f.y:f.y);
+            float z=texelFetch(currentDepth,q,0).r;
+            vec3 c=texelFetch(currentColor,q,0).rgb;
+            if(!finiteRadiance(c))continue;
+            if(texelFetch(currentObject,q,0).r!=objectId||(!(z==depth)&&!matchesDepth(z,depth)))w*=.35;
+            filtered+=c*w;
+            total+=w;
+        }
+        vec2 delta=vec2(pixel)-source;
+        confidence=exp(-4.*dot(delta,delta));
+        if(total>0.)current.rgb=mix(filtered/total,current.rgb,.40*confidence);
+    }
+    current.rgb=temporalBlend(pixel,size,max(current.rgb,vec3(0)),depth,objectId,location,grid,confidence);
+    imageStore(nextColor,dst,current);
+    imageStore(nextDepth,dst,uvec4(floatBitsToUint(depth),0u,0u,0u));
+    imageStore(nextObject,dst,uvec4(objectId,0u,0u,0u));
 }
 
 #endif

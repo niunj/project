@@ -3,7 +3,14 @@
 #include "native_voxel.glsl"
 
 layout(constant_id=0) const uint nativeDrawMode=0;
+layout(constant_id=2) const uint nativeOwnerMode=0;
 mat4 drawPose;
+// A paused scene or a camera-only frame reuses the exact plant deformation.
+// Still project through the previous transform for camera motion vectors.
+bool sameWind() {
+    return all(equal(voxelFrame.grassWind,voxelFrame.previousGrassWind))&&
+           all(equal(voxelFrame.grassBasis,voxelFrame.previousGrassBasis));
+}
 layout(push_constant) uniform NativeProjection {mat4 clip;} shadowPage;
 layout(location=0) in vec3 vertexPosition;
 layout(location=1) in vec3 vertexNormal;
@@ -19,11 +26,10 @@ layout(set=1,binding=2) uniform sampler2D groundBoundaryMap;
 
 #include "native_voxel_meadow.glsl"
 
-vec4 plantPose(vec4 local,vec4 wind) {
+vec4 plantPose(vec4 local,vec4 wind,vec4 basis) {
     // The same continuous field drives the trunk, fork and leaf attachment
     // on both sides of each joint. Only the terminal leaf has flutter.
     vec3 root=drawPose[3].xyz;
-    vec3 size=vec3(drawPose[0].x,drawPose[1].y,drawPose[2].z);
     vec4 profile=voxelFrame.draws[drawIndex].vegetationUv;
     if(profile.x==-7.) {
         // Rotate the rest chord about its fixed foot. Both edges share the
@@ -37,7 +43,7 @@ vec4 plantPose(vec4 local,vec4 wind) {
         float retreat=smoothstep(offset,offset+.66,voxelFrame.draws[drawIndex].surface.z);
         local.xyz-=lever*retreat;
         lever*=1.-retreat;
-        vec2 tilt=grassWindBend(wind,p,age,t*(1.14-.47*age));
+        vec2 tilt=grassWindBend(wind,basis,p,age,t*(1.14-.47*age));
         float a=min(.94,length(tilt));
         if(a>.00001) {
             vec2 dir=normalize(tilt);
@@ -53,31 +59,45 @@ vec4 plantPose(vec4 local,vec4 wind) {
     if(profile.x==-5.) {
         float t=clamp(length(vertexNormal)*2.-1.,0.,1.);
         vec2 p=local.xz+root.xz;
-        vec2 bend=grassWindBend(wind,p,.45,profile.w*t*t);
+        vec2 bend=grassWindBend(wind,basis,p,.45,profile.w*t*t);
         local.xz+=bend;
         local.y-=dot(bend,bend)*1.9;
         return local;
     }
     if(profile.x<0.)
         local.y+=profile.y*smoothstep(0.,.31,local.y)*(1.-smoothstep(.36,1.,local.y));
-    float y=max(0.,local.y);
+    // Tree poses include a random yaw and unequal crown radii. Diagonal
+    // entries can vanish at a quarter turn even when the pose is invertible.
+    // Use the full horizontal basis for both wave phase and displacement.
+    mat2 horizontal=mat2(drawPose[0].xz,drawPose[2].xz);
+    float det=determinant(horizontal);
+    float height=abs(drawPose[1].y);
+    float area=length(horizontal[0])*length(horizontal[1]);
+    if(height<1.e-4||abs(det)<=max(1.e-10,area*1.e-5))return local;
+    float y=clamp(local.y,0.,1.);
+    vec2 q=horizontal*local.xz;
     float phase=dot(root.xz,vec2(.137,-.231));
-    float gust=.61+.31*sin(phase-wind.z)+.15*sin(phase*2.2+wind.w);
-    vec2 q=local.xz*size.xz;
-    float branch=.36*sin(dot(q,vec2(1.2,-.72))+wind.z+phase);
-    float tint=floor(vertexUv.x*.5)/127.;
-    float flutter=vertexUv.y*sin(wind.w+phase+dot(q,vec2(3.1,2.72))+tint*6.28);
+    float gust=.61+.31*sin(phase-wind.z)+.08*sin(phase*2.2+wind.w);
+    float branch=.22*sin(dot(q,vec2(.53,-.37))+wind.z+phase);
+    float flutter;
     if(profile.x<0.) {
-        // Vary the terminal flutter in rest space. Authoring seams must
-        // never split a twig or detach a leaf from the shoot as it bends.
-        flutter=smoothstep(.2,.76,y)*sin(wind.w+phase+dot(q,vec2(4.1,3.7))+y*size.y*4.);
+        // Continuous in rest space across bark, twigs and the sliced LOD.
+        flutter=smoothstep(.2,.76,y)*sin(wind.w+phase+dot(q,vec2(4.1,3.7))+y*height*4.);
+    } else {
+        float tint=floor(vertexUv.x*.5)/127.;
+        flutter=smoothstep(0.,.2,y)*vertexUv.y*sin(wind.w+phase+dot(q,vec2(3.1,2.72))+tint*6.28);
     }
     wind.xy*=profile.w;
     vec2 across=vec2(-wind.y,wind.x);
-    vec2 shift=(wind.xy*gust+across*branch)*y*y*min(size.y*.057,.68)
-               +(wind.xy*.024+across*.017)*flutter;
-    local.xz+=shift/size.xz;
-    local.y-=(.32*dot(shift,shift)/max(.4,y*size.y)+length(wind.xy)*.017*flutter)/size.y;
+    vec2 shift=(wind.xy*gust+across*branch)*y*y*min(height*.047,.58)
+               +(wind.xy*.021+across*.014)*flutter*min(1.,height*.6);
+    // Bound the deflection relative to the lever, including short shrubs.
+    float lever=y*height;
+    shift*=min(1.,.075*lever/max(length(shift),1.e-6));
+    local.xz+=mat2(horizontal[1].y,-horizontal[0].y,
+                   -horizontal[1].x,horizontal[0].x)*shift/det;
+    local.y-=(.32*dot(shift,shift)/max(.4,lever)
+              +length(wind.xy)*min(.014,.012*lever)*flutter)/height;
     return local;
 }
 
@@ -174,8 +194,8 @@ void drawVegetation(NativeVoxelDraw material) {
         if(top>.001) {
             float compliance=turf?top*(.15+.55*stratum):min(.12,top*.067);
             vec2 span=vec2(drawPose[0].x,drawPose[2].z);
-            vec2 now=grassWindBend(voxelFrame.grassWind,rootWorld.xz,.5,compliance);
-            vec2 old=grassWindBend(voxelFrame.previousGrassWind,rootWorld.xz,.5,compliance);
+            vec2 now=grassWindBend(voxelFrame.grassWind,voxelFrame.grassBasis,rootWorld.xz,.5,compliance);
+            vec2 old=sameWind()?now:grassWindBend(voxelFrame.previousGrassWind,voxelFrame.previousGrassBasis,rootWorld.xz,.5,compliance);
             local.xz+=now/span;
             previous.xz+=old/span;
             if(turf) {
@@ -187,7 +207,7 @@ void drawVegetation(NativeVoxelDraw material) {
         gl_Position=voxelFrame.cameraClip*world;
         worldPosition=world.xyz;
         worldNormal=vec3(0,1,0);
-        previousClip=material.previousClip*previous;
+        if(nativeOwnerMode==0u)previousClip=material.previousClip*previous;
         canopyLight=vec3(vertexNormal.z,fade,stratum);
         return;
     }
@@ -243,15 +263,15 @@ void drawVegetation(NativeVoxelDraw material) {
         float lift=top+lengthM*(t*(1.42-.72*t)+.52*tuft.z-.46);
         float reach=max(.0,clearance-.14);
         float bend=min(.09,top*.045);
-        vec2 now=grassWindBend(voxelFrame.grassWind,rootWorld.xz,.5,bend+lengthM*t*.21);
-        vec2 old=grassWindBend(voxelFrame.previousGrassWind,rootWorld.xz,.5,bend+lengthM*t*.21);
+        vec2 now=grassWindBend(voxelFrame.grassWind,voxelFrame.grassBasis,rootWorld.xz,.5,bend+lengthM*t*.21);
+        vec2 old=sameWind()?now:grassWindBend(voxelFrame.previousGrassWind,voxelFrame.previousGrassBasis,rootWorld.xz,.5,bend+lengthM*t*.21);
         vec3 local=grassBladePosition(root,rootY,spread+now,lift,vec2(0),t,reach);
         vec3 prior=grassBladePosition(root,rootY,spread+old,lift,vec2(0),t,reach);
         vec4 world=drawPose*vec4(local,1.);
         gl_Position=voxelFrame.cameraClip*world;
         worldPosition=world.xyz;
         worldNormal=normalize(vec3(-along.x,.65+t,-along.y)+.43*vertexNormal.x*vec3(across.x,0,across.y));
-        previousClip=material.previousClip*vec4(prior,1.);
+        if(nativeOwnerMode==0u)previousClip=material.previousClip*vec4(prior,1.);
         canopyLight=vec3(.72*t,random.z,-.18-.19*t);
         return;
     }
@@ -296,8 +316,8 @@ void drawVegetation(NativeVoxelDraw material) {
     float reach=hasBoundary?max(0.0,clearance-.15):1.6;
     vec2 wind=vec2(0),oldWind=vec2(0);
     if(flexibility>.001&&t>.0) {
-        wind=grassWindBend(voxelFrame.grassWind,rootWorld.xz,random.w,flexibility);
-        oldWind=grassWindBend(voxelFrame.previousGrassWind,rootWorld.xz,random.w,flexibility);
+        wind=grassWindBend(voxelFrame.grassWind,voxelFrame.grassBasis,rootWorld.xz,random.w,flexibility);
+        oldWind=sameWind()?wind:grassWindBend(voxelFrame.previousGrassWind,voxelFrame.previousGrassBasis,rootWorld.xz,random.w,flexibility);
     }
     // The same wall clearance caps sway in both frames. The tip lowers
     // during flex, the root keeps its soil position and wind eases into LOD.
@@ -315,12 +335,13 @@ void drawVegetation(NativeVoxelDraw material) {
     worldNormal=nativeUnit(mix(softNormal,nativeUnit(leafFace,softNormal),.47*nearLeaf*(1.0-woody)),vec3(0,1,0));
     vec3 oldLocal=grassBladePosition(root,rootY,horizontal+oldWind*t*t,
         rise-shorten*dot(oldWind,oldWind),gradient,t,reach);
-    previousClip=material.previousClip*vec4(oldLocal,1.0);
+    if(nativeOwnerMode==0u)previousClip=material.previousClip*vec4(oldLocal,1.0);
     float thickness=mix(.15,.41,t)*mix(.84,1.13,abs(vertexNormal.x));
     canopyLight=vec3(t,random.z,sway*mix(1.,.68,woody)*thickness);
 }
 
 void main() {
+    previousClip=vec4(0);
     canopyLight=vec3(0);
     if(nativeDrawMode==1u || (nativeDrawMode>=4u&&nativeDrawMode!=nativeGrassBladeMode)) {
         vec2 ndc=vec2(float((gl_VertexIndex << 1) & 2),float(gl_VertexIndex & 2))*2.0-1.0;
@@ -349,16 +370,26 @@ void main() {
     bool wood=(voxelFrame.draws[drawIndex].flags.w&4096u)!=0u;
     vec4 rest=vec4(vertexPosition,1.0);
     bool sways=wood&&voxelFrame.draws[drawIndex].vegetationUv.w>0.;
-    vec4 local=sways?plantPose(rest,voxelFrame.grassWind):rest;
+    vec4 local=sways?plantPose(rest,voxelFrame.grassWind,voxelFrame.grassBasis):rest;
     if(wood)canopyLight=vec3(vertexPosition.y,length(vertexPosition.xz),
         vertexUv.x<0.?-1.:floor(vertexUv.x*.5)/127.);
     vec4 world=drawPose*local;
     gl_Position=nativeDrawMode==2u?shadowPage.clip*world:voxelFrame.cameraClip*world;
+    if(nativeOwnerMode==1u)return;
     worldPosition=world.xyz;
     mat3 basis=mat3(drawPose);
     mat3 cofactor=mat3(cross(basis[1],basis[2]),cross(basis[2],basis[0]),cross(basis[0],basis[1]));
     worldNormal=nativeUnit(cofactor*vertexNormal*(dot(basis[0],cofactor[0])<0.0 ? -1.0 : 1.0),vec3(0,1,0));
     texcoord=vertexUv;
+    float lining=voxelFrame.draws[drawIndex].glassOptics.w;
+    if(lining==1.||lining==3.) {
+        vec2 bands=floor((vertexUv+.25)*.5);
+        texcoord=vertexUv-2.*bands;
+        if(lining==3.) {
+            vec2 room=floor(bands*.5);
+            canopyLight=vec3(bands-2.*room,dot(room,vec2(1.,8.)));
+        } else canopyLight=vec3(bands,bands.y*(1./16.));
+    }
     if(wood&&!sways) {
         canopyLight.z=floor(vertexUv.x*.5);
         texcoord.x=mod(vertexUv.x,2.);
@@ -384,5 +415,5 @@ void main() {
         texcoord=vec2(t>=1.?0.:sign(vertexUv.x),abs(vertexUv.x)-1.);
         canopyLight=vec3(t,.27+.73*t,1.);
     }
-    previousClip=voxelFrame.draws[drawIndex].previousClip*(sways?plantPose(rest,voxelFrame.previousGrassWind):local);
+    if(nativeOwnerMode==0u)previousClip=voxelFrame.draws[drawIndex].previousClip*(sways&&!sameWind()?plantPose(rest,voxelFrame.previousGrassWind,voxelFrame.previousGrassBasis):local);
 }

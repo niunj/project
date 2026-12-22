@@ -211,6 +211,7 @@ private:
     }
 
     void invalidateFrame() {
+        executor_.session.abandonInteractive();
         lastSnapshot_.reset();
         lastCamera_.reset();
         lastFrame_.reset();
@@ -358,6 +359,7 @@ private:
             (active_&&!window_->hasDevice());
         if(changed)warmingFrames_=4;
         const bool timingProbe=source_.owner.property("nativeMeasurePresent").toBool();
+        if(!changed)executor_.session.abandonInteractive();
         if(!timingProbe&&!capture&&!changed&&!waiting_&&active_&&window_->isExposed()&&!window_->pendingInput())return {true,{}};
 
         earth::NativeEarthViewRequest request;
@@ -375,7 +377,19 @@ private:
         // static terrain and overlay data again on every redraw is unnecessary.
         const bool reuse=!changed&&snapshot&&!lastFrame_->pendingTiles&&!inputs.appendCockpit;
         std::optional<earth::NativeEarthViewFrame> prepared;
-        if(!reuse)prepared.emplace(executor_.session.prepare(request));
+        bool catchingUp=false;
+        // Keep synchronous capture and live cockpit/section updates exact.
+        // Panning a paused world may overlap terrain work with presentation.
+        if(!reuse&&active_&&!capture&&!section_&&!globeOnly_&&snapshot&&snapshot==lastSnapshot_&&
+           lastCamera_&&cameraInput!=*lastCamera_&&!inputs.appendCockpit&&
+           cameraInput.width==lastCamera_->width&&cameraInput.height==lastCamera_->height) {
+            prepared=executor_.session.prepareInteractive(request,cameraInput);
+            if(!prepared) {
+                waiting_=true;
+                return {true,{}};
+            }
+            catchingUp=cameraInput!=request.camera;
+        } else if(!reuse)prepared.emplace(executor_.session.prepare(request));
         auto& frame=reuse?*lastFrame_:*prepared;
         frame.view.layer=layer_;
         waiting_=frame.pendingTiles||warmingFrames_>0;
@@ -402,7 +416,7 @@ private:
             source_.owner.property("nativeFrameBudgetMs").toFloat());
         if(capture)return {true,std::move(delivery.capture)};
         const auto& result=delivery.presentation;
-        waiting_=delivery.pending;
+        waiting_=delivery.pending||catchingUp;
         if(delivery.presented) {
             if(timingProbe) {
                 source_.owner.setProperty("nativeMeasureSerial",qulonglong(result.submissionSerial));

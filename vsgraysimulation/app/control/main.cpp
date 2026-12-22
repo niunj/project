@@ -1,5 +1,11 @@
 #ifdef VSGRAYSIM_FORMAL_VALIDATION
 #include "testing/FormalChainValidation.h"
+#include "native_earth/ProductViewport.h"
+#include <QPainter>
+#include <QDoubleSpinBox>
+#include <QComboBox>
+#include <QPushButton>
+#include <QStatusBar>
 #endif
 /**
  * @file control/main.cpp
@@ -141,6 +147,8 @@ int main(int argc, char** argv) {
             QMessageBox::warning(nullptr, QObject::tr("共享会话连接失败"), error);
             return 69;
         }
+        app.setProperty("displayServiceRun",serviceRun);
+        app.setProperty("displayServiceUrl",endpoint.toString());
         qputenv("VSGRAYSIM_IPC_DIRECTORY", QFile::encodeName(binding.ipcDirectory));
     }
     vsgraysim::ui::ThemeManager::applyDarkTheme(&app);
@@ -193,6 +201,10 @@ int main(int argc, char** argv) {
         vsgraysim::gui::display::ControlWorkbench window(workmode, forced_eq,nullptr,true,separate,!equipmentView.isEmpty());
         window.setExpectedScene((binding.sceneSession.isEmpty() ? viewScene : binding.sceneSession).toStdString());
         window.setPreferredPlatform(argValue(argc,argv,"preferred-platform").toUInt());
+        if(!equipmentView.isEmpty()&&!binding.generation.isEmpty())
+            window.connectEquipmentService(endpoint,serviceRun,binding.generation,equipmentView.toUInt());
+        if(platformMode&&!binding.generation.isEmpty())
+            window.connectPlatformService(endpoint,serviceRun,binding.generation);
         if (separate) {
             if (!serviceRun.isEmpty()) window.setWindowTitle(window.windowTitle() + " · " + serviceRun);
             window.menuBar()->addAction(QObject::tr("连接共享会话…"), &window,
@@ -211,6 +223,71 @@ int main(int argc, char** argv) {
         window.show();
         if(!equipmentView.isEmpty())window.resize(900,650);
         QTimer stateTimer;stateTimer.setInterval(200);
+#ifdef VSGRAYSIM_FORMAL_VALIDATION
+        if(!equipmentView.isEmpty()&&!viewState.isEmpty()&&qEnvironmentVariableIsSet("VSGRAYSIM_WORKER_PROBE")
+           &&argValue(argc,argv,"test-equipment-controls")=="1"){
+            QObject::connect(&stateTimer,&QTimer::timeout,&window,[&]{
+                const auto marker=viewState+".tune";
+                if(QFile::exists(marker)){
+                    auto* button=window.findChild<QPushButton*>("receiver_settings");
+                    if(button&&button->isVisible()&&button->isEnabled()){
+                        button->click();
+                        auto* apply=window.findChild<QPushButton*>("settings_apply");
+                        if(apply&&apply->isVisible()){
+                            if(auto* box=window.findChild<QComboBox*>("field_waveform"))
+                                box->setCurrentIndex(box->findData("phase_code"));
+                            if(auto* box=window.findChild<QDoubleSpinBox*>("field_integration_ms"))
+                                box->setValue(5.);
+                            apply->click();
+                            QFile::remove(marker);
+                        }
+                    }
+                }
+                for(const auto& mode:QStringList{"standby","single","continuous"}){
+                    const auto file=viewState+"."+mode;
+                    auto* button=window.findChild<QPushButton*>("mode_"+mode);
+                    if(QFile::exists(file)&&button&&button->isVisible()&&button->isEnabled()){
+                        button->click();
+                        QFile::remove(file);
+                    }
+                }
+            });
+        }
+        if(!consoleView.isEmpty() && !viewState.isEmpty() && qEnvironmentVariableIsSet("VSGRAYSIM_WORKER_PROBE")){
+            if(argValue(argc,argv,"test-platform-controls")=="1") {
+                // Exercise the visible widgets in a test service, including the normal lease and acknowledgement.
+                QObject::connect(&stateTimer,&QTimer::timeout,&window,[&,sent=false]()mutable{
+                    if(!QFile::exists(viewState+".exercise"))return;
+                    auto* submit=window.findChild<QPushButton*>("station_apply");
+                    if(!submit||!submit->isVisible()||!submit->isEnabled())return;
+                    if(!sent){
+                        window.findChild<QDoubleSpinBox*>("station_heading")->setValue(92.);
+                        window.findChild<QDoubleSpinBox*>("station_speed")->setValue(12.);
+                        auto* climb=window.findChild<QDoubleSpinBox*>("station_climb");
+                        if(climb&&climb->isVisible())climb->setValue(1.25);
+                        sent=true;
+                        submit->click();
+                    }else if(window.statusBar()->currentMessage().contains("仿真已确认"))QFile::remove(viewState+".exercise");
+                });
+            }
+            QObject::connect(&stateTimer,&QTimer::timeout,&window,[&]{
+                if(!QFile::exists(viewState+".capture"))return;
+                auto picture=window.grab();
+                for(auto* view:window.findChildren<vsgraysim::viewport3d::Viewport3DView*>()){
+                    if(!view->isVisible()||!view->isReady())continue;
+                    const auto frame=view->grabFrame();
+                    if(frame.isNull())return;
+                    QPainter painter(&picture);
+                    painter.drawImage(QRect(view->widget()->mapTo(&window,QPoint{}),view->widget()->size()),frame);
+                    painter.end();
+                    if(!picture.save(viewState+".png"))return;
+                    QFile::remove(viewState+".capture");
+                    break;
+                }
+            });
+            stateTimer.start();
+        }
+#endif
         if(!equipmentView.isEmpty()&&!viewState.isEmpty()){
             QObject::connect(&stateTimer,&QTimer::timeout,&window,[&]{auto state=window.connectionStatus();const auto meta=vsgraysim::BrokerNet::instance().lastSimMeta();state["equipment_view"]=equipmentView.toUInt();state["expected_scene"]=viewScene.toStdString();state["pid"]=::getpid();state["scene_session_id"]=meta.scene_session_id;state["running"]=meta.running;state["online"]=vsgraysim::BrokerNet::instance().simOnline();state["client_id"]=vsgraysim::BrokerNet::instance().flightClientId();
                 if(!meta.running){const auto id=equipmentView.toUInt();auto& broker=vsgraysim::SimDataBroker::instance();if(auto f=broker.visSnapshot(id))state["product"]=productDigest(*f,f->intensity);else if(auto f=broker.irSnapshot(id))state["product"]=productDigest(*f,f->radiance);else if(auto f=broker.radarSnapshot(id))state["product"]=radarDigest(*f);else if(auto f=broker.sarSnapshot(id))state["product"]=productDigest(*f,f->echo_data);else if(auto f=broker.sonarSnapshot(id))state["product"]={

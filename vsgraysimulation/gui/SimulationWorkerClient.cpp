@@ -1,3 +1,4 @@
+#include "ServiceSession.h"
 #include "SimulationWorkerClient.h"
 #include <vsgraysim/process/Process.h>
 #include <QCoreApplication>
@@ -110,6 +111,29 @@ void SimulationWorkerClient::poll(){
     }
 }
 
+void SimulationWorkerClient::connectEquipmentControls(const QUrl& endpoint,const QString& run,const QString& generation) {
+    equipmentStation_=true;
+    connectPlatformControls(endpoint,run,generation);
+}
+
+void SimulationWorkerClient::sendStationSettings(bool equipment,uint32_t id,const nlohmann::json& args){
+    const QString path=equipment?"/equipment/":"/platforms/";
+    sendServiceCommand(runPath(path+QString::number(id)+"/commands"),
+        equipment?"equipment_control":"platform_control",id,
+        {{"command_id",equipment?"set_receiver":"set_drive"},{"arguments",args}});
+}
+
+void SimulationWorkerClient::setAcquisition(uint32_t id,const QString& mode) {
+    sendServiceCommand(runPath("/equipment/"+QString::number(id)+"/commands"),"equipment_control",id,
+                       {{"command_id","set_acquisition"},{"mode",mode.toStdString()}});
+}
+
+void SimulationWorkerClient::connectPlatformControls(const QUrl& endpoint, const QString& run, const QString& generation) {
+    if (generation.isEmpty()) return;
+    pinnedGeneration_ = generation;
+    connectService(endpoint, run);
+}
+
 void SimulationWorkerClient::connectService(const QUrl& endpoint, const QString& run) {
     network_.setProxy(QNetworkProxy::NoProxy);
     serviceUrl_ = endpoint;
@@ -128,6 +152,7 @@ void SimulationWorkerClient::request(const QByteArray& method, const QString& pa
     auto url = serviceUrl_;
     url.setPath("/api/v1" + path);
     QNetworkRequest request(url);
+    ::vsgraysim::gui::authorizeServiceSession(request);
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     request.setTransferTimeout(3500);
     request.setRawHeader("X-Client-Id", serviceClient_.toUtf8());
@@ -164,6 +189,7 @@ void SimulationWorkerClient::acquire(const QString& kind, uint32_t target, std::
     const auto generation = serviceGeneration_;
     Json data={{"kind",kind.toStdString()},{"expected_generation_id",generation.toStdString()}};
     if(kind=="platform_control")data["platform_id"]=target;
+    if(kind=="equipment_control")data["equipment_id"]=target;
     request("POST", runPath("/leases"), std::move(data), [this, generation, identity, done = std::move(done)](Json result, bool ok) {
         QString id;
         if (ok && generation == serviceGeneration_) {
@@ -176,6 +202,22 @@ void SimulationWorkerClient::acquire(const QString& kind, uint32_t target, std::
     });
 }
 
+void SimulationWorkerClient::releaseClock() {
+    if (!pinnedGeneration_.isEmpty()) {
+        // A dedicated station holds its command lease only until the command completes.
+        for (const auto& item : serviceLeases_)
+            request("DELETE", "/leases/" + item.second, nullptr, [](Json, bool){});
+        serviceLeases_.clear();
+        return;
+    }
+    if (status_.value("account", std::string{}).empty()) return;
+    const auto it = serviceLeases_.find({"run_control", 0});
+    if (it == serviceLeases_.end()) return;
+    const auto lease = it->second;
+    serviceLeases_.erase(it);
+    request("DELETE", "/leases/" + lease, nullptr, [](Json, bool){});
+}
+
 void SimulationWorkerClient::sendServiceCommand(const QString& path, const QString& kind, uint32_t target, Json body) {
     if (serviceSubmitting_ || !serviceJob_.isEmpty() || serviceGeneration_.isEmpty()) return;
     serviceSubmitting_ = true;
@@ -184,6 +226,7 @@ void SimulationWorkerClient::sendServiceCommand(const QString& path, const QStri
         body.update({{"control_lease_id",lease.toStdString()},{"expected_generation_id",serviceGeneration_.toStdString()}});
         request("POST", path, std::move(body), [this](Json reply, bool ok) {
             serviceSubmitting_ = false;
+            if (!ok) releaseClock();
             if (ok) serviceJob_ = QString::fromStdString(reply.at("job_id").get<std::string>());
             if (serviceNotice) serviceNotice(ok ? tr("命令已提交，等待仿真确认") :
                 QString::fromStdString(reply.value("message", "命令失败")));
@@ -191,9 +234,22 @@ void SimulationWorkerClient::sendServiceCommand(const QString& path, const QStri
     });
 }
 
-void SimulationWorkerClient::setCourse(uint32_t platform, double heading, double speed) {
+void SimulationWorkerClient::postOperatorAction(const QString& action, Json body) {
+    if(serviceGeneration_.isEmpty() || (action!="events" && action!="archives" && action!="seats"))return;
+    const auto generation=serviceGeneration_;
+    body["expected_generation_id"]=generation.toStdString();
+    request("POST",runPath("/"+action),std::move(body),[this,generation,action](Json data,bool ok){
+        if(!serviceNotice||serviceGeneration_!=generation)return;
+        serviceNotice(!ok?QString::fromStdString(data.value("message","操作未完成")):
+            action=="events"?tr("已添加事件备注"):action=="archives"?tr("实验已归档"):tr("协作席位已更新"));
+    });
+}
+
+void SimulationWorkerClient::setCourse(uint32_t platform, double heading, double speed,std::optional<double> climb) {
+    Json args={{"heading_deg",heading},{"speed_mps",speed}};
+    if(climb)args["climb_mps"]=*climb;
     sendServiceCommand(runPath("/platforms/" + QString::number(platform) + "/commands"), "platform_control", platform,
-        {{"command_id","set_prescribed_course"},{"arguments",{{"heading_deg",heading},{"speed_mps",speed}}}});
+        {{"command_id","set_prescribed_course"},{"arguments",std::move(args)}});
 }
 void SimulationWorkerClient::setRadioValidationMode(const QString& mode) {
     sendServiceCommand(runPath("/commands"),"run_control",0,{{"command","radio_validation"},{"mode",mode.toStdString()}});
@@ -202,7 +258,8 @@ void SimulationWorkerClient::setRadioValidationMode(const QString& mode) {
 void SimulationWorkerClient::pollService() {
     using namespace std::chrono_literals;
     const auto now = std::chrono::steady_clock::now();
-    if (closing_ || serviceReading_ || now - servicePolled_ < 350ms) return;
+    const auto interval = !pinnedGeneration_.isEmpty() && !commandPending() && !serviceGeneration_.isEmpty() ? (equipmentStation_?700ms:2000ms) : 350ms;
+    if (closing_ || serviceReading_ || now - servicePolled_ < interval) return;
     servicePolled_ = now;
     if (serviceClient_.isEmpty()) {
         serviceReading_ = true;
@@ -224,7 +281,7 @@ void SimulationWorkerClient::pollService() {
     }
 
     serviceReading_ = true;
-    request("GET", runPath("/native-preview"), nullptr, [this](Json reply, bool ok) {
+    request("GET", runPath(pinnedGeneration_.isEmpty() ? "/native-preview" : equipmentStation_ ? "/equipment" : "/platforms"), nullptr, [this](Json reply, bool ok) {
         serviceReading_ = false;
         if (!ok) {
             status_ = {{"state","fault"},{"error",reply.value("message", "连接中断")},{"initialized",false}};
@@ -232,13 +289,25 @@ void SimulationWorkerClient::pollService() {
             return;
         }
         const auto generation = QString::fromStdString(reply.at("generation_id").get<std::string>());
+        if (!pinnedGeneration_.isEmpty() && pinnedGeneration_ != generation) {
+            serviceGeneration_.clear();
+            status_={{"state","fault"},{"error","仿真实例已更换，请重新打开平台操作台"}};
+            if (changed) changed(status_);
+            return;
+        }
         if (generation != serviceGeneration_) {
             serviceGeneration_ = generation;
             serviceLeases_.clear();
         }
+        if(reply.contains("prescribed_controls")){
+            std::erase_if(serviceLeases_,[&](const auto& item){
+                return item.first.first=="platform_control" &&
+                    !reply.at("prescribed_controls").contains(std::to_string(item.first.second));
+            });
+        }
         status_ = std::move(reply);
         if (changed) changed(status_);
-        if (!status_.value("initialized", false)) return;
+        if (!pinnedGeneration_.isEmpty() || !status_.value("initialized", false)) return;
         acquire("world", 0, [](QString){});
     });
     if (!serviceJob_.isEmpty()) {
@@ -246,6 +315,7 @@ void SimulationWorkerClient::pollService() {
         request("GET", "/jobs/" + job, nullptr, [this, job](Json reply, bool ok) {
             if (job != serviceJob_ || (ok && reply.value("state", "") == std::string("pending"))) return;
             serviceJob_.clear();
+            releaseClock();
             if (serviceNotice) serviceNotice(ok && reply.value("state","") == std::string("succeeded") ? tr("仿真已确认命令") :
                 QString::fromStdString(reply.value("error", reply.value("message", "命令查询失败"))));
         });

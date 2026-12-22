@@ -1,8 +1,10 @@
 #include "GroundDetails.h"
+#include <vsgraysim/terrain_runtime/TerrainRuntime.h>
 #include <vsgraysim/vegetation_runtime/GrassBlade.h>
 #include <vsgraysim/scene_runtime/ProjectedBounds.h>
 #include <algorithm>
 #include <cmath>
+#include <optional>
 
 namespace vsgraysim::terrain {
 namespace {
@@ -69,8 +71,22 @@ void filaments(NativeGeometryPage& page,const vegetation::GrassPatch& patch,
     }
 }
 
+// Direct-mapped, frame-local cache shared by both detail bands. No
+// database I/O on the display thread and no lifetime past the source tile.
+struct SupportCache {
+    struct Entry {size_t cell;CoverSupport patch;};
+    std::array<Entry,256> entries;
+    SupportCache(){for(auto& e:entries)e.cell=SIZE_MAX;}
+    const CoverSupport& get(const NativeTexturePage& field,std::array<float,2> range,uint32_t i,uint32_t j) {
+        const auto id=size_t(j)*field.width+i;
+        auto& entry=entries[(i+31*j)%entries.size()];
+        if(entry.cell!=id)entry={id,coverSupport(field.rgba,field.width,field.height,i,j,range)};
+        return entry.patch;
+    }
+};
+
 using Patch=std::array<Page,5>;
-Patch build(const GroundDetails& plants,const NativePlantCover& tile,const NativeTexturePage& boundary,int x,int z,bool middle) {
+Patch build(const GroundDetails& plants,const NativePlantCover& tile,const NativeTexturePage& boundary,int x,int z,bool middle,SupportCache& supports) {
     const auto& field=*tile.vegetation;
     const auto& b=tile.vegetationBounds;
     const float dx=(b[2]-b[0])/field.width,dz=(b[3]-b[1])/field.height;
@@ -114,13 +130,9 @@ Patch build(const GroundDetails& plants,const NativePlantCover& tile,const Nativ
             if(!plants.flora[group])continue;
             float fu=u-.5f,fv=v-.5f;
             int i=int(fu),j=int(fv);
-            auto support=[&](int a,int b) {
-                auto* p=field.rgba.data()+4*(size_t(b)*field.width+a);
-                return h[0]+(h[1]-h[0])*(256*p[0]+p[1])/65535.f;
-            };
-            float a=support(i,j),b0=support(i+1,j),c=support(i,j+1),d=support(i+1,j+1);
-            float y=std::lerp(std::lerp(a,b0,fu-i),std::lerp(c,d,fu-i),fv-j);
-            float gx=std::lerp(b0-a,d-c,fv-j)/dx,gz=std::lerp(c-a,d-b0,fu-i)/dz;
+            const auto& support=supports.get(field,h,i,j);
+            const float y=support.height(fu-i,fv-j);
+            const auto [gx,gz]=support.gradient(fu-i,fv-j,dx,dz);
             if(gx*gx+gz*gz>1.45f)continue;
             float height=(fern?.14f:std::clamp(target,.085f,.29f))*(.73f+.56f*variation+.22f*moisture);
             float width=std::min(1.5f*(clearance-.12f),fern?.33f:std::clamp(1.61f*height,.17f,.34f));
@@ -162,6 +174,7 @@ void MeadowCache::append(const GroundDetails& plants,NativeVoxelScene& frame,con
     auto cell=[](float x){return int(std::floor(x/2))*2;};
     std::array<uint32_t,4> charts;
     charts.fill(UINT32_MAX);
+    std::optional<SupportCache> supports;
     auto band=[&](Cells& pages,bool middle,float start,float end,int radius) {
         if(eye[1]>h[1]+end||eye[1]<h[0]-end||eye[0]<b[0]-radius||eye[0]>b[2]+radius||
            eye[2]<b[1]-radius||eye[2]>b[3]+radius){pages.clear();return;}
@@ -173,8 +186,33 @@ void MeadowCache::append(const GroundDetails& plants,NativeVoxelScene& frame,con
             if(std::hypot(x+1-eye[0],z+1-eye[2])>end+1.5f)continue;
             auto key=std::pair{x,z};
             auto found=pages.find(key);
-            if(found==pages.end())found=pages.emplace(key,build(plants,tile,boundary,x,z,middle)).first;
-            for(unsigned g=0;g<found->second.size();g++)if(auto& page=found->second[g]) {
+            if(found==pages.end()) {
+                if(!supports)supports.emplace();
+                Patch patch{build(plants,tile,boundary,x,z,middle,*supports),{}};
+                // Both blade LODs use the same ground-height texel, even
+                // when the individual shoot positions differ.
+                if(plants.stand&&std::any_of(patch.pages.begin(),patch.pages.end(),[](auto& p){return bool(p);})){
+                    const auto& other=middle?cells:mid;
+                    if(auto shared=other.find(key);shared!=other.end())patch.optics=shared->second.optics;
+                    if(!patch.optics){
+                        const auto& field=*tile.vegetation;
+                        int i=std::clamp(int((x+1-b[0])*field.width/(b[2]-b[0])),0,int(field.width)-1);
+                        int j=std::clamp(int((z+1-b[1])*field.height/(b[3]-b[1])),0,int(field.height)-1);
+                        const auto* pixel=&field.rgba[4*(size_t(j)*field.width+i)];
+                        float y=h[0]+(h[1]-h[0])*(256*pixel[0]+pixel[1])/65535.f;
+                        patch.optics=std::make_shared<vegetation::CrownTransport>(
+                            plants.groundOptics({x+1.f,y+.12f,z+1.f}));
+                    }
+                }
+                found=pages.emplace(key,std::move(patch)).first;
+            }
+            float sky=1.f,beam=1.f;
+            if(const auto& optics=found->second.optics){
+                const auto response=optics->sample(GroundDetails::beamDirection(view));
+                sky=std::lerp(1.f,optics->sky,.65f);
+                beam=std::clamp(response.direct+response.scattered,0.f,1.f);
+            }
+            for(unsigned g=0;g<found->second.pages.size();g++)if(auto& page=found->second.pages[g]) {
                 const auto& s=page->sphere;
                 float distance=std::hypot(eye[0]-x-s[0],eye[1]-s[1],eye[2]-z-s[2]);
                 if(distance>=end)continue;
@@ -192,12 +230,12 @@ void MeadowCache::append(const GroundDetails& plants,NativeVoxelScene& frame,con
                 draw.detail=NativeSurfaceDraw::Detail::Wood;
                 const float fade=std::clamp((distance-start)/(end-start),0.f,1.f);
                 if(g==4) {
-                    draw.surface={1,.81f,fade,0};
+                    draw.surface={sky,beam,fade,0};
                     draw.woodyProfile={-7,0,.87f,1.f};
                     continue;
                 }
                 draw.texture=charts[g];draw.surfaceTexture=charts[g]+1;
-                draw.surface={1,.78f,fade,.38f};
+                draw.surface={sky,beam,fade,.38f};
                 draw.woodyProfile={-5,0,g==2?.72f:.92f,g==2?.043f:g==3?.023f:.054f};
             }
         }

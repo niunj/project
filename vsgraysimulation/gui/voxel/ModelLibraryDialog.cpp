@@ -1,3 +1,4 @@
+#include "../ServiceSession.h"
 #include "ModelLibraryDialog.h"
 
 #include <vsgraysim/model_sdk/ModelExperiment.h>
@@ -480,6 +481,7 @@ QNetworkReply* ModelLibraryDialog::request(const QByteArray& method,const QStrin
     auto url=endpoint_;
     url.setPath("/api/v1"+path);
     QNetworkRequest options(url);
+    ::vsgraysim::gui::authorizeServiceSession(options);
     options.setTransferTimeout(type=="model/gltf-binary"?30000:6000);
     options.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
     if (!session_.isEmpty()) options.setRawHeader("X-Client-Id",session_);

@@ -141,6 +141,21 @@ struct GpuSensorRuntime::Impl {
 };
 GpuSensorRuntime::GpuSensorRuntime():impl_(std::make_unique<Impl>()) {}
 GpuSensorRuntime::~GpuSensorRuntime()=default;
+// Between completed batches only. Keep the scene, acceleration structures,
+// per-stream time and frame sequence. Rebuild only the edited receiver.
+void GpuSensorRuntime::retune(const GpuSensorSpec& spec) {
+    auto it=std::find_if(impl_->specifications.begin(),impl_->specifications.end(),
+        [&](const auto& entry){return entry.id==spec.id;});
+    if(it==impl_->specifications.end() || it->period_seconds!=spec.period_seconds ||
+       it->profile.width!=spec.profile.width || it->profile.height!=spec.profile.height ||
+       bool(it->radar)!=bool(spec.radar) || it->output!=spec.output ||
+       (spec.radar && (spec.radar->prf!=it->radar->prf || spec.radar->cpi_pulses!=it->radar->cpi_pulses)))
+        throw std::invalid_argument("receiver retune cannot change stream cadence or dimensions");
+    if(!spec.radar && clock_.nextDeadline())
+        clock_.setExposure(spec.id,simcore::fromSeconds(spec.profile.detector.integration_ms*.001));
+    *it=spec;
+    impl_->instances.erase(spec.id);
+}
 void GpuSensorRuntime::setVoxelCloud(std::shared_ptr<SensorCloudSource> cloud) {
     if(impl_->initialized)throw std::logic_error("bind cloud before initializing sensors");
     impl_->cloud=std::move(cloud);

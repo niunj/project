@@ -2,6 +2,10 @@
 #include "SimulationWorkerClient.h"
 
 #include <QComboBox>
+#include <QInputDialog>
+#include <QPlainTextEdit>
+#include <QMessageBox>
+#include <QHBoxLayout>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
 #include <QCoreApplication>
@@ -12,6 +16,7 @@
 #include <QSignalBlocker>
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <cmath>
 
 namespace vsgraysim::gui {
 namespace {
@@ -65,6 +70,12 @@ SimulationServicePanel::SimulationServicePanel(SimulationWorkerClient& client, c
     apply_->setEnabled(false);
     layout->addRow(tr("平台"), platforms_);
     layout->addRow(state_);
+    focus_=new QPushButton(tr("定位平台"),this);
+    follow_=new QPushButton(tr("跟随平台"),this);
+    follow_->setCheckable(true);
+    layout->addRow(focus_,follow_);
+    connect(focus_,&QPushButton::clicked,this,[this]{focusPlatform();});
+    connect(follow_,&QPushButton::toggled,this,[this](bool active){if(active)focusPlatform();});
     cloudStatus_=new QLabel(this);
     cloudStatus_->setObjectName("serviceLocalCloud");
     layout->addRow(cloudStatus_);
@@ -77,8 +88,49 @@ SimulationServicePanel::SimulationServicePanel(SimulationWorkerClient& client, c
     radioLabel_=new QLabel(tr("传播校验"),this);
     layout->addRow(radioLabel_,radioModes_);
     radioModes_->hide();radioLabel_->hide();
-    layout->addRow(openDisplay_);
+    auto* manager=new QPushButton(tr("任务管理中心"),this);
+    connect(manager,&QPushButton::clicked,this,[this,run]{
+        const auto exe=QCoreApplication::applicationDirPath()+"/vsgraysim_task_manager";
+        if(!::vsgraysim::ui::openDesktopApplication(exe,{"--run",run}))
+            notice_->setText(tr("无法启动任务管理中心"));
+    });
+    layout->addRow(openDisplay_,manager);
+    events_=new QPlainTextEdit(this);
+    events_->setObjectName("serviceEvents");
+    events_->setReadOnly(true);
+    events_->setMaximumHeight(124);
+    auto* mark=new QPushButton(tr("事件备注"),this);
+    seat_=new QPushButton(tr("协作席位"),this);
+    archive_=new QPushButton(tr("归档实验"),this);
+    auto* actions=new QHBoxLayout;
+    for(auto* b:{mark,seat_,archive_})actions->addWidget(b);
+    layout->addRow(actions);
+    layout->addRow(events_);
     layout->addRow(notice_);
+    connect(mark,&QPushButton::clicked,this,[this]{
+        const auto text=QInputDialog::getText(this,tr("事件备注"),tr("在收到备注的仿真步记录")).trimmed();
+        if(!text.isEmpty())client_.postOperatorAction("events",{{"text",text.toStdString()}});
+    });
+    connect(archive_,&QPushButton::clicked,this,[this]{
+        const auto title=QInputDialog::getText(this,tr("归档实验"),tr("实验名称")).trimmed();
+        if(!title.isEmpty())client_.postOperatorAction("archives",{{"name",title.toStdString()}});
+    });
+    connect(seat_,&QPushButton::clicked,this,[this]{
+        const auto access=client_.status().at("access");
+        QStringList names;
+        for(const auto& item:access.at("members").items())
+            names<<QString::fromStdString(item.key());
+        const auto who=QInputDialog::getItem(this,tr("协作席位"),tr("输入账号或选择已有成员"),names,0,true).trimmed();
+        if(who.isEmpty())return;
+        const auto platform=selected(platforms_);
+        QStringList choices{tr("观察席（收回操纵权）"),tr("移出实例")};
+        if(platform&&std::find(access.at("available").begin(),access.at("available").end(),std::to_string(platform))!=access.at("available").end())
+            choices<<tr("交接当前平台 #%1 操纵权").arg(platform);
+        bool ok=false;
+        const auto selectedRole=QInputDialog::getItem(this,tr("更新授权"),who,choices,0,false,&ok);
+        if(ok)client_.postOperatorAction("seats",{{"account",who.toStdString()},{"expected_revision",access.at("revision")},
+            {"platform_id",selectedRole==choices[1]?Json(nullptr):Json(selectedRole==choices[0]?0u:platform)}});
+    });
     connect(platforms_, &QComboBox::currentIndexChanged, this, [this] { updateStatus(client_.status()); });
     connect(openDisplay_, &QPushButton::clicked, this, [this, endpoint, run] {
         const auto executable = QCoreApplication::applicationDirPath() + "/vsgraysim_control";
@@ -94,7 +146,27 @@ SimulationServicePanel::SimulationServicePanel(SimulationWorkerClient& client, c
     client_.serviceNotice = [this](const auto& notice) { notice_->setText(notice); };
 }
 
+void SimulationServicePanel::focusPlatform(){
+    const auto& s=client_.status();
+    if(!locate||!s.contains("platforms"))return;
+    for(const auto& p:s.at("platforms"))if(p.at("platform_id")==selected(platforms_)&&p.contains("position")){
+        const auto& v=p.at("position");
+        if(v.is_array()&&v.size()==3)locate(v.at(0).get<double>(),v.at(1).get<double>(),v.at(2).get<double>());
+        return;
+    }
+}
+
 void SimulationServicePanel::updateStatus(const Json& status) {
+    archive_->setEnabled(status.value("state","")=="paused"||status.value("state","")=="stopped");
+    seat_->setEnabled(status.contains("access")&&!status.value("account","").empty());
+    QStringList lines;
+    const auto history=status.value("events",Json::array());
+    for(auto it=history.rbegin();it!=history.rend();++it){
+        lines<<QString("#%1  %2  %3").arg(QString::fromStdString(it->value("tick","")),
+            QString::fromStdString(it->value("actor","")),QString::fromStdString(it->value("text","")));
+    }
+    const auto text=lines.join('\n');
+    if(text!=events_->toPlainText())events_->setPlainText(text);
     const auto radio=status.value("radio_validation",Json());
     radioModes_->setVisible(radio.is_object());radioLabel_->setVisible(radio.is_object());
     if (radio.is_object()) {
@@ -123,6 +195,8 @@ void SimulationServicePanel::updateStatus(const Json& status) {
     openDisplay_->setEnabled(status.value("initialized", false) &&
         status.value("state", std::string{}) != "stopped" && status.value("state", std::string{}) != "fault");
     const auto id = selected(platforms_);
+    focus_->setEnabled(id!=0);follow_->setEnabled(id!=0);
+    if(follow_->isChecked())focusPlatform();
     const auto controls = status.value("prescribed_controls", Json::object());
     const auto command = controls.find(std::to_string(id));
     const bool allowed = status.value("initialized", false) && command != controls.end();
@@ -133,9 +207,18 @@ void SimulationServicePanel::updateStatus(const Json& status) {
     state_->clear();
     for (const auto& platform : platforms) if (platform.at("platform_id") == id) {
         QStringList lines;
-        if (platform.contains("yaw") && platform.contains("speed"))
-            lines << tr("姿态航向 %1° · 水平速度 %2 m/s").arg(platform.at("yaw").get<double>(),0,'f',1)
-                .arg(platform.at("speed").get<double>(),0,'f',2);
+        const auto angle=[](double v){return std::fmod(std::round(v*10.)/10.+360.,360.);};
+        if(platform.contains("heading_deg"))
+            lines << tr("真北航向 %1°").arg(angle(platform.at("heading_deg").get<double>()),0,'f',1);
+        else if(platform.contains("yaw"))
+            lines << tr("局部偏航 %1°").arg(angle(platform.at("yaw").get<double>()),0,'f',1);
+        if(platform.contains("course_deg"))
+            lines << tr("航迹角 %1°").arg(angle(platform.at("course_deg").get<double>()),0,'f',1);
+        if(platform.contains("speed"))
+            lines << tr("水平速度 %1 m/s").arg(platform.at("speed").get<double>(),0,'f',2);
+        const auto route=platform.value("route_state",std::string{});
+        if(route=="loiter")lines << tr("盘旋");
+        if(route=="hold")lines << tr("已到达");
         if (platform.contains("latitude") && platform.contains("longitude"))
             lines << tr("纬度 %1° · 经度 %2°").arg(platform.at("latitude").get<double>(),0,'f',6)
                 .arg(platform.at("longitude").get<double>(),0,'f',6);

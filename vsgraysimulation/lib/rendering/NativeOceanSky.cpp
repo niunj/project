@@ -3,8 +3,6 @@
 #include "VulkanComputeDispatch.h"
 #include "native_voxel_ocean_sky_comp.h"
 
-#include <cmath>
-#include <optional>
 #include <span>
 #include <stdexcept>
 
@@ -14,35 +12,23 @@ namespace {
 constexpr VkExtent2D extent{512,192};
 constexpr auto format=VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr auto compute=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-constexpr auto fragment=VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 constexpr auto shaderRead=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-constexpr float originCell=128.f; // Matches native_voxel_ocean_sky_coords.glsl.
 
 constexpr VkDescriptorSetLayoutBinding bindings[]{
     {0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
     {1,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
     {5,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
     {6,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
-    {7,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}
+    {7,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
+    {13,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
+    {14,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}
 };
-
-struct CacheKey {
-    std::array<uint64_t,2> fingerprint;
-    std::array<float,2> origin;
-    bool operator==(const CacheKey&) const=default;
-};
-
-VkPhysicalDeviceMemoryProperties memoryProperties(VkPhysicalDevice physical) {
-    VkPhysicalDeviceMemoryProperties properties{};
-    vkGetPhysicalDeviceMemoryProperties(physical,&properties);
-    return properties;
-}
 
 }
 
 struct NativeOceanSky::Impl {
-    Impl(VkPhysicalDevice physical,VkDevice logical)
-        :device(logical),image(logical,memoryProperties(physical),extent,format,0),
+    Impl(VkDevice logical)
+        :device(logical),
          dispatch(logical,native_voxel_ocean_sky_comp,bindings,1) {
         VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         info.magFilter=info.minFilter=VK_FILTER_LINEAR;
@@ -56,10 +42,9 @@ struct NativeOceanSky::Impl {
     ~Impl() {vkDestroySampler(device,sampler,nullptr);}
 
     VkDevice device;
-    detail::NativeComputeImage image;
+    VkImageView view{};
     VulkanComputeDispatch dispatch;
     VkSampler sampler=VK_NULL_HANDLE;
-    std::optional<CacheKey> requested,completed;
 };
 
 bool NativeOceanSky::supports(VkPhysicalDevice physical) {
@@ -70,31 +55,22 @@ bool NativeOceanSky::supports(VkPhysicalDevice physical) {
 
 NativeOceanSky::NativeOceanSky(VkPhysicalDevice physical,VkDevice device) {
     if(!device||!supports(physical))throw std::invalid_argument("native ocean sky requires sampled linear HDR storage");
-    impl_=std::make_unique<Impl>(physical,device);
+    impl_=std::make_unique<Impl>(device);
 }
 
 NativeOceanSky::~NativeOceanSky()=default;
 
-void NativeOceanSky::prepare(const VkDescriptorBufferInfo& frame,const PublishedCloudBindings& local,const std::array<uint64_t,2>& fingerprint,
-                            const std::array<float,4>& eye) {
-    impl_->requested=CacheKey{fingerprint,
-        {std::floor(eye[0]/originCell+.5f),std::floor(eye[2]/originCell+.5f)}};
-    if(!dirty())return;
+void NativeOceanSky::prepare(const VkDescriptorBufferInfo& frame,const PublishedCloudBindings& local,VkImageView view,bool needsCompute) {
+    impl_->view=view;
+    if(!needsCompute)return;
     if(!frame.buffer||!frame.range)throw std::invalid_argument("native ocean sky requires the scene frame buffer");
-    const VkDescriptorImageInfo output{VK_NULL_HANDLE,impl_->image.view,VK_IMAGE_LAYOUT_GENERAL};
-    impl_->dispatch.update(0,std::array{output,local.density,local.optics},std::array{frame,local.field});
+    const VkDescriptorImageInfo output{VK_NULL_HANDLE,impl_->view,VK_IMAGE_LAYOUT_GENERAL};
+    impl_->dispatch.update(0,std::array{output,local.density,local.optics},std::array{frame,local.field,local.columns,local.scattering});
 }
 
-bool NativeOceanSky::dirty() const noexcept {return impl_->requested!=impl_->completed;}
+VkDescriptorImageInfo NativeOceanSky::sampled() const {return {impl_->sampler,impl_->view,shaderRead};}
 
-NativeGraphImage NativeOceanSky::resource() const {
-    return {impl_->image.image,impl_->image.range,impl_->completed?shaderRead:VK_IMAGE_LAYOUT_UNDEFINED,
-        impl_->completed?VkPipelineStageFlags(fragment|compute):0u,impl_->completed?VkAccessFlags(VK_ACCESS_SHADER_READ_BIT):0u};
-}
-
-VkDescriptorImageInfo NativeOceanSky::sampled() const {return {impl_->sampler,impl_->image.view,shaderRead};}
-
-NativeGraphPassId NativeOceanSky::append(NativeFrameGraph& graph,NativeGraphImageId image,NativeGraphBufferId frame,const PublishedCloudResources& local) const {
+NativeGraphPass NativeOceanSky::producer(NativeGraphImageId image,NativeGraphBufferId frame,const PublishedCloudResources& local) const {
     NativeGraphPass pass{"integrate shared HDR sky and cloud reflections",{
             {image,{},compute,VK_ACCESS_SHADER_WRITE_BIT,VK_IMAGE_LAYOUT_GENERAL,NativeGraphAccess::Write}},
         {{frame,0,VK_WHOLE_SIZE,compute,VK_ACCESS_SHADER_READ_BIT,NativeGraphAccess::Read}},
@@ -103,9 +79,7 @@ NativeGraphPassId NativeOceanSky::append(NativeFrameGraph& graph,NativeGraphImag
             dispatch->dispatch(commands,0,{extent.width/8,extent.height/8,1});
         }};
     local.read(pass,compute,true);
-    return graph.addPass(std::move(pass));
+    return pass;
 }
-
-void NativeOceanSky::commit() noexcept {impl_->completed=impl_->requested;}
 
 }

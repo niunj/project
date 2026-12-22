@@ -158,6 +158,7 @@ constexpr int fineSurfaceTexelSide=8;
 constexpr size_t surfaceTexelsPerTile=NativeSolidInstance::texelsPerTile;
 static_assert(surfaceTexelSide*surfaceTexelSide==surfaceTexelsPerTile);
 constexpr uint32_t maximumFineSurfaceCharts=4096;
+constexpr uint32_t maximumDetailCharts=16384;
 
 struct SolidTexelFit {
     struct Sample {
@@ -354,12 +355,20 @@ struct SolidFitGroup {
     size_t count=0;
 
     SolidFit* select(const glm::dvec3& point,const glm::dvec3& normal,double area,double cellSize,
-                     bool glass,bool emitter,bool authoredTransmission) {
+                     bool glass,bool emitter,bool authoredTransmission,
+                     const SolidAppearanceSample& sample,bool refined) {
         auto last=layers.begin()+count;
         const auto matching=std::find_if(layers.begin(),last,[&](const auto& fit) {
-            return glass==fit.glass&&emitter==fit.emitter&&authoredTransmission==fit.authoredTransmission&&
-                glm::dot(normal,fit.face)>=.82*fit.area&&
-                std::abs(glm::dot(normal,point-fit.point/fit.area))<=.12*cellSize;
+            if(glass!=fit.glass||emitter!=fit.emitter||authoredTransmission!=fit.authoredTransmission||
+               glm::dot(normal,fit.face)<.82*fit.area)return false;
+            const auto separation=std::abs(glm::dot(normal,point-fit.point/fit.area))/cellSize;
+            if(separation>.12)return false;
+            // Retain a second close skin for inlaid trim over upholstery or
+            // sheet metal. Coplanar fragments stay in a single UV chart.
+            if(refined&&separation>.025&&
+               (std::abs(sample.orm[2]-fit.orm[2]/fit.area)>128.||
+                std::abs(sample.orm[1]-fit.orm[1]/fit.area)>96.))return false;
+            return true;
         });
         if(matching!=last)return &*matching;
         if(count<layers.size())return &layers[count++];
@@ -419,7 +428,7 @@ SolidPageStats compileSolidPages(const SolidPageSource& surface,const SolidGrid&
     // are used for attribute baking only, and never transferred for tracing.
     std::unordered_map<uint32_t,SolidFit> fits;
     std::unordered_map<uint32_t,SolidFitGroup> detailFits;
-    uint32_t fineSurfaceCharts=0;
+    uint32_t fineSurfaceCharts=0,detailCharts=0;
     const auto bakeTriangle=[&](uint32_t index,const std::array<SolidSurfaceVertex,3>& triangle) {
         const auto at=grid.xyz(index);
         const auto page=grid.page(at);
@@ -444,7 +453,7 @@ SolidPageStats compileSolidPages(const SolidPageSource& surface,const SolidGrid&
         const bool emitter=glm::length(appearanceSample.emission)>.002;
         SolidFit* selected=nullptr;
         if(thin&&!terrain) {
-            selected=detailFits[index].select(point,face,area,cellSize,glass,emitter,authoredTransmission);
+            selected=detailFits[index].select(point,face,area,cellSize,glass,emitter,authoredTransmission,appearanceSample,refined);
             if(!selected)return;
         } else {
             auto& fit=fits[index];
@@ -476,18 +485,32 @@ SolidPageStats compileSolidPages(const SolidPageSource& surface,const SolidGrid&
         if(thin&&!terrain) {
             const auto cellOrigin=origin+cellSize*glm::dvec3(at[0],at[1],at[2]);
             coverSolidFit(fit,{a,b,c},cellOrigin,cellSize);
-            if(bakeTexels&&!glass&&!emitter&&rgba[3]>=250u&&orm[2]==0u) {
+            const bool detail=requestedFineTexels&&refined;
+            if(bakeTexels&&!glass&&!emitter&&rgba[3]>=250u&&(orm[2]==0u||detail)) {
                 if(!fit.texels) {
                     fit.texels=std::make_unique<SolidTexelFit>();
                     for(uint32_t axis=1;axis<3;++axis)
                         if(std::abs(face[axis])>std::abs(face[fit.texels->axis]))fit.texels->axis=axis;
                     const auto& color=appearanceSample.color;
                     const bool foliageColor=color[1]>color[0]*1.05+.002&&color[1]>color[2]*1.12+.003;
-                    if(requestedFineTexels&&refined&&foliageColor&&std::abs(face.y)<.93&&
-                       fineSurfaceCharts<maximumFineSurfaceCharts) {
+                    // Preserve the existing leaf allocation. Also promote real
+                    // high-frequency charts (instruments, trim, markings)
+                    // according to source texel density, independent of colour.
+                    const bool leaf=foliageColor&&std::abs(face.y)<.93;
+                    const glm::dvec2 scale(surface.imagery_width,surface.imagery_height);
+                    const auto du=(verticesUv[1]-verticesUv[0])*scale;
+                    const auto dv=(verticesUv[2]-verticesUv[0])*scale;
+                    const auto sourceArea=std::abs(du.x*dv.y-du.y*dv.x);
+                    const auto denseEdge=[&](glm::dvec2 tex,glm::dvec3 edge) {
+                        return glm::dot(tex,tex)*cellSize*cellSize>=4.*glm::dot(edge,edge);
+                    };
+                    const bool detailed=sourceArea*cellSize*cellSize>=4.*area||
+                        denseEdge(du,b-a)||denseEdge(dv,c-a)||denseEdge(dv-du,c-b);
+                    if(detail&&((leaf&&fineSurfaceCharts<maximumFineSurfaceCharts)||
+                              (!leaf&&detailed&&detailCharts<maximumDetailCharts))) {
                         fit.texels->fine=std::make_unique<std::array<SolidTexelFit::Sample,
                             fineSurfaceTexelSide*fineSurfaceTexelSide>>();
-                        ++fineSurfaceCharts;
+                        if(leaf)++fineSurfaceCharts;else ++detailCharts;
                     }
                 }
                 fitSurfaceTexels<surfaceTexelSide>(fit.texels->samples,fit.texels->axis,triangle,cellOrigin,cellSize);
@@ -545,7 +568,7 @@ SolidPageStats compileSolidPages(const SolidPageSource& surface,const SolidGrid&
             cell.normal|=uint32_t(std::lround(std::clamp(fit.transmission/fit.area,0.,1.)*255.))<<24u;
         }
         const auto metalness=material(2);
-        if(fit.texels&&alpha>=250u&&!fit.glass&&cell.emission==0u&&metalness==0u) {
+        if(fit.texels&&alpha>=250u&&!fit.glass&&cell.emission==0u&&(metalness==0u||(refined&&requestedFineTexels))) {
             const auto chart=appendSurfaceTexels(*fit.texels,surface,tint,surfaceTexels);
             if(chart.first) {
                 flags|=NativeSolidCell::ColorPatch;

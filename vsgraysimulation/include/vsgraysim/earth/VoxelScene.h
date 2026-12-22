@@ -14,6 +14,7 @@
 #include <future>
 #include <atomic>
 
+namespace vsgraysim::tasks { class InstanceTasks; }
 namespace vsgraysim::world { struct WorldAssets; }
 namespace vsgraysim::render { struct PublishedCloudVolume; }
 namespace vsgraysim::earth {
@@ -46,6 +47,7 @@ struct VoxelPoseKeyframe {
     double seconds;
     glm::dvec3 position;
     glm::dquat rotation{1.,0.,0.,0.};
+    double loiterRadius=0.; // final key only, zero retains a stationary endpoint
 };
 enum class VoxelMotionResponse { None, Waves, Gusts };
 struct VoxelSceneObject {
@@ -180,6 +182,9 @@ public:
         size_t terrainMeshRebuilt=0,terrainMeshReused=0;
     };
     Advance advanceTo(double absoluteSimulationSeconds,uint32_t stepBudget=8);
+    using MotionStep=std::function<void(const VoxelSceneSnapshot&,VoxelSceneSnapshot&)>;
+    Advance advanceTo(double absoluteSimulationSeconds,uint32_t stepBudget,tasks::InstanceTasks* executor,
+                      const MotionStep& motion={});
     /// May throw to reject a candidate, e.g. if a render/sensor build fails.
     /// Prepare resources only; mount them after observing snapshot().revision.
     void setPreparePublication(std::function<void(VoxelSceneSnapshotPtr)>);

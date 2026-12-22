@@ -71,7 +71,7 @@ struct NativeSurfaceDraw {
     // slot supplies linear ground height, cover and canopy height instead.
     std::optional<std::array<float,4>> vegetationUv;
     // Presentation only, never serialized into simulation or occupancy.
-    enum class Detail : uint8_t { None, Wood, Stone, Understory };
+    enum class Detail : uint8_t { None, Wood, Stone, Understory, FacadeRelief };
     Detail detail=Detail::None;
     // Bark/leaf chart, relative transmission and bending. Visual only.
     std::array<float,4> woodyProfile{0,4,1,1};
@@ -169,6 +169,14 @@ struct NativeSceneOcean {
 // Immutable presentation data, in a local chart measured in metres. Surface
 // pages are derived from an already-published world, including any fractures.
 struct NativeEarthDemand;
+// Transient display transport in the same local metre chart as the scene.
+// For a wall axis.xyz is its outward normal and axis.w its half height.
+// For a crown axis.xyz contains the ellipsoid radii and axis.w is negative.
+struct NativeRadiancePatch {
+    std::array<float,4> centreRadius;
+    std::array<float,4> axis;
+    std::array<float,4> albedoOpacity;
+};
 struct NativeVoxelScene {
     uint64_t revision = 0, contentRevision = 0, tick = 0;
     double timeSeconds = 0.;
@@ -188,6 +196,8 @@ struct NativeVoxelScene {
     // page. Never serialized or included in the scene content hash.
     struct OrthoCover {uint32_t index;std::shared_ptr<const NativeTexturePage> page;};
     std::vector<OrthoCover> orthoCovers;
+    // Generated with display LODs. Never archived or used by physics.
+    std::vector<NativeRadiancePatch> radiancePatches;
 };
 
 enum class NativeVoxelLayer : uint32_t {
@@ -202,6 +212,9 @@ struct NativeVoxelSection {
     uint32_t axis=0;
     float position=.5f;
     bool reverse=false;
+    // Diagnostic cut through grid occupancy, including unshaded interior
+    // cells. Publish the selected object at physical pitch for measurements.
+    bool occupancy=false;
     bool operator==(const NativeVoxelSection&) const=default;
 };
 
@@ -284,6 +297,7 @@ struct NativeVoxelView {
     // Interactive deadline for optional page promotions. Zero keeps reference
     // captures independent of GPU load and of the preceding frame timing.
     float frameBudgetMs = 0.f;
+    uint8_t resourcePriority=1; // 0 preview, 1 normal, 2 foreground, 3 independent
     // Dual-published models can use their derived surface below this
     // projected cell size. Zero keeps the normal solid budget policy.
     float minimumSolidCellPixels = 0.f;

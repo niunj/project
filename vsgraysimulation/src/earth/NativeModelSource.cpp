@@ -83,12 +83,13 @@ std::shared_ptr<const Names> dependencies(const asset::File& file,bool material=
             return bytes;
         });
 }
-asset::Key objKey(const asset::File& file,const Names& materials,bool includeTextures=false) {
+asset::Key objKey(const asset::File& file,const Names& materials,bool includeTextures=false,Names* sidecars=nullptr) {
     auto key=file.key(asset::Kind::Model,"obj/parts");
     for(const auto& name:materials) {
         const auto path=file.path.parent_path()/name;
         if(!std::filesystem::is_regular_file(path)){key.version+="|missing";continue;}
         const asset::File mtl(path);
+        if(sidecars)sidecars->push_back(mtl.path.string());
         key.version+="|"+mtl.version;
         if(!includeTextures)continue;
         // Match streamObj's base directory. Do not parse the complete mesh
@@ -96,7 +97,11 @@ asset::Key objKey(const asset::File& file,const Names& materials,bool includeTex
         const auto maps=dependencies(mtl,true);
         for(const auto& map:*maps) {
             const auto texture=file.path.parent_path()/map;
-            key.version+="|"+(std::filesystem::is_regular_file(texture)?asset::File(texture).version:"missing");
+            if(std::filesystem::is_regular_file(texture)){
+                const asset::File image(texture);
+                if(sidecars)sidecars->push_back(image.path.string());
+                key.version+="|"+image.version;
+            }else key.version+="|missing";
         }
     }
     return key;
@@ -157,10 +162,10 @@ void streamObj(const std::string& path,const glm::dmat4& conversion,const assets
 }
 
 }
-std::string modelSourceVersion(const std::string& path) {
+std::string modelSourceVersion(const std::string& path,std::vector<std::string>* sidecars) {
     const asset::File file(path);
     if(meshExtension(path)!=".obj")return file.version;
-    return objKey(file,*dependencies(file),true).version;
+    return objKey(file,*dependencies(file),true,sidecars).version;
 }
 
 std::string voxelMeshSourcePath(const std::string& path) {

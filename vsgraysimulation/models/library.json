@@ -44,6 +44,14 @@
       "package": true
     },
     {
+      "id": "ah64",
+      "name": "AH-64",
+      "category": "直升机",
+      "description": "双发动机直升机 · 分区热材质 · 静态旋翼",
+      "asset": "AH-64/AH-64.obj",
+      "up_axis": "y"
+    },
+    {
       "id": "f16",
       "name": "F-16",
       "category": "固定翼飞机",

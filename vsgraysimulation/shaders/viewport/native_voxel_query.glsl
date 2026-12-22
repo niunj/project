@@ -365,7 +365,12 @@ bool nativeVoxelTraceLayer(uint instance,uint address,SolidCell cell,SolidPatch 
     return true;
 }
 
-bool nativeVoxelSample(uint instance,vec3 point,out SolidCell cell,out uint cellIndex) {
+const uint occupancySectionBit = 0x80000000u;
+bool nativeSectionOccupancy() {
+    return (view.sectionState.x&occupancySectionBit)!=0u;
+}
+
+bool nativeVoxelSample(uint instance,vec3 point,out SolidCell cell,out uint cellIndex,bool occupancyOnly) {
     float size = view.instances[instance].originCell.w;
     uvec4 instanceDimensions=view.instances[instance].dimensions;
     ivec3 dimensions = ivec3(instanceDimensions.xyz);
@@ -377,12 +382,18 @@ bool nativeVoxelSample(uint instance,vec3 point,out SolidCell cell,out uint cell
     if (cellIndex==vacantBrick) return false;
     cell = nativeReadSolidCell(cellIndex);
     uint flags = cell.surface>>24;
-    if ((flags&occupied)==0u || (flags&(thinInterface|glassInterface))!=0u) return false;
+    if ((flags&occupied)==0u) return false;
+    if (occupancyOnly) return true;
+    if ((flags&(thinInterface|glassInterface))!=0u) return false;
     if ((flags&contour)==0u) return true;
     if((flags&heightPatch)!=0u)
         return nativeHeightOffset(nativeHeightCoefficients(cell),point/size-vec3(coordinate))<=0.;
     vec3 normal = unitOr(unpackSnorm4x8(cell.normal).xyz,vec3(0,1,0));
     return dot(normal,point-(vec3(coordinate)+.5)*size)<=cell.plane;
+}
+
+bool nativeVoxelSample(uint instance,vec3 point,out SolidCell cell,out uint cellIndex) {
+    return nativeVoxelSample(instance,point,cell,cellIndex,false);
 }
 
 // Skip contiguous vacant bricks along a single axis. Stop before a
@@ -420,7 +431,7 @@ void nativeVoxelTraceInstance(uint instance, Ray worldRay, float minimum, float 
     vec3 entry;
     if (!intersectGrid(ray,vec3(dimensions)*size,begin,end,entry)) return;
 
-    if (section && view.instances[instance].flags.x==view.sectionState.x) {
+    if (section && view.instances[instance].flags.x==(view.sectionState.x&~occupancySectionBit)) {
         vec3 normal = view.sectionPlane.xyz;
         float side = dot(normal,ray.origin+originCell.xyz)-view.sectionPlane.w;
         float speed = dot(normal,ray.direction);
@@ -431,8 +442,11 @@ void nativeVoxelTraceInstance(uint instance, Ray worldRay, float minimum, float 
             if ((accept&queryOpaque)!=0u && cut>=begin && cut<end) {
                 SolidCell cap;
                 uint capCell;
-                vec3 insidePoint = fma(ray.direction,vec3(cut),ray.origin)+normal*(size*1.e-4);
-                if (nativeVoxelSample(instance,insidePoint,cap,capCell)) {
+                vec3 insidePoint = fma(ray.direction,vec3(cut),ray.origin);
+                // Reproject onto the local plane before selecting the retained
+                // cell. A distant camera otherwise jitters across exact grid cuts.
+                insidePoint+=normal*(view.sectionPlane.w-dot(normal,insidePoint+originCell.xyz)+size*1.e-4);
+                if (nativeVoxelSample(instance,insidePoint,cap,capCell,nativeSectionOccupancy())) {
                     cap.surface |= nativeSolidCap<<24;
                     cap.shadingNormal = packSnorm4x8(vec4(-normal,0));
                     cap.emission=0u;

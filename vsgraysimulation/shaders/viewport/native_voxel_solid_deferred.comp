@@ -1,0 +1,43 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define NATIVE_SOLID_HYBRID
+#define NATIVE_SOLID_COMPUTE
+layout(local_size_x=8,local_size_y=8) in;
+#ifdef NATIVE_SOLID_EDGE_HDR32
+#define SOLID_HDR rgba32f
+#else
+#define SOLID_HDR rgba16f
+#endif
+layout(set=2,binding=0) uniform usampler2D resolvedOwner;
+layout(set=2,binding=1,SOLID_HDR) writeonly uniform image2D colorOut;
+layout(set=2,binding=2,r32ui) writeonly uniform uimage2D idOut;
+layout(set=2,binding=3,rgba32f) writeonly uniform image2D motionOut;
+layout(set=2,binding=4,rgba16f) writeonly uniform image2D normalOut;
+layout(set=2,binding=5,rgba16f) writeonly uniform image2D diffuseOut;
+layout(set=2,binding=6,SOLID_HDR) writeonly uniform image2D indirectOut;
+layout(set=2,binding=7,SOLID_HDR) writeonly uniform image2D specularOut;
+#include "native_voxel_solid_resolve.glsl"
+
+layout(std430,set=2,binding=8) readonly buffer SurfaceList {uvec4 header[8];float tiles[];} work;
+layout(push_constant) uniform MaterialRange {uint capacity;uint bucket;} range;
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(range.capacity!=0u) {
+        uint i=3u*(range.bucket*range.capacity*4u+gl_WorkGroupID.y);
+        if(gl_WorkGroupID.x!=0u && work.tiles[i+2u]<16.)return;
+        uvec2 quadrant=uvec2(gl_WorkGroupID.x&1u,gl_WorkGroupID.x>>1u);
+        p=ivec2(work.tiles[i],work.tiles[i+1u])+ivec2(8u*quadrant+gl_LocalInvocationID.xy);
+    }
+    if(any(greaterThanEqual(p,imageSize(colorOut))))return;
+    // The owner is resolved against all rasterized surfaces, including cutouts.
+    // Do not touch their lighting data, IDs, motion or the sky background.
+    if((texelFetch(resolvedOwner,p,0).x&0x80000000u)==0u)return;
+    shadeVisibleVoxel(p);
+    imageStore(colorOut,p,linearColor);
+    imageStore(idOut,p,uvec4(objectId));
+    imageStore(motionOut,p,motion);
+    imageStore(normalOut,p,lightsNormal);
+    imageStore(diffuseOut,p,lightsDiffuseResponse);
+    imageStore(indirectOut,p,lightsIndirectFallback);
+    imageStore(specularOut,p,lightsSpecularFallback);
+}

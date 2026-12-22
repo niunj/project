@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QWidget>
+#include <functional>
+class QPlainTextEdit;
 #include <nlohmann/json_fwd.hpp>
 
 class QComboBox;
@@ -15,9 +17,13 @@ class SimulationWorkerClient;
 class SimulationServicePanel final : public QWidget {
 public:
     SimulationServicePanel(SimulationWorkerClient&, const QUrl&, const QString& run, QWidget* parent = nullptr);
+    std::function<void(double,double,double)> locate;
     void updateStatus(const nlohmann::json&);
 
 private:
+    QPlainTextEdit* events_;
+    QPushButton *focus_,*follow_,*archive_,*seat_;
+    void focusPlatform();
     SimulationWorkerClient& client_;
     QComboBox* platforms_;
     QComboBox* radioModes_;

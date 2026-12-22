@@ -1,4 +1,4 @@
-#include <vsgraysim/scene_adapter/GeoFrame.h>
+#include <vsgraysim/earth/NativeSnapshotMath.h>
 #include <vsgraysim/broker/VoxelEquipmentSource.h>
 #include <vsgraysim/broker/BrokerNet.h>
 #include <vsgraysim/broker/SimDataBroker.h>
@@ -56,7 +56,7 @@ int main()try{
     try{VoxelSceneProject::open((fs::path(directory.path)/"invalid.json").string());}catch(...){rejected=true;}require(rejected,"source geometry was silently accepted as a checkpoint");
     BrokerNet::Config brokerConfig;brokerConfig.enabled=false;BrokerNet::instance().startSimRole(brokerConfig);
     {
-        auto source=std::make_shared<VoxelEquipmentSource>(reopened);TimingBus bus;bus.configureFixedStep(.02);bus.registerSubsystem(source);require(bus.initialize(),"official voxel source initialization failed");bus.start();bus.setPaused(false);
+        auto source=std::make_shared<VoxelEquipmentSource>(reopened);TimingBus bus;bus.configureFixedStep(.02);bus.registerSubsystem(source);if(!bus.initialize())throw std::runtime_error("official voxel source initialization failed: "+source->diagnostics().dump());bus.start();bus.setPaused(false);
         for(int i=0;i<5;++i)require(bus.tick(),"unlinked simulation tick failed");
         require(source->isHealthy(),"voxel owner-thread invariant was violated");
         require(SimDataBroker::instance().channelStats(7101).published_frames==0,"source generated measurements without a subscriber");
@@ -92,7 +92,7 @@ int main()try{
         bus.setPaused(true);require(bus.tick()&&source->snapshot()->tick==snapshot->tick,"pause advanced the model clock");
         require(json::parse(BrokerNet::instance().lastSimMeta().earth_json).at("voxel_scene").at("model_state_messages")==messages,
             "paused world delivered an additional cross-model step");
-        const auto actual=simcore::toScene(snapshot->objects.at("target").pose(snapshot->tick,snapshot->fixedStep));const auto wanted=simcore::toScene(source->snapshot()->objects.at("target").pose(snapshot->tick,snapshot->fixedStep));
+        const auto actual=earth::detail::snapshotPose(snapshot->objects.at("target").pose(snapshot->tick,snapshot->fixedStep));const auto wanted=earth::detail::snapshotPose(source->snapshot()->objects.at("target").pose(snapshot->tick,snapshot->fixedStep));
         require(actual==wanted,"published source transform changed in the read-only view");
         const auto recovery=fs::path(directory.path)/"recovery.json";source->saveRecovery(recovery.string());
         const auto durable=json::parse(std::ifstream(recovery));auto restored=earth::VoxelScene::load(durable,recovery.string());
@@ -103,7 +103,7 @@ int main()try{
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
             while(!decoded&&std::chrono::steady_clock::now()<deadline){decoded=async.take(nullptr,&visuals);std::this_thread::sleep_for(std::chrono::milliseconds(5));}
             require(decoded&&decoded->tick==snapshot->tick&&async.error().empty(),"asynchronous immutable view did not decode the source state");
-            require(simcore::toScene(decoded->objects.at("target").pose(decoded->tick,decoded->fixedStep))==actual,"async decode changed the canonical transform");
+            require(earth::detail::snapshotPose(decoded->objects.at("target").pose(decoded->tick,decoded->fixedStep))==actual,"async decode changed the canonical transform");
             require(visuals.at("version")==2&&visuals.at("tick")==decoded->tick&&
                 visuals.at("content_revision")==decoded->contentRevision,"equipment display and geometry refer to different snapshots");
             const auto& overlays=visuals.at("items");
@@ -111,10 +111,10 @@ int main()try{
                 overlays[0].at("id")==7101&&overlays[0].at("range_m")==120.,"equipment display config was lost in the broker envelope");
             const auto origin=overlays[0].at("origin").get<std::array<double,3>>();
             const auto forward=overlays[0].at("forward").get<std::array<double,3>>();
-            require(vsg::length(vsg::dvec3(origin[0],origin[1],origin[2])-actual*vsg::dvec3(0.,8.,0.))<1e-8,
+            require(glm::length(glm::dvec3(origin[0],origin[1],origin[2])-earth::detail::transformPosition(actual,{0.,8.,0.}))<1e-8,
                 "mounted equipment display origin differs from published body pose");
-            const auto direction=actual*vsg::dvec4(0.,-1.,0.,0.);
-            require(vsg::length(vsg::dvec3(forward[0],forward[1],forward[2])-vsg::dvec3(direction.x,direction.y,direction.z))<1e-8,
+            const auto direction=actual*glm::dvec4(0.,-1.,0.,0.);
+            require(glm::length(glm::dvec3(forward[0],forward[1],forward[2])-glm::dvec3(direction.x,direction.y,direction.z))<1e-8,
                 "equipment named mount did not contribute orientation");
         }
         auto bad=context.at("voxel_scene");bad["content_revision"]=999;rejected=false;try{view.update(bad);}catch(...){rejected=true;}require(rejected,"read-only view accepted the wrong geometry version");

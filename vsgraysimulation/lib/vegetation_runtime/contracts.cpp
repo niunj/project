@@ -105,6 +105,9 @@ int main(){
         const bool shrub=id==Species::Scrub;
         const auto sample=forestSamples(45,id,4,5),again=forestSamples(45,id,4,5);
         if(sample.empty()||sample.size()!=again.size())throw std::runtime_error("forest samples missing");
+        size_t herbs=0;
+        for(const auto& item:sample)herbs+=item.kind==DebrisKind::Rosette;
+        if(!shrub&&herbs<26)throw std::runtime_error("missing understory cohorts");
         for(size_t i=0;i<sample.size();++i) {
             auto& a=sample[i];
             if(a.x!=again[i].x||a.z!=again[i].z||a.kind!=again[i].kind||

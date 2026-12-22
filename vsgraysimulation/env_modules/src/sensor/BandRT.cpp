@@ -165,7 +165,7 @@ BandRT::Result BandRT::build(vsg::Device& deviceArg,
     // 夜间 is_day=0 → kSun=0 恒等退化。基准 N·L=0.35 (城市平均朝向吸热)
     // #5 体积云: band2.zw + band3/band4 由 setCloudVolume 每帧注入 (数值去重)
     // #4 海面波场: oceanWave/oceanOpt 由 setOceanWave 每帧注入 (数值去重)
-    bandData_ = vsg::floatArray::create(3984); // 15936 bytes, below Vulkan's 16 KiB minimum UBO limit
+    bandData_ = vsg::floatArray::create(4084); // 16336 bytes, below Vulkan's 16 KiB minimum UBO limit
     for(auto& value:*bandData_)value=0;
     bandData_->properties.dataVariance = vsg::DYNAMIC_DATA;
     double responseSum=0;
@@ -392,6 +392,7 @@ void BandRT::setEnv(const EnvAnswer& env) {
         (*bandData_)[86] = 4.0f;   // 夜间辐射冷却降幅 K (城市表面层典型)
         (*bandData_)[89] = float(env.cloud_coverage);
         (*bandData_)[92] = float(env.thermal_local_hour);
+        std::copy(env.spectral_path.begin(),env.spectral_path.end(),&(*bandData_)[3984]);
         (*bandData_)[93] = float(env.thermal_air_delta_k);
         (*bandData_)[94] = float(env.thermal_wetness);
         (*bandData_)[95] = float(env.thermal_scene_seconds);

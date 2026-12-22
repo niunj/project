@@ -22,7 +22,8 @@ struct RadarMaterial {
     float spec_strength = 0.0f; ///< 镜面强度 (0=朗伯; 水面 1.0 → 太阳耀斑)
     float spec_roughness = 0.5f;///< GGX 粗糙度 (spec_strength>0 时生效)
     bool terrain = false;      ///< Scene ground, independent of scattering material overrides
-    // [enabled, solar response K, time constant hours, wet cooling K]
+    // [mode, solar response K, time constant hours, wet cooling K]
+    // 0 off, 1 object (+.125 absorption proxy, +.25 vertex heat), 2 land, 3+ subcell land (3 + local palette index).
     std::array<float,4> thermal_surface{};
     // [steady temperature rise K, start s, run time s, time constant s]
     std::array<float,4> thermal_source{};

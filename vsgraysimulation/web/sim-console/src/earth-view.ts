@@ -65,6 +65,8 @@ export class EarthViewport {
   private cameraVersion = 0;
   private videoFailed=false;
   private minimumCameraVersion = 0;
+  // Return a commit closure so pixels and state change in the same paint.
+  frameState?: (key:string,headers:Headers)=>Promise<(()=>boolean|void)|undefined>;
   onScaleChange?: (scale: EarthScale) => void;
   onGroundPick?: (position: Vec) => void;
   onModelPoseDrag?: (yaw: number, pitch: number) => void;
@@ -253,7 +255,7 @@ export class EarthViewport {
     this.sectionPick=undefined;
     this.sectionPanel.hidden=true;
     this.sectionButton.setAttribute('aria-pressed','false');
-    this.sectionButton.hidden='model_id' in source || 'sensor_preview' in source;
+    this.sectionButton.hidden='model_id' in source || 'sensor_preview' in source || !!document.querySelector('#view-tools[data-station]');
     this.gridButton.hidden=this.tracksButton.hidden=this.observedTracksButton.hidden=this.sectionButton.hidden||forceNative;
     this.scope = { key, body: source, shared, forceNative, publishedCloud };
     this.rendererToggle.hidden=this.studio()||forceNative||publishedCloud;
@@ -277,11 +279,22 @@ export class EarthViewport {
     this.canvas.dispatchEvent(new CustomEvent('radio-validation-frame'));
   }
 
-  focus(position: [number, number, number]) {
+  focus(position: [number, number, number], zoom?:number, yaw=0, pitch=0) {
     if (!this.scope?.shared) return;
-    this.camera = {...homeCamera('tb'),focus_m:position};
-    this.setZoom(.009);
+    this.camera = {...homeCamera('tb'),focus_m:position,yaw_deg:yaw,pitch_deg:pitch};
+    this.setZoom(zoom ?? ('run_id' in this.scope.body ? .25 : .009));
+    this.minimumCameraVersion = this.cameraVersion;
+    this.canvas.dataset.requestedFocus = String(this.cameraVersion);
     this.canvas.focus({preventScroll:true});
+  }
+
+  follow(position:Vec){
+    if(!this.scope?.shared||this.camera.preset==='globe'||!this.camera.focus_m)return false;
+    if(position.some((v,i)=>Math.abs(this.camera.focus_m![i]-v)>.001)){
+      this.camera.focus_m=position;
+      ++this.cameraVersion;
+    }
+    return true;
   }
 
   resetConnection() {
@@ -425,7 +438,7 @@ export class EarthViewport {
     if (run) {
       const globe=this.camera.preset==='globe' || (scope.shared && this.camera.zoom>180);
       return {...this.camera, ...activity, ...section, ...overlays, input_revision:this.cameraVersion, preset:globe?'globe':'scene',
-        zoom:clamp(globe && scope.shared ? this.camera.zoom/920 : this.camera.zoom,.25,4)};
+        zoom:clamp(globe && scope.shared ? this.camera.zoom/920 : this.camera.zoom, !globe && this.camera.focus_m ? .004 : .25, 4)};
     }
     const studio='model_id' in scope.body ? {model_rotation_deg:this.modelPose,radar_rays:this.modelRadarRays,
       model_experiment:this.modelExperiment,
@@ -468,10 +481,16 @@ export class EarthViewport {
     } finally { this.opening = false; }
   }
 
-  setMarkers(markers: {name: string; position: Vec; world?: boolean}[]) {
+  setMarkers(markers: {name: string; position: Vec; world?: boolean; select?:()=>void}[]) {
     this.markerNodes=markers.map(marker=>{
       const element=document.createElement('span');
       element.textContent=marker.name;
+      if(marker.select){
+        element.setAttribute('role','button');
+        element.tabIndex=0;
+        element.onclick=marker.select;
+        element.onkeydown=ev=>{if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();marker.select?.();}};
+      }
       return {element,position:marker.position,world:marker.world??false};
     });
     this.markerLayer.replaceChildren(...this.markerNodes.map(marker=>marker.element));
@@ -627,13 +646,17 @@ export class EarthViewport {
           const rev=packet.headers.get('X-Camera-Revision');
           const revision=rev===null?undefined:Number(rev);
           if(revision!==undefined&&revision<Math.max(view.displayedRevision,this.minimumCameraVersion))continue;
+          const received=Date.now();
+          const state=this.frameState?.(view.scope.key,packet.headers);
           const scale=this.camera.preset;
+          let decodeStart=performance.now();
           let bitmap:ImageBitmap|VideoFrame;
           if(packet.headers.get('X-Frame-Codec')===viewportCodec) {
             const encoded=await packet.arrayBuffer();
             if(!current())return;
             try {
               view.decoder??=new ViewportVideo(view.abort.signal);
+              decodeStart=performance.now();
               bitmap=await view.decoder.decode(encoded);
             } catch(error) {
               if(current()){this.videoFailed=true;this.resetConnection();}
@@ -641,9 +664,19 @@ export class EarthViewport {
             }
           } else bitmap=await createImageBitmap(await packet.blob());
           try {
-            if(current()&&this.camera.preset===scale&&
-                (revision===undefined||revision>=this.minimumCameraVersion))
+            const decodeMs=performance.now()-decodeStart;
+            const commit=await state;
+            if(current()&&this.camera.preset===scale&&(!state||commit)&&
+                (revision===undefined||revision>=this.minimumCameraVersion)&&commit?.()!==false) {
               this.displayFrame(bitmap,packet.headers,view,revision);
+              const sent=Number(packet.headers.get('X-Sent-Unix-Ms'));
+              this.canvas.dispatchEvent(new CustomEvent('viewport-presented',{detail:{
+                tick:this.canvas.dataset.tick, decodeMs, deliveryMs:sent?received-sent:null,
+                gpuMs:Number(packet.headers.get('X-Gpu-Ms')),renderMs:Number(packet.headers.get('X-Render-Ms')),
+                encodeMs:Number(packet.headers.get('X-Encode-Ms')),codec:this.canvas.dataset.codec,
+                path:packet.headers.get('X-Video-Path')
+              }}));
+            }
           } finally {bitmap.close();}
         }
       }

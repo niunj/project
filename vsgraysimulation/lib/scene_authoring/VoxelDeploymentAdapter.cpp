@@ -157,6 +157,7 @@ Edit Adapter::stage(const Json& input,VoxelSceneSnapshotPtr scene,const Json& to
         :edit.equipmentBefore;
     if(!equipment.contains("platforms")) equipment["platforms"]=Json::array();
     std::set<std::string> planned,hasRoute;
+    std::map<std::string,std::string> response;
     std::set<uint32_t> attached;
     std::map<std::string,std::vector<glm::dmat4>> plannedPoses;
     bool equipmentChanged=false;
@@ -170,6 +171,7 @@ Edit Adapter::stage(const Json& input,VoxelSceneSnapshotPtr scene,const Json& to
                 if(scene->objects.count(id)||!planned.insert(id).second) throw std::invalid_argument("duplicate object: "+id);
                 const auto modelId=action.at("model").get<std::string>();
                 const auto model=lookup(catalog_.at("models"),modelId,"model");
+                if(model.contains("motion_response"))response[id]=model.at("motion_response").get<std::string>();
                 auto source=model.at("source");
                 const auto path=root_/source.at("path").get<std::string>();
                 if(!std::filesystem::is_regular_file(path)) throw std::invalid_argument("catalog model is unavailable: "+modelId);
@@ -179,6 +181,8 @@ Edit Adapter::stage(const Json& input,VoxelSceneSnapshotPtr scene,const Json& to
                 plannedPoses[id]={vsgraysim::earth::spatial::translation(position)};
                 edit.imports["objects"].push_back({{"id",id},{"role","target"},{"source",source},{"material",material},
                     {"position_m",xyz(position)},{"physics",{{"motion","prescribed"}}}});
+                if(model.contains("sensor_materials"))
+                    edit.imports["objects"].back()["sensor_materials"]=model.at("sensor_materials");
                 equipment["platforms"].push_back({{"id",newId(equipment,true)},{"object",id},
                     {"model_id",model.value("platform_model",modelId)},{"kind",model.at("kind")},
                     {"mounts",model.value("mounts",Json::object())},
@@ -213,6 +217,18 @@ Edit Adapter::stage(const Json& input,VoxelSceneSnapshotPtr scene,const Json& to
                     throw std::invalid_argument("route requires a prescribed non-fracturing target: "+id);
                 hasRoute.insert(id);
                 auto keys=routeKeys(action,*scene,mapPoint);
+                for(auto& platform:equipment.at("platforms"))if(platform.at("object")==id){
+                    // Catalog routes point model +Z down-track. The navigation
+                    // convention for a zero-heading body is -Z (grid north).
+                    platform["model_heading_deg"]=180.;
+                    equipmentChanged=true;
+                    const auto model=catalog_.at("models").find(platform.value("model_id",""));
+                    if(model!=catalog_.at("models").end()&&model->contains("loiter_radius_m")){
+                        const auto delta=vec(keys.back().at("position_m"))-vec(keys[keys.size()-2].at("position_m"));
+                        if(std::hypot(delta.x,delta.z)>1.e-6)
+                            keys.back()["loiter_radius_m"]=model->at("loiter_radius_m");
+                    }
+                }
                 auto& poses=plannedPoses[id];
                 poses.clear();
                 for(const auto& key:keys) {
@@ -220,7 +236,9 @@ Edit Adapter::stage(const Json& input,VoxelSceneSnapshotPtr scene,const Json& to
                     poses.push_back(vsgraysim::earth::spatial::translation(vec(key.at("position_m")))*vsgraysim::earth::spatial::rotation(glm::dquat(
                         q[3].get<double>(),q[0].get<double>(),q[1].get<double>(),q[2].get<double>())));
                 }
-                edit.commands.push_back({{"kind","pose_track"},{"object",id},{"keys",std::move(keys)}});
+                Json track={{"kind","pose_track"},{"object",id},{"keys",std::move(keys)}};
+                if(response.count(id))track["motion_response"]=response.at(id);
+                edit.commands.push_back(std::move(track));
             } else if(op=="attach_sensor") {
                 auto& platforms=equipment.at("platforms");
                 const auto platform=std::find_if(platforms.begin(),platforms.end(),[&id](const Json& entry){return entry.at("object")==id;});

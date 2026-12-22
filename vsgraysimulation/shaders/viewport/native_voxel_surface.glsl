@@ -3,7 +3,7 @@
 #endif
 #include "native_voxel.glsl"
 layout(constant_id=0) const uint nativeSurfaceMode=0u;
-#ifdef NATIVE_VOXEL_EARLY_OPAQUE
+#if !defined(NATIVE_MASK_OWNER) && !defined(NATIVE_VOXEL_TRANSPARENT)
 layout(early_fragment_tests) in;
 #endif
 #ifdef NATIVE_VOXEL_TRANSPARENT
@@ -35,16 +35,30 @@ layout(location=2) in vec2 texcoord;
 layout(location=3) in vec4 previousClip;
 layout(location=4) flat in uint drawIndex;
 layout(location=5) in vec3 canopyLight;
+#ifdef NATIVE_MASK_OWNER
+#ifdef NATIVE_PRIMITIVE_OWNER
+layout(location=0) out uvec2 owner;
+#else
+layout(location=0) out uint owner;
+#endif
+vec4 linearColor,motion;
+uint objectId;
+#else
+#ifndef NATIVE_VOXEL_TRANSPARENT
+layout(input_attachment_index=0,set=0,binding=9) uniform usubpassInput visibleOwner;
+#endif
 layout(location=0) out vec4 linearColor;
 #ifndef NATIVE_VOXEL_TRANSPARENT
 layout(location=1) out uint objectId;
 layout(location=2) out vec4 motion;
+#endif
 #endif
 #ifdef NATIVE_HYBRID_LIGHTING
 layout(location=3) out vec4 lightsNormal;
 layout(location=4) out vec4 lightsDiffuseResponse;
 layout(location=5) out vec4 lightsIndirectFallback;
 layout(location=6) out vec4 lightsSpecularFallback;
+layout(location=7) out uvec4 lightsSolar;
 #endif
 
 const float pi=3.14159265358979323846;
@@ -59,6 +73,7 @@ const float pi=3.14159265358979323846;
 #include "native_voxel_leaf.glsl"
 #include "native_voxel_canopy.glsl"
 #include "native_voxel_reflectance.glsl"
+#include "native_voxel_deferred.glsl"
 
 vec3 materialNormal(vec3 geometricNormal,vec3 sampleNormal,out float meanLength) {
     meanLength=1.0;
@@ -130,6 +145,14 @@ vec3 glassBackground(NativeVoxelDraw material,vec3 face,vec3 viewDirection,out v
     vec3 inside=refract(-viewDirection,face,1.0/ior);
     float path=material.glass.w/max(-dot(inside,face),1.e-4);
     if(material.glassOptics.x>0.0)attenuation=pow(clamp(material.glass.rgb,vec3(1.e-6),vec3(1)),vec3(path/material.glassOptics.x));
+    // The front interface is already included in throughWeight. The
+    // second interface and internal returns form a geometric series.
+    float cosAir=clamp(dot(face,viewDirection),0.,1.);
+    float cosGlass=clamp(-dot(inside,face),0.,1.);
+    float rs=(cosAir-ior*cosGlass)/max(.0001,cosAir+ior*cosGlass);
+    float rp=(ior*cosAir-cosGlass)/max(.0001,ior*cosAir+cosGlass);
+    float back=clamp(.5*(rs*rs+rp*rp),0.,1.);
+    attenuation*=(1.-back)/max(vec3(.0001),1.-back*back*attenuation*attenuation);
     vec3 exitPosition=worldPosition+inside*path;
     vec3 outside=refract(inside,face,ior);
     DepthTraceHit hit=traceSceneDepth(opaqueDepth,opaqueDepth,voxelFrame.cameraClip*vec4(exitPosition,1),
@@ -144,12 +167,21 @@ void main() {
     lightsDiffuseResponse=vec4(0);
     lightsIndirectFallback=vec4(0);
     lightsSpecularFallback=vec4(0);
+    lightsSolar=uvec4(0);
 #endif
 #ifndef NATIVE_VOXEL_TRANSPARENT
     motion=vec4(0);
 #endif
 
+#if !defined(NATIVE_MASK_OWNER) && !defined(NATIVE_VOXEL_TRANSPARENT)
+#ifdef NATIVE_PRIMITIVE_OWNER
+    if(any(notEqual(subpassLoad(visibleOwner).rg,uvec2(drawIndex+1u,uint(gl_PrimitiveID)))))discard;
+#else
+    if(subpassLoad(visibleOwner).r!=drawIndex+1u)discard;
+#endif
+#endif
     NativeVoxelDraw material=voxelFrame.draws[drawIndex];
+    bool terrain=(material.flags.w&1u)!=0u;
     bool wood=(material.flags.w&4096u)!=0u;
     bool stone=(material.flags.w&8192u)!=0u;
     bool authoredTree=wood&&material.vegetationUv.x<0.;
@@ -214,7 +246,14 @@ void main() {
 #endif
     vec3 viewDirection=nativeUnit(voxelFrame.eye.xyz-worldPosition,vec3(0,1,0));
     vec3 geometricNormal=nativeUnit(worldNormal,vec3(0,1,0));
-    vec4 normalAndSpecular=material.flags.z!=0u?texture(nativeNormalMap,texcoord):vec4(.5,.5,1,1);
+    // Survey albedo stays on the wall chart. A different, metric chart
+    // tiles the linear detail maps so every wall has the same texel size.
+    bool plaster=material.glassOptics.w==1.&&material.flags.z!=0u;
+    vec3 wallAxis=nativeUnit(cross(vec3(0,1,0),geometricNormal),vec3(1,0,0));
+    vec2 wallUv=vec2(dot(worldPosition,wallAxis),worldPosition.y)*.4;
+    vec2 wallDx=dFdx(wallUv),wallDy=dFdy(wallUv);
+    vec4 normalAndSpecular=material.flags.z==0u?vec4(.5,.5,1,1):
+        plaster?textureGrad(nativeNormalMap,fract(wallUv),wallDx,wallDy):texture(nativeNormalMap,texcoord);
     float meanNormalLength;
     vec3 normal=geometricNormal;
     meanNormalLength=1.;
@@ -222,11 +261,16 @@ void main() {
         vec2 bump=(woodData.xy*2.-1.)*(leafSurface?.53:.89);
         vec3 local=vec3(bump,sqrt(max(.001,1.-dot(bump,bump))));
         normal=materialNormal(geometricNormal,local*.5+.5,meanNormalLength);
+    } else if(plaster) {
+        vec3 micro=normalAndSpecular.rgb*2.-1.;
+        meanNormalLength=min(1.,length(micro));
+        vec3 wallUp=cross(geometricNormal,wallAxis);
+        normal=nativeUnit(geometricNormal+.74*(wallAxis*micro.x+wallUp*micro.y),geometricNormal);
+        normalAndSpecular.a=.68;
     } else if(material.flags.z!=0u)normal=materialNormal(geometricNormal,normalAndSpecular.rgb,meanNormalLength);
     vec2 facadeDx=dFdx(colorUv),facadeDy=dFdy(colorUv);
     vec3 normalDx=dFdx(normal),normalDy=dFdy(normal);
     vec3 positionDx=dFdx(worldPosition),positionDy=dFdy(worldPosition);
-    bool terrain=(material.flags.w&1u)!=0u;
     uint terrainProfile=(material.flags.w>>1u)&127u;
     bool vegetationCanopy=vegetationDraw&&canopyLight.x<0.0;
     bool spray=vegetationDraw&&!vegetationCanopy&&canopyLight.z<0.;
@@ -238,10 +282,39 @@ void main() {
     float canopyHeight=grassSheet?.15:.96;
     vec2 canopyRoot=worldPosition.xz;
     float pixelM=max(length(positionDx),length(positionDy));
+#if !defined(NATIVE_MASK_OWNER) && !defined(NATIVE_VOXEL_TRANSPARENT)
+    if(terrain&&pixelM<.32&&!vegetationDraw) {
+        // Retain the anisotropic footprint on oblique ortho charts. Use
+        // the next octave only to estimate a bounded luminance detail band.
+        // Do not sharpen across a tile border or extrapolate beyond mip 0.
+#ifdef NATIVE_EARTH_IMAGES
+        #define surveyChart earthImages[nonuniformEXT(material.flags.w>>16u)]
+#else
+        #define surveyChart baseColorMap
+#endif
+        vec2 dims=vec2(textureSize(surveyChart,0));
+        vec2 span=abs(facadeDx)+abs(facadeDy)+1./dims;
+        vec2 border=min(colorUv,1.-colorUv)/span;
+        float fade=smoothstep(1.,3.,min(border.x,border.y))*(1.-smoothstep(.12,.32,pixelM));
+        if(fade>0.) {
+            vec3 low=textureGrad(surveyChart,colorUv,facadeDx*2.,facadeDy*2.).rgb*material.tint.rgb;
+            vec3 y=vec3(.2126,.7152,.0722);
+            float gain=dot(base.rgb-low,y)/max(.06,dot(base.rgb,y));
+            base.rgb*=1.+fade*clamp(.31*gain,-.095,.095);
+        }
+        #undef surveyChart
+    }
+#endif
     // Capture area coverage before unpremultiplying the atlas. Opaque
     // depth and IDs still follow the authored cutout.
     bool crownEdge=authoredTree&&leafSurface&&!meadow;
     float leafArea=clamp(base.a,0.,1.);
+    if(layered) {
+        // A far slice is a filtered slab with gaps. Integrate over the
+        // pixel footprint before testing coverage, including on the mask pass.
+        float pitch=distance(worldPosition,voxelFrame.eye.xyz)*voxelFrame.metrics.y;
+        leafArea=nativeCrownCoverage(leafArea,pitch,material);
+    }
     float transition=clamp(.52*fwidth(base.a),.085,.43);
     float leafCoverage=mix(leafArea,smoothstep(material.surface.w-transition,
         material.surface.w+transition,leafArea),.30);
@@ -254,6 +327,9 @@ void main() {
         canopyHeight=5.*canopy.a;
         canopyRoot=material.pose[3].xz+(texcoord-material.vegetationUv.xy)
             /material.vegetationUv.zw*vec2(material.pose[0].x,material.pose[2].z);
+        // A primitive token certifies this exact cutout, including holes
+        // between canopy layers. A draw-only token cannot distinguish them.
+#if defined(NATIVE_MASK_OWNER) || !defined(NATIVE_PRIMITIVE_OWNER)
         bool verified=turf?canopy.b>.52&&canopy.a<.135:canopy.b>.27&&canopy.a>.146;
         if(groundBoundary) {
             vec3 clearance=nativeGroundClearance(textureLod(surfaceMap,texcoord,0.0).rgb);
@@ -272,6 +348,7 @@ void main() {
         float density=nativeClumpDensity(canopyRoot,canopyLevel,projected,!turf);
         bool upper=canopyLevel>(turf?.35:.72);
         if(upper&&density*layerWeight*canopyLight.y<threshold)discard;
+#endif
         // Use the height-dependent light response instead of repeated
         // copies of a single surface colour.
         base.rgb*=mix(vec3(.92,.89,.78),vec3(1.16,1.19,1.02),canopyLevel);
@@ -354,9 +431,10 @@ void main() {
     // Skip null map reads, including lanes in a partially textured batch.
     bool hasOrm=(material.flags.w&1024u)!=0u;
     bool hasEmission=(material.flags.w&2048u)!=0u;
-    vec4 packedSurface=vegetationDraw||wood||!hasOrm?vec4(1.0):texture(surfaceMap,texcoord);
+    vec4 packedSurface=vegetationDraw||wood||!hasOrm?vec4(1.0):
+        plaster?textureGrad(surfaceMap,fract(wallUv),wallDx,wallDy):texture(surfaceMap,texcoord);
     vec3 surface=packedSurface.rgb*material.surface.xyz;
-    vec3 radianceEmissive=vegetationDraw||terrainProfile==5u||!hasEmission?vec3(0):texture(emissiveMap,texcoord).rgb;
+    vec3 radianceEmissive=vegetationDraw||litter||terrainProfile==5u||terrainProfile==7u||terrainProfile==9u||!hasEmission?vec3(0):texture(emissiveMap,texcoord).rgb;
     vec3 face=nativeUnit(cross(dFdx(worldPosition),dFdy(worldPosition)),geometricNormal);
     if(dot(face,viewDirection)<0.0)face=-face;
 #ifdef NATIVE_VOXEL_TRANSPARENT
@@ -372,7 +450,17 @@ void main() {
     const float opticalTransmission=0.0;
 #endif
 #ifndef NATIVE_VOXEL_EARLY_OPAQUE
-    if(nativeCrownDiscard(material,gl_FragCoord.xy)||base.a<material.surface.w)discard;
+#if defined(NATIVE_MASK_OWNER) || !defined(NATIVE_PRIMITIVE_OWNER)
+    if(nativeCrownDiscard(material,gl_FragCoord.xy)||(layered?leafArea:base.a)<material.surface.w)discard;
+#endif
+#ifdef NATIVE_MASK_OWNER
+#ifdef NATIVE_PRIMITIVE_OWNER
+    owner=uvec2(drawIndex+1u,uint(gl_PrimitiveID));
+#else
+    owner=drawIndex+1u;
+#endif
+    return;
+#endif
     if(layered) {
         woodData.zw=clamp(woodData.zw/max(base.a,.12),0.,1.);
         skyAccess=woodData.z;
@@ -399,7 +487,19 @@ void main() {
                 // Overlapping litter fades continuously into the local
                 // orthophoto. The shared metric UV avoids visible patches.
                 base.rgb*=vec3(1.35,1.37,1.32);
-                base.a=.61*smoothstep(.13,.84,canopyLight.x);
+                float ridge=clamp(length(woodData.xy*2.-1.),0.,1.);
+                base.a=(.58+.28*ridge)*smoothstep(.08,.81,canopyLight.x);
+                base.rgb*=mix(.91,1.12,ridge);
+                if(hasEmission&&pixelM<.06) {
+                    // Project the same measured duff chart onto the actual
+                    // mulch footprint, even where grass coverage is zero.
+                    vec4 bed=surveyLayer(worldPosition.xz,vec2(1,3),3.15,pixelM);
+                    float w=1.-smoothstep(.015,.06,pixelM);
+                    base.rgb*=1.+w*clamp(1.65*bed.r,-.55,.63);
+                    base.a=mix(base.a,min(1.,base.a*1.25),w);
+                    woodData.z=mix(woodData.z,bed.a,.65*w);
+                    normal=nativeUnit(normal-w*vec3(bed.g,0.,bed.b),normal);
+                }
             }
             else if(canopyLight.z<1.5)base.rgb*=vec3(1.14,.51,.26);
             else if(canopyLight.z<2.5)base.rgb*=vec3(1.26,1.09,.92);
@@ -455,6 +555,22 @@ void main() {
             // rest normal stays fixed at the petiole.
             normal=nativeUnit(mix(normal,face,layered?0.:.31)+(meadow?1.08:layered?.52:.15)*skyUp,skyUp);
             normalAndSpecular.a=.48;
+            if(crownEdge) {
+                // Fade unresolved leaf normals into a crown lobe. Use
+                // projected pixel width instead of leaf-plane derivatives,
+                // which diverge on edge-on leaves even beside the camera.
+                float pitch=distance(worldPosition,voxelFrame.eye.xyz)*voxelFrame.metrics.y;
+                float blend=smoothstep(.013,.088,pitch)*(.76+.24*(1.-leafCoverage));
+                vec3 radial=worldPosition-material.pose[3].xyz;
+                radial-=skyUp*dot(radial,skyUp);
+                vec3 crown=nativeUnit(nativeUnit(radial,skyUp)*.67+skyUp*(.38+.79*skyAccess),skyUp);
+                if(dot(crown,viewDirection)<0.)crown-=viewDirection*dot(crown,viewDirection);
+                // Blend the optical response as leaves become subpixel.
+                // Slice normals cannot be used as the envelope normal.
+                normal=nativeUnit(mix(normal,crown,(layered?.84:.63)*blend),normal);
+                surface.y=mix(surface.y,max(.76,surface.y),blend);
+                normalAndSpecular.a*=1.-.37*blend;
+            }
         } else {
             if(mappedWood) {
                 float collar=1.-smoothstep(.01,.12,canopyLight.x);
@@ -494,9 +610,34 @@ void main() {
         nativeFacade(worldPosition,skyUp,geometricNormal,viewDirection,material.glassOptics.yz,pixelM,
             paintDx,paintDy,positionDx,positionDy,base.rgb,surface,normal,normalAndSpecular.a);
     }
+    float lining=material.glassOptics.w;
+    if(lining==1.||lining==3.)
+        nativeReliefFinish(lining,canopyLight,worldPosition,skyUp,geometricNormal,viewDirection,
+            pixelM,base.rgb,surface,normal,normalAndSpecular.a);
     float pooling=0.0;
     float groundFootprint=max(length(positionDx.xz),length(positionDy.xz));
-    if(terrainProfile!=0u) {
+    if(terrain&&(terrainProfile==6u||terrainProfile==7u||terrainProfile==9u)&&hasOrm) {
+        pooling=nativeBiomeMaterial(worldPosition,geometricNormal,skyUp,
+            max(length(positionDx),length(positionDy)),packedSurface,terrainProfile!=6u,terrainProfile==9u,base.rgb,surface,normal,meanNormalLength);
+    } else if(terrain&&terrainProfile==8u) {
+        // A nadir ortho cannot describe the side of a cliff. Preserve its
+        // regional chroma, but evaluate bedding in vertical chart space.
+        float rock=1.-smoothstep(.45,.89,dot(geometricNormal,skyUp));
+        float footprint=max(length(positionDx),length(positionDy));
+        if(rock>.002&&footprint<50.) {
+            vec3 p=worldPosition;
+            float axis=geometricNormal.x*geometricNormal.x/max(.001,dot(geometricNormal.xz,geometricNormal.xz));
+            vec3 a=nativeGroundDetail(p.xy,38.,footprint);
+            vec3 b=nativeGroundDetail(p.zy,38.,footprint);
+            float fold=mix(a.x,b.x,axis);
+            vec3 bed=nativeGroundDetail(vec2(.7*p.x+.3*p.z,p.y+8.*fold)*vec2(.3,1.),9.,footprint);
+            vec3 strata=mix(base.rgb,vec3(dot(base.rgb,vec3(.21,.72,.07))),.18);
+            float relief=clamp(.55*fold+.66*bed.x,-.43,.42);
+            base.rgb=mix(base.rgb,strata*(1.+relief),rock);
+            vec3 slope=mix(vec3(a.y,a.z,0.),vec3(0.,b.z,b.y),axis)+vec3(0.,bed.z,0.);
+            normal=nativeUnit(normal-.21*rock*(slope-geometricNormal*dot(geometricNormal,slope)),normal);
+        }
+    } else if(terrainProfile!=0u) {
         vec3 clearance=vec3(1.6);
         float natural=0.0;
         if(groundBoundary&&groundFootprint<.6) {
@@ -507,7 +648,7 @@ void main() {
         }
         float surfaceFootprint=max(length(positionDx),length(positionDy));
         pooling=nativeSurveyGroundMaterial(worldPosition,geometricNormal,skyUp,positionDx.xz,positionDy.xz,
-            packedSurface,terrainProfile,viewDirection,clearance,natural,surfaceFootprint,
+            packedSurface,terrainProfile,viewDirection,clearance,natural,surfaceFootprint,material.vegetationUv,
             base.rgb,surface,normal,meanNormalLength);
     } else if(terrain) {
         pooling=nativeGroundMaterial(worldPosition,geometricNormal,skyUp,groundFootprint,1.0,vec2(0),packedSurface.a,
@@ -537,11 +678,16 @@ void main() {
     float dielectricFresnel=mix(dielectric.x,dielectric.y,lobe);
     vec3 fresnel=nativeMixedFresnel(base.rgb,metallic,dielectricFresnel,lobe);
     float r2=roughness*roughness,r4=r2*r2;
-    float term=nh*nh*(r4-1.0)+1.0;
-    float distribution=r4/max(pi*term*term,1.e-7);
-    float geometry=.5/max(nl*sqrt(nv*nv*(1.0-r4)+r4)+nv*sqrt(nl*nl*(1.0-r4)+r4),1.e-5);
+#ifdef NATIVE_HYBRID_LIGHTING
+    // Keep the diffuse incident term available to the screen-space bounce.
+    // Defer the directional BRDF even on wet ground and tinted conductors.
+    bool deferSun=voxelFrame.options.x==0u;
+#else
+    const bool deferSun=false;
+#endif
+    vec3 incidentWeight=vec3(0);
     vec3 directDiffuse=(1.0-opticalTransmission)*(1.0-metallic)*(1.0-dielectricFresnel)*base.rgb/pi;
-    vec3 directSpecular=fresnel*distribution*geometry;
+
     vec3 direct=vec3(0);
     float leafTransmission=0.0,moonTransmission=0.0;
     float lunarCosine=max(0.0,dot(normal,voxelFrame.moonDirection.xyz));
@@ -564,7 +710,7 @@ void main() {
     if(vegetationDraw&&!vegetationCanopy)
         ao*=nativePlantShelter(canopyLight.x,.68+.32*canopyLight.y);
     bool volumeLeaf=grassSheet||shrubSheet||leafSurface;
-    float gap=1.,beamThrough=1.,lunarThrough=1.;
+    float gap=1.,beamThrough=1.,lunarThrough=1.,frontMass=0.;
     if(volumeLeaf) {
         bool groundCover=grassSheet||shrubSheet;
         float overburden=canopyCover*(1.-canopyLevel);
@@ -572,8 +718,18 @@ void main() {
         bool scrub=material.vegetationUv.x==-6.;
         if(!groundCover) {
             float skyDepth=nativeWoodDepth(material.pose,worldPosition,skyUp,gap,pixelM,scrub,needles);
-            // A diffuse hemisphere also sees openings beside the zenith ray.
-            gap=mix(gap,exp(-skyDepth*voxelFrame.plantResponse.y),.48);
+            // View and reverse chords give a continuous estimate of the
+            // density ahead of a leaf and the support behind it. Use the
+            // same envelope for branch meshes and distant optical slabs.
+            float density=voxelFrame.plantResponse.y;
+            float frontTau=nativeWoodDepth(material.pose,worldPosition,viewDirection,gap,pixelM,scrub,needles);
+            float rearTau=nativeWoodDepth(material.pose,worldPosition,-viewDirection,gap,pixelM,scrub,needles);
+            float canopyBody=1.-exp(-density*(frontTau+rearTau));
+            float shelter=1.-clamp(material.surface.x,0.,1.);
+            frontMass=1.-exp(-density*frontTau*(.34+.46*shelter));
+            float sideGap=gap*(1.-canopyBody*(.15+.28*shelter));
+            gap=mix(sideGap,exp(-skyDepth*density),.48);
+            gap*=1.-.25*frontMass;
         }
         if(voxelFrame.sunDirection.w>.5) {
             vec3 moon=voxelFrame.moonDirection.xyz;
@@ -581,12 +737,13 @@ void main() {
                 nativeCoverDepth(canopyRoot,canopyLevel,canopyHeight,canopyCover,pixelM,shrubSheet,moon):
                 nativeWoodDepth(material.pose,worldPosition,moon,gap,pixelM,scrub,needles);
             lunarThrough=exp(-lunarDepth*voxelFrame.plantResponse.y);
+            if(leafSurface)lunarThrough*=clamp(material.surface.y,0.,1.);
         } else if(dot(skyUp,lightDirection)>0.) {
             float tau=groundCover?
                 nativeCoverDepth(canopyRoot,canopyLevel,canopyHeight,canopyCover,pixelM,shrubSheet,lightDirection):
                 nativeWoodDepth(material.pose,worldPosition,lightDirection,gap,pixelM,material.vegetationUv.x==-6.,needles);
             beamThrough=exp(-tau*voxelFrame.plantResponse.y);
-            if(authoredTree&&!meadow)beamThrough*=clamp(material.surface.y,0.,1.);
+            if(leafSurface)beamThrough*=clamp(material.surface.y,0.,1.);
         }
     }
     bool solarReceiver=(nl>0.0||leafTransmission>0.0||volumeLeaf)&&nativeSunMayContribute();
@@ -594,7 +751,7 @@ void main() {
     float visibility=1.0;
     if(solarReceiver||lunarReceiver) {
         vec3 receiver=geometricNormal;
-        bool followReceiverPlane=terrain||vegetationCanopy;
+        bool followReceiverPlane=terrain||vegetationCanopy||material.glassOptics.w>.5;
         if(followReceiverPlane) {
             // Match each shadow tap to the actual ground or grass crown
             // plane, independently of the shading normal and leaf texture.
@@ -603,8 +760,24 @@ void main() {
         }
         if(leafSurface&&dot(receiver,lightDirection)<0.)receiver=-receiver;
         visibility=nativePagedSunVisibility(worldPosition,receiver,followReceiverPlane);
+        if(lining==1.&&dot(receiver,lightDirection)>.015) {
+            // Actual relief projects 0.205 m with a 0.027 m skin.
+            // Bound the shadow to the finite lip at grazing incidence.
+            float cover=.135+.178*max(0.,dot(skyUp,lightDirection))/max(.12,dot(receiver,lightDirection));
+            float width=clamp(.014+.65*pixelM,.018,.17);
+            float contact=smoothstep(cover-width,cover+width,canopyLight.z);
+            visibility=min(visibility,mix(1.,contact,1.-smoothstep(.12,.32,pixelM)));
+        }
     }
-    vec3 sun=nativeSunAt(worldPosition);
+    // Unlit opaque receivers without cached directional transfer do not
+    // consume the expensive cloud-column evaluation.
+    vec4 diffuseCache=sampleLobes(material.diffuse,normal);
+    vec3 reflectionDirection=reflect(-viewDirection,normal);
+    vec4 reflected=sampleLobes(material.reflection,reflectionDirection);
+    vec4 meanReflection=(material.reflection[0]+material.reflection[1]+material.reflection[2]+
+        material.reflection[3]+material.reflection[4]+material.reflection[5])/6.0;
+    bool relight=diffuseCache.a<.99999||meanReflection.a>.00001;
+    vec3 sun=solarReceiver||relight?nativeSunAt(worldPosition):voxelFrame.sunRadiance.rgb;
     if(solarReceiver) {
         // Grazing light reflects strongly off the cuticle, but light
         // passed through tissue crosses air interfaces near the leaf normal.
@@ -612,7 +785,15 @@ void main() {
         vec3 throughDiffuse=grassSheet?(1.-dielectric.x)*base.rgb/pi:directDiffuse;
         vec3 leafDiffuse=throughDiffuse*(vec3(.92,1.0,.55)*leafTransmission);
         float facingWeight=nl;
-        direct=((directDiffuse+directSpecular)*facingWeight+leafDiffuse)*visibility*beamThrough*sun;
+        float windowSun=1.;
+        if(lining==3.) {
+            vec2 edge=min(canopyLight.xy,1.-canopyLight.xy);
+            windowSun=.18*smoothstep(.0,.115+pixelM,min(edge.x,edge.y));
+        }
+        vec3 directSpecular=vec3(0);
+        if(deferSun)incidentWeight=sun*(visibility*beamThrough*(1.-frontMass));
+        else directSpecular=fresnel*nativeGgxDistributionVisibility(nh,nv,nl,r4);
+        direct=((directDiffuse*windowSun+directSpecular)*facingWeight+leafDiffuse)*visibility*beamThrough*sun;
         if(volumeLeaf) {
             // Resolved shadows gate direct irradiance. A shaded leaf can
             // still receive diffuse light through adjacent crown openings.
@@ -630,7 +811,7 @@ void main() {
     direct+=directDiffuse*nativeLightningDiffuse(worldPosition,normal);
     // The imported preview and clipped voxel surface use the same local
     // irradiance and BRDF as the explicitly lit solid view.
-    for(uint lamp=0u;lamp<voxelFrame.pointLightInfo.x;++lamp) {
+    if(!deferSun)for(uint lamp=0u;lamp<voxelFrame.pointLightInfo.x;++lamp) {
         NativeSurfacePointLight source=voxelFrame.pointLights[lamp];
         vec3 offset=source.positionRadius.xyz-worldPosition;
         float squaredDistance=dot(offset,offset);
@@ -654,7 +835,6 @@ void main() {
         direct+=(localDiffuse+localFresnel*localDistribution*localGeometry)*irradiance;
     }
 
-    vec4 diffuseCache=sampleLobes(material.diffuse,normal);
     float ambientDielectric=dielectric.y*nativeAmbientFresnel(vec3(mix(.04,.0204,pooling)),roughness,nv).x;
     vec3 ambientFresnel=mix(vec3(ambientDielectric),nativeAmbientFresnel(base.rgb,roughness,nv),metallic);
     vec3 diffuseResponse=(1.0-opticalTransmission)*(1.0-metallic)*(1.0-ambientDielectric)*base.rgb*ao;
@@ -670,15 +850,18 @@ void main() {
         vec3 tissue=base.rgb+vec3(.105,.25,.048)*voxelFrame.plantResponse.x;
         vec3 scattered=nativeCanopyScatter(tissue,gap,1.-gap);
         skyWeight*=mix(vec3(1.),vec3(gap)+scattered,.42*voxelFrame.plantResponse.y);
+        // Intervening leaves replace a fraction of the directional light
+        // with diffuse inter-leaf transport; no additive glow in shadow.
+        vec3 forwardScatter=nativeCanopyScatter(tissue,gap,frontMass);
+        direct*=1.-frontMass;
+        skyWeight=skyWeight*(1.-frontMass)+forwardScatter*gap;
     }
 
-    vec3 reflectionDirection=reflect(-viewDirection,normal);
-    vec4 reflected=sampleLobes(material.reflection,reflectionDirection);
-    vec4 meanReflection=(material.reflection[0]+material.reflection[1]+material.reflection[2]+
-        material.reflection[3]+material.reflection[4]+material.reflection[5])/6.0;
-    if(diffuseCache.a<.99999||meanReflection.a>.00001) {
+    vec3 overhead=voxelFrame.skyRadiance.rgb;
+    if(relight||lining==3.)overhead=nativeWeatherSky(worldPosition,skyUp);
+    if(relight) {
         vec3 sunDelta=voxelFrame.sunDirection.w>.5?vec3(0.):sun-voxelFrame.sunRadiance.rgb;
-        vec3 skyDelta=nativeWeatherSky(worldPosition,skyUp)-voxelFrame.skyRadiance.rgb;
+        vec3 skyDelta=overhead-voxelFrame.skyRadiance.rgb;
         vec3 diffuseShift=vec3(0),mirrorShift=vec3(0),meanShift=vec3(0);
         for(int i=0;i<6;++i) {
             int axis=i/2;
@@ -694,7 +877,37 @@ void main() {
         reflected.rgb=max(vec3(0),reflected.rgb+mirrorShift);
         meanReflection.rgb=max(vec3(0),meanReflection.rgb+meanShift);
     }
-    vec3 indirect=diffuseResponse*(skyIrradiance*skyWeight*diffuseCache.a+diffuseCache.rgb);
+    // A thin canopy intercepts the opposite hemisphere as well. Exchange
+    // radiance between sides instead of adding a constant ambient floor.
+    if(volumeLeaf) {
+        float tissue=grassSheet?.66:shrubSheet?.48:laminaResponse;
+        vec3 transfer=vec3(.16,.32,.075)*clamp(tissue*voxelFrame.plantResponse.x,0.,1.);
+        vec4 back=sampleLobes(material.diffuse,-normal);
+        // A leaf and its back share the same local cloud cover. Keep the
+        // directional sky moment, without taking five more shadow samples.
+        vec3 rearSky=nativeDiffuseSkyAt(worldPosition,-normal);
+        vec3 cloudGain=skyIrradiance/max(nativeDiffuseSkyAt(worldPosition,normal),vec3(1.e-8));
+        vec3 backSky=rearSky*cloudGain*mix(.37,1.,.5-.5*dot(normal,skyUp));
+        vec3 front=skyIrradiance*skyWeight*diffuseCache.a+diffuseCache.rgb;
+        vec3 rear=backSky*back.a+back.rgb;
+        diffuseCache.rgb+=transfer*(.28+.72*gap)*(rear-front);
+    }
+    vec3 indirect=diffuseResponse*max(vec3(0),skyIrradiance*skyWeight*diffuseCache.a+diffuseCache.rgb);
+    if(lining==3.) {
+        // The opaque backing in a survey window represents the room. Its
+        // diffuse light comes through the aperture, never from a sunlit wall.
+        float edge=min(min(canopyLight.x,1.-canopyLight.x),min(canopyLight.y,1.-canopyLight.y));
+        float aperture=smoothstep(.0,.115+pixelM,edge);
+        float pass=(1.-ambientDielectric)*(.81+.12*aperture);
+        // The probe for a whole shell can be inside the wall. Use the
+        // outward-facing hemisphere at the opening for the exposed part
+        // of the reveal. This term follows night and cloud occlusion, and
+        // replaces coarse ambient transport instead of adding emission.
+        vec3 opening=mix(skyIrradiance*skyWeight,overhead,.22);
+        vec3 room=base.rgb*mix(overhead*diffuseCache.a+diffuseCache.rgb,
+                               opening,.48*aperture);
+        indirect=mix(indirect,room*pass*(.34+.42*aperture),.72);
+    }
     reflected=mix(reflected,meanReflection,roughness*roughness);
     // Prefilter broad reflections from coarse dry ground into the shared
     // sky irradiance. Close surfaces and clear reflective lobes keep their
@@ -702,6 +915,8 @@ void main() {
     float environmentRoughness=roughness;
     if(terrain&&pooling<.001)
         environmentRoughness+=.13*smoothstep(.63,.76,roughness)*smoothstep(.04,.24,groundFootprint);
+    if(voxelFrame.waterCounts.y==1u&&(terrain||volumeLeaf)&&pooling<.001&&metallic<.02)
+        environmentRoughness+=.17*smoothstep(.54,.68,roughness)*smoothstep(.012,.065,pixelM);
     vec3 environment=nativeGlossySky(worldPosition,reflectionDirection,environmentRoughness);
     float specularOcclusion=clamp(pow(nv+ao,exp2(-16.0*roughness-1.0))-1.0+ao,0.0,1.0);
     // Approximate the missing higher-order microfacet scattering of the
@@ -768,6 +983,13 @@ void main() {
             bool wetGround=terrain&&voxelFrame.metrics.z>.002;
             lightsNormal=vec4(normal,wetGround?2.+roughness:
                 (terrain||stone||vegetationDraw||wood)&&pooling<.001?-roughness:roughness);
+            if(deferSun) {
+                lightsNormal.w+=sign(lightsNormal.w)*(volumeLeaf?nativeCanopyResolveTag:nativeSunResolveTag);
+                // Leaf backlighting is resolved before the solar lobe. Preserve
+                // its optical openness for diffuse transport between surfaces.
+                lightsSolar=nativeMaterialCode(incidentWeight,f0,mix(dielectric.y,1.,metallic),
+                    base.rgb*(1.-metallic),transmittance,dielectric.y,pooling,volumeLeaf?clamp(gap,0.,1.):0.);
+            }
             lightsDiffuseResponse=vec4(diffuseResponse*transmittance,specularWeight.r);
             lightsIndirectFallback=vec4(indirect*transmittance,specularWeight.g);
             lightsSpecularFallback=vec4(specular*transmittance,specularWeight.b);
@@ -787,7 +1009,8 @@ void main() {
     }
     // Private resolve tag. Preserve motion.xyz and the valid/invalid
     // sign so the spatial pass works even on a frame with no history.
-    if(filament)motion.w=(motion.w>.5?1.:-1.)*(2.+bladeCoverage);
+    if(lining>.5)motion.w=motion.w>.5?3.5:-3.5;
+    else if(filament)motion.w=(motion.w>.5?1.:-1.)*(2.+bladeCoverage);
     else if(crownEdge)motion.w=(motion.w>.5?1.:-1.)*(4.+leafCoverage);
     else if(terrain&&voxelFrame.metrics.z>.002&&roughness<.62)
         motion.w=(motion.w>.5?1.:-1.)*(6.+roughness);

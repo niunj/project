@@ -44,6 +44,7 @@ public:
     /// Bind a version controlled cloud scene before initialize. The owner
     /// must fence cloud evolution before advancing measurements and provide
     /// the field at their acquisition time; live preview state is not truth.
+    void retune(const GpuSensorSpec&);
     void setVoxelCloud(std::shared_ptr<SensorCloudSource>);
     void initialize(const std::vector<SceneInstance>&,const std::vector<RadarMaterial>&,
                     const std::vector<GpuSensorSpec>&,bool validation=false,rockyenv::sensor::SensorDevicePtr shared_device=nullptr,

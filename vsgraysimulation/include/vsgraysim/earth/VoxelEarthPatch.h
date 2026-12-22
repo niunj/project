@@ -14,6 +14,9 @@ struct VoxelEarthMeshStats {
     size_t rebuilt=0,reused=0;
 };
 VoxelEarthMeshStats voxelEarthMeshStats(const EarthSurfaceSnapshot&);
+// Borrowed surface roles. Zero is the surveyed skin. Other values indicate
+// cuts and walls, which must not be coated in the overhead land-cover image.
+const std::vector<uint8_t>* voxelEarthVertexRoles(const EarthSurfaceSnapshot&);
 bool sameVoxelEarthAtlas(const EarthSurfaceSnapshot&,const EarthSurfaceSnapshot&);
 struct VoxelEarthTriangleRange {uint32_t first,count;};
 using VoxelEarthTriangleBlocks=std::vector<std::vector<VoxelEarthTriangleRange>>;

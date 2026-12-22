@@ -2,7 +2,7 @@
 //   G0 = (T_kelvin, emissivity, range_m, hit=1)   —— band_shade.comp 消费
 //   G1 = (pos.xyz ENU, matId)                     —— radar_scatter.comp 消费
 //   G2 = (geometric normal.xyz ENU, packed optional thermal shading normal)
-//   G3 = (uv.x, uv.y, texSlot, 0)                 —— TV 彩色批次: 贴图采样寻址
+//   G3 = (uv.x, uv.y, texSlot, encoded heat gain)                 —— TV 彩色批次: 贴图采样寻址
 // 顶点数据经 SSBO (std430; pos 用平铺 float 数组规避 vec3 16B stride)。
 // normal 由平铺顶点叉积即时求出 (几何面法线, ENU 世界系; 未做双面翻转 ——
 // GLSL 内建 gl_HitTriangleEXT 本环境不可靠, 面朝向由 CCW 绕序保证)。
@@ -44,9 +44,11 @@ void main() {
     const vec3 pos = gl_ObjectToWorldEXT * vec4(bary.x * v0 + bary.y * v1 + bary.z * v2,1);
     vec3 nrm = normalize(transpose(mat3(gl_WorldToObjectEXT))*cross(v1-v0,v2-v0));
     if(dot(nrm,gl_WorldRayDirectionEXT)>0) nrm=-nrm;
-    float heatNormal = 0.0;
+    float heatNormal = 0.0, heatLoad = 0.0;
     if (shadingNormals.length() > 1) {
-        const vec3 local = shadingNormals[i0].xyz * bary.x + shadingNormals[i1].xyz * bary.y + shadingNormals[i2].xyz * bary.z;
+        const vec4 skin = shadingNormals[i0] * bary.x + shadingNormals[i1] * bary.y + shadingNormals[i2] * bary.z;
+        const vec3 local = skin.xyz;
+        heatLoad = skin.w;
         heatNormal = packThermalNormal(transpose(mat3(gl_WorldToObjectEXT)) * local);
     }
 
@@ -61,5 +63,5 @@ void main() {
     imageStore(outG0, px, vec4(T, eps, range, 1.0));
     imageStore(outG1, px, vec4(pos, float(matId)));
     imageStore(outG2, px, vec4(nrm, heatNormal));
-    imageStore(outG3, px, vec4(uv, float(slot), 0.0));
+    imageStore(outG3, px, vec4(uv, float(slot), heatLoad));
 }

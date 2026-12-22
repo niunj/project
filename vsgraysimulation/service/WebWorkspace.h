@@ -25,7 +25,7 @@ public:
         Json stamp;
     };
 
-    WebWorkspace(QString projectRoot, QString scratch, const ModelLibrary&, scheduling::ResourceScheduler&);
+    WebWorkspace(QString projectRoot, QString scratch, const ModelLibrary&, scheduling::ResourceScheduler&, QString account = {});
     Json workerStatus() const;
     ~WebWorkspace();
 

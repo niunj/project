@@ -1536,8 +1536,85 @@ void verifyPlanetaryWeather(NativeVoxelRenderer& renderer) {
 }
 }
 
-int main() try {
+int main(int argc,char** argv) try {
     using namespace vsgraysim::render;
+    if(argc==2&&std::string_view(argv[1])=="--computed-views"){
+        NativeVoxelRenderer first({320,200}),second({320,200});
+        require(first.deviceId()==second.deviceId(),"viewports do not share a device");
+        NativeVoxelScene scene;
+        auto& ocean=scene.ocean.emplace();
+        ocean.halfExtentM=128.f;
+        ocean.waves.push_back({.32f,.18f,1.f,0.f,1.3,0.2});
+        ocean.waves.push_back({.12f,.42f,0.f,1.f,2.1,0.4});
+        auto view=nativePerspectiveView({0,2,0},{0,0,-3.5f},.55f,1.6f,.04f,100.f);
+        first.enqueue(scene,view);
+        second.enqueue(scene,view);
+        auto cold=first.collect(),hit=second.collect();
+        if(!cold.oceanCompute)return 77;
+        require(!cold.skyRadianceReused&&!cold.oceanSpectrumReused&&hit.skyRadianceReused&&hit.oceanSpectrumReused,
+            "sky or spectrum was not shared between queued views");
+        require(cold.opticalTableUploadBytes==19456&&hit.opticalTableUploadBytes==0,
+            "static optical tables were not resident across views");
+        require(cold.rgba==hit.rgba&&cold.depth==hit.depth&&cold.objectIds==hit.objectIds&&cold.motion==hit.motion,
+            "cached water altered output");
+        require(cold.computedResidentBytes>0&&cold.computedResidentBytes==hit.computedResidentBytes&&
+            hit.computedResidentBytes<=hit.computedBudgetBytes,"duplicate device storage");
+        view.sunDirection={-.6f,.8f,0};
+        const auto sun=second.render(scene,view);
+        require(!sun.skyRadianceReused&&sun.oceanSpectrumReused,"sun edit invalidated the wrong field");
+        ocean.waves[0].phase+=.7;
+        const auto phase=first.render(scene,view);
+        require(phase.skyRadianceReused&&!phase.oceanSpectrumReused,"wave phase invalidated the wrong field");
+        auto shifted=nativePerspectiveView({3,2,0},{3,0,-3.5f},.55f,1.6f,.04f,100.f);
+        shifted.sunDirection=view.sunDirection;
+        const auto moved=second.render(scene,shifted);
+        require(moved.skyRadianceReused&&!moved.oceanSpectrumReused,"wave origin not tracked independently");
+        scene=occluder();
+        view=nativePerspectiveView({0,0,0},{0,0,-1},1.1f,1.6f,.04f,6000.f);
+        view.layer=NativeVoxelLayer::Direct;
+        view.sunDirection={0,.8f,.6f};
+        view.sunlight={1,1,1};
+        view.sunlightBeforeClouds=view.sunlight;
+        for(int i=0;i<6;++i) {
+            auto field=std::make_shared<NativeCloudView>();
+            field->objects.push_back({{.125f*i,405,-303.75f,.35f},{64,38,55,154},{1,0,.27f,.31f},0,1});
+            view.clouds=field;
+            scene.timeSeconds=i/30.;
+            first.enqueue(scene,view);
+            second.enqueue(scene,view);
+            auto source=first.collect(),copy=second.collect();
+            require(source.cloudShadowTilesUpdated>0&&!source.cloudShadowReused&&copy.cloudShadowReused&&
+                !copy.cloudShadowTilesUpdated&&source.rgba==copy.rgba,"cloud shadow product mismatch");
+            require(!source.opticalTableUploadBytes&&!copy.opticalTableUploadBytes,"optical tables re-uploaded");
+        }
+        auto field=std::make_shared<PublishedCloudVolume>();
+        field->size={21,17,19};
+        field->origin={-1250,150,-2280};
+        field->cellMetres=120.f;
+        field->liquidMin=field->origin;
+        field->liquidMax={1270,2190,0};
+        field->liquidKgM3.assign(21*17*19,.00013f);
+        for(int i=0;i<3;++i) {
+            if(i==1)view.sunDirection={.6f,.8f,0};
+            if(i==2) {
+                field=std::make_shared<PublishedCloudVolume>(*field);
+                // Unhashed input with unchanged external revision.
+                field->liquidKgM3[3000]=.0003f;
+            }
+            view.publishedCloud=field;
+            first.enqueue(scene,view);
+            second.enqueue(scene,view);
+            auto source=first.collect(),copy=second.collect();
+            require(source.cloudDensityReused==(i==1)&&copy.cloudDensityReused,
+                    "published density key ignored liquid data or depended on sun direction");
+            require(!source.cloudOpticsReused&&copy.cloudOpticsReused&&source.rgba==copy.rgba,
+                    "published lighting was stale or recomputed");
+            require(!source.cloudShadowReused&&copy.cloudShadowReused,"published ground shadow was stale");
+        }
+        std::cout<<first.deviceName()<<" shared optical tables, density, lighting, deep shadows, sky + spectrum bytes="<<hit.computedResidentBytes
+            <<" budget="<<hit.computedBudgetBytes<<" identical RGBA, depth, motion and IDs, selective refresh OK\n";
+        return 0;
+    }
     // Exercise the full 64-slot atlas before another viewport splits
     // the per-device page budget. Low-memory devices still use the cap.
     verifyCloudGuideEdges();

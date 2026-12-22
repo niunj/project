@@ -27,7 +27,7 @@ void writeVisibleCameraUniform(float* ubo, const SensorProfile& profile) {
 }
 Camera::Camera(Trace& t,const GpuSensorSpec& spec,bool preview):trace(t),
     params(t.scene.context.host,400,true,true),env(t.scene.context.host,32,true,true),
-    band(t.scene.context.host,3984*4,true,true),view(t.scene.context.host,112,true,true),
+    band(t.scene.context.host,4084*4,true,true),view(t.scene.context.host,112,true,true),
     radiance(t.scene.context.host,t.size),lut(t.scene.context.host,{512,1},VK_FORMAT_R32_SFLOAT),
     sky(t.scene.context.host,preview?VkExtent2D{256,128}:VkExtent2D{1,1},
         preview&&spec.profile.band.type==BandType::TV?VK_FORMAT_R32G32B32A32_SFLOAT:VK_FORMAT_R32_SFLOAT),focal(t.scene.context.host,t.size),
@@ -152,6 +152,7 @@ void Camera::setEnv(const EnvAnswer& env) {
     data[86] = 4.0f;
     data[89] = float(env.cloud_coverage);
     data[92] = float(env.thermal_local_hour);
+    std::copy(env.spectral_path.begin(),env.spectral_path.end(),data+3984);
     data[93] = float(env.thermal_air_delta_k);
     data[94] = float(env.thermal_wetness);
     data[95] = float(env.thermal_scene_seconds);
@@ -176,6 +177,9 @@ void Camera::setSensorView(const glm::dmat4& projection,const glm::dmat4& matrix
     const glm::mat4 vp(projection*matrix);
     std::memcpy(p,&vp,sizeof(vp));
     p[16]=nearZ;p[17]=farZ;p[18]=std::tan(glm::radians(fov)*.5);p[19]=aspect;
+    // The optics pass reads the projection from SensorUBO, while the
+    // detector has a separate view buffer with its own noise seed.
+    std::copy_n(p,20,params.mapped<float>());
     p[24]=eye.x;p[25]=eye.y;p[26]=eye.z;p[27]=1;
 }
 void Camera::record(VkCommandBuffer cb,ProductStage stage,bool next,bool readout,VkQueryPool timings) {

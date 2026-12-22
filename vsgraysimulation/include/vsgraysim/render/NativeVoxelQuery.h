@@ -16,6 +16,7 @@ struct NativeVoxelQuerySection {
     std::string_view object;
     NativeVec3 normal{0.f,1.f,0.f};
     float distance=0.f; // Retain dot(object-local point, normal) >= distance.
+    bool occupancy=false; // Match NativeVoxelSection on the displayed grid.
 };
 
 struct NativeVoxelQueryHit {
@@ -25,6 +26,11 @@ struct NativeVoxelQueryHit {
     float distance=0.f;
     bool cap=false;
 };
+
+// Local axis-aligned contiguous occupancy through a picked cell, in grid
+// metres. Voids terminate a run. This is not sub-voxel wall thickness.
+std::optional<NativeVec3> nativeOccupiedSpan(const NativeSolidInstance&,
+    std::array<uint32_t,3> coordinate);
 
 // Display-side picking uses the published render contours and surface layers.
 // Norm of direction must be one for returned distances to be in metres.

@@ -82,7 +82,10 @@ int main(int argc,char** argv) try {
         for(size_t i=0;i<color.rgba.size();i+=4)image.write(reinterpret_cast<const char*>(&color.rgba[i]),3);
         check(bool(image),"write frame");
     } else {
+        rejects([&]{viewport.setMaxFramesInFlight(0);});
+        rejects([&]{viewport.setMaxFramesInFlight(3);});
         check(!viewport.poll()&&viewport.submit(world),"initial submit");
+        rejects([&]{viewport.setMaxFramesInFlight(1);});
         world.edit(R"([{"kind":"place","object":"block","position_m":[65,0,0]}])",color.version.revision);
         check(!world.raycast({4,4,22},{0,0,-1},30),"edit did not move block");
         auto hit=viewport.pick(color.serial,{.5,.5});
@@ -90,6 +93,7 @@ int main(int argc,char** argv) try {
               "pick used current state instead of displayed snapshot");
         check(viewport.submit(world)&&!viewport.submit(world),"bounded queue");
         rejects([&]{viewport.configure("");});
+        rejects([&]{viewport.setRenderScale(.75f);});
         rejects([&]{viewport.render(world);});
         auto collect=[&] {
             const auto limit=std::chrono::steady_clock::now()+std::chrono::seconds(60);
@@ -111,6 +115,10 @@ int main(int argc,char** argv) try {
         check(!viewport.business(previous.serial),"stale business data");
         check(viewport.pick(next.serial,{.5,.5}).status==engine::PickResult::Status::Miss,"stale visible geometry");
         check(viewport.pick(color.serial,{.5,.5}).status==engine::PickResult::Status::Expired,"expired frame reused");
+        viewport.setMaxFramesInFlight(1);
+        check(viewport.submit(world)&&!viewport.submit(world),"interactive queue must reject a second ticket");
+        check(collect().serial==next.serial+1,"interactive delivery");
+        viewport.setMaxFramesInFlight(2);
     }
     return 0;
 } catch(const std::exception& e) {

@@ -1,4 +1,6 @@
 #include "display/FlightPanel.h"
+#include "display/PlatformInstruments.h"
+#include <fstream>
 #include "base/ThemeManager.h"
 #include "vsgraysim/broker/BrokerNet.h"
 #include <QApplication>
@@ -31,6 +33,39 @@ nlohmann::json telemetry(uint32_t id=77){
 }
 FlightControlCommand nextCommand(BrokerNet& net){FlightControlCommand c;require(net.pollFlightControl(&c),"UI action did not enqueue a flight command");return c;}
 void applied(BrokerNet& net,const FlightControlCommand& c){auto r=flightResult(c,"applied","applied");r.revision=17;r.sim_time=2.5;net.completeFlightControl(r);}
+void manualInstruments(){
+    PlatformInstruments strip;
+    strip.setSummaryMode(true);strip.resize(930,142);strip.show();
+    auto test=[&](nlohmann::json p){
+        auto& fc=p.at("flight_control");
+        const bool sea=p.at("model_id")=="cg57";
+        strip.setTelemetry(p,true);
+        const auto current=strip.grab().toImage();
+        if(const auto dir=qEnvironmentVariable("VSIM_TEST_INSTRUMENT_DIR");!dir.isEmpty())
+            require(current.save(dir+(sea?"/qt-ship.png":"/qt-wing.png")),"instrument capture failed");
+        fc["actual"][sea?"shaft_rpm":"motor_rpm"]=0.;
+        strip.setTelemetry(p,true);
+        require(current!=strip.grab().toImage(),"instrument did not react to actual RPM");
+        fc["sample_tick"]=0;
+        strip.setTelemetry(p,true);
+        const auto stale=strip.grab().toImage();
+        fc["actual"][sea?"shaft_rpm":"motor_rpm"]=140.;
+        strip.setTelemetry(p,true);
+        require(stale==strip.grab().toImage(),"previous-tick actual still visible");
+    };
+    if(const auto dir=qEnvironmentVariable("VSIM_TEST_INSTRUMENT_DIR");!dir.isEmpty()){
+        std::ifstream input((dir+"/manual-state.json").toStdString());
+        nlohmann::json samples;input>>samples;
+        require(samples.size()==2,"manual fixtures missing");
+        for(const auto& p:samples)test(p);
+    }else for(bool sea:{false,true}){
+        auto p=telemetry();
+        p["model_id"]=sea?"cg57":"skywalker-x8";p["time"]={{"tick",25}};
+        p["flight_control"]={{"mode","manual_model"},{"sample_tick",25},
+            {"actual",{{"motor_rpm",5400.},{"shaft_rpm",63.}}}};
+        test(p);
+    }
+}
 void cockpitContract(){
     auto& net=BrokerNet::instance();net.stop();BrokerNet::Config config;config.enabled=false;net.startSimRole(config);
     SimDataBroker::instance().serverOnline(true);net.setSimMeta("cockpit_fixture",2.5,20,false);net.setFlightControlAvailable(true);
@@ -103,5 +138,5 @@ int main(int argc,char** argv){
     if(qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))qputenv("QT_QPA_PLATFORM","offscreen");QApplication app(argc,argv);app.setQuitOnLastWindowClosed(false);
     QTemporaryDir settings;QSettings::setPath(QSettings::NativeFormat,QSettings::UserScope,settings.path());QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,settings.path());
     vsgraysim::ui::ThemeManager::applyDarkTheme(&app);
-    try{cockpitContract();return 0;}catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}
+    try{manualInstruments();cockpitContract();return 0;}catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}
 }

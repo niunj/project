@@ -55,6 +55,7 @@ public:
     double    lastSimTime() const { return last_sim_time_; }
     bool      powered() const { return powered_; }
     bool      active() const { return active_; }
+    void updateAcquisition(const std::string& mode,bool available,std::optional<uint64_t> first);
     bool      hasFrame() const { return has_frame_; }
     bool      connected() const { return connected_; }
     bool      paused() const { return paused_; }
@@ -88,7 +89,7 @@ public:
     void setPowerOff() { setPowered(false); }
 
     /// 雷达工作模式 (SEARCH/TRACK/TWS) 下发给装备; 非雷达通道忽略。
-    bool setRadarMode(int mode_index); ///< Unsupported until a backend mode executor exists.
+    bool setRadarMode(int mode_index); ///< Legacy index interface. Named receiver settings require a service lease.
 
 private:
     std::unique_ptr<engine::IEquipmentBinding> binding_;
@@ -113,6 +114,9 @@ private:
     VisFrame    vis_;
     std::optional<uint64_t> expected_surface_;
     bool waiting_surface_=false;
+    std::string acquisition_;
+    std::optional<uint64_t> first_mode_frame_;
+    bool sample_available_=true;
     bool        has_frame_ = false;
     bool        connected_ = false, paused_ = false;
     bool        bound_remote_ = false;

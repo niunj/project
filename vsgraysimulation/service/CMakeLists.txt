@@ -1,5 +1,5 @@
 add_library(vsgraysim_cloud_publication STATIC LocalCloudField.cpp)
-target_link_libraries(vsgraysim_cloud_publication PRIVATE vsgraysim_native_cloud_solver Qt6::Core)
+target_link_libraries(vsgraysim_cloud_publication PRIVATE vsgraysim_native_cloud_solver vsgraysim::asset_runtime Qt6::Core)
 target_include_directories(vsgraysim_cloud_publication PUBLIC "${PROJECT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/third_party/support/json/include")
 if(BUILD_TESTING)
     add_executable(vsgraysim_cloud_publication_test ../tests/native_cloud_publication.cpp)

@@ -106,6 +106,16 @@ int main(int argc,char** argv) try {
     require(std::abs(object.poseTrack->front().position.y-ground->position.y-250.)<1e-6,"AGL used a different terrain surface");
     require(object.material.at("radar").at("rcs_scale")==1.1&&object.material.at("eps_lwir")==.88,
         "whole target material dropped radar or IR attributes");
+    require(object.sensorMaterials && object.sensorMaterials->palette().size()>3,
+        "deployment lost model-local heat gradients");
+    bool powered=false;
+    object.volume->cells().visitOccupied([&](size_t cell){
+        const auto& local=object.sensorMaterials->at(object.volume->grid().centre(cell));
+        require(local.at("eps_lwir")==.88 && local.at("radar").at("rcs_scale")==1.1,
+            "whole-object paint missed a thermal zone");
+        powered|=local.at("thermal_response").at("source_gain_k").get<double>()>5.;
+    });
+    require(powered,"whole-object paint erased internal heat");
     const auto field=deployed->objects.at(terrain).sensorMaterials;
     const auto patched=field->at({0,origin.y+.5*resolution,0});
     const auto unpatched=field->at({2.5*resolution,origin.y+.5*resolution,0});

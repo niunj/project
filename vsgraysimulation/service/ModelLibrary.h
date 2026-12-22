@@ -8,7 +8,7 @@ namespace vsgraysim::service {
 class ModelLibrary {
 public:
     using Json = nlohmann::json;
-    explicit ModelLibrary(QString root);
+    explicit ModelLibrary(QString root, QString account = {});
     Json list() const;
     Json get(const std::string& id) const;
     Json update(const std::string& id, const Json&);

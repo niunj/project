@@ -125,6 +125,46 @@ NativeGraphImageId NativeFrameGraph::importImage(NativeGraphImage image) {
     return {index};
 }
 
+NativeGraphImageId NativeFrameGraph::computedImage(const compute::Key& key,NativeGraphImage image,
+        const std::function<NativeGraphPass(NativeGraphImageId)>& producer) {
+    constexpr auto sampled=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    constexpr auto stages=VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    if(key.value.empty()||(image.layout!=VK_IMAGE_LAYOUT_UNDEFINED&&image.layout!=sampled))
+        throw std::invalid_argument("invalid computed image identity or layout");
+    const auto sameRange=[](const auto& a,const auto& b) {
+        return a.aspectMask==b.aspectMask&&a.baseArrayLayer==b.baseArrayLayer&&
+            a.layerCount==b.layerCount&&a.baseMipLevel==b.baseMipLevel&&a.levelCount==b.levelCount;
+    };
+    if(auto it=products_.find(key.value);it!=products_.end()){
+        const auto& old=images_[it->second.value];
+        if(old.image!=image.image||!sameRange(old.range,image.range)||old.layout!=image.layout)
+            throw std::invalid_argument("conflicting computed image bindings");
+        return it->second;
+    }
+    const auto id=importImage(image);
+    auto count=passes_.size();
+    try {
+        if(image.layout==VK_IMAGE_LAYOUT_UNDEFINED){
+            if(!producer)throw std::invalid_argument("missing computed image producer");
+            auto pass=producer(id);
+            if(!pass.commands||pass.queue!=NativeGraphQueue::Graphics||
+               std::none_of(pass.images.begin(),pass.images.end(),[&](const auto& use){
+                    return use.image.value==id.value&&use.mode==NativeGraphAccess::Write&&
+                        (!use.range.aspectMask||sameRange(use.range,image.range));
+               }))throw std::invalid_argument("computed image requires a full graphics-queue write");
+            addPass(std::move(pass));
+            // Include both stages even if the first frame only has one consumer.
+            addPass({"publish computed image",{{id,{},stages,VK_ACCESS_SHADER_READ_BIT,sampled}}});
+        }
+        products_.emplace(key.value,id);
+    } catch(...) {
+        passes_.resize(count);
+        images_.pop_back();
+        throw;
+    }
+    return id;
+}
+
 NativeGraphPoolId NativeFrameGraph::transientPool(std::span<const NativeGraphImage> storage) {
     if(storage.empty())throw std::invalid_argument("empty transient image pool");
     const auto r=storage.front().range;
@@ -160,6 +200,12 @@ NativeGraphBufferId NativeFrameGraph::importBuffer(NativeGraphBuffer buffer) {
 }
 
 NativeGraphPassId NativeFrameGraph::addPass(NativeGraphPass pass) {
+    for(const auto& use:pass.images){
+        if(use.mode==NativeGraphAccess::Read&&use.layout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL&&
+           (use.finalLayout==VK_IMAGE_LAYOUT_UNDEFINED||use.finalLayout==use.layout))continue;
+        for(const auto& product:products_)
+            if(product.second.value==use.image.value)throw std::invalid_argument("computed image is immutable");
+    }
     if(pass.name.empty())throw std::invalid_argument("frame graph pass has no name");
     const auto index=static_cast<uint32_t>(passes_.size());
     passes_.push_back(std::move(pass));

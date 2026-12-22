@@ -1,8 +1,14 @@
 #include <vsgraysim/engine/Equipment.h>
 #include "ControlWorkbench.h"
+#include "StationSettings.h"
 #include "EquipmentViewProcesses.h"
 #include "ScrollableImageView.h"
 #include "FlightPanel.h"
+#include "base/PlatformPresentation.h"
+#include "../SimulationWorkerClient.h"
+#include <QDoubleSpinBox>
+#include <cmath>
+#include <QHBoxLayout>
 #include "EarthPanel.h"
 #include "AircraftCockpitPanel.h"
 #include "vsgraysim/broker/BrokerNet.h"
@@ -75,9 +81,43 @@ ControlWorkbench::ControlWorkbench(const QString& mode,const QStringList& forced
         if(WorkspaceProfile::parse(settings.value("profile").toByteArray(),saved,error)) layout_=saved;
     }
     if(separate_views_){views_=std::make_unique<EquipmentViewProcesses>(this);layout_.id="assembly";layout_.title=tr("总显控装订");layout_.dock_state.clear();layout_.panels={{"earth","earth",tr("地球三维态势"),0,"left"},{"links","links",tr("装备与显示进程"),0,"bottom"},{"events","events",tr("操作事件"),0,"bottom"}};setWindowTitle(tr("总显控装订 — 在线平台、装备与地球三维"));}
-    if(equipment_view_){layout_.dock_state.clear();layout_.panels.erase(std::remove_if(layout_.panels.begin(),layout_.panels.end(),[](const auto& p){return p.kind=="earth"||p.kind=="cockpit"||p.kind=="flight";}),layout_.panels.end());if(mode=="sar"){layout_.id="sar";layout_.title=tr("SAR 显控");layout_.panels={{"sar","sar",tr("SAR 显控"),0,"left"},{"links","links",tr("装备链接"),0,"bottom"}};}setWindowTitle(tr("装备显示子进程 — %1").arg(forced.join(",")));}
-    buildBaseStatusBar(); buildBaseMenuBar(); buildBaseToolBar(); buildAssembleUi(); rebuildWorkspace();
-    if(equipment_view_){preset_->setEnabled(false);if(auto* dock=findChild<QDockWidget*>("equipment_binding"))dock->hide();}
+    if(equipment_view_) {
+        if(mode=="sar") {
+            layout_.id="sar"; layout_.title=tr("SAR 显控");
+            layout_.panels={{"sar","sar",layout_.title,0,"left"}};
+        }
+        // Only the equipment child owns this subscription. No duplicate globe or link table.
+        layout_.panels.resize(1);
+        layout_.panels.front().equipment_id=forced.value(0).toUInt();
+    } else if(platform_console_) {
+        std::erase_if(layout_.panels,[](const auto& panel){return panel.kind!="cockpit";});
+    }
+    if(!equipment_view_&&!platform_console_) buildBaseStatusBar();
+    buildBaseMenuBar(); buildBaseToolBar(); buildAssembleUi(); rebuildWorkspace();
+    if(equipment_view_ || platform_console_) {
+        for(auto* bar:findChildren<QToolBar*>(QString(),Qt::FindDirectChildrenOnly))bar->hide();
+        menuBar()->hide();
+        auto* binding=findChild<QDockWidget*>("equipment_binding");
+        binding->hide();
+        if(equipment_view_) {
+            device_power_=new QPushButton(tr("等待连接"),this);
+            device_power_->setObjectName("devicePower");
+            device_power_->setEnabled(false);
+            statusBar()->addPermanentWidget(device_power_);
+            connect(device_power_,&QPushButton::clicked,this,[this]{
+                if(sessions_.size()!=1)return;
+                auto& session=*sessions_.front();
+                if(!session.connected()||session.powerRequestPending())return;
+                session.setPowered(!session.powered());
+                statusBar()->showMessage(session.lastControlStatus(),3500);
+                updateSessions();
+            });
+        } else {
+            auto* connectButton=new QPushButton(tr("装备连接"),this);
+            statusBar()->addPermanentWidget(connectButton);
+            connect(connectButton,&QPushButton::clicked,binding,[binding]{binding->setVisible(!binding->isVisible());});
+        }
+    }
     resetCameraAction()->setVisible(false); // this workbench has no navigation camera
     timer_=new QTimer(this); connect(timer_,&QTimer::timeout,this,&ControlWorkbench::onTick); timer_->start(50);
     refresh_elapsed_.start();
@@ -85,7 +125,7 @@ ControlWorkbench::ControlWorkbench(const QString& mode,const QStringList& forced
 }
 ControlWorkbench::~ControlWorkbench() {
     timer_->stop();
-    if(connect_remote_&&!separate_views_&&!equipment_view_) { QSettings s("vsgraysim","DisplayWorkspace");s.setValue("profile",workspaceProfile().serialize()); }
+    if(connect_remote_&&!separate_views_&&!equipment_view_&&!platform_console_) { QSettings s("vsgraysim","DisplayWorkspace");s.setValue("profile",workspaceProfile().serialize()); }
     disconnectEquipment();
 }
 nlohmann::json ControlWorkbench::connectionStatus() const {
@@ -95,6 +135,166 @@ nlohmann::json ControlWorkbench::connectionStatus() const {
     for(const auto& b:bindings_){auto values=b.panel->property("processingSamples").toList();if(values.empty())continue;std::vector<double> sorted;for(const auto& value:values)sorted.push_back(value.toDouble());std::sort(sorted.begin(),sorted.end());out["processing"].push_back({{"panel",b.spec.id.toStdString()},{"samples",sorted.size()},{"p50_ms",sorted[(sorted.size()-1)/2]},{"p95_ms",sorted[size_t((sorted.size()-1)*.95)]},{"off_gui",b.panel->property("processingOffGui").toBool()},{"frame_id",b.panel->property("processedFrameId").toULongLong()},{"sim_time",b.panel->property("processedSimTime").toDouble()},{"coalesced",b.panel->property("coalescedDisplayInputs").toULongLong()}});}
     out["render_2d"]=nlohmann::json::array();for(auto* image:findChildren<ScrollableImageView*>()){const auto values=image->property("paintSamples").toList();if(values.empty())continue;std::vector<double> sorted;for(const auto& value:values)sorted.push_back(value.toDouble());std::sort(sorted.begin(),sorted.end());out["render_2d"].push_back({{"samples",sorted.size()},{"p50_ms",sorted[(sorted.size()-1)/2]},{"p95_ms",sorted[size_t((sorted.size()-1)*.95)]},{"width",image->width()},{"height",image->height()}});}return out;
 }
+void ControlWorkbench::connectEquipmentService(const QUrl& origin,const QString& run,const QString& generation,uint32_t id) {
+    if(!equipment_view_||!id||generation.isEmpty())return;
+    auto* client=new SimulationWorkerClient(this);
+    auto* group=new QWidget(this);
+    auto* layout=new QHBoxLayout(group);
+    layout->setContentsMargins(0,0,0,0);layout->setSpacing(4);
+    auto* status=new QLabel(group);
+    status->setTextFormat(Qt::PlainText);
+    layout->addWidget(status);
+    auto* timer=new QTimer(group);
+    for(const auto& mode:QStringList{"standby","single","continuous"}){
+        auto* button=new QPushButton(group);
+        button->setObjectName("mode_"+mode);button->setCheckable(true);
+        layout->addWidget(button);
+        connect(button,&QPushButton::clicked,group,[=,this]{
+            button->setChecked(!button->isChecked()); // Only a confirmed mode changes the indicator.
+            if(client->commandPending()||sessions_.size()!=1||sessions_.front()->equipmentId()!=id||
+               expected_scene_!=BrokerNet::instance().lastSimMeta().scene_session_id)return;
+            group->setEnabled(false);
+            status->setText(tr("等待确认"));
+            client->setAcquisition(id,mode);
+        });
+    }
+    auto* receiver=new StationSettings(group,client,true);
+    layout->addWidget(receiver);
+    statusBar()->addPermanentWidget(group);
+    group->hide();
+    client->serviceNotice=[this,id](const QString& notice){
+        statusBar()->showMessage(tr("装备 #%1 · %2").arg(id).arg(notice),3500);
+    };
+    connect(timer,&QTimer::timeout,group,[=,this]{
+        client->poll();
+        const auto& state=client->status();
+        if(!state.contains("equipment")||sessions_.size()!=1||sessions_.front()->equipmentId()!=id||
+           expected_scene_!=BrokerNet::instance().lastSimMeta().scene_session_id){
+            group->hide();return;
+        }
+        for(const auto& unit:state["equipment"]){
+            if(unit.value("id",0u)!=id||!unit.contains("acquisition"))continue;
+            const auto mode=unit.at("acquisition").get<std::string>();
+            const bool radar=unit.value("kind","")=="radar"||unit.value("kind","")=="sar";
+            const bool stopped=unit.value("task_policy","")=="stopped";
+            const bool permitted=unit.value("can_operate",false);
+            const auto first=unit.contains("first_mode_frame")?std::optional<uint64_t>{unit.at("first_mode_frame").get<uint64_t>()}:std::nullopt;
+            sessions_.front()->updateAcquisition(mode,!stopped&&unit.value("sample_available",false),first);
+            group->show();
+            group->setProperty("actualMode",QString::fromStdString(mode));
+            group->setObjectName("station_acquisition");
+            group->setToolTip(tr("平台 #%1 · 装备 #%2 · 生效步 %3 · 模式序号 %4")
+                .arg(unit.value("platform_id",0u)).arg(id).arg(QString::fromStdString(unit.value("mode_tick",""))).arg(unit.value("mode_revision",0u)));
+            group->setEnabled(!client->commandPending()&&sessions_.front()->connected()&&unit.value("powered",false)&&!stopped);
+            status->setText(stopped?tr("任务已停用"):!permitted?tr("只读"):client->commandPending()?tr("等待确认"):
+                mode=="held"?tr("单帧保持"):mode=="single"?tr("采集中"):QString{});
+            for(auto* b:group->findChildren<QPushButton*>()){
+                if(!b->objectName().startsWith("mode_"))continue;
+                const auto choice=b->objectName().mid(5);
+                b->setVisible(permitted);
+                b->setText(choice=="standby"?tr("待机"):choice=="single"?(radar?tr("单次采集"):tr("单帧")):
+                           radar?tr("连续采集"):tr("连续成像"));
+                b->setChecked(choice.toStdString()==mode);
+                b->setEnabled(!b->isChecked());
+            }
+            receiver->bind(permitted?id:0,unit);
+            if(device_power_)device_power_->setVisible(permitted);
+            return;
+        }
+        group->hide();
+    });
+    client->connectEquipmentControls(origin,run,generation);
+    timer->start(200);
+}
+
+void ControlWorkbench::connectPlatformService(const QUrl& origin,const QString& run,const QString& generation) {
+    if(!platform_console_||cockpit_panels_.empty()||generation.isEmpty())return;
+    auto* panel=cockpit_panels_.front().panel;
+    auto* controls=panel->controls();
+    auto* row=controls->findChild<QHBoxLayout*>("cockpit_control_row");
+    if(!row)return;
+    auto* client=new SimulationWorkerClient(panel);
+    auto* editor=new QWidget(controls);
+    auto* fields=new QHBoxLayout(editor);
+    fields->setContentsMargins(0,0,0,0);
+    auto* course=new QDoubleSpinBox(editor);
+    course->setObjectName("station_heading");
+    course->setDecimals(1);course->setRange(0,359.9);course->setWrapping(true);
+    course->setPrefix(tr("航向指令 "));course->setSuffix("°");
+    auto* speed=new QDoubleSpinBox(editor);
+    speed->setObjectName("station_speed");speed->setDecimals(2);
+    speed->setPrefix(tr("地速 "));speed->setSuffix(" m/s");
+    auto* climb=new QDoubleSpinBox(editor);
+    climb->setObjectName("station_climb");climb->setDecimals(2);climb->setSingleStep(.5);
+    climb->setPrefix(tr("升降率 "));climb->setSuffix(" m/s");
+    auto* preset=new QPushButton(editor);
+    preset->setObjectName("station_preset");
+    connect(preset,&QPushButton::clicked,editor,[=]{
+        if(climb->isVisible())climb->setValue(0.);
+        else speed->setValue(0.);
+    });
+    auto* send=new QPushButton(tr("下达"),editor);
+    send->setObjectName("station_apply");
+    fields->addWidget(course);fields->addWidget(speed);fields->addWidget(climb);fields->addWidget(preset);fields->addWidget(send);
+    auto* drive=new StationSettings(editor,client,false);
+    fields->addWidget(drive);
+    row->addWidget(editor);
+    editor->hide();
+    auto* feedback=panel->findChild<QLabel*>("cockpit_command_status");
+    const auto selected=[this,controls]()->uint32_t{
+        if(!controls->telemetryFresh()||expected_scene_!=BrokerNet::instance().lastSimMeta().scene_session_id)return 0;
+        const auto sample=controls->selectedTelemetry();
+        if(!sample.contains("heading_deg")||!sample["heading_deg"].is_number()||
+           !sample.contains("speed")||!sample["speed"].is_number())return 0;
+        return sample.value("platform_id",0u);
+    };
+    client->serviceNotice=[this,send](const QString& notice){
+        statusBar()->showMessage(tr("平台 #%1 · %2").arg(send->property("submitted").toUInt()).arg(notice),5000);
+    };
+    connect(send,&QPushButton::clicked,editor,[=]{
+        const auto id=selected();
+        if(!id||id!=editor->property("platform").toUInt()||client->commandPending())return;
+        send->setProperty("submitted",id);
+        editor->setDisabled(true);
+        client->setCourse(id,course->value(),speed->value()/speed->property("unitScale").toDouble(),
+                          climb->isVisible()?std::optional<double>{climb->value()}:std::nullopt);
+    });
+    auto* timer=new QTimer(panel);
+    connect(timer,&QTimer::timeout,panel,[=]{
+        client->poll();
+        const auto& status=client->status();
+        const auto id=selected();
+        const auto key=std::to_string(id);
+        const bool allowed=id&&status.contains("prescribed_controls")&&status.at("prescribed_controls").contains(key)&&
+            status["prescribed_controls"][key].contains("max_speed_mps")&&status["prescribed_controls"][key]["max_speed_mps"].is_number();
+        editor->setVisible(allowed);
+        if(feedback)feedback->setVisible(!allowed);
+        if(!allowed){drive->bind(0,{});editor->setProperty("platform",0u);return;}
+        editor->setEnabled(!client->commandPending());
+        const auto& caps=status.at("prescribed_controls").at(key);
+        drive->bind(id,caps);
+        const bool sea=platformDomain(controls->selectedTelemetry())==PlatformDomain::Sea;
+        const auto factor=sea?3600./1852.:1.;
+        const auto limit=caps.value("max_climb_mps",0.);
+        speed->setProperty("unitScale",factor);
+        speed->setMaximum(std::floor(caps.at("max_speed_mps").get<double>()*factor*100.)/100.);
+        speed->setPrefix(sea?tr("对地航速 "):tr("地速 "));speed->setSuffix(sea?" kt":" m/s");
+        climb->setVisible(limit>0);climb->setRange(-limit,limit);
+        preset->setVisible(sea||limit>0);preset->setText(sea?tr("停车预置"):tr("平飞预置"));
+        editor->setToolTip(tr("平台 #%1 · 预设运动指令，点击下达后生效。实际值见下方仪表。").arg(id));
+        if(editor->property("platform").toUInt()!=id){
+            const auto sample=controls->selectedTelemetry();
+            editor->setProperty("platform",id);
+            course->setValue(std::fmod(std::round(sample.at("heading_deg").get<double>()*10.)/10.+360.,360.));
+            speed->setValue(sample.at("speed").get<double>()*factor);
+            if(limit>0&&sample.contains("velocity")&&sample["velocity"].size()>=2)
+                climb->setValue(sample["velocity"].at(1).get<double>());
+        }
+    });
+    client->connectPlatformControls(origin,run,generation);
+    timer->start(400);
+}
+
 void ControlWorkbench::openPlatformConsole(const QString& mode,uint32_t platform){
     if(!views_)return;
     const auto meta=BrokerNet::instance().lastSimMeta();
@@ -150,6 +350,18 @@ void ControlWorkbench::buildAssembleUi() {
     });
     auto* row=new QHBoxLayout;auto* refresh=new QPushButton(tr("发现装备"));auto* bind=new QPushButton(tr("连接所选"));bind->setObjectName("bind_equipment");row->addWidget(refresh);row->addWidget(bind);v->addLayout(row);
     connect(refresh,&QPushButton::clicked,this,[this]{if(connect_remote_)BrokerNet::instance().pullSnapshot(150);buildSelectTree();});connect(bind,&QPushButton::clicked,this,&ControlWorkbench::onBindRequested);
+    if(separate_views_){
+        auto* openPlatform=new QPushButton(tr("打开平台操作台"),root);
+        openPlatform->setObjectName("openPlatformConsole");
+        v->addWidget(openPlatform);
+        connect(openPlatform,&QPushButton::clicked,this,[this]{
+            auto* row=tree_select_->currentItem();
+            if(row&&row->parent())row=row->parent();
+            const auto id=row?row->data(0,Qt::UserRole).toUInt():0;
+            if(!id){statusBar()->showMessage(tr("请先选择一台在线平台"),3000);return;}
+            openPlatformConsole("aircraft",id);
+        });
+    }
     auto* disconnect=new QPushButton(tr("断开全部装备"));v->addWidget(disconnect);
     connect(disconnect,&QPushButton::clicked,this,[this]{disconnectEquipment();updateSessions();logEvent(tr("已断开全部装备"));});
     dock->setWidget(root);addDockWidget(Qt::LeftDockWidgetArea,dock);
@@ -204,6 +416,7 @@ void ControlWorkbench::rebuildWorkspace() {
         dock->setProperty("workspacePrimary",spec.kind!="links" && spec.kind!="events");
         if(spec.kind=="cockpit"){auto* panel=new AircraftCockpitPanel(dock);QString error;if(layout_.cockpit_profile!="config/cockpits/f16c.json"&&!panel->loadCockpitProfile(layout_.cockpit_profile,error))logEvent(tr("机型面板加载失败：%1").arg(error));panel->payloadConnectionRequested=[this]{buildSelectTree();if(auto* binding=findChild<QDockWidget*>("equipment_binding")){binding->show();binding->raise();}};
             panel->payloadPowerRequested=[this,panel](uint32_t id){const auto platform=panel->controls()->selectedTelemetry().value("platform_id",uint32_t(0));for(const auto& e:selected_equip_)if(e.equipment_id==id&&e.platform_id==platform)for(auto& session:sessions_)if(session->equipmentId()==id&&session->connected()&&!session->powerRequestPending()){session->setPowered(!session->powered());logEvent(session->lastControlStatus());return;}};
+            if(platform_console_)panel->showSituationInstruments();
             cockpit_panels_.push_back({panel,spec.equipment_id});content=panel;}
         else if(spec.kind=="flight"){auto* panel=new FlightPanel(dock);flight_panels_.push_back({panel,spec.equipment_id});content=panel;}
         else if(spec.kind=="earth"){auto* panel=new EarthPanel(dock);earth_panels_.push_back({panel,spec.equipment_id});content=panel;}
@@ -215,8 +428,13 @@ void ControlWorkbench::rebuildWorkspace() {
             auto* source=new QComboBox(box);source->setObjectName("source_"+spec.id);source->addItem(tr("自动选择同类设备"),0u);
             for(const auto& e:selected_equip_)if(e.type==panelType(spec.kind))source->addItem(QString("%1 #%2").arg(QString::fromStdString(e.name)).arg(e.equipment_id),e.equipment_id);
             if(spec.equipment_id&&source->findData(spec.equipment_id)<0)source->addItem(tr("等待设备 #%1").arg(spec.equipment_id),spec.equipment_id);source->setCurrentIndex(std::max(0,source->findData(spec.equipment_id)));v->addWidget(source);
+            if(equipment_view_){label->hide();source->hide();}
             auto panel=createPanelFor(panelType(spec.kind),box);
             if(panel){auto* ptr=panel.release();v->addWidget(ptr,1);bindings_.push_back({spec,ptr});connect(source,&QComboBox::activated,this,[this,source,id=spec.id,label](int index){const auto equipment=source->itemData(index).toUInt();for(auto& binding:bindings_)if(binding.spec.id==id){binding.spec.equipment_id=equipment;binding.panel->tick(sessionFor(binding.spec));}for(auto& entry:layout_.panels)if(entry.id==id)entry.equipment_id=equipment;label->setText(equipment?tr("绑定设备 #%1").arg(equipment):tr("自动绑定同类设备"));});}content=box;
+        }
+        if((equipment_view_||platform_console_)&&layout_.panels.size()==1){
+            dock->setFeatures(QDockWidget::NoDockWidgetFeatures);
+            dock->setTitleBarWidget(new QWidget(dock));
         }
         dock->setWidget(content);addDockWidget(dockArea(spec.area),dock);panel_docks_.push_back(dock);
         if(spec.area=="bottom"){if(bottom)tabifyDockWidget(bottom,dock);else bottom=dock;}
@@ -269,7 +487,7 @@ void ControlWorkbench::buildSelectTree() {
         const auto id=p["platform_id"].get<uint32_t>();if(!platforms.count(id)){auto* item=new QTreeWidgetItem(tree_select_);item->setText(0,QString::fromStdString(p.value("name",std::string("在线平台")))+tr(" · 无挂载装备"));item->setData(0,Qt::UserRole,id);platforms[id]=item;}
     }
     if(online_equip_.empty()){auto* item=new QTreeWidgetItem(tree_select_);item->setText(0,tr("尚未发现装备"));item->setFlags(Qt::NoItemFlags);}
-    tree_select_->expandAll();state_->setText(online ? tr("仿真已连接 · 请选择装备") : tr("仿真未连接 · 请启动主控并初始化场景"));
+    tree_select_->expandAll();if(!equipment_view_&&!platform_console_)state_->setText(online ? tr("仿真已连接 · 请选择装备") : tr("仿真未连接 · 请启动主控并初始化场景"));
     if(!filter_->text().isEmpty()) {
         const auto filter=filter_->text();filter_->clear();filter_->setText(filter);
     }
@@ -322,7 +540,7 @@ void ControlWorkbench::rebuildForSelection(const std::vector<EquipmentInfo>& equ
         linked_ids_.insert(e.equipment_id);selected_equip_.push_back(e);sessions_.push_back(std::move(session));
     }
     logEvent(tr("已连接 %1 / %2 个装备").arg(sessions_.size()).arg(equip.size()));updateSessions();
-    if(separate_views_)return;
+    if(equipment_view_ || separate_views_)return;
     if(layout_.id=="radar"||layout_.id=="infrared"||layout_.id=="optical"||layout_.id=="sonar"){selectConsole(layout_.id);return;}
     if(layout_.id=="mission" && layout_.dock_state.isEmpty()&&!shared_scene_view_) {
         auto p=WorkspaceProfile::preset("mission");p.panels.clear();
@@ -338,7 +556,24 @@ void ControlWorkbench::rebuildForSelection(const std::vector<EquipmentInfo>& equ
         layout_=p;rebuildWorkspace();
     }
 }
+void ControlWorkbench::showSimulationState(bool online,bool running,double seconds,const std::string& scene) {
+    if(!online){state_->setText(tr("仿真未连接 · 当前画面保留最后测量"));return;}
+    const auto clock=tr("%1  ·  仿真 %2 s").arg(running?tr("运行中"):tr("暂停")).arg(seconds,0,'f',3);
+    if(equipment_view_){
+        const auto device=sessions_.empty()?tr("等待装备 #%1").arg(forced_ids_.value(0)):
+            QString::fromStdString(sessions_.front()->equipmentName());
+        state_->setText(device+"    |    "+clock);
+    }else if(platform_console_)state_->setText(clock);
+    else state_->setText(tr("%1 · %2 · %3 个装备").arg(QString::fromStdString(scene),clock).arg(selected_equip_.size()));
+}
 void ControlWorkbench::updateSessions() {
+    if(device_power_){
+        auto* session=sessions_.size()==1?sessions_.front().get():nullptr;
+        device_power_->setEnabled(session&&session->connected()&&!session->powerRequestPending());
+        device_power_->setText(!session||!session->connected()?tr("离线"):session->powerRequestPending()?tr("等待回报"):
+                               session->powered()?tr("装备关机"):tr("装备开机"));
+        device_power_->setToolTip(session?session->lastControlStatus():QString());
+    }
     if(separate_views_){for(auto* table:link_tables_){table->setHorizontalHeaderLabels({tr("装备 / 平台"),tr("数据类型"),tr("显示 PID / 状态"),tr("后台产品"),tr("链接 / 租约"),tr("显示控制")});table->setRowCount(int(selected_equip_.size()));const auto views=views_->status();for(int row=0;row<int(selected_equip_.size());++row){const auto& e=selected_equip_[row];cell(table,row,0,QString::fromStdString(e.name)+QString(" #%1").arg(e.equipment_id));cell(table,row,1,QString::fromUtf8(sensorTypeName(e.type)));const auto it=std::find_if(views.begin(),views.end(),[&](const auto& v){return v.at("id")==e.equipment_id;});QString process=tr("未打开"),frames=tr("等待子进程");if(it!=views.end()){process=QString("%1 · %2").arg(it->value("pid",int64_t(0))).arg(it->value("process_state",0)==0?tr("已退出"):tr("运行中"));if(it->contains("sessions"))for(const auto& session:it->at("sessions"))frames=QString::number(session.value("frames",uint64_t(0)))+tr(" 帧");}cell(table,row,2,process);cell(table,row,3,frames);cell(table,row,4,BrokerNet::instance().leaseActive(e.equipment_id)?tr("装订有效 · 数据由子进程订阅"):tr("装订失效，请重新连接"));auto* button=qobject_cast<QPushButton*>(table->cellWidget(row,5));if(!button){button=new QPushButton(tr("打开 / 恢复显示"),table);table->setCellWidget(row,5,button);const auto id=e.equipment_id;connect(button,&QPushButton::clicked,this,[this,id]{openEquipmentView(id);});}}}return;}
 
     for(const auto& binding:bindings_)if(auto* source=findChild<QComboBox*>("source_"+binding.spec.id)){
@@ -378,7 +613,7 @@ void ControlWorkbench::onTick() {
         // Power/pause state is part of the measurement display, not the slower
         // discovery refresh. Keep the table and source badge in the same UI tick.
         updateSessions();
-        if(connect_remote_){const auto current=BrokerNet::instance().lastSimMeta();state_->setText(current.online?tr("%1 · %2 · t=%3 s · %4 个装备").arg(QString::fromStdString(current.scene),current.running?tr("运行中"):tr("已暂停")).arg(current.sim_time,0,'f',3).arg(sessions_.size()):tr("仿真未连接 · 当前画面保留最后测量"));}
+        if(connect_remote_){const auto current=BrokerNet::instance().lastSimMeta();showSimulationState(current.online,current.running,current.sim_time,current.scene);}
     };
     if(++ticks_%10){refreshProducts();return;}
     updateSessions();auto meta=BrokerNet::instance().lastSimMeta();
@@ -428,7 +663,7 @@ void ControlWorkbench::onTick() {
     }
     if(connect_remote_)display_surface_revision_=earth.contains("voxel_scene")?earth.at("voxel_scene").at("content_revision").get<uint64_t>():earth.value("surface_revision",uint64_t(0));
     refreshProducts();
-    state_->setText(meta.online ? tr("%1 · %2 · t=%3 s · %4 个装备").arg(QString::fromStdString(meta.scene),meta.running?tr("运行中"):tr("已暂停")).arg(meta.sim_time,0,'f',3).arg(sessions_.size()) : tr("仿真未连接 · 当前画面保留最后测量"));
+    showSimulationState(meta.online,meta.running,meta.sim_time,meta.scene);
     if(connect_remote_ && ticks_%40==0)buildSelectTree();
 }
 void ControlWorkbench::editWorkspace() {

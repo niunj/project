@@ -6,10 +6,10 @@
 #define NATIVE_QUERY_DIRECTORY_BINDING 1
 #define NATIVE_QUERY_CELLS_BINDING 2
 #include "native_voxel_query.glsl"
-#include "native_voxel_light_queries.glsl"
 #include "native_voxel_probe_data.glsl"
 #define NATIVE_VOXEL_REFLECTANCE_NO_TABLE
 #include "native_voxel_reflectance.glsl"
+#include "native_voxel_light_queries.glsl"
 #include "native_voxel_material_footprint.glsl"
 
 layout(local_size_x=8,local_size_y=8) in;
@@ -19,7 +19,12 @@ layout(std430,set=0,binding=4) writeonly buffer SolidLightingField {
     uint visibility[];
 } field;
 
-layout(push_constant) uniform SunRange {float reach;} sun;
+layout(push_constant) uniform SunRange {float reach; float diskRange;} sun;
+
+NativePackedSolidHit solidHitAt(ivec2 pixel,int pitch) {
+    return primary.hits[nativeSolidPrimaryHitIndex(uint(pixel.y*pitch+pixel.x))];
+}
+#include "native_voxel_projected_material.glsl"
 
 void main() {
     uvec2 index=gl_GlobalInvocationID.xy;
@@ -44,23 +49,54 @@ void main() {
         vec3 normal=nativeDecodeSolidNormal(hit.geometricNormal);
         if(dot(normal,ray)>0.0)normal=-normal;
         float size=view.instances[hit.instancePlusOne-1u].originCell.w;
-        float visibility=nativeVoxelSolarVisibility(point,normal,size,view.solarVisibility.xyz,
-            abs(view.solarVisibility.w),sun.reach,distance(point,view.eye.xyz)<60.0);
-        value=1u+uint(round(visibility*4.0));
+        // Full-rate entries have a single consumer which rejects the
+        // geometric back hemisphere. Coarse entries are shared by neighbours.
+        float visibility=0.;
+        if(!full||dot(normal,view.solarVisibility.xyz)>=-1.e-5)
+            visibility=nativeVoxelSolarVisibility(point,normal,size,view.solarVisibility.xyz,
+                abs(view.solarVisibility.w),sun.reach,hit.distance<sun.diskRange);
+        value=1u+uint(round(visibility*nativeVisibilityScale));
         uint pixels=view.frame.x*view.frame.y;
         uint instance=hit.instancePlusOne-1u;
+        if(full&&view.frame.w!=0u&&uint(field.visibility.length())/pixels>=5u+view.frame.w) {
+            // The primary pass already rejects lights outside the tile's
+            // frustum and depth interval. Never read a culled light's slot.
+            uint mask=(1u<<view.frame.w)-1u;
+            if(offset+group<uint(primary.hits.length()))mask&=primary.hits[offset+group].cellIndex;
+            while(mask!=0u) {
+                uint lamp=uint(findLSB(mask));
+                mask&=mask-1u;
+                vec3 v=nativeSolidPointVisibility(view.lights[lamp],point,normal,size,hit.distance<60.);
+                uvec3 q=uvec3(round(clamp(v,0.,1.)*1023.));
+                field.visibility[(5u+lamp)*pixels+pixel.y*view.frame.x+pixel.x]=q.x|(q.y<<10u)|(q.z<<20u);
+            }
+        }
         if(full&&view.instances[instance].flags.y==0u&&field.visibility.length()/5u>=pixels) {
             // Match the resolve UV multiplication, including its FP rounding.
             vec2 uv=(vec2(pixel)+.5)*(1.0/vec2(view.frame.xy));
             vec3 direction=nativeSolidCameraDirection(uv,view.inverseClip,view.eye.xyz);
             SolidCell cell=nativeReadSolidCell(hit.cellIndex);
-            vec4 fit=solidLocalShadingFootprint(cell.rgba,hit.surface,instance,
-                fma(direction,vec3(hit.distance),view.eye.xyz),nativeDecodeSolidNormal(hit.geometricNormal),
-                nativeDecodeSolidNormal(hit.shadingNormal),float(hit.surface&255u)/255.0,
-                nativeSolidSpecularStrength(cell.shadingNormal));
+            NativeSolidHit surface=nativeUnpackSolidHit(hit,view.eye.xyz,direction,view.instances[instance].flags,size,cell.rgba);
+            vec3 eye=unitOr(view.eye.xyz-surface.worldDepth.xyz,-direction);
+            vec3 face=dot(surface.geometryNormal,eye)>=0.?surface.geometryNormal:-surface.geometryNormal;
+            vec3 n=solidVisibleNormal(surface.normalSurface.xyz,face,eye);
+            vec3 orm=unpackUnorm4x8(hit.surface).brg;
+            vec3 paint=surface.base.rgb;
+            float grazing=max(.16,abs(dot(face,eye)));
+            float span=hit.distance*2./(float(view.frame.y)*max(.01,length(vec3(view.clip[0].y,view.clip[1].y,view.clip[2].y))));
+            float projected=((hit.surface>>24u)&contour)!=0u?1.-smoothstep(.50,.85,size*grazing/max(1.e-5,span)):0.;
+            float pitch=length(surface.worldDepth.xyz-view.eye.xyz)*2./(float(min(view.frame.x,view.frame.y))*grazing);
+            float variance=0.;
+            bool textured=(cell.surface&solidColorPatch)!=0u&&view.instances[instance].flags.z!=0u;
+            solidFilterMaterial(ivec2(pixel),ivec2(view.frame.xy),hit,cell,instance,surface,direction,face,eye,
+                pitch,nativeSolidSpecularStrength(cell.shadingNormal),textured,projected,span,0u,paint,orm,n,variance);
+            // No extra image or dispatch. Only encode a paint correction when
+            // the adjacent surfaces actually agreed on an isolated outlier.
             uint address=pixels+4u*(index.y*lattice.x+index.x);
-            for(uint channel=0u;channel<4u;++channel)
-                field.visibility[address+channel]=floatBitsToUint(fit[channel]);
+            field.visibility[address]=nativeEncodeSolidNormal(n);
+            field.visibility[address+1u]=floatBitsToUint(orm.y);
+            field.visibility[address+2u]=floatBitsToUint(variance);
+            field.visibility[address+3u]=all(equal(paint,surface.base.rgb))?0xffffffffu:solidPackPaint(paint);
         }
     }
     field.visibility[index.y*lattice.x+index.x]=value;

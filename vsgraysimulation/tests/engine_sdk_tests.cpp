@@ -1,6 +1,8 @@
 #include <vsgraysim/engine/GpuViewGroup.h>
 #include <vsgraysim/engine/VideoInterop.h>
 #include <fcntl.h>
+#include <chrono>
+#include <thread>
 #include <vsgraysim/adapters/NativeEngine.h>
 #include <vsgraysim/broker/SimDataBroker.h>
 #include <iostream>
@@ -61,6 +63,35 @@ void worlds() {
     auto after=owner->snapshot();
     require(after->revision==before->revision+1&&after->contentRevision==before->contentRevision&&
             after->objects.at("block").volume==before->objects.at("block").volume,"pose rebuilt geometry");
+    {
+        auto view=createView();
+        earth::NativeEarthViewRequest request;
+        request.includeGlobalContext=false;
+        request.snapshot=before;
+        request.camera.eye={6379237,0,0};
+        request.camera.target={6378137,0,0};
+        request.camera.width=800;request.camera.height=600;
+        earth::NativeEarthCamera presented;
+        auto receive=[&] {
+            const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+            do {
+                if(auto frame=view->prepareInteractive(request,presented))return frame->scene.revision;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }while(std::chrono::steady_clock::now()<end);
+            throw std::runtime_error("interactive camera stalled");
+        };
+        const auto first=request.camera;
+        require(!view->prepareInteractive(request,presented),"first camera not dispatched");
+        request.camera.eye[1]+=30.;
+        require(receive()==before->revision&&presented==first,"wrong camera attached to prepared frame");
+        request.snapshot=after;
+        request.camera.eye[1]+=30.;
+        require(receive()==after->revision&&presented==request.camera,"superseded terrain published after edit");
+        require(!view->prepareInteractive(request,presented),"unexpected stale job");
+        view->abandonInteractive();
+        request.camera.eye[1]-=15.;
+        require(receive()==after->revision&&presented==request.camera,"abandoned camera resurfaced");
+    }
     rejected([&]{commitLandscape(*owner,preview);});
     rejected([&]{owner->edit(commands,before->revision);});
     rejected([&]{owner->open({{"checkpoint",Json::object()}});});

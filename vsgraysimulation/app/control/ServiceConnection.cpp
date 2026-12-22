@@ -1,3 +1,4 @@
+#include "../../gui/ServiceSession.h"
 #include "ServiceConnection.h"
 
 #include <QCoreApplication>
@@ -39,6 +40,7 @@ public:
         auto url = origin_;
         url.setPath("/api/v1" + path);
         QNetworkRequest request(url);
+        ::vsgraysim::gui::authorizeServiceSession(request);
         request.setTransferTimeout(2300);
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
         if (!id_.isEmpty()) request.setRawHeader("X-Client-Id", id_);
@@ -82,7 +84,7 @@ ServiceConnection resolveServiceConnection(const QUrl& origin, const QString& ru
         error = QObject::tr("会话 %1 尚未就绪。请在仿真主控中检查运行状态。").arg(run);
         return {};
     }
-    return {directory.canonicalFilePath(), session};
+    return {directory.canonicalFilePath(), session, status.value("generation_id").toString()};
 }
 
 void openServiceDisplay(const QUrl& origin, QWidget* parent) {

@@ -1,0 +1,13 @@
+dialog.account-login {
+  margin:auto; border:1px solid #415d7b; border-radius:16px; background:#122337;
+  color:#f2f7ff; padding:28px; font:16px system-ui,sans-serif; box-shadow:0 12px 72px #01061285
+}
+dialog.account-login::backdrop { background:#060d19b8; backdrop-filter:blur(5px) }
+dialog.account-login form { display:grid; gap:16px; width:min(340px,72vw); margin:0 }
+dialog.account-login strong { font-size:21px }
+dialog.account-login label { color:#b4cade; font-size:14px }
+dialog.account-login input, dialog.account-login button {
+  font:inherit; padding:11px; width:100%; border-radius:8px; box-sizing:border-box
+}
+dialog.account-login input { border:1px solid #50708d; background:#081726; color:white }
+dialog.account-login button { background:#86e3d3; color:#102838; border:none; cursor:pointer }

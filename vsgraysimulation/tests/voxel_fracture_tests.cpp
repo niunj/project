@@ -1,16 +1,26 @@
-#include <vsgraysim/scene_adapter/GeoFrame.h>
-#include <vsgraysim/earth/VoxelSceneDisplay.h>
+#include <vsgraysim/earth/NativeVoxelPublication.h>
 #include <vsgraysim/earth/VoxelScene.h>
 #include <vsgraysim/earth/VoxelSceneSensors.h>
 #include "../src/earth/VoxelTerrain.h"
 #include "../src/earth/VoxelSensorMaterials.h"
-#include <vsg/all.h>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 using namespace vsgraysim::earth;using json=nlohmann::json;
 using vsgraysim::earth::operator*;
 namespace {
 void require(bool b,const char* message){if(!b)throw std::runtime_error(message);}
+// Every fine render page must have the snapshot pose, with exactly the
+// same float conversion as the renderer. Missing pages are not a match.
+bool matchesPose(const vsgraysim::render::NativeVoxelScene& display,const std::string& id,const auto& pose) {
+    bool found=false;
+    for(const auto& draw:display.draws)if(draw.object==id) {
+        found=true;
+        for(int c=0;c<4;c++)for(int r=0;r<4;r++)
+            if(draw.pose[4*c+r]!=float(pose[c][r]))return false;
+    }
+    return found;
+}
 template<class F>void rejects(F f,const char* message){bool rejected=false;try{f();}catch(const std::exception&){rejected=true;}require(rejected,message);}
 json body(const std::string& id,json dimensions,json position,const std::string& motion){return {{"id",id},{"position_m",position},
     {"source",{{"type","box"},{"dimensions",dimensions},{"cell_size_m",1}}},
@@ -57,10 +67,13 @@ void damageDetachAndLand(){
     const auto id=split->journal[0].at("fragments").at(0).get<std::string>();require(split->objects.at(id).body.motion=="dynamic"&&split->objects.at("column").body.motion=="static","anchored and detached pieces have wrong motion modes");
     require(intact->objects.at("column").volume->occupiedCount()==24,"fracture mutated retained geometry");
     rays(*scene,{1,20,1},{0,-1,0});rays(*scene,{1,3,-5},{0,0,1});require(!scene->raycast({1,3,-5},{0,0,1},20),"destroyed support layer retained ghost collision");
-    auto display=makeVoxelSceneDisplay(*split);auto sensors=makeVoxelSceneSensorData(split);
-    for(const auto& instance:sensors.instances)require(simcore::toScene(instance.transform)==display.placements.at(instance.id)->matrix,"display and sensor fragment placements differ");
+    NativeVoxelPublication publication;
+    const auto& display=publication.update(split);auto sensors=makeVoxelSceneSensorData(split);
+    for(const auto& instance:sensors.instances)require(matchesPose(display,instance.id,instance.transform),"display and sensor fragment placements differ");
     scene->advanceTo(.5,32);require(scene->snapshot()->objects.at(id).pose(scene->snapshot()->tick,.02)[3][1]<-.5,"detached fragment did not fall");
-    display.sync(*scene->snapshot());rays(*scene,{1,20,1},{0,-1,0});
+    const auto& falling=publication.update(scene->snapshot());
+    require(matchesPose(falling,id,scene->snapshot()->objects.at(id).pose(scene->snapshot()->tick,.02)),"falling fragment pose was not published");
+    rays(*scene,{1,20,1},{0,-1,0});
     auto resumed=VoxelScene::load(scene->checkpoint());resumed->setPaused(false);scene->advanceTo(2,128);resumed->advanceTo(2,128);
     require(scene->checkpoint()==resumed->checkpoint(),"Bullet checkpoint continuation depends on unsaved contact caches");
     const auto landed=scene->snapshot();const auto& o=landed->objects.at(id);double bottom=1e30;const auto box=o.localBounds();const auto pose=o.pose(landed->tick,.02);
@@ -219,9 +232,10 @@ void impactCrush() {
     require(wreck.volume->centreOfMass().y<intact.volume->centreOfMass().y-.04,
         "the occupied mass did not compact toward the contact");
     require(countWarm(wreck)==countWarm(intact),"impact lost part of the sensor material partition");
-    const auto display=makeVoxelSceneDisplay(*after);
+    NativeVoxelPublication publication;
+    const auto& display=publication.update(after);
     const auto sensors=makeVoxelSceneSensorData(after);
-    require(display.placements.at("cab")->matrix==simcore::toScene(wreck.pose(after->tick,.02))&&
+    require(matchesPose(display,"cab",wreck.pose(after->tick,.02))&&
         sensors.snapshot->contentRevision==after->contentRevision,"deformed surface was not published to both consumers");
     for(int x=-4;x<=4;++x)for(int z=-4;z<=4;++z)
         rays(*scene,{x*.31+.017,5.,z*.31+.063},{0,-1,0});

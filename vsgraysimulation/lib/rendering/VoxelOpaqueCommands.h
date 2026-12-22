@@ -2,6 +2,7 @@
 
 #include <vsgraysim/render/VoxelDrawRange.h>
 #include <span>
+#include <utility>
 
 namespace vsgraysim::render {
 
@@ -18,9 +19,11 @@ struct VoxelOpaqueCommand {
     double depth=0.;
 };
 
+using VoxelPipelineMap=std::array<std::pair<VkPipeline,VkPipeline>,4>;
+
 // Record into the caller's active graphics pass. The host supplies the
 // viewport, attachments, synchronization and lifetime of the handles.
 uint32_t recordVoxelOpaqueCommands(VkCommandBuffer,const DrawMatrix& projection,
-                                  std::span<const VoxelOpaqueCommand>);
+                                  std::span<const VoxelOpaqueCommand>,const VoxelPipelineMap* remap=nullptr);
 
 }

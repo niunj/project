@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "LauncherWindow.h"
+#include "Workspace.h"
 
 #ifndef QT6_PLUGIN_PATH
 #  define QT6_PLUGIN_PATH ""
@@ -75,7 +76,7 @@ int main(int argc, char** argv) {
 
     if (QT6_PLUGIN_PATH[0] != 0)
         qputenv("QT_PLUGIN_PATH", QT6_PLUGIN_PATH);
-    qputenv("QT_QPA_PLATFORM", "xcb");
+    if(qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))qputenv("QT_QPA_PLATFORM", "xcb");
 
     QApplication app(argc, argv);
     app.setApplicationName("vsgraysim_launcher");
@@ -85,7 +86,14 @@ int main(int argc, char** argv) {
     QCommandLineParser parser;
     parser.setApplicationDescription("VSG Multi-spectral Simulation - Process Manager");
     parser.addHelpOption();
+    parser.addOption({"workspace","打开在线工作空间"});
+    parser.addOption({"report-once","输出在线工作空间状态后退出"});
     parser.process(app);
+    if(parser.isSet("workspace")){
+        vsgraysim::gui::Workspace workspace;
+        workspace.show();
+        return app.exec();
+    }
 
     // 日志
     {

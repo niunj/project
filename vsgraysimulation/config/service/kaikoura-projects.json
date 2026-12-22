@@ -1,0 +1,14 @@
+{
+  "format": "vsgraysim-service-projects-v1",
+  "projects": [
+    {
+      "coastal_radar_preview": true,
+      "project_id": "kaikoura",
+      "name": "凯库拉海岸",
+      "area": "Kaikoura",
+      "description": "独立用户工作区 · 航迹与装备仿真",
+      "published_revision_id": "initial",
+      "topic": "config/topics/kaikoura-service.vtopic.json"
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_voxel_world_frame.glsl"
+layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
+layout(rgba16f,set=0,binding=1) uniform writeonly image3D media;
+
+// This is an optical grid only. The solid query keeps its original cell size.
+void main(){
+    if(screenFrame.worldOriginCount.w<.5)return;
+    ivec3 id=ivec3(gl_GlobalInvocationID);
+    vec3 p=screenFrame.worldOriginCount.xyz+(.5*probePitch)*(vec3(id)+.5);
+    float extinction=0.,wall=0.,leaf=0.,strongest=0.;
+    for(int i=0;i<int(screenFrame.worldOriginCount.w);++i){
+        NativeRadiancePatch s=screenFrame.patches[i];
+        vec3 d=p-s.centreRadius.xyz;
+        if(s.axis.w<0.){
+            vec3 q=d/max(vec3(.08),s.axis.xyz);
+            float rho=max(0.,1.-dot(q,q))*s.albedoOpacity.w;
+            extinction+=rho;
+            if(rho>strongest){strongest=rho;leaf=float(i+1);}
+        }else{
+            vec3 n=s.axis.xyz;
+            if(abs(d.y)>s.axis.w+.25*probePitch)continue;
+            float pad=dot(abs(n.xz),vec2(.25*probePitch));
+            if(abs(dot(n,d))<=pad&&abs(dot(vec2(n.z,-n.x),d.xz))<=s.centreRadius.w+pad)
+                wall=float(i+1);
+        }
+    }
+    imageStore(media,id,vec4(wall,extinction,leaf,strongest));
+}

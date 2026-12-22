@@ -1,15 +1,40 @@
 import type { Anchor } from './earth-geo';
 
 export type Platform = {
-  platform_id: number; name: string;
+  time?:{tick:number};
+  flight_control?:{actual?:Station['actual'];input?:Station['actual'];mode?:string;dynamics?:string;sample_tick?:number;command_tick?:number};
+  platform_id: number; name: string; position?:[number,number,number];
+  kind?:string; category?:string; model_id?:string; console?:string; model_state?:string;
+  sim_time?:number; velocity?:[number,number,number]; roll?:number; pitch?:number;
+  surface_motion?:{roll_deg:number;pitch_deg:number;speed_mps:number};
+  submersible_motion?:{depth_m:number;horizontal_speed_mps:number;vertical_speed_mps:number};
+  heading_deg?: number; course_deg?: number; route_state?: 'waiting'|'tracking'|'loiter'|'hold';
   yaw?: number; speed?: number; latitude?: number; longitude?: number; altitude_m?: number;
 };
-export type Equipment = { id: number; name: string; platform_id: number; kind: string; powered: boolean; preview_supported: boolean };
+export function motionText(p: Platform) {
+  const fields: string[] = [];
+  const angle = (v:number) => ((Math.round(v*10)/10+360)%360).toFixed(1)+'°';
+  if (typeof p.heading_deg==='number') fields.push('航向 '+angle(p.heading_deg));
+  else if (typeof p.yaw==='number') fields.push('局部偏航 '+angle(p.yaw));
+  if (typeof p.course_deg==='number') fields.push('航迹角 '+angle(p.course_deg));
+  if (typeof p.speed==='number') fields.push(p.speed.toFixed(2)+' m/s');
+  if (p.route_state) fields.push(({waiting:'待出发',tracking:'沿航迹',loiter:'盘旋',hold:'已到达'})[p.route_state]);
+  return fields.join(' · ');
+}
+export type Station={
+  type:'wing'|'bridge'|'camera'|'radar'; active?:boolean; tick?:number; actual?:Record<string,number|string>;
+  fields:{key:string;label:string;value:string|number;min?:number;max?:number;options?:Record<string,string>}[];
+};
+export type Equipment = { station?:Station; id: number; name: string; platform_id: number; kind: string; powered: boolean;
+  acquisition?:'standby'|'single'|'continuous'|'held'; mode_tick?:string; mode_revision?:number; can_operate?:boolean;
+  task_policy?:string; sample_available?:boolean; preview_supported: boolean };
 export type Surface = {
   platforms: Platform[];
-  prescribed_controls: Record<string, { max_speed_mps: number }>;
+  prescribed_controls: Record<string, { station?:Station; max_speed_mps: number; max_climb_mps?:number; model?:string }>;
 };
 export type Run = {
+  access?:{owner:string; role:'owner'|'pilot'|'observer';revision:number;members?:Record<string,number>;available?:string[]};
+  events?:{seq:number;tick:string;seconds:number;actor:string;kind:string;text:string}[];
   run_id: string; generation_id: string; project_id: string; state: string;
   clock: { tick: string; sim_time_s: number; content_revision: string }; initialized: boolean; error?: string;
   platforms?: Platform[]; equipment?: Equipment[]; geo_anchor?: Anchor;

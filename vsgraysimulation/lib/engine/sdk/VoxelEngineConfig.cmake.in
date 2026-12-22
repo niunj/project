@@ -1,6 +1,6 @@
 @PACKAGE_INIT@
 include("${CMAKE_CURRENT_LIST_DIR}/VoxelEngineTargets.cmake")
-foreach(part World Graphics Simulation Landscape Engine)
+foreach(part World Graphics Simulation Resources Science Landscape ProceduralWorld Engine)
     if(TARGET VoxelEngine::${part})
         set(VoxelEngine_${part}_FOUND TRUE)
     endif()

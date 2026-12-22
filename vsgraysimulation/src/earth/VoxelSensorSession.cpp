@@ -1,4 +1,5 @@
 #include <vsgraysim/earth/VoxelSensorSession.h>
+#include "VoxelEquipmentEnvironment.h"
 #include <vsgraysim/earth/VoxelEarthPatch.h>
 #include <algorithm>
 #include <chrono>
@@ -62,8 +63,10 @@ struct VoxelSensorSession::Impl {
             }
         };
         auto thermalEnvironment = [&](uint32_t id, double t, const BandSpec& band) {
-            auto result = environment ? environment(id,t,band) : clearSkyEnv(band,false);
             const auto state = scene.sample(t);
+            auto result = environment ? environment(id,t,band) :
+                state->weather.enabled && band.type!=BandType::TV ?
+                    sampleEquipmentAtmosphere(*state,aperture(id,t).position,t,40000,band) : clearSkyEnv(band,false);
             const auto& utc = state->utcOrigin;
             result.thermal_local_hour = std::fmod(utc.at("hours_utc").get<double>() +
                 t * utc.value("time_scale",1.) / 3600. + state->anchor.lon_deg / 15. + 24., 24.);
@@ -96,6 +99,11 @@ uint64_t VoxelSensorSession::rejectedSceneWindows()const{return impl_->gpu.rejec
 uint64_t VoxelSensorSession::contentRevision()const{return impl_->active.snapshot->contentRevision;}
 GpuSensorRuntime::Statistics VoxelSensorSession::statistics()const{return impl_->gpu.statistics();}
 VoxelSensorSession::TopologyBuild VoxelSensorSession::latestTopologyBuild()const{return impl_->latestBuild;}
+void VoxelSensorSession::retune(const GpuSensorSpec& spec) {
+    impl_->gpu.retune(spec);
+    for(auto& [_,prepared]:impl_->pending)prepared.gpu->retune(spec);
+    impl_->specifications.at(spec.id)=spec;
+}
 void VoxelSensorSession::setTopologyBuildDemand(std::function<bool(uint32_t)> demand){impl_->topologyDemand=std::move(demand);}
 void VoxelSensorSession::advanceTo(double time,const Aperture& aperture,const GpuSensorRuntime::Environment& environment,const GpuSensorRuntime::Sink& sink,const std::function<bool(uint32_t)>& enabled) {
     auto& state=*impl_;

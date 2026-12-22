@@ -58,8 +58,10 @@ public:
     Json presentationState(const earth::VoxelSceneSnapshot& state) const override {return source->presentationState(state);}
     Json diagnostics() const override {return source->diagnostics();}
     Json prescribedControls() const override {return source->prescribedControls();}
-    void setPrescribedCourse(uint32_t id,double heading,double speed) override {
-        source->setPrescribedCourse(id,heading,speed);
+    Json stationState() const override {return source->stationState();}
+    void stationCommand(const std::string& op,uint32_t id,const Json& args) override {source->stationCommand(op,id,args);}
+    void setPrescribedCourse(uint32_t id,double heading,double speed,std::optional<double> climb) override {
+        source->setPrescribedCourse(id,heading,speed,climb);
     }
     void servicePresentationCommands() override {source->servicePresentationCommands();}
     void setRadioValidationMode(const std::string& mode) override {source->setRadioValidationMode(mode);}
@@ -67,6 +69,7 @@ public:
     Json hostEarthContext() const override {return source->hostEarthContext();}
     bool pollMeasurements() override {return source->pollMeasurements();}
     void idleMeasurements() override {source->idleMeasurements();}
+    void controlMeasurement(uint32_t id,const std::string& action,const std::string& consumer) override {source->controlMeasurement(id,action,consumer);}
     Json takeMeasurementTimings() override {return source->takeMeasurementTimings();}
     Checkpoint saveRecovery(const std::string& path) override {
         using Clock=std::chrono::steady_clock;

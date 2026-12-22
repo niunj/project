@@ -186,7 +186,11 @@ VoxelSceneSensorData makeVoxelSceneSensorData(VoxelSceneSnapshotPtr snapshot,boo
             material.eps_mwir=m.value("eps_mwir",material.emissivity);material.eps_lwir=m.value("eps_lwir",material.emissivity);
             if (const auto response = m.find("thermal_response"); response != m.end()) {
                 auto field = [&](const char* key) { return response->at(key).get<float>(); };
-                const float thermalModel = o.earth && o.parentId.empty() ? 2.f : 1.f;
+                // Two exact binary fractions carry independent opt-ins in the
+                // existing ABI. Integer modes >=2 remain reserved for terrain.
+                const float thermalModel = o.earth ? (o.parentId.empty()?2.f:1.f) :
+                    1.f + (response->value("smooth_source",false)?.25f:0.f) +
+                    (response->value("infer_absorption",false)?.125f:0.f);
                 material.thermal_surface = {thermalModel,field("solar_gain_k"),field("inertia_h"),field("wet_cooling_k")};
                 material.thermal_source = {field("source_gain_k"),field("source_start_s"),
                                            field("source_run_s"),field("source_tau_s")};
@@ -216,7 +220,33 @@ VoxelSceneSensorData makeVoxelSceneSensorData(VoxelSceneSnapshotPtr snapshot,boo
             if(textured)earthSlots.emplace(key,colorSlot);
         }
         const auto materialId=uint32_t(result.materials.size());
-        if(o.sensorMaterials)for(const auto& m:o.sensorMaterials->palette())result.materials.push_back(convert(m));
+        const std::vector<uint8_t>* roles=nullptr;
+        uint32_t soilId=0;
+        if(o.sensorMaterials) {
+            const auto& palette=o.sensorMaterials->palette();
+            // Keep subcell thermal mixing after a radar-only or TV-only paint.
+            // Explicit thermal overrides and detached pieces retain cell values.
+            const bool subcell=o.earth && o.parentId.empty() && textured && palette.size()>=5 &&
+                o.provenance.value("thermal_classification","")=="rgb-inferred-v2";
+            for(size_t i=0;i<palette.size();++i) {
+                auto entry=convert(palette[i]);
+                if(subcell) {
+                    const auto sameHeat=[&](const auto& original) {
+                        for(const char* key:{"temperature_k","emissivity","eps_mwir","eps_lwir","thermal_response"})
+                            if(!palette[i].contains(key)||!original.contains(key)||palette[i].at(key)!=original.at(key))
+                                return false;
+                        return true;
+                    };
+                    if(i<5 || std::any_of(palette.begin(),palette.begin()+5,sameHeat))
+                        entry.thermal_surface[0]=3.f+float(i);
+                }
+                result.materials.push_back(entry);
+            }
+            if(subcell && (roles=voxelEarthVertexRoles(surface))) {
+                soilId=uint32_t(result.materials.size());
+                result.materials.push_back(convert(palette.front()));
+            }
+        }
         else result.materials.push_back(material);
         if(surface.indices().empty())continue;
         auto draw=std::make_shared<rockyenv::sensor::SensorMesh>();
@@ -228,6 +258,34 @@ VoxelSceneSensorData makeVoxelSceneSensorData(VoxelSceneSnapshotPtr snapshot,boo
         if(o.sensorMaterials){
             if(surface.triangleCells().size()*3!=surface.indices().size())throw std::invalid_argument("cell sensor materials require canonical triangle ownership");
             const auto dims=o.volume->dimensions();const auto origin=o.volume->gridOrigin();const auto cell=o.volume->resolution_m;
+            // A model-local vertex field, rebuilt only with the sensor mesh.
+            // Ignore empty neighbours, detached material and sources on another
+            // duty cycle. Never interpolate arbitrary painted cell temperatures.
+            const bool smoothLoad=!o.earth && std::any_of(result.materials.begin()+materialId,
+                result.materials.end(),[](const auto& mat){return mat.thermal_surface[0]>=1.25f && mat.thermal_surface[0]<1.5f;});
+            const auto vertexLoad=[&](glm::dvec3 point,uint16_t palette) {
+                const auto& owner=result.materials[materialId+palette];
+                if(owner.thermal_surface[0]<1.25f)return 0.f;
+                const auto q=(point-origin)/cell-.5;
+                const glm::ivec3 lo(glm::floor(q));
+                const auto frac=glm::fract(q);
+                double sum=0,weight=0;
+                for(int corner=0;corner<8;++corner) {
+                    const auto delta=glm::ivec3(corner&1,(corner>>1)&1,(corner>>2)&1);
+                    const auto index=lo+delta;
+                    if(index.x<0||index.y<0||index.z<0||index.x>=dims[0]||index.y>=dims[1]||index.z>=dims[2])continue;
+                    if(!o.volume->cells()[(size_t(index.z)*dims[1]+index.y)*dims[0]+index.x])continue;
+                    const auto near=o.sensorMaterials->index(origin+(glm::dvec3(index)+.5)*cell);
+                    const auto& sample=result.materials[materialId+near];
+                    if(sample.thermal_surface[0]<1.25f ||
+                       !std::equal(owner.thermal_source.begin()+1,owner.thermal_source.end(),sample.thermal_source.begin()+1))
+                        continue;
+                    const auto w=glm::mix(1.-frac,frac,glm::dvec3(delta));
+                    sum+=w.x*w.y*w.z*sample.thermal_source[0];weight+=w.x*w.y*w.z;
+                }
+                // Zero is reserved for receivers with no vertex heat stream.
+                return 1.f+(weight>1.e-8?float(sum/weight):owner.thermal_source[0]);
+            };
             auto& positions=draw->positions;auto& thermal=draw->thermal;auto& coords=uv;
             auto& materials=draw->material;auto& layers=draw->slot;
             std::map<uint64_t,uint32_t> remap;draw->indices.resize(surface.indices().size());size_t at=0;
@@ -241,10 +299,15 @@ VoxelSceneSensorData makeVoxelSceneSensorData(VoxelSceneSnapshotPtr snapshot,boo
                     if(added) {
                         positions.emplace_back(surface.vertices().at(original));
                         thermal.emplace_back(m.at("temperature_k").get<float>(),m.at("emissivity").get<float>());
-                        materials.push_back(materialId+palette);
+                        // Surface roles use separate vertices, including at shared edges.
+                        const bool cut=roles && (*roles)[original]!=0 && palette<5;
+                        materials.push_back(cut?soilId:materialId+palette);
                         coords.push_back(textured?surface.imagery_uv.at(original):glm::vec2{});
                         layers.push_back(colorSlot);
-                        if(smoothHeat)heatNormals.emplace_back(surface.surface_normals.at(original),0.f);
+                        if(smoothHeat||smoothLoad) {
+                            const glm::vec3 n=smoothHeat?glm::vec3(surface.surface_normals.at(original)):glm::vec3{};
+                            heatNormals.emplace_back(n,smoothLoad?vertexLoad(surface.vertices().at(original),palette):0.f);
+                        }
                     }
                     draw->indices[at++]=where->second;
                 }

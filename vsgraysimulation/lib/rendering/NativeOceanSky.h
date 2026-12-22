@@ -8,7 +8,7 @@
 namespace vsgraysim::render {
 
 // Low-resolution directional HDR cache at the local sea datum. The renderer
-// supplies a fingerprint of the atmospheric and published cloud inputs.
+// supplies the device-shared image, retained by the submitting frame.
 class NativeOceanSky {
 public:
     static bool supports(VkPhysicalDevice);
@@ -18,12 +18,9 @@ public:
     NativeOceanSky(const NativeOceanSky&)=delete;
     NativeOceanSky& operator=(const NativeOceanSky&)=delete;
 
-    void prepare(const VkDescriptorBufferInfo&,const PublishedCloudBindings&,const std::array<uint64_t,2>& fingerprint,const std::array<float,4>& eye);
-    bool dirty() const noexcept;
-    NativeGraphImage resource() const;
+    void prepare(const VkDescriptorBufferInfo&,const PublishedCloudBindings&,VkImageView,bool needsCompute);
     VkDescriptorImageInfo sampled() const;
-    NativeGraphPassId append(NativeFrameGraph&,NativeGraphImageId,NativeGraphBufferId,const PublishedCloudResources&) const;
-    void commit() noexcept;
+    NativeGraphPass producer(NativeGraphImageId,NativeGraphBufferId,const PublishedCloudResources&) const;
 
 private:
     struct Impl;

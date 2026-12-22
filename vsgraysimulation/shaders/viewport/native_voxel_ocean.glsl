@@ -1028,7 +1028,7 @@ vec3 nativeOceanRadiance(ivec2 pixel,NativeOceanHit hit,vec3 unitRay,
     // high-contribution water, contacts and disocclusions always trace.
     bool coarse=reflectScene&&hit.distance>60.&&hit.depositedFoam<.01&&
                 roughness>.105&&importance<.28;
-    bool refresh=((reflectionBlock^history.work.y)&1u)==0u;
+    bool refresh=voxelFrame.waterCounts.z==3u||((reflectionBlock^history.work.y)&1u)==0u;
     if(coarse&&!refresh&&witness.w<0.&&
        all(lessThanEqual(abs(witness.rgb),.065*abs(currentSky)+.00001))) {
         reflected+=witness.rgb;

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>工作空间 · 场景仿真平台</title><script type="module" src="/src/workspace.ts"></script></head>
+<body class="home">
+<header><strong>场景仿真平台</strong><nav><a href="/workspace" aria-current="page">工作空间</a><a href="/design">场景设计</a><a href="/simulation">仿真主控</a><a href="/display">显控</a><a href="/manager">任务管理</a></nav>
+<span id="connection" role="status">正在连接</span><button id="logout" hidden>切换账号</button></header>
+<main>
+<div class="heading"><h1>工作空间</h1><span id="identity"></span></div>
+<div class="overview" id="summary"></div>
+<div class="workspace">
+<aside><h2>场景工程</h2><input type="search" id="search" aria-label="搜索工程" placeholder="搜索工程或地区">
+<div id="projects"></div><div id="invitations"></div><a class="assets" href="/models">模型工作台 ↗</a></aside>
+<div class="stack">
+<section id="detail" hidden>
+<div class="project-cover"><img id="cover" alt="" hidden><div><small id="area"></small><h2 id="project"></h2><p id="description"></p></div></div>
+<div class="toolrow"><a id="edit">打开场景设计 ↗</a><select id="version" aria-label="场景版本"></select>
+<button id="start" disabled>创建仿真实例</button></div>
+<div id="feedback" role="status"></div>
+</section>
+<section><div class="toolrow"><h2>我的仿真实例</h2><select aria-label="筛选状态" id="filter"><option value="">全部状态</option><option value="running">运行中</option><option value="paused">暂停</option><option value="queued">排队中</option><option value="stopped">已停止</option><option value="fault">异常</option></select></div>
+<div id="instances"></div></section>
+<section><div class="toolrow"><h2>实验归档</h2><select aria-label="实验记录" id="archives"></select><button id="reload-archives">刷新</button><button id="delete-archive">删除归档</button></div>
+<small id="experiment-status" role="status"></small>
+<div id="replay-panel" hidden>
+<div class="toolrow"><label for="compare-record">同时间对照</label><select id="compare-record"></select></div>
+<div id="experiment-frame"></div>
+<div class="toolrow"><button id="replay">播放记录</button><input type="range" id="timeline" min="0" step="1" aria-label="浏览已记录的平台状态"><button id="branch">从归档创建分支</button></div>
+<details><summary>事件记录 · 点击查看对应或下一份采样</summary><div id="history-notes"></div></details>
+</div></section>
+</div></div>
+</main></body></html>

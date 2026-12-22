@@ -1,3 +1,4 @@
+#include <vsgraysim/render/NativeMountedLight.h>
 #include "earth_archive_roam.h"
 #include "../../tools/native_voxel_view.h"
 #include "../../tools/earth/coastal_edge_profile.h"
@@ -11,6 +12,7 @@
 #include <vsgraysim/render/NativeEnvironment.h>
 #include <vsgraysim/render/NativeEarthLayerQueue.h>
 #include <vsgraysim/render/NativeVoxelRenderer.h>
+#include <vsgraysim/render/NativeVoxelQuery.h>
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -68,6 +70,11 @@ struct RoamPlan {
     vsgraysim::nature::Profile nature;
     vsgraysim::capture::FoliageBindings foliage;
     std::vector<Viewpoint> viewpoints;
+    std::optional<NativeVoxelSection> inspection;
+    bool cutting=false;
+    std::vector<NativeMountedLight> lamps;
+    bool lightsOn=true;
+    uint64_t solidBudgetBytes=0;
     QString title;
     unsigned frameLimit=0;
     float exposure;
@@ -144,6 +151,29 @@ RoamPlan readPlan(const QString& path, unsigned frameLimit) {
     if(json.contains("object_overlay"))
         vsgraysim::capture::appendObjectOverlay(plan.scene,readNativeVoxelScene(
             planPath.parent_path()/json.at("object_overlay").get<std::string>()));
+    plan.solidBudgetBytes=uint64_t(json.value("solid_budget_mib",0u))<<20;
+    if(json.contains("point_lights")) {
+        const auto& lamps=json.at("point_lights");
+        if(!lamps.is_array())throw std::invalid_argument("point_lights must be an array");
+        for(const auto& item:lamps)
+            plan.lamps.push_back({item.value("object",std::string{}),
+                {item.at("position_m").get<NativeVec3>(),item.at("intensity_linear_rgb").get<NativeVec3>(),
+                 item.value("radius_m",.08f),item.value("range_m",25.f)}});
+        NativeVoxelView check;
+        appendNativeLights(check,plan.scene,plan.lamps);
+        if(check.pointLights.size()!=plan.lamps.size())throw std::invalid_argument("unknown lamp owner");
+        plan.lightsOn=json.value("lights_on",true);
+    }
+    if(json.contains("inspection")) {
+        const auto& settings=json.at("inspection");
+        NativeVoxelSection cut{settings.at("object").get<std::string>(),settings.value("axis",0u),
+            settings.value("position",.5f),settings.value("reverse",false),settings.value("occupancy",false)};
+        const auto* solid=nativeSectionTarget(plan.scene,cut);
+        if(cut.object.empty()||!solid||solid->terrain)throw std::invalid_argument("invalid inspection target");
+        nativeSectionPlane(*solid,cut);
+        plan.inspection=cut;
+        plan.cutting=settings.value("enabled",false);
+    }
     if(json.contains("foliage_bindings")) {
         plan.foliage=vsgraysim::capture::readFoliageBindings(
             planPath.parent_path()/json.at("foliage_bindings").get<std::string>());
@@ -170,6 +200,7 @@ RoamPlan readPlan(const QString& path, unsigned frameLimit) {
                 north, south, -20000., edges?terrainBlend:0., plan.scene.contentRevision, edges});
         }
     }
+    if(plan.streamedImagery)plan.streamedImagery->configureBackdrop(plan.earthSettings);
     if (json.contains("utc")) {
         const auto utc = QDateTime::fromString(QString::fromStdString(json.at("utc").get<std::string>()),
             Qt::ISODate).toUTC();
@@ -225,7 +256,31 @@ protected:
     void keyPressEvent(QKeyEvent* event) override {
         if (event->isAutoRepeat()) return;
         const auto key = event->key();
-        if(key==Qt::Key_S) {
+        if(key==Qt::Key_L&&!plan_.lamps.empty()) {
+            plan_.lightsOn=!plan_.lightsOn;
+            setTitle(plan_.title+(plan_.lightsOn?QStringLiteral(" · 内灯开"):QStringLiteral(" · 内灯关"))+
+                     QStringLiteral(" | L 切换照明 · C 剖切 · [ ] 移动 · 右键测占用跨度"));
+            resetHistory();
+            refresh();
+        } else if(plan_.inspection&&(key==Qt::Key_C||key==Qt::Key_BracketLeft||key==Qt::Key_BracketRight||
+                              key==Qt::Key_X||key==Qt::Key_R)) {
+            auto& cut=*plan_.inspection;
+            if(key==Qt::Key_C)plan_.cutting=!plan_.cutting;
+            else {
+                plan_.cutting=true;
+                if(key==Qt::Key_R)cut.reverse=!cut.reverse;
+                else if(key==Qt::Key_X)cut.axis=(cut.axis+1)%3;
+                else {
+                    const auto* solid=nativeSectionTarget(plan_.scene,cut);
+                    const float delta=(event->modifiers()&Qt::ShiftModifier)?10.f:1.f;
+                    const float step=delta/float(solid->dimensions[cut.axis]);
+                    cut.position=std::clamp(cut.position+(key==Qt::Key_BracketRight?step:-step),0.f,1.f);
+                }
+            }
+            setTitle(plan_.title+QStringLiteral(" | C 剖切 · [ ] 移动 · X 换轴 · R 翻转 · 右键测占用跨度"));
+            resetHistory();
+            refresh();
+        } else if(key==Qt::Key_S) {
             backwardKey_.start();
         } else if(key==Qt::Key_Space&&(plan_.scene.ocean||!plan_.foliage.empty())) {
             animateEnvironment_=!animateEnvironment_;
@@ -248,6 +303,10 @@ protected:
 
     void mousePressEvent(QMouseEvent* event) override {
         mousePosition_ = event->position();
+        if(plan_.inspection&&plan_.cutting&&event->button()==Qt::RightButton) {
+            inspectPixel_=mousePosition_;
+            refresh();
+        }
     }
 
     void mouseMoveEvent(QMouseEvent* event) override {
@@ -268,6 +327,31 @@ protected:
 private:
     void refresh() { framesLeft_ = 30; }
 
+    void inspectCut(const NativeVoxelView& view,const NativeVoxelScene& scene,
+                    std::span<const std::string> fallback) {
+        const auto pixel=*inspectPixel_;
+        inspectPixel_.reset();
+        if(!view.section)return;
+        const auto* solid=nativeSectionTarget(scene,*view.section);
+        if(!solid)return;
+        const auto plane=nativeSectionPlane(*solid,*view.section);
+        const auto& m=view.viewProjection;
+        const QVector3D right(m[0],m[4],m[8]),down(m[1],m[5],m[9]),forward(m[3],m[7],m[11]);
+        const float u=float(2.*pixel.x()/width()-1.),v=float(2.*pixel.y()/height()-1.);
+        const auto ray=(forward+right*(u/right.lengthSquared())+down*(v/down.lengthSquared())).normalized();
+        const float cosine=QVector3D::dotProduct(forward,ray);
+        const auto hit=nativeQuerySolid(scene,{view.eye,nativeVector(ray),.1f/cosine,5.e7f/cosine},
+            NativeVoxelQuerySection{solid->object,{plane[0],plane[1],plane[2]},plane[3],view.section->occupancy},
+            fallback);
+        const auto span=hit && hit->cap && &scene.solids[hit->instance]==solid ?
+            nativeOccupiedSpan(*solid,hit->coordinate):std::nullopt;
+        const auto text=span?QStringLiteral("连续占用跨度 (局部 XYZ)  %1 / %2 / %3 m    格距 %4 cm")
+            .arg((*span)[0],0,'f',3).arg((*span)[1],0,'f',3).arg((*span)[2],0,'f',3)
+            .arg(solid->cellSize*100.f,0,'f',2):QStringLiteral("未命中切面");
+        qInfo().noquote()<<text;
+        setTitle(plan_.title+" · "+text+QStringLiteral(" | C 剖切 · [ ] 移动 · X 换轴 · R 翻转"));
+    }
+
     void selectViewpoint(size_t index) {
         const auto& preset = plan_.viewpoints.at(index);
         eye_ = preset.eye;
@@ -277,6 +361,8 @@ private:
         resetHistory();
         qInfo().noquote() << "Earth roam viewpoint" << index + 1 << preset.name;
         setTitle(plan_.title + " · " + preset.name + " | 左键拖动 · WASD 移动 · Q/E 升降 · S 轻按切换帧率详情 · 数字键切换机位" +
+            (plan_.lamps.empty()?QString():QStringLiteral(" · L 内灯")) +
+            (plan_.inspection?QStringLiteral(" · C 剖切 · [ ] 移动 · X 换轴 · R 翻转 · 右键测占用跨度"):QString()) +
             (plan_.scene.ocean?QStringLiteral(" · 空格暂停海浪"):QString()));
         refresh();
     }
@@ -316,6 +402,8 @@ private:
         view.nature=plan_.nature;
         view.minimumOceanRenderHalfExtentM=plan_.minimumOceanRenderHalfExtentM;
         view.minimumSolidCellPixels=plan_.minimumSolidCellPixels;
+        if(plan_.cutting)view.section=plan_.inspection;
+        view.solidPageBudgetBytes=plan_.solidBudgetBytes;
         // Pace interactive views against the 30 Hz target, independent of
         // whether the statistics overlay is currently displayed.
         view.frameBudgetMs=1000.f/30.f;
@@ -334,6 +422,7 @@ private:
             environment.observerHeightM = float(std::sqrt(x*x + y*y + 1.00673949674*z*z) - 6378137.);
         }
         applyNativeEnvironment(view, evaluateNativeEnvironment(environment));
+        if(plan_.lightsOn)appendNativeLights(view,scene,plan_.lamps);
 
         NativeEarthStats earthStats;
         vsgraysim::terrain::TerrainImageryStream::Stats imageryStats;
@@ -344,6 +433,7 @@ private:
         const auto result = output.present(scene, view, extent, 4'000'000u,samplePerformance);
         recordPerformance(result);
         if (result.status == VK_SUCCESS || result.status == VK_SUBOPTIMAL_KHR) {
+            if(inspectPixel_)inspectCut(view,scene,result.solidFallbackObjects);
             if (!presented_) {
                 presented_ = true;
                 qInfo() << "Earth roam presented on" << QString::fromStdString(output.deviceName())
@@ -411,6 +501,7 @@ private:
     QElapsedTimer backwardKey_;
     QSet<int> keys_;
     QPointF mousePosition_;
+    std::optional<QPointF> inspectPixel_;
     QVector3D eye_;
     float yaw_ = 0.f, pitch_ = 0.f, fov_ = 0.f;
     unsigned framesLeft_ = 0, testFrames_=0;

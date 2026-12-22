@@ -11,6 +11,33 @@ void validate(size_t bytes, uint32_t width, uint32_t height) {
         throw std::invalid_argument("invalid terrain RGBA extent");
 }
 }
+CoverSupport coverSupport(std::span<const uint8_t> rgba,uint32_t width,uint32_t height,
+                          uint32_t x,uint32_t z,std::array<float,2> rangeM) {
+    validate(rgba.size(),width,height);
+    if(x>=width-1||z>=height-1||!std::isfinite(rangeM[0])||!std::isfinite(rangeM[1])||rangeM[1]<rangeM[0])
+        throw std::invalid_argument("invalid cover support cell");
+    const auto sample=[&](size_t i) {
+        return rangeM[0]+(rangeM[1]-rangeM[0])*(256*rgba[i*4]+rgba[i*4+1])/65535.f;
+    };
+    const size_t i=size_t(z)*width+x;
+    float a=sample(i),b=sample(i+1),c=sample(i+width),d=sample(i+width+1);
+    return {{a,b,c,d},{b-a,d-c},{c-a,d-b}};
+}
+
+float CoverSupport::height(float u,float v)const {
+    return std::lerp(std::lerp(y[0],y[1],u),std::lerp(y[2],y[3],u),v);
+}
+
+std::array<float,2> CoverSupport::gradient(float u,float v,float dx,float dz)const {
+    if(!(dx>0&&dz>0))throw std::invalid_argument("invalid cover spacing");
+    return {std::lerp(eastRise[0],eastRise[1],v)/dx,std::lerp(northRise[0],northRise[1],u)/dz};
+}
+
+float CoverSupport::mixedDerivative(float dx,float dz)const {
+    if(!(dx>0&&dz>0))throw std::invalid_argument("invalid cover spacing");
+    return (eastRise[1]-eastRise[0])/(dx*dz);
+}
+
 void resolveOrthoDetail(std::span<uint8_t> image, uint32_t width, uint32_t height) {
     validate(image.size(),width,height);
     if(width<5 || height<5)return;
@@ -54,7 +81,7 @@ void reduceMaterial(std::span<const uint8_t> rgba,uint32_t width,uint32_t height
                 for(int c=0;c<4;++c)sum[c]+=p[c];
                 if(kind==CoverKind::Clearance)
                     for(int c=0;c<3;++c)minimum[c]=std::min(minimum[c],p[c]);
-                else sum[1]+=int(p[1])*p[1]-p[1];
+                else if(kind==CoverKind::Surface)sum[1]+=int(p[1])*p[1]-p[1];
                 ++count;
             }
         auto* to=output.data()+4*(y*cols+x);

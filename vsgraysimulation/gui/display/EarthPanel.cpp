@@ -395,12 +395,14 @@ void EarthPanel::updateStatus() {
     updateAcousticMeter();
     focus_->setEnabled(viewport_&&viewport_->isReady()&&online_&&!samples_.empty()&&error_.isEmpty());
     follow_->setEnabled(native_rendering_&&online_&&!samples_.empty());
+    const bool compact=cockpit_mode_&&cockpit_view_.value("compact_status",false)&&online_&&!context_.empty()&&error_.isEmpty();
+    status_->setVisible(!compact);
     if(!error_.isEmpty()){poseBar_->hide();status_->setText(error_);placeholder_->setText(error_);placeholder_->show();if(viewport_)viewport_->hide();return;}
     const auto label=online_?(running_?tr("运行中"):tr("已暂停")):tr("仿真离线，保留最后状态");
     status_->setText(tr("%1 · t=%2 s · %3 个平台 · 地球配置版本 %4").arg(label).arg(sim_time_,0,'f',3).arg(samples_.size()).arg(context_revision_));
     if(cockpit_mode_&&cockpit_view_.value("view_mode",std::string())=="external"&&viewport_&&viewport_->isReady()){
         if(auto* cockpit=viewport_->featureAs<viewport3d::AircraftCockpitFeature>(viewport3d::AircraftCockpitFeature::kId)){
-            if(cockpit->exteriorAssetMissing())status_->setText(status_->text()+tr(" · 当前机型缺少本地外形模型"));
+            if(cockpit->exteriorAssetMissing()){status_->show();status_->setText(tr("当前平台缺少本地外形模型"));}
             else if(cockpit->exteriorReady())status_->setText(status_->text()+tr(" · 机型外形模型"));
         }
     }
@@ -408,7 +410,7 @@ void EarthPanel::updateStatus() {
         status_->setText(status_->text()+tr(" · 概略参考地表"));
     if(!native_rendering_)placeholder_->setText(tr("当前 Qt 离屏环境不提供三维 Vulkan 窗口\n地球配置与平台遥测仍按真实数据同步"));
     else if(context_.empty()) {placeholder_->show();placeholder_->setText(tr("等待仿真主控发布地球数据配置"));}
-    else if(!viewport_||!viewport_->isReady()){placeholder_->show();placeholder_->setText(tr("正在初始化共享 Rocky 地球基座…"));}
+    else if(!viewport_||!viewport_->isReady()){placeholder_->show();placeholder_->setText(tr("正在初始化三维地球…"));}
     else placeholder_->hide();
     const auto sample=selected();updatePresentationControl(sample);if(sample.empty()){position_->setText(tr("等待平台遥测"));return;}
     const auto& p=sample["position"];

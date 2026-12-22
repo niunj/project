@@ -32,6 +32,33 @@ std::vector<ForestSample> forestSamples(uint32_t seed,Species species,float widt
         else
             samples.push_back({x,z,azimuth,.022f+.049f*random(),pine?.09f:.26f+.24f*random(),.005f+.016f*random(),DebrisKind::Leaf});
     }
+    // A second cohort grows in pockets near the drip line. Keep the first
+    // sequence stable so regenerating a patch never moves existing litter.
+    // Plant offsets stay inside the measured crown; the receiving tile
+    // still rejects pavement, foundations and water before meshing.
+    if(!bush) {
+        const int sites=int(std::clamp(width*depth*.68f,1.f,32.f));
+        for(int i=0;i<sites;++i) {
+            const float angle=random()*6.2831853f,r=.23f+.24f*random();
+            const float x=width*r*std::cos(angle),z=depth*r*std::sin(angle);
+            const float reach=std::min(.54f,.09f*std::min(width,depth));
+            const float drift=random()*6.2831853f;
+            const int plants=pine?2:4;
+            for(int j=0;j<14;++j) {
+                const float a=drift+j*2.399963f,radial=reach*std::sqrt(random());
+                const float u=x+radial*std::cos(a),v=z+radial*std::sin(a);
+                const float yaw=drift+1.6f*(random()-.5f);
+                if(j<plants) {
+                    const float scale=.64f+.57f*random();
+                    samples.push_back({u,v,a,.094f*scale,.14f+.08f*random(),.145f*scale,DebrisKind::Rosette});
+                } else if(j<plants+3)
+                    samples.push_back({u,v,yaw,.29f+.19f*random(),.72f+.17f*random(),.021f,DebrisKind::Mat});
+                else
+                    samples.push_back({u,v,yaw,.033f+.048f*random(),pine?.075f:.29f+.18f*random(),
+                                       .006f+.014f*random(),DebrisKind::Leaf});
+            }
+        }
+    }
     return samples;
 }
 }

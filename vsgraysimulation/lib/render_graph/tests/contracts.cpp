@@ -16,6 +16,32 @@ NativeGraphImageUse image(NativeGraphImageId id,A mode) {
     return {id,{},compute,mode==A::Read?VK_ACCESS_SHADER_READ_BIT:VK_ACCESS_SHADER_WRITE_BIT,
         VK_IMAGE_LAYOUT_GENERAL,mode};
 }
+void products() {
+    NativeFrameGraph graph;
+    int count=0;
+    auto build=[&](NativeGraphImageId id){
+        ++count;
+        return NativeGraphPass{"spectrum",{image(id,A::Write)},{},{},[](VkCommandBuffer){},true};
+    };
+    NativeGraphImage field{(VkImage)uintptr_t(55),{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+    auto id=graph.computedImage({"spectrum"},field,build);
+    auto other=graph.computedImage({"spectrum"},field,build);
+    auto plan=graph.compile();
+    check(count==1&&id.value==other.value&&plan.passes().size()==2,"duplicate compute");
+    check(plan.passes()[1].imageBarriers.at(0).newLayout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+          "missing publication barrier");
+    rejects([&]{graph.addPass({"overwrite",{image(other,A::Write)}});});
+    field.image=(VkImage)uintptr_t(56);
+    rejects([&]{graph.computedImage({"spectrum"},field,build);});
+    NativeFrameGraph cached;
+    rejects([&]{cached.computedImage({"spectrum"},field,{});});
+    field.layout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    field.stages=compute;
+    field.access=VK_ACCESS_SHADER_READ_BIT;
+    auto hit=cached.computedImage({"spectrum"},field,build);
+    cached.addPass({"reflection",{{hit,{},compute,VK_ACCESS_SHADER_READ_BIT,field.layout}}});
+    check(count==1&&cached.compile().passes().size()==1,"resident resource recomputed");
+}
 void scratch() {
     NativeFrameGraph g;
     const std::array images{NativeGraphImage{(VkImage)uintptr_t(1),{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}}};
@@ -125,5 +151,5 @@ void transfer() {
     rejects([&]{cycle.compile();});
 }
 }
-int main() try {cachedPlan();scratch();overlappingScratch();visibility();transfer();return 0;}
+int main() try {products();cachedPlan();scratch();overlappingScratch();visibility();transfer();return 0;}
 catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

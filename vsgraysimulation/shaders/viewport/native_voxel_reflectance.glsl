@@ -1,5 +1,10 @@
 #ifndef NATIVE_VOXEL_REFLECTANCE_GLSL
 #define NATIVE_VOXEL_REFLECTANCE_GLSL
+vec3 nativeSolidCellAlbedo(uint rgba) {
+    vec3 rgb=unpackUnorm4x8(rgba).rgb;
+    return mix(pow((rgb+.055)/1.055,vec3(2.4)),rgb/12.92,lessThanEqual(rgb,vec3(.04045)));
+}
+
 
 // Dielectric reflectance at normal and grazing incidence. Water pooled over
 // the surface supplies its own interface and fades out the dry finish.
@@ -19,8 +24,10 @@ vec3 nativeMixedFresnel(vec3 base,float metal,float dielectric,float lobe) {
 }
 
 #ifndef NATIVE_VOXEL_REFLECTANCE_NO_TABLE
+#include "native_voxel_lighting_tables.glsl"
 vec2 nativeGgxResponseAt(ivec2 samplePoint) {
-    return unpackUnorm2x16(voxelFrame.environmentGgxDfg[samplePoint.y*nativeGgxDfgSize+samplePoint.x]);
+    int i=samplePoint.y*nativeGgxDfgSize+samplePoint.x;
+    return unpackUnorm2x16(opticalResponse.environmentGgxDfg[i/4][i%4]);
 }
 
 vec3 nativeEnvironmentGgx(vec3 f0,vec3 f90,float roughness,float normalDotView) {

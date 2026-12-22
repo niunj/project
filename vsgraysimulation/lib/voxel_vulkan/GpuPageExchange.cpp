@@ -86,7 +86,7 @@ GpuPageExchange::Submission GpuPageExchange::publish(std::span<const Page> pages
     }
     submit([&](VkCommandBuffer cmd,VkBuffer buffer,VkDeviceSize){
         for(size_t i=0;i<pages.size();++i) {
-            if(generation_&&next[i]==versions_[i])continue;
+            if(!versions_.empty()&&next[i]==versions_[i])continue;
             const auto bytes=pages[i].data;
             for(size_t j=0;j<bytes.size();j+=65536)
                 vkCmdUpdateBuffer(cmd,buffer,i*bytes.size()+j,std::min<size_t>(65536,bytes.size()-j),bytes.data()+j);
@@ -95,6 +95,13 @@ GpuPageExchange::Submission GpuPageExchange::publish(std::span<const Page> pages
     });
     versions_.swap(next);
     return {++generation_,uploaded};
+}
+GpuPageExchange::Submission GpuPageExchange::publishGpu(const ReadCommands& write,uint64_t ack) {
+    if(reader_||!write||ack!=generation_||generation_==UINT64_MAX)
+        throw std::invalid_argument("unacknowledged GPU product generation");
+    submit(write);
+    versions_.clear();
+    return {++generation_,0};
 }
 void GpuPageExchange::consume(uint64_t generation,const ReadCommands& read) {
     if(!reader_||!read||!generation||generation!=generation_+1)throw std::invalid_argument("stale GPU generation");

@@ -12,6 +12,7 @@ struct SensorMesh {
     std::vector<glm::vec3> positions;
     std::vector<glm::vec2> thermal,uv;
     std::vector<uint32_t> material,slot,indices;
+    // xyz local surface normal; w optional 1 + steady surface temperature rise in K.
     std::vector<glm::vec4> normals;
     void validate() const {
         const size_t n=positions.size();

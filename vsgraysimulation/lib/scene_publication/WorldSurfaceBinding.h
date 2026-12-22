@@ -6,7 +6,11 @@ namespace vsgraysim::earth {
 // decode are shared by concurrent consumers of one world generation.
 class WorldSurfaceBinding {
 public:
+    void waitForPrewarm() const;
     void apply(NativeEarthViewFrame&,const NativeEarthViewRequest&);
+    void configureBackdrop(render::NativeEarthSettings& settings) const {
+        if(camera_)camera_->configureBackdrop(settings);
+    }
 private:
     struct Load;
     std::shared_ptr<Load> load_;

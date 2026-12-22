@@ -99,6 +99,9 @@ def refresh(region, published, output, recipe, exporter, source_root):
         surface=Path(__file__).resolve().parents[2]/'models/Terrain/Materials/surface-v1.png'
         if surface.is_file():
             imagery['surface_detail_path']=os.path.relpath(surface,output)
+            biome=surface.with_name('natural-v1.png')
+            if biome.is_file():
+                imagery['natural_detail_path']=os.path.relpath(biome,output)
         woodland=surface.with_name('woodland.json')
         if woodland.is_file():
             imagery['woodland_path']=os.path.relpath(woodland,output)

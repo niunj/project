@@ -72,6 +72,59 @@ json wedgeScene(const fs::path& file,bool foliage=false) {
     return {{"format", "voxel-scene-v1"}, {"fixed_step_seconds", .02}, {"objects", json::array({object})}};
 }
 
+void testLocalDisplayRegion() {
+    TempDirectory assets;
+    auto spec = wedgeScene(assets.path / "roof.obj");
+    auto& object = spec["objects"][0];
+    object["visual_voxel_subdivision"] = 2;
+    object["visual_detail_region"] = {{"min_m",{.5,-2.,-2.}},{"max_m",{2.,2.,2.}},{"subdivision",4}};
+    auto runtime = VoxelScene::load(spec);
+    NativeVoxelPublication publication;
+    const auto first = publication.update(runtime->snapshot());
+    require(first.solids.size()==2 && first.solids[0].object=="roof" && first.solids[1].object=="roof" &&
+            first.solids[0].cellSize==.125f && first.solids[1].cellSize==.0625f,
+            "expected two local display grids under the same object");
+    const auto origin=first.solids[0].origin[0];
+    const auto boundary=origin+.25f*std::ceil((.5f-origin)/.25f-.5f);
+    for (int i=0;i<100;++i) {
+        const float x=(i+.5f)*.01f;
+        for (size_t level=0;level<2;++level) {
+            NativeVoxelScene part;
+            part.solids.push_back(first.solids[level]);
+            const auto hit=nativeQuerySolid(part,{{x,3.f,.41f},{0.f,-1.f,0.f}});
+            require(bool(hit)==(level==size_t(x>=boundary)), "seam gap or an overlapping owner cell");
+            if (hit) require(std::abs(hit->distance-(3.f-(.31f+.38f*x)))<.006f,
+                             "local display grid displaced the clipped surface");
+        }
+    }
+    runtime->setPaused(false);
+    runtime->advanceTo(.12);
+    const auto moved=runtime->snapshot();
+    const auto& next=publication.update(moved);
+    require(next.solids.size()==2 && next.solids[0].pose!=first.solids[0].pose &&
+            next.solids[0].pose==next.solids[1].pose && publication.stats().solidPagesBuilt==0 &&
+            next.solids[0].pages==first.solids[0].pages && next.solids[1].pages==first.solids[1].pages,
+            "pose change lost a detail grid or rebuilt surface pages");
+    const auto& section=publication.update(moved,"roof");
+    require(section.solids.size()==1 && section.solids.front().cellSize==.25f,
+            "physical section retained a visual detail grid");
+    const auto sectionPose=section.solids.front().pose;
+    require(publication.update(moved).solids.size()==2,"closing a section did not restore both grids");
+    auto restored=VoxelScene::load(runtime->checkpoint());
+    NativeVoxelPublication afterReload;
+    const auto& resumed=afterReload.update(restored->snapshot());
+    require(resumed.solids.size()==2 && resumed.solids.front().cellSize==.125f &&
+            resumed.solids.back().cellSize==.0625f && resumed.solids.front().pose==resumed.solids.back().pose &&
+            resumed.solids.front().pose==sectionPose,
+            "checkpoint recovery changed the local detail split or pose");
+    object["visual_detail_region"]["subdivision"]=2;
+    bool rejected=false;
+    try { (void)VoxelScene::load(spec); } catch(const std::runtime_error& e) {
+        rejected=std::string_view(e.what()).find("visual_detail_region")!=std::string_view::npos;
+    }
+    require(rejected,"accepted a detail region no finer than the base grid");
+}
+
 void testDisplaySubdivision(uint32_t factor) {
     TempDirectory assets;
     auto source = wedgeScene(assets.path / "roof.obj");
@@ -272,9 +325,17 @@ void testSurfaceTexels() {
         "painted roof retained the source color tile or interpreted its index as emission");
 }
 
-void testFineSurfaceTexels() {
+void testFineSurfaceTexels(bool interior=false) {
     TempDirectory assets;
     auto source=wedgeScene(assets.path/"roof.obj",true);
+    if(interior) {
+        std::ofstream trim(assets.path/"roof.ppm",std::ios::binary);
+        trim<<"P6\n64 64\n255\n";
+        for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
+            const char v=static_cast<char>((x/2+y/3)%2?230:18);
+            trim.put(v).put(v).put(v);
+        }
+    }
     source["objects"][0]["visual_voxel_subdivision"]=2;
     source["objects"][0]["visual_surface_texels"]=true;
     const auto coarse=VoxelScene::load(source);
@@ -360,12 +421,14 @@ int main() try {
     testFracturePublication();
     testTerrainHeightBatch();
     testStandaloneSolidParity();
+    testLocalDisplayRegion();
     testDisplaySubdivision(2);
     testDisplaySubdivision(4);
     testDisplaySubdivision(8);
     testUnsupportedSubdivision();
     testSurfaceTexels();
     testFineSurfaceTexels();
+    testFineSurfaceTexels(true);
     std::cout << "2x, 4x and 8x visual coverage pass boundaries, UVs, canonical section, checkpoint and motion reuse\n";
     return 0;
 } catch (const std::exception& error) {

@@ -357,9 +357,9 @@ void SceneAuthoringPanel::material() {
     const std::array<const char*,7> heatKeys{"solar_gain_k","inertia_h","wet_cooling_k",
         "source_gain_k","source_start_s","source_run_s","source_tau_s"};
     const std::array<QString,7> heatLabels{tr("日照响应（K）"),tr("地表热时间常数（h）"),tr("湿地降温（K）"),
-        tr("工作热源稳定温升（K）"),tr("热源启动（仿真 s）"),tr("工作时长（s）"),tr("热源时间常数（s）")};
+        tr("工作热源稳定温升（K）"),tr("热源启动（仿真 s，负值为预热）"),tr("工作时长（s）"),tr("热源时间常数（s）")};
     constexpr std::array<double,7> heatDefault{8,3,0,0,0,0,60};
-    constexpr std::array<double,7> heatMin{0,.05,0,0,0,0,.01};
+    constexpr std::array<double,7> heatMin{0,.05,0,0,-1e7,0,.01};
     constexpr std::array<double,7> heatMax{80,48,25,400,1e7,1e7,1e7};
     std::array<QDoubleSpinBox*,7> heatFields{};
     for (size_t i=0;i<heatKeys.size();++i) {
@@ -577,7 +577,7 @@ void SceneAuthoringPanel::import(bool terrain) {
         object["position_m"] = {position[0]->value(), position[1]->value(), position[2]->value()};
         object["physics"] = {{"motion", "prescribed"}, {"fracture", true}};
     }
-    if (inferThermal && inferThermal->isChecked()) source["thermal_landcover"] = "rgb-inferred-v1";
+    if (inferThermal && inferThermal->isChecked()) source["thermal_landcover"] = "rgb-inferred-v2";
     object["source"] = source;
     const auto &a = snapshot->anchor;
     json document = {

@@ -5,7 +5,7 @@
 //       → 光电子 = 光子×QE; 噪声 = 散粒(√n) + 读出 + NETD 等效 (Box-Muller 高斯);
 //       满阱饱和; 输出 raw = n_e / 满阱 (归一化探测器电子图)。
 // TV 波段 (λc<0.8μm, 硅探测器): r/g/b 三通道独立光电转换, 逐通道噪声种子去
-//       相关; IR 保持单通道 (ch=0 加零偏移, 输出逐位兼容旧版)。
+//       相关; IR 保持单通道。
 #version 460
 
 layout(set = 0, binding = 0) uniform SensorUBO { mat4 vp; vec4 cam; vec4 env;
@@ -29,16 +29,16 @@ float bandExitance(float T) {
     return texture(lutTex, vec2(u * (1.0 - 1.0/512.0) + 0.5/512.0, 0.5)).r;
 }
 
-float hash12(vec2 p) {
-    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return fract((p3.x + p3.y) * p3.z);
+// Use integer pixel coordinates. Adding large floating frame offsets to
+// gl_FragCoord used to collapse adjacent seeds onto periodic rows.
+uint mixSeed(uint n) {
+    n ^= n >> 16; n *= 0x7feb352du;
+    n ^= n >> 15; n *= 0x846ca68bu;
+    return n ^ (n >> 16);
 }
-// Box-Muller 高斯
-float gauss(vec2 seed) {
-    float u1 = max(hash12(seed), 1e-6);
-    float u2 = hash12(seed + 17.17);
-    return sqrt(-2.0 * log(u1)) * cos(6.2831853 * u2);
+float uniform01(uint n){return (float(mixSeed(n)>>9)+.5)/8388608.;}
+float gauss(uint seed) {
+    return sqrt(-2.*log(uniform01(seed)))*cos(6.2831853*uniform01(seed^0x94d049bbu));
 }
 
 // 单通道 光电转换+噪声+满阱 → raw。ch=通道种子偏移 (0=r, 1=g, 2=b; IR 恒 0)。
@@ -64,8 +64,8 @@ void detConvert(float L, float ch, out float raw, out float n_e, out float sigma
     // ---- 复合噪声 (散粒 + 读出 + NETD) ----
     float read_e = ub.det2.x;
     sigma = sqrt(max(n_e, 0.0) + read_e * read_e + n_netd * n_netd);
-    vec2 seed = gl_FragCoord.xy + vec2(pc.misc.x * 0.731, pc.misc.x * 0.377)
-              + vec2(ch * 53.17, ch * 97.31);           // ch=0 → 零偏移 (IR 逐位兼容)
+    uint seed=mixSeed(uint(gl_FragCoord.x)+uint(gl_FragCoord.y)*uint(ub.elec.z))^
+              mixSeed(uint(pc.misc.x))^mixSeed(uint(ch));
     n_e = max(n_e + gauss(seed) * sigma, 0.0);
 
     // ---- 满阱饱和 → raw 归一 ----

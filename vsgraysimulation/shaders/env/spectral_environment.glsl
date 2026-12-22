@@ -5,28 +5,55 @@ float spectralHeight(vec3 pos,vec3 dir,float t) {
     return max(0.,pos.y+dir.y*t+(1.-dir.y*dir.y)*t*t/(2.*6371000.));
 }
 float spectralTemperature(float height) {
+    if(bb.irHeader.x>.5)return max(193.,bb.irHeader.z-.0065*clamp(height+bb.irHeader.y,0.,11000.));
     return clamp(bb.spectralAir.x-bb.spectralAir.y*height,210.,330.);
 }
 float spectralAirExtinction(float height) {
     return bb.spectralAir.z*exp(-height/bb.spectralAir.w);
 }
+// Six heights, eight log-range knots. Evaluate the extinction for the WHOLE
+// path, not the integration step, or saturated lines will be counted again
+// at every cloud/air subdivision. vec2 is extinction/m and LTE source ratio.
+vec2 columnEntry(int h,int r) {
+    vec4 pair=bb.irTable[4*h+(r>>1)];
+    return (r&1)==0?pair.xy:pair.zw;
+}
+vec2 columnOptics(float localHeight,float rangeM) {
+    float h=max(0.,localHeight+bb.irHeader.y);
+    float layer=h<500.?h/500.:h<1500.?1.+(h-500.)/1000.:
+                h<3000.?2.+(h-1500.)/1500.:h<8000.?3.+(h-3000.)/5000.:
+                min(5.,4.+(h-8000.)/7000.);
+    float r=clamp(log2(max(rangeM,15.625)/15.625)*.5,0.,7.);
+    int i=min(6,int(r)),j=min(4,int(layer));
+    vec2 a=mix(columnEntry(j,i),columnEntry(j+1,i),layer-float(j));
+    vec2 b=mix(columnEntry(j,i+1),columnEntry(j+1,i+1),layer-float(j));
+    vec2 v=mix(a,b,r-float(i));
+    if(a.x>0.&&b.x>0.)v.x=a.x*pow(b.x/a.x,r-float(i));
+    return vec2(v.x/clamp(rangeM,15.625,256000.),v.y);
+}
+vec2 airOptics(float h,float rangeM) {
+    if(bb.irHeader.x>.5)return columnOptics(h,rangeM);
+    return vec2(spectralAirExtinction(h),1.);
+}
 void spectralAccumulate(float opticalDepth,float source,inout float trans,inout float radiance) {
     float absorbed=1.-exp(-max(0.,opticalDepth));
     radiance+=trans*absorbed*source;trans*=1.-absorbed;
 }
-void spectralAirSegment(vec3 pos,vec3 dir,float start,float end,inout float trans,inout float radiance) {
+void spectralAirSegment(vec3 pos,vec3 dir,float start,float end,float rangeM,inout float trans,inout float radiance) {
     if(end<=start)return;
     if(end-start<2000.) {
         float h=spectralHeight(pos,dir,(start+end)*.5);
-        spectralAccumulate(spectralAirExtinction(h)*(end-start),
-            bb.band.w>=1.5?bandExitance(spectralTemperature(h))/PI:skyMapL(dir),trans,radiance);return;
+        vec2 a=airOptics(h,rangeM);
+        spectralAccumulate(a.x*(end-start),
+            bb.band.w>=1.5?a.y*bandExitance(spectralTemperature(h))/PI:skyMapL(dir),trans,radiance);return;
     }
     [[dont_unroll]] for(int i=0;i<16;++i) {
         float a=mix(start,end,pow(float(i)/16.,2.));
         float b=mix(start,end,pow(float(i+1)/16.,2.));
         float h=spectralHeight(pos,dir,(a+b)*.5);
-        float source=bb.band.w>=1.5?bandExitance(spectralTemperature(h))/PI:skyMapL(dir);
-        spectralAccumulate(spectralAirExtinction(h)*(b-a),source,trans,radiance);
+        vec2 optics=airOptics(h,rangeM);
+        float source=bb.band.w>=1.5?optics.y*bandExitance(spectralTemperature(h))/PI:skyMapL(dir);
+        spectralAccumulate(optics.x*(b-a),source,trans,radiance);
     }
 }
 // Native cloud objects retain their density, shape and integration precision.
@@ -68,10 +95,10 @@ float spectralTransportRange(vec3 pos,vec3 dir,float distance,float background,b
     float trans=1.,radiance=0.;
     first=clamp(first,0.,distance);last=clamp(last,0.,distance);
     if(!cloud||last<=first) {
-        spectralAirSegment(pos,dir,0.,distance,trans,radiance);
+        spectralAirSegment(pos,dir,0.,distance,distance,trans,radiance);
         return radiance+trans*background;
     }
-    spectralAirSegment(pos,dir,0.,first,trans,radiance);
+    spectralAirSegment(pos,dir,0.,first,distance,trans,radiance);
     // Optical-depth weighted Planck source, not a single cloud-base temperature.
     // SWIR is a single-scattering + diffuse-sky closure. Droplet albedo remains
     // an explicit assumed input until measured microphysical data are available.
@@ -84,18 +111,19 @@ float spectralTransportRange(vec3 pos,vec3 dir,float distance,float background,b
         float t=first+(float(i)+.5)*step;
         vec3 p=pos+dir*t;float h=spectralHeight(pos,dir,t);
         float cloudExt=spectralCloudDensity(p,t,mask)*cloudExtPerKm()*.001;
-        float airExt=spectralAirExtinction(h),total=cloudExt+airExt;
+        vec2 air=airOptics(h,distance);
+        float airExt=air.x,total=cloudExt+airExt;
         if(total>0.) {
             float B=bandExitance(spectralTemperature(h))/PI;
             float sourceCloud=(1.-albedo)*B;
             if(albedo>0. && cloudExt>1.e-7)
                 sourceCloud+=albedo*(ub.env.z*phase*exp(-spectralCloudSunOD(p))+ambient);
-            float sourceAir=bb.band.w>=1.5?B:skyMapL(dir);
+            float sourceAir=bb.band.w>=1.5?air.y*B:skyMapL(dir);
             spectralAccumulate(total*step,(cloudExt*sourceCloud+airExt*sourceAir)/total,trans,radiance);
         }
         if(trans<.001)break;
     }
-    spectralAirSegment(pos,dir,last,distance,trans,radiance);
+    spectralAirSegment(pos,dir,last,distance,distance,trans,radiance);
     return radiance+trans*background;
 }
 float spectralTransport(vec3 pos,vec3 dir,float distance,float background) {

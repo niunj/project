@@ -1,3 +1,4 @@
+#include <vsgraysim/render/NativeMountedLight.h>
 #include "NativeRadioOverlay.h"
 #include "WorldSurfaceBinding.h"
 #include <vsgraysim/earth/NativeEarthPick.h>
@@ -259,7 +260,7 @@ struct NativeEarthViewSession::State {
     TileSource tileSource;
     render::NativeEarth globe;
     std::vector<render::NativeEarthSettings::ChartSurface> terrainBoundaries;
-    std::vector<render::NativeVoxelPointLight> pointLights;
+    std::vector<render::NativeMountedLight> pointLights;
     std::optional<ReferenceGridKey> gridKey;
     std::vector<render::NativeVoxelOverlayLine> grid;
     std::weak_ptr<const VoxelSceneSnapshot> radioWorld;
@@ -303,7 +304,7 @@ void NativeEarthViewSession::configure(std::filesystem::path catalog,const Json&
     if(const auto* value=field("overcast"))
         preview.overcast=value->is_boolean()?float(value->get<bool>()):number("overcast",0,0,1);
     const float sheet=number("stratus_altitude",0,0,18000);
-    std::vector<render::NativeVoxelPointLight> pointLights;
+    std::vector<render::NativeMountedLight> pointLights;
     if(sky.is_object()&&sky.contains("point_lights")) {
         const auto& entries=sky.at("point_lights");
         if(!entries.is_array()||entries.size()>render::NativeVoxelView::maxPointLights)
@@ -314,9 +315,9 @@ void NativeEarthViewSession::configure(std::filesystem::path catalog,const Json&
             const float radius=entry.value("radius_m",.08f),range=entry.value("range_m",25.f);
             if(!std::all_of(position.begin(),position.end(),[](float x){return std::isfinite(x);})||
                !std::all_of(intensity.begin(),intensity.end(),[](float x){return std::isfinite(x)&&x>=0.f;})||
-               !std::isfinite(radius)||!std::isfinite(range)||radius<0.f||range<=radius)
+               !std::isfinite(radius)||!std::isfinite(range)||radius<=0.f||range<=radius)
                 throw std::invalid_argument("invalid native point light");
-            pointLights.push_back({position,intensity,radius,range});
+            pointLights.push_back({entry.value("object",std::string{}),{position,intensity,radius,range}});
         }
     }
     if(!catalog.empty())catalog=std::filesystem::absolute(catalog).lexically_normal();
@@ -339,6 +340,9 @@ void NativeEarthViewSession::configure(std::filesystem::path catalog,const Json&
     state_->pointLights=std::move(pointLights);
 }
 
+void NativeEarthViewSession::waitForSurfacePrewarm() const {
+    state_->surfaces.waitForPrewarm();
+}
 NativeEarthViewFrame NativeEarthViewSession::prepare(const NativeEarthViewRequest& request) {
     auto& state=*state_;
     NativeEarthViewFrame frame;
@@ -369,7 +373,7 @@ NativeEarthViewFrame NativeEarthViewSession::prepare(const NativeEarthViewReques
         frame.view.waterAppearance=request.waterAppearance;
     }
     frame.view.section=request.section;
-    if(!request.globeOnly)frame.view.pointLights=state.pointLights;
+
 
     render::NativeEarthSettings settings;
     bool localTerrain=false;
@@ -400,6 +404,10 @@ NativeEarthViewFrame NativeEarthViewSession::prepare(const NativeEarthViewReques
                 if(shared)*shared={request.snapshot,settings};
             }
             state.terrainBoundaries=settings.localTerrain;
+            if(frame.imagery&&!request.section) {
+                if(request.imagery)request.imagery->configureBackdrop(settings);
+                else state.surfaces.configureBackdrop(settings);
+            }
         }
         for(const auto& [id,object]:world->objects) {
             (void)id;
@@ -408,6 +416,7 @@ NativeEarthViewFrame NativeEarthViewSession::prepare(const NativeEarthViewReques
             frame.groundRevision=addRevision(frame.groundRevision,object.surface().revision);
         }
     } else if(world)copyWorldTime(frame.scene,*world);
+    if(!request.globeOnly)render::appendNativeLights(frame.view,frame.scene,state.pointLights);
 
     if(request.globeOnly||(request.includeGlobalContext&&(!localTerrain||!settings.localTerrain.empty()))) {
         if(!state.tileSource)state.tileSource=earthCatalogs().poll(state.catalog,frame.pendingTiles,frame.terrainError);
@@ -525,7 +534,7 @@ std::optional<render::NativeVoxelQueryHit> pickNativeEarthSolid(
     std::optional<render::NativeVoxelQuerySection> section;
     if(frame.view.section)if(const auto* target=render::nativeSectionTarget(frame.scene,*frame.view.section)) {
         const auto plane=render::nativeSectionPlane(*target,*frame.view.section);
-        section=render::NativeVoxelQuerySection{target->object,{plane[0],plane[1],plane[2]},plane[3]};
+        section=render::NativeVoxelQuerySection{target->object,{plane[0],plane[1],plane[2]},plane[3],frame.view.section->occupancy};
     }
     return render::nativeQuerySolid(frame.scene,*ray,section,frame.solidFallbackObjects);
 }

@@ -1,4 +1,7 @@
 #include "VoxelGpuAllocator.h"
+#include "GpuCacheLedger.h"
+#include <charconv>
+#include <cstdlib>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -49,6 +52,10 @@ struct VoxelGpuAllocator::State {
     std::chrono::steady_clock::time_point nextSample{};
     std::mutex mutex;
     Stats counters;
+    std::shared_ptr<GpuCacheLedger> ledger;
+    void publish() const {
+        if(ledger)ledger->publishBytes(counters.localReservedBytes+counters.exportedBytes);
+    }
     std::vector<std::shared_ptr<Block>> blocks;
     void release(const std::shared_ptr<Block>& b,Size offset) {
         std::lock_guard lock(mutex);
@@ -57,7 +64,7 @@ struct VoxelGpuAllocator::State {
         b->used.erase(offset);
         if(!b->used.empty())return;
         counters.reservedBytes-=b->capacity;
-        if(b->local)counters.localReservedBytes-=b->capacity;
+        if(b->local){counters.localReservedBytes-=b->capacity;publish();}
         --counters.blocks;
         std::erase(blocks,b);
     }
@@ -75,6 +82,23 @@ VoxelGpuAllocator::VoxelGpuAllocator(VkPhysicalDevice physical,VkDevice device):
             state->heap=h.size;
             state->localHeap=i;
         }
+    }
+    VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&id};
+    vkGetPhysicalDeviceProperties2(physical,&properties);
+    if(std::any_of(std::begin(id.deviceUUID),std::end(id.deviceUUID),[](auto v){return v!=0;})){
+        std::string name="07-";
+        constexpr char digits[]="0123456789abcdef";
+        for(auto v:id.deviceUUID){name+=digits[v>>4];name+=digits[v&15];}
+        Size limit=state->heap-state->heap/8;
+        if(auto value=std::getenv("VSGRAYSIM_RESIDENCY_MIB")){
+            unsigned mib=0;
+            auto end=value+std::strlen(value);
+            auto parsed=std::from_chars(value,end,mib);
+            if(parsed.ec==std::errc{}&&parsed.ptr==end&&mib)limit=std::min(limit,Size(mib)*MiB);
+        }
+        try{state->ledger=std::make_shared<GpuCacheLedger>(name,limit);}
+        catch(const std::exception&){} // driver budget remains available without shared memory
     }
     uint32_t count=0;
     if(vkEnumerateDeviceExtensionProperties(physical,nullptr,&count,nullptr)==VK_SUCCESS&&count) {
@@ -103,12 +127,19 @@ std::shared_ptr<void> VoxelGpuAllocator::trackExternal(Size bytes,bool imported)
     auto counter=imported?&Stats::importedBytes:&Stats::exportedBytes;
     {
         std::lock_guard lock(state->mutex);
-        state->counters.*counter+=bytes;
+        state->counters.*counter+=bytes;state->publish();
     }
     return std::shared_ptr<void>(state.get(),[s=state,counter,bytes](void*) {
         std::lock_guard lock(s->mutex);
-        s->counters.*counter-=bytes;
+        s->counters.*counter-=bytes;s->publish();
     });
+}
+int VoxelGpuAllocator::sharedImageCreditFd(Size bytes)const {
+    if(!state->ledger)return -1;
+    const auto used=state->ledger->residentBytes();
+    const auto limit=state->ledger->limit();
+    if(bytes>limit-std::min(used,limit))return -1;
+    return state->ledger->reserveFd(bytes);
 }
 VoxelGpuAllocator::Budget VoxelGpuAllocator::planBudget(Size heap,Size reserved,Size driver,uint32_t clients) {
     const Size limit=heap-heap/8;
@@ -144,7 +175,29 @@ VoxelGpuAllocator::Budget VoxelGpuAllocator::budget(uint32_t clients) const {
     auto headroom=state->driverHeadroom;
     if(headroom!=VK_WHOLE_SIZE&&reserved>state->sampledReserved)
         headroom-=std::min(headroom,reserved-state->sampledReserved);
-    return planBudget(state->heap,reserved,headroom,clients);
+    auto plan=planBudget(state->heap,reserved,headroom,clients);
+    if(auto& ledger=state->ledger)
+        return planResidency(plan,std::max(reserved,ledger->residentBytes()),ledger->limit(),
+                             ledger->clients(),clients,headroom);
+    return plan;
+}
+VoxelGpuAllocator::Budget VoxelGpuAllocator::planResidency(Budget plan,Size bytes,Size limit,
+                                                          uint32_t members,uint32_t views,Size driver) {
+    plan.globalBytes=bytes;
+    plan.globalLimit=limit;
+    plan.members=std::max(1u,members);
+    views=std::max(1u,views);
+    const Size free=limit-std::min(limit,bytes);
+    const Size spare=std::min(driver,free)/plan.members/views;
+    // Preserve the one-view LOD when there is room for each viewport and
+    // a complete in-flight replacement. The shared quota only lends slack,
+    // it never takes the current visible set below its local entitlement.
+    const Size full=plan.working*views;
+    if(!plan.pressure&&spare/2>=full)plan.working=full;
+    plan.retention=std::min(plan.retention,spare/4);
+    plan.pressure|=free<std::min<Size>(128*MiB,limit/8);
+    if(plan.pressure)plan.retention=0;
+    return plan;
 }
 
 namespace {
@@ -206,7 +259,7 @@ VoxelGpuAllocator::Slice bindResource(VkDevice dev,VkBuffer buffer,VkImage image
         s->blocks.push_back(b);
         ++s->counters.blocks;
         s->counters.reservedBytes+=b->capacity;
-        if(b->local)s->counters.localReservedBytes+=b->capacity;
+        if(b->local){s->counters.localReservedBytes+=b->capacity;s->publish();}
         s->counters.peakReservedBytes=std::max(s->counters.peakReservedBytes,s->counters.reservedBytes);
     }
     b->used.emplace(offset,bytes);

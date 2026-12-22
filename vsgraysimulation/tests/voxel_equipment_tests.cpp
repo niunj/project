@@ -11,6 +11,46 @@
 #include <stdexcept>
 using namespace vsgraysim;using namespace vsgraysim::earth;using json=nlohmann::json;
 void require(bool yes,const char* message){if(!yes)throw std::runtime_error(message);}
+void instanceProfiles(const json& world) {
+    json catalog;std::ifstream("config/deployment/catalog.json")>>catalog;
+    auto sensor=[&](const char* name,uint32_t id){
+        auto device=catalog.at("sensors").at(name).at("settings");
+        device.update({{"id",id},{"name",name}});
+        device["aperture"]={{"position_m",{0,8,0}},{"look_at_m",{0,0,0}},{"up",{0,0,1}}};
+        return device;
+    };
+    json doc={{"format","voxel-equipment-v1"},{"topic","probe"},{"equipment",{
+        sensor("coastal-lfm-preview",1),sensor("coastal-phase-preview",2)}}};
+    auto pair=VoxelEquipmentConfig::parse(doc);
+    std::complex<float> fm[40]{},code[40]{};
+    pair.equipment[0].previewWaveform.add(fm,40,{1,0});
+    pair.equipment[1].previewWaveform.add(code,40,{1,0});
+    require(std::abs(fm[1].imag())>.01 && std::abs(fm[31])>.99 && fm[32]==0.f,"invalid LFM envelope");
+    require(code[0]==1.f&&code[6]==-1.f&&code[13]==-1.f&&code[14]==0.f,"invalid coded envelope");
+    doc["equipment"][1]["radar"]["preview_waveform"]["chips"][0]=0;
+    try {VoxelEquipmentConfig::parse(doc);require(false,"accepted invalid phase chip");}catch(const std::invalid_argument&){}
+    doc["equipment"]={sensor("survey-swir-30",7311),sensor("survey-mwir-25",7312),sensor("survey-lwir-60",7313)};
+    auto sensors=VoxelEquipmentConfig::parse(doc);
+    auto scene=VoxelScene::load(world);
+    scene->setPaused(false);
+    VoxelEquipmentRuntime runtime(*scene,sensors);
+    auto& broker=SimDataBroker::instance();
+    for(auto& e:sensors.equipment)require(broker.subscribe(e.sensor.id),"IR subscription failed");
+    for(int i=1;i<=10;++i){scene->advanceTo(i*.02,1);runtime.advanceMeasurements();}
+    double lastBand=0;
+    std::vector<float> previous;
+    for(const auto& e:sensors.equipment){
+        IrFrame image;
+        const auto frames=broker.channelStats(e.sensor.id).published_frames;
+        require(broker.latestIr(e.sensor.id,&image)&&image.stage==4&&std::abs(image.sim_time-.2)<1.e-8,"wrong IR deadline");
+        require(frames==uint64_t(std::lround(.2/e.sensor.period_seconds)),"wrong IR frame count");
+        require(image.wavelength_min>lastBand&&image.radiance.size()==320*240&&image.radiance!=previous,"IR band not independent");
+        require(std::all_of(image.radiance.begin(),image.radiance.end(),[](float v){return std::isfinite(v);}),"invalid IR product");
+        previous=image.radiance;
+        lastBand=image.wavelength_min;
+        std::cout<<e.equipment.name<<" frames="<<frames<<" last="<<image.sim_time<<"s"<<std::endl;
+    }
+}
 int main()try{
     auto base=VoxelEquipmentConfig::open("config/equipment/taipei-multispectral.vequipment.json");
     json object=json::parse(R"({
@@ -27,6 +67,7 @@ int main()try{
         }
     })");
     json doc={{"format","voxel-scene-v1"},{"fixed_step_seconds",.02},{"objects",{object}}};doc["geo_anchor"]={{"lat",25.078},{"lon",121.772},{"alt",0},{"heading_deg",27}};doc["utc_origin"]={{"year",2026},{"month",9},{"day",26},{"hours_utc",4}};auto scene=VoxelScene::load(doc);
+    instanceProfiles(doc);
     auto field=scene->snapshot()->objects.at("target").sensorMaterials;require(field&&field->at({-.5,.5,0}).at("temperature_k")==300&&field->at({.5,.5,0}).at("temperature_k")==500,"per-cell material region assignment");
     auto restored=VoxelScene::load(scene->checkpoint());require(restored->checkpoint()==scene->checkpoint(),"spectral material checkpoint changed values");
     auto invalid=doc;invalid["objects"][0]["sensor_materials"]["cell_runs"]={{0,5,0}};bool rejected=false;try{VoxelScene::load(invalid);}catch(...){rejected=true;}require(rejected,"out-of-bounds spectral run accepted");

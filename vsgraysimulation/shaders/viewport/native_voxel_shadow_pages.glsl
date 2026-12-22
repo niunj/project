@@ -90,6 +90,17 @@ float nativeVirtualSunSample(uint level,vec3 position,vec3 normal,bool followRec
             return visible/max(totalWeight,1.e-6);
         }
     }
+    if(voxelFrame.waterCounts.y==1u&&level>=1u){
+        vec2 a=floor(centre-.5)+.5;
+        vec2 f=centre-a;
+        for(int y=0;y<=1;++y)for(int x=0;x<=1;++x){
+            vec2 offset=vec2(x,y);
+            vec2 w=mix(1.-f,f,offset);
+            vec2 tap=clamp(a+offset,first,last)/nativeShadowAtlasExtent;
+            visible+=w.x*w.y*texture(nativeShadowMap,vec3(tap,reference));
+        }
+        return visible;
+    }
     for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x) {
         vec2 tap=clamp(centre+vec2(x,y),first,last)/nativeShadowAtlasExtent;
         visible+=texture(nativeShadowMap,vec3(tap,reference));
@@ -106,7 +117,8 @@ float nativePagedSunVisibility(vec3 position,vec3 normal,bool followReceiverPlan
     vec4 ends=voxelFrame.shadowEnds;
     if(distance>=ends.w)return 1.0;
     uint level=distance<ends.x?0u:distance<ends.y?1u:distance<ends.z?2u:3u;
-    float terrainFilterBlend=followReceiverPlane?smoothstep(140.0,220.0,distance):0.0;
+    bool fast=voxelFrame.waterCounts.y==1u;
+    float terrainFilterBlend=followReceiverPlane?(fast?smoothstep(58.,115.,distance):smoothstep(140.,220.,distance)):0.;
     bool covered;
     float primary=nativeVirtualSunSample(level,position,normal,followReceiverPlane,terrainFilterBlend,covered);
     while(!covered&&level<3u)

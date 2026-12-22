@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AccountDirectory.h"
 #include <QHttpServer>
 #include <vsgraysim/scheduling/ResourceScheduler.h>
 #include <QTcpServer>
@@ -9,6 +10,8 @@
 #include <nlohmann/json.hpp>
 #include <chrono>
 #include <deque>
+#include <set>
+#include <tuple>
 #include <map>
 #include <memory>
 
@@ -25,7 +28,13 @@ private:
     using Json = nlohmann::json;
     using Clock = std::chrono::steady_clock;
     struct Run;
+    struct MonitorStream;
     struct FrameWait;
+    Json monitorSnapshot(const std::string& account, bool brief=false) const;
+    void pushMonitors();
+    std::map<std::string,std::unique_ptr<MonitorStream>> monitors_;
+    Clock::time_point nextMonitor_{};
+    uint64_t monitorSequence_=0;
     struct SurfaceWait;
     struct Lease {
         std::string owner, run, generation, kind;
@@ -40,7 +49,7 @@ private:
     struct Session {
         Clock::time_point expiry;
         std::map<std::string, Submission> submissions;
-        std::string author;
+        std::string author, account, sharedView;
     };
 
     QHttpServerResponse handle(const QHttpServerRequest&);
@@ -48,7 +57,19 @@ private:
     QHttpServerResponse runRequest(const QHttpServerRequest&, Run&, const QStringList&);
     void launch(Run&, const QString& checkpoint = {});
     void admitStarts();
-    Json schedulerStatus() const;
+    Json schedulerStatus(const std::string& account) const;
+    struct AccountSpace {
+        std::unique_ptr<ModelLibrary> models;
+        std::unique_ptr<WebWorkspace> workspace;
+    };
+    WebWorkspace& workspaceFor(const std::string& account);
+    struct Editors {
+        uint64_t revision=0;
+        std::set<std::string> members;
+    };
+    using DraftKey=std::tuple<std::string,std::string,std::string>;
+    std::map<DraftKey,Editors> editors_;
+    AccountDirectory accounts_;
     void poll();
     void refresh(Run&);
     void flushFrameWaiters();
@@ -66,11 +87,14 @@ private:
     QString root_, web_, catalogFile_;
     QTemporaryDir cache_{QStringLiteral("/tmp/vsgsvc-XXXXXX")};
     std::unique_ptr<ModelLibrary> models_;
-    size_t maxWorldWorkers_, maxConcurrentLoads_, maxRunRecords_;
+    size_t maxWorldWorkers_, maxConcurrentLoads_, maxRunRecords_, accountSlots_=1;
     scheduling::ResourceScheduler scheduler_;
     std::unique_ptr<WebWorkspace> workspace_;
+    std::map<std::string,AccountSpace> spaces_;
     QHttpServer http_;
-    QTcpServer socket_;
+    struct StreamServer final : QTcpServer {
+        QTcpSocket* nextPendingConnection() override;
+    } socket_;
     QTimer timer_;
     Json catalog_;
     std::map<std::string, std::unique_ptr<Run>> runs_;

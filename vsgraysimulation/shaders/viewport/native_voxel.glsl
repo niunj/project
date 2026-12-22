@@ -83,13 +83,13 @@ layout(std430,set=0,binding=0) readonly buffer NativeVoxelFrame {
     vec4 planetaryCloudAdvection; // cos/sin of inverse zonal and meridional rotation
     uvec4 pointLightInfo;      // x contains the visible point light count
     NativeSurfacePointLight pointLights[8];
-    uint environmentGgxDfg[nativeGgxDfgSize*nativeGgxDfgSize];
     vec4 waterAppearanceChart;
     vec4 waterAppearanceOptics;
     uint waterAppearance[4096];
     vec4 regionalDeck;         // closure, zenith optical depth, primary cover, advected front phase
     vec4 grassWind;            // chart bending response and two wrapped phases
     vec4 previousGrassWind;
+    vec4 grassBasis,previousGrassBasis; // horizontal direction and bending strength
     uvec2 cloudScreenColumns[32];
     uvec2 cloudScreenRows[18];
     vec4 moonIncident;         // direct lunar irradiance at the top of atmosphere
@@ -108,11 +108,11 @@ layout(std430,set=0,binding=0) readonly buffer NativeVoxelFrame {
     vec4 waterTrail[192];
     vec4 waterSpray[160];
     uint waterCells[25600];
+    // x: water zones, y/z: ground/ocean sampling (0 reference, 1..3 live),
+    // w: low byte solid sampling, next byte cloud reconstruction tier.
     uvec4 waterCounts;
     vec4 waterZones[512];
     vec4 cloudPhysics, mediumProfile, skyMoment, skyContrast;
-    vec4 airColumns[768];
-    vec4 airDiffuse[384];
     NativeVoxelDraw draws[];
 } voxelFrame;
 
@@ -137,6 +137,14 @@ vec3 nativeCameraNormal(vec3 n) {
 // toward the area mip at distance instead of exaggerating high frequencies.
 float nativeLeafMipBias(float profile) {
     return profile==-3.?-.20:profile==-4.?.18:profile==-5.?-.32:profile< -1.5?-.09:0.;
+}
+// Convert average slice alpha to optical depth before combining unresolved
+// layers. The same stand opening and needle profile drive mask and shadow.
+float nativeCrownCoverage(float alpha,float pitch,NativeVoxelDraw draw) {
+    float openSky=clamp(draw.surface.x,0.,1.);
+    float needle=draw.vegetationUv.z<.45?1.:0.;
+    float layers=1.+(.29+.46*(1.-openSky)+.15*needle)*smoothstep(.017,.19,pitch);
+    return 1.-pow(clamp(1.-alpha,0.,1.),layers);
 }
 bool nativeCrownDiscard(NativeVoxelDraw draw,vec2 pixel) {
     if((draw.flags.w&4096u)==0u||draw.vegetationUv.x>=0.)return false;

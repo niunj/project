@@ -26,6 +26,24 @@ SUBMERGED_CUT_M = .85
 LOCAL_TEXTURE_EDGE = 512
 
 
+def terrain_layout(span, cell, dem_spacing, ortho_spacing):
+    """Keep both texture pages and shared-edge Earth height grids in range."""
+    sub = min(8, max(1, round(cell/dem_spacing)))
+    for divisions in range(1, 17):
+        if span % divisions:
+            continue
+        tile_span = span // divisions
+        cells = round(tile_span/cell)
+        if cells < 1 or not math.isclose(cells*cell, tile_span, rel_tol=1.e-10):
+            continue
+        nodes = cells*sub + 1  # Adjacent patches share the terminal sample.
+        texels = math.ceil(tile_span/ortho_spacing - 1.e-8)
+        if nodes <= 1025 and 2 <= texels <= 4096:
+            return divisions, tile_span, sub, nodes, texels
+    raise ValueError('Cannot tile this span on cell boundaries within 1025 height nodes '
+                     'and 4096 image pixels per side (up to 16 tiles per axis)')
+
+
 def dump(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
 
@@ -142,6 +160,8 @@ def positions(height, land, x, z, half):
 def prepare(args, dem, photos, geoid, *, coastal=True, authoring_bounds=None):
     lon, lat = args.center
     span = args.span
+    divisions, tile_span, sub, nodes, texels = terrain_layout(
+        span, args.cell, args.dem_spacing, args.ortho_spacing)
     half = span / 2
     crs = CRS.from_proj4(f'+proj=aeqd +lat_0={lat} +lon_0={lon} +datum=WGS84 +units=m').to_wkt()
     out = args.out.resolve()
@@ -214,19 +234,7 @@ def prepare(args, dem, photos, geoid, *, coastal=True, authoring_bounds=None):
         for key in ('sea_reference', 'water_classification', 'water_classification_height_m',
                     'submerged_cut_m', 'submerged_extent', 'shore_imagery_gap'):
             provenance.pop(key)
-    # Divide at exact tile boundaries while respecting the raster texture limit.
-    tiles = math.ceil(span/(4096*args.ortho_spacing))
-    divisions = [n for n in range(tiles, 17) if span % n == 0 and span/n/args.cell == round(span/n/args.cell)]
-    if not divisions:
-        raise ValueError('No integral terrain tiling for the requested cell size and orthophoto spacing')
-    divisions = divisions[0]
-    tile_span = span//divisions
-    texels = min(4096, math.ceil(tile_span/args.ortho_spacing-1.e-8))
     preview_edge = min(LOCAL_TEXTURE_EDGE, texels)
-    if preview_edge < 2:
-        raise ValueError('The requested area needs at least two imagery pixels per side')
-    sub = min(8, max(1, round(args.cell/args.dem_spacing)))
-    nodes = int(tile_span/args.cell)*sub+1
     minimum_ground = float(np.min(ellipsoidal)-anchor[2])
     bottom = math.floor((minimum_ground-2.)/args.cell)*args.cell
     all_tiles, assets, objects = [], [], []

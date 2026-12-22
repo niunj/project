@@ -9,6 +9,7 @@ namespace vsgraysim::gui::display {
 struct ServiceConnection {
     QString ipcDirectory;
     QString sceneSession;
+    QString generation;
 };
 
 QUrl localServiceUrl();

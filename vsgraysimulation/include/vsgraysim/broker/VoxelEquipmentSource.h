@@ -19,6 +19,7 @@
 namespace vsgraysim {
 namespace earth { class RadioValidation; }
 class VoxelEquipmentProcess;
+class CoastalRadarPreview;
 void applyVoxelInitialPositions(earth::VoxelScene&, const nlohmann::json&);
 void applyVoxelModelMaterials(earth::VoxelScene&, const nlohmann::json& bindings);
 nlohmann::json voxelSceneDescriptor(earth::VoxelSceneSnapshotPtr,const std::string& archive);
@@ -54,12 +55,15 @@ public:
     bool hasDataDemand() const;
     bool pollMeasurements();
     void flushMeasurements();
+    void controlMeasurement(uint32_t id,const std::string& action,const std::string& consumer);
     nlohmann::json takeMeasurementTimings();
     void idleMeasurements();
     void servicePresentationCommands();
     bool hasPresentationControls() const;
     nlohmann::json prescribedControls() const;
-    void setPrescribedCourse(uint32_t platformId,double headingDeg,double speedMps);
+    nlohmann::json stationState();
+    void stationCommand(const std::string&,uint32_t,const nlohmann::json&);
+    void setPrescribedCourse(uint32_t platformId,double headingDeg,double speedMps,std::optional<double> climbMps={});
     void setRadioValidationMode(const std::string&);
     // Serialized on the physics owner; existing atomic checkpoint format,
     // including pending events and solver state, is retained without resampling.
@@ -88,10 +92,12 @@ private:
     std::unique_ptr<earth::VoxelScene> scene_;
     std::unique_ptr<earth::VoxelEquipmentRuntime> runtime_;
     std::unique_ptr<earth::RadioValidation> radioValidation_;
+    std::unique_ptr<CoastalRadarPreview> coastalRadar_;
     std::unique_ptr<VoxelEquipmentProcess> measurement_process_;
-    earth::VoxelEquipmentConfig equipment_config_;
+    earth::VoxelEquipmentConfig equipment_config_, authoredEquipment_;
+    nlohmann::json drive_=nlohmann::json::object(), tuning_=nlohmann::json::object();
     std::set<uint32_t> registeredSounders_;
-    std::map<uint32_t,uint64_t> soundingTicks_;
+    std::unique_ptr<tasks::InstanceTasks> instanceTasks_;
     std::string archiveDirectory_, archivePath_;
     std::unique_ptr<earth::VoxelLiveArchiveWriter> liveArchive_;
     nlohmann::json lastTopology_;

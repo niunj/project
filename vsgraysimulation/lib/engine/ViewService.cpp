@@ -1,6 +1,9 @@
 #include <vsgraysim/adapters/NativeViewService.h>
 #include <vsgraysim/render/PublishedCloudVolume.h>
 #include <deque>
+#include <chrono>
+#include <utility>
+#include <vsgraysim/task_runtime/TaskExecutor.h>
 #include <vsgraysim/core/Types.h>
 
 namespace vsgraysim::engine {
@@ -13,13 +16,58 @@ class View final : public IViewService {
         earth::NativeEarthViewFrame frame;
     };
     std::deque<Presented> history;
+    using TerrainLane=tasks::TaskExecutor<1>;
+    std::optional<TerrainLane> terrain;
+    earth::NativeEarthViewRequest previous;
+    std::future<earth::NativeEarthViewFrame> preparing;
+    void discardPending() {
+        if(!preparing.valid())return;
+        preparing.wait();
+        preparing={};
+        previous={};
+    }
 public:
     void configure(std::filesystem::path path,const nlohmann::json& sky,
                    const nlohmann::json& clouds,const nlohmann::json& ocean) override {
+        discardPending();
         session.configure(std::move(path),sky,clouds,ocean);
     }
     earth::NativeEarthViewFrame prepare(const earth::NativeEarthViewRequest& input) override {
+        discardPending();
         return session.prepare(input);
+    }
+    std::optional<earth::NativeEarthViewFrame> prepareInteractive(
+        const earth::NativeEarthViewRequest& input,earth::NativeEarthCamera& preparedCamera) override {
+        // External mutable bindings are borrowed for a synchronous call only.
+        if(!input.snapshot||input.publication||input.sharedTerrain||input.terrainGroup||input.imagery||
+           input.section||input.globeOnly) {
+            preparedCamera=input.camera;
+            return prepare(input);
+        }
+        std::optional<earth::NativeEarthViewFrame> ready;
+        if(preparing.valid()) {
+            if(preparing.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return {};
+            auto prior=std::exchange(previous,{});
+            if(prior.snapshot==input.snapshot&&prior.camera.width==input.camera.width&&
+               prior.camera.height==input.camera.height&&prior.overlays==input.overlays&&
+               prior.includeGlobalContext==input.includeGlobalContext&&prior.voxelColumns==input.voxelColumns&&
+               prior.natureOverride==input.natureOverride&&prior.waterAppearance==input.waterAppearance) {
+                ready=preparing.get();
+                preparedCamera=prior.camera;
+                if(prior.camera==input.camera)return ready;
+            } else preparing={};
+        }
+        // Coalesce all navigation events since the previous job. Never
+        // enqueue one terrain build per mouse event or borrow a Qt object.
+        if(!terrain)terrain.emplace(TerrainLane::Policy{1,{1},{0},1});
+        previous=input;
+        preparing=terrain->submit(0,[this,input]{return session.prepare(input);});
+        return ready;
+    }
+    void abandonInteractive() override {
+        if(!preparing.valid())return;
+        previous={};
+        if(preparing.wait_for(std::chrono::seconds(0))==std::future_status::ready)preparing={};
     }
     void retain(uint64_t serial,const earth::NativeEarthCamera& camera,earth::NativeEarthViewFrame&& frame) override {
         if(!frame.view.section){history.clear();return;}

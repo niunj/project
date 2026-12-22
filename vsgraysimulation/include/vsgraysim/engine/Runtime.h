@@ -1,5 +1,6 @@
 #pragma once
 #include <vsgraysim/engine/Project.h>
+#include <optional>
 #include <vsgraysim/earth/SceneAcoustics.h>
 
 namespace vsgraysim::world {class WorldRuntime;}
@@ -13,7 +14,9 @@ public:
     virtual Json equipmentVisuals(const earth::VoxelSceneSnapshot&) const=0;
     virtual Json presentationState(const earth::VoxelSceneSnapshot&) const=0;
     virtual Json prescribedControls() const=0;
-    virtual void setPrescribedCourse(uint32_t platform,double headingDeg,double speedMps)=0;
+    virtual Json stationState() const=0;
+    virtual void stationCommand(const std::string&,uint32_t,const Json&)=0;
+    virtual void setPrescribedCourse(uint32_t platform,double headingDeg,double speedMps,std::optional<double> climbMps={})=0;
     virtual void servicePresentationCommands()=0;
 };
 class IDiagnostics {
@@ -34,6 +37,7 @@ public:
     virtual void stop()=0;
     virtual bool pollMeasurements()=0;
     virtual void idleMeasurements()=0;
+    virtual void controlMeasurement(uint32_t id,const std::string& action,const std::string& consumer)=0;
     virtual void setRadioValidationMode(const std::string&)=0;
     virtual void deferEarthContextToHost()=0;
     virtual Json hostEarthContext() const=0;

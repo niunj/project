@@ -45,6 +45,23 @@ int main(){
     auto cached=scene.plants[0].occluder;
     scene.resolveStands();
     require(scene.plants[0].occluder==cached,"crown exposure accumulated on reload");
+    scene.resolveOptics();
+    require(scene.groundOptics({0,.1f,0}).sky<scene.groundOptics({50,.1f,0}).sky,
+            "ground beneath the tree lost optical shelter");
+    const auto optical=scene.optical;
+    const auto east=optical->at(0).sample({1,0,0}),west=optical->at(0).sample({-1,0,0});
+    require(east.direct<west.direct&&west.direct==1&&east.scattered>0&&east.direct+east.scattered<=1,
+            "directional crown transmission or scattering");
+    scene.resolveOptics();
+    require(optical->at(0).direct==scene.optical->at(0).direct,"crown optical cache changed");
+    auto moved=scene;
+    moved.plants[1].root[1]=-10;
+    moved.resolveOptics();
+    require(moved.optical->at(0).sample({1,0,0}).direct==1,"stale crown under elevation edit");
+    moved=scene;
+    moved.plants[1].species=vegetation::Species::Pine;
+    moved.resolveOptics();
+    require(moved.optical->at(0).sample({1,0,0}).direct<east.direct,"species optics not invalidated");
     render::NativeVoxelScene woody;
     render::NativeVoxelView camera;
     camera.eye={0,2,2};

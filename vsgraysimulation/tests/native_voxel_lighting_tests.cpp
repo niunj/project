@@ -1,8 +1,11 @@
+#include <vsgraysim/engine/Resources.h>
 #include <vsgraysim/render/NativeVoxelRenderer.h>
 #include <vsgraysim/render/NativeVoxelLighting.h>
 #include <chrono>
 #include <thread>
 #include "../lib/rendering/NativeShadowPages.h"
+#include "../lib/rendering/NativeWaterSurface.h"
+#include <bit>
 
 #include <algorithm>
 #include <cmath>
@@ -22,6 +25,40 @@ constexpr uint32_t packedLamp=256u|(16u<<9)|(8u<<18)|(18u<<27);
 
 void check(bool predicate,const char* failure) {
     if(!predicate)throw std::runtime_error(failure);
+}
+
+void shoreChartResidency() {
+    NativeVoxelScene scene;
+    scene.ocean.emplace();
+    NativeVoxelView view{};
+    view.eye={0,0,0};
+    view.estimatedShoreFloorCutoffM=0;
+    NativeWaterSurface surface;
+    vsgraysim::water::SurfaceField field{};
+    auto page=std::make_shared<NativeGeometryPage>();
+    page->vertices.resize(3);
+    page->vertices[0].position={-2,-1,-2};
+    page->vertices[1].position={ 2,-1,-2};
+    page->vertices[2].position={ 0,-1, 2};
+    page->indices={0,1,2};page->sphere=nativePageSphere(*page);
+    scene.geometry.push_back(page);
+    NativeSurfaceDraw draw;draw.terrain=true;draw.pose[12]=1000;
+    scene.draws.push_back(draw);
+    surface.update(field,scene,view,{});
+    const auto before=surface.timing().bottomVersion;
+    auto replacement=std::make_shared<NativeGeometryPage>(*page);
+    scene.geometry[0]=replacement;
+    surface.update(field,scene,view,{});
+    check(surface.timing().bottomVersion==before,"remote terrain invalidated local shore chart");
+    // The unscaled sphere misses the chart, but the transformed page reaches it.
+    scene.draws[0].pose[12]=90;scene.draws[0].pose[0]=20;
+    surface.update(field,scene,view,{});
+    const int n=field.side;
+    check(surface.timing().bottomVersion==before+1&&std::bit_cast<float>(field.cells[(n/2)*n+n-2])==1.f,
+          "scaled shore page did not update near-field depth");
+    scene.draws.clear();surface.update(field,scene,view,{});
+    check(surface.timing().bottomVersion==before+2&&std::bit_cast<float>(field.cells[(n/2)*n+n-2])==5.f,
+          "stale bottom survived page removal");
 }
 
 void terrainShadowDemand() {
@@ -369,7 +406,31 @@ void absorption(NativeVoxelRenderer& renderer,NativeVoxelView view) {
     ++scene.revision;
     view.layer=NativeVoxelLayer::Combined;
     renderer.resetHistory();
-    const auto background=renderer.render(ground(),view);
+    // Sky transmission through the pane changes diffuse illumination of a
+    // non-emissive floor as well as the camera path. Keep both checks.
+    auto skyView=view;
+    skyView.sunlight={};
+    skyView.skyLight={1,1,1};
+    const auto openFloor=centre(renderer.render(ground(),skyView));
+    renderer.resetHistory();
+    const auto shadedFloor=centre(renderer.render(scene,skyView));
+    check(openFloor[0]>.02f&&shadedFloor[0]>0.f&&shadedFloor[0]<openFloor[0]*.73f,
+          "covered sky did not reduce indirect light below camera-only attenuation");
+    renderer.resetHistory();
+    // Isolate camera-path transmission from the separate change in diffuse
+    // sky reaching the floor through the pane. Use a fixed radiance source.
+    auto panel=std::make_shared<NativeSolidPage>(*scene.solids.front().pages.front());
+    for(auto& c:panel->cells)if(c.rgba) {
+        c.rgba=0xff000000u;
+        c.emission=packedLamp;
+    }
+    scene.solids.front().pages.front()=panel;
+    view.skyLight={};
+    view.sunlight={};
+    auto reference=scene;
+    reference.solids.pop_back();
+    const auto background=renderer.render(reference,view);
+    ++scene.revision;
     renderer.resetHistory();
     const auto covered=renderer.render(scene,view);
     const auto visible=centre(background),tinted=centre(covered);
@@ -565,8 +626,150 @@ void projectedSkinContinuity(NativeVoxelRenderer& renderer) {
         paintLight[0]/plainLight[0]<.98f,"matte paint smoothing lost the raw color or isolated contrast");
 }
 
+// The same world-space shoot can come from rotated/scaled authored geometry
+// or its distant optical slices. Neither the yaw nor the LOD may magnify wind.
+void rotatedCanopyWind(NativeVoxelRenderer& renderer) {
+    auto view=nativePerspectiveView({0,4,12},{0,4,0},.84f,1.f,.1f,80.f);
+    view.layer=NativeVoxelLayer::BaseColor;
+    auto shoot=[](float c,float s,float profile) {
+        NativeVoxelScene scene;
+        scene.weather.windAzimuthDegrees=90;
+        scene.weather.windSpeedMps=8;
+        auto mesh=std::make_shared<NativeGeometryPage>();
+        // Inverse yaw in normalized crown coordinates. Pose maps each
+        // fixture back onto the same vertical rectangle, 2 m by 8 m.
+        for(unsigned i=0;i<=8;++i) {
+            for(float x:{-.25f,.25f})
+                mesh->vertices.push_back({{c*x,float(i)/8.f,-s*x},{s,0,c},{x+.5f,float(i)/8.f}});
+            if(i) {
+                uint32_t j=2*(i-1);
+                mesh->indices.insert(mesh->indices.end(),{j,j+1,j+2,j+2,j+1,j+3});
+            }
+        }
+        mesh->sphere=nativePageSphere(*mesh);
+        scene.geometry.push_back(mesh);
+        auto& draw=scene.draws.emplace_back();
+        draw.object="wind-test";
+        draw.detail=NativeSurfaceDraw::Detail::Wood;
+        draw.woodyProfile={profile,0,.9f,1};
+        draw.pose={4*c,0,2*s,0, 0,8,0,0, -4*s,0,2*c,0, 0,0,0,1};
+        return scene;
+    };
+    auto mask=[&](NativeVoxelScene scene,double t) {
+        scene.timeSeconds=t;
+        auto frame=renderer.render(scene,view);
+        std::vector<uint8_t> visible;
+        for(float z:frame.depth) {
+            check(std::isfinite(z),"non-finite canopy depth");
+            visible.push_back(z>0);
+        }
+        check(std::count(visible.begin(),visible.end(),1)>440,"wind detached the crown");
+        return visible;
+    };
+    auto tree=shoot(1,0,-2);
+    const auto rest=mask(tree,0.);
+    const auto gust=mask(tree,2.);
+    check(rest!=gust,"wind animation is frozen");
+    for(float profile:{-1.f,-2.f,-3.f,-4.f,-6.f}) {
+        for(float c:{0.f,1.e-5f,-1.e-5f,.6f,-.6f}) {
+            auto turned=shoot(c,std::sqrt(1.f-c*c),profile);
+            check(mask(turned,0.)==rest&&mask(turned,2.)==gust,"tree yaw or LOD changed the wind silhouette");
+        }
+    }
+    tree.weather.windSpeedMps=0;
+    check(mask(tree,0.)==mask(tree,2.),"calm tree moved");
+    renderer.resetHistory();
+}
+
+void worldTransport(NativeVoxelRenderer& renderer,NativeVoxelView view) {
+    auto scene=ground();
+    view.layer=NativeVoxelLayer::Indirect;
+    view.sunDirection={.8f,.6f,0};
+    view.sunlight={8,8,8};
+    for(unsigned i=0;i<7;i++)renderer.render(scene,view);
+    const auto bare=renderer.render(scene,view);
+    // Entirely outside the downward frustum, facing the visible receiver.
+    scene.radiancePatches.push_back({{-.5f,3.f,4.f,3.f},{1,0,0,2.f},{.88f,.04f,.02f,.94f}});
+    const auto warm=renderer.render(scene,view);
+    auto a=centre(bare),b=centre(warm);
+    std::cout<<"world patch count "<<warm.worldRadiancePatches<<" indirect "<<a[0]<<" -> "<<b[0]<<'\n';
+    check(warm.worldRadiancePatches==1&&b[0]-a[0]>.001f&&b[0]-a[0]>b[1]-a[1],
+          "offscreen diffuse patch failed to light floor");
+    scene.radiancePatches.push_back({{1.75f,3.f,4.f,3.f},{1,0,0,2.6f},{0,0,0,1}});
+    const auto blocked=renderer.render(scene,view);
+    std::cout<<"world blocked "<<centre(blocked)[0]<<'\n';
+    check(centre(blocked)[0]<b[0]-.002f&&blocked.depth==bare.depth&&blocked.objectIds==bare.objectIds,
+          "world voxel occluder did not block indirect light");
+    scene.radiancePatches.pop_back();
+    check(centre(renderer.render(scene,view))==b,"world occluder left stale transport");
+    // Face the second reflector away from the sampled floor and toward
+    // the red wall. Its pigment can only reach the centre via the wall.
+    auto skyView=view;
+    skyView.skyLight={};
+    skyView.sunDirection={-.6f,.8f,0};
+    skyView.sunlight={32,32,32};
+    scene.radiancePatches.push_back({{2.f,3.f,8.75f,1.6f},{-1,0,0,2.8f},{0,0,0,1}});
+    const auto dark=centre(renderer.render(scene,skyView));
+    scene.radiancePatches.back().albedoOpacity={.9f,.9f,.9f,1};
+    const auto bounced=centre(renderer.render(scene,skyView));
+    std::cout<<"world secondary "<<dark[0]<<" -> "<<bounced[0]<<'\n';
+    check(bounced[0]>dark[0]&&bounced[0]-dark[0]>bounced[1]-dark[1],"missing secondary panel exchange");
+    scene.radiancePatches.erase(scene.radiancePatches.begin());
+    const auto backside=centre(renderer.render(scene,skyView));
+    scene.radiancePatches.front().albedoOpacity={0,0,0,1};
+    check(centre(renderer.render(scene,skyView))==backside,"back-facing reflector leaked toward receiver");
+    scene.radiancePatches[0]={{4.f,3.f,4.f,3.f},{3.f,1.5f,3.f,-1},{.03f,.1f,.01f,.93f}};
+    const auto covered=renderer.render(scene,view);
+    check(centre(covered)[0]<a[0]&&covered.depth==bare.depth&&covered.objectIds==bare.objectIds,
+          "canopy did not attenuate sky or changed geometry");
+    scene.radiancePatches.clear();
+    auto empty=renderer.render(scene,view);
+    check(!empty.worldRadiancePatches&&centre(empty)==a,"removed emitter left stale radiance");
+}
+
+void sharedProbeSchedule(NativeVoxelView view) {
+    NativeVoxelRenderer first(extent),second(extent);
+    auto scene=ground();
+    scene.anchor[3]=1.0; // isolate this cold-start fixture from the shared device pool
+    view.layer=NativeVoxelLayer::Indirect;
+    for(int i=0;i<7;++i) {
+        first.enqueue(scene,view);
+        second.enqueue(scene,view);
+        auto a=first.collect(),b=second.collect();
+        check(a.rgba==b.rgba&&a.depth==b.depth&&a.objectIds==b.objectIds,
+            "shared probe batch changed the lighting result");
+        if(i==0)check(a.solidProbeRefreshed==48&&b.sharedSolidProbes==48&&!b.solidProbeRefreshed,
+            "second viewport retraced a matching probe batch");
+        if(i==6)check(!b.sharedSolidProbes&&!b.solidProbeRefreshed&&!b.solidProbePending,
+            "stable probes still transferred data");
+    }
+    // Change the projection without moving the world probe lattice.
+    {
+        NativeVoxelRenderer third(extent);
+        auto rotated=nativePerspectiveView(view.eye,{4.f,1.f,4.5f},{0,0,-1},.7f,1.f,.10f,80.f);
+        rotated.layer=view.layer;
+        rotated.sunDirection=view.sunDirection;
+        const auto reused=third.render(scene,rotated);
+        check(reused.sharedSolidProbes==48&&!reused.solidProbeRefreshed,
+            "camera-only change invalidated world lighting blocks");
+    }
+    view.sunDirection={.6f,.8f,0};
+    view.layer=NativeVoxelLayer::Direct;
+    view.sunlight={8,8,8};
+    auto changed=second.render(scene,view);
+    check(!changed.sharedSolidProbes&&changed.solidProbeRefreshed,"direction change reused stale probe transport");
+    auto paired=first.render(scene,view);
+    check(changed.rgba==paired.rgba&&changed.shadowPagesRedrawn&&paired.sharedShadowPages,
+        "virtual shadow transfer diverged or missed");
+    scene.solids.push_back(blocker());
+    ++scene.revision;
+    auto edited=first.render(scene,view);
+    check(!edited.sharedShadowPages&&centre(edited)[0]<centre(paired)[0]*.1f,"stale shared blocker shadow");
+}
+
 void probeSchedule(NativeVoxelRenderer& renderer,NativeVoxelView view) {
     auto scene=ground();
+    scene.anchor[3]=2.0; // isolate this cold-start fixture from the shared device pool
     view.layer=NativeVoxelLayer::Indirect;
     auto image=renderer.render(scene,view);
     check(image.solidProbeRefreshed==48&&image.solidProbePending>0,"first light probe refresh was not bounded");
@@ -575,6 +778,19 @@ void probeSchedule(NativeVoxelRenderer& renderer,NativeVoxelView view) {
     check(image.residentPageBytes>=image.solidPoolBytes&&image.pageBudgetBytes!=0&&
           image.geometryUploadBudgetBytes>0&&!image.uploadThrottled,
           "reference frame page accounting or deadline isolation failed");
+    // A distinct projection must keep its own screen visibility while
+    // inheriting the already-converged world-space probe field.
+    renderer.selectView(712);
+    auto sibling=nativePerspectiveView(view.eye,{4.f,1.f,4.5f},{0,0,-1},.7f,1.f,.10f,80.f);
+    sibling.layer=view.layer;
+    sibling.sunDirection=view.sunDirection;
+    const auto adopted=renderer.render(scene,sibling);
+    check(adopted.retainedProbeBytes>0&&!adopted.solidProbeRefreshed&&!adopted.solidProbePending&&
+          !adopted.solarCacheHit,"sibling failed to separate transport from screen-space visibility");
+    renderer.selectView(0);
+    renderer.releaseView(712);
+    const auto original=renderer.render(scene,view);
+    check(original.rgba==image.rgba&&!original.solidProbeRefreshed,"donor probe bank was overwritten");
     const auto radiance=centre(image);
     check(std::isfinite(radiance[0])&&radiance[0]>.02f,"indirect diagnostic is empty");
     scene.solids.push_back(blocker());
@@ -723,6 +939,51 @@ void movingLampBounce() {
     check(energy()==0.f,"terrain detail atlas leaked daylight into unlit reflection probes");
     draw.groundMaterialDetail=0;
     check(energy()>.001f,"changing slot semantics did not invalidate probe lighting");
+    NativeVoxelLighting cold,warm;
+    cold.update(scene,view);
+    warm.update(scene,view);
+    check(cold.draws()[0].diffuse==warm.draws()[0].diffuse&&
+          cold.draws()[0].reflection==warm.draws()[0].reflection&&
+          cold.draws()[0].transport==warm.draws()[0].transport,"terrain transfer changed on reuse");
+    if(vsgraysim::sdk::Resources::shared().enabled()&&!std::getenv("VSGRAYSIM_RESOURCE_MIB"))
+        check(warm.stats().terrainProbesReused>0,"terrain probe blocks not shared");
+    NativeVoxelLighting edit;
+    draw.groundMaterialDetail=5;
+    edit.update(scene,view);
+    check(edit.draws()[0].diffuse!=cold.draws()[0].diffuse,"stale terrain emission");
+}
+
+void screenReliefReceivers() {
+    NativeVoxelLighting lighting;
+    NativeVoxelScene scene;
+    NativeVoxelView view;
+    for(float y:{0.f,.03f}) {
+        auto page=std::make_shared<NativeGeometryPage>();
+        page->vertices={{{0,y,0},{0,1,0},{0,0}},{{1,y,0},{0,1,0},{1,0}},{{0,y,1},{0,1,0},{0,1}}};
+        page->indices={0,2,1};
+        page->sphere=nativePageSphere(*page);
+        auto& draw=scene.draws.emplace_back();
+        draw.object="test-building";
+        draw.geometry=uint32_t(scene.geometry.size());
+        scene.geometry.push_back(page);
+    }
+    auto& relief=scene.draws.back();
+    relief.detail=NativeSurfaceDraw::Detail::FacadeRelief;
+    lighting.update(scene,view,true);
+    check(lighting.stats().builtGeometry==1&&lighting.draws()[0].transport==lighting.draws()[1].transport,
+          "screen relief built a redundant probe mesh");
+    relief.groundMaterialDetail=6;
+    relief.pose[12]=.07f;
+    lighting.update(scene,view,true);
+    check(lighting.stats().builtGeometry==0&&lighting.draws()[0].transport==lighting.draws()[1].transport,
+        "a casement inside its host reveal created a separate far-field mesh");
+    relief.pose[12]=3.f;
+    lighting.update(scene,view,true);
+    check(lighting.stats().builtGeometry==1,"detached relief used the original shell");
+    relief.pose[12]=0.f;
+    NativeVoxelLighting reference;
+    reference.update(scene,view);
+    check(reference.stats().builtGeometry==2,"standalone lighting lost relief geometry");
 }
 
 void streamedLightingPages() {
@@ -760,6 +1021,150 @@ void streamedLightingPages() {
         "pure movement rebuilt the page BVH");
 }
 
+void visibleRoughSun(NativeVoxelRenderer& renderer,NativeVoxelView view) {
+    // A black dielectric or saturated metal isolates the highlight. The
+    // direct diagnostic evaluates it in raster, combined uses screen compute.
+    NativeVoxelScene scene;
+    auto page=std::make_shared<NativeGeometryPage>();
+    page->vertices={{{1,1,1},{0,1,0},{0,0}},{{7,1,1},{0,1,0},{1,0}},
+                    {{1,1,7},{0,1,0},{0,1}},{{7,1,7},{0,1,0},{1,1}}};
+    page->indices={0,2,1,1,2,3};
+    page->sphere=nativePageSphere(*page);
+    scene.geometry={page};
+    auto& panel=scene.draws.emplace_back();
+    panel.object="rough-solar-receiver";
+    panel.tint={0,0,0,1};
+    view.sunDirection={.6f,.8f,0};
+    view.sunlight={4,2,1};
+    view.skyLight={};
+    for(bool local:{false,true}) {
+        if(local) {
+            view.sunlight={};
+            view.pointLights={{{6,4,4.2f},{36,18,9},.1f,12.f}};
+        }
+        for(float metal:{0.f,.45f,1.f})for(float roughness:{.36f,.69f,.72f,.94f}) {
+            panel.tint={.81f*metal,.32f*metal,.09f*metal,1};
+            panel.surface={1,roughness,metal,0};
+            ++scene.contentRevision;
+            ++scene.revision;
+            view.layer=NativeVoxelLayer::Direct;
+            const auto direct=centre(renderer.render(scene,view));
+            // A finite sun can appear in the glossy environment even with
+            // zero diffuse sky. Sum the independent linear diagnostic lobes.
+            view.layer=NativeVoxelLayer::Specular;
+            const auto specular=centre(renderer.render(scene,view));
+            view.layer=NativeVoxelLayer::Indirect;
+            const auto bounce=centre(renderer.render(scene,view));
+            view.layer=NativeVoxelLayer::Combined;
+            renderer.resetHistory();
+            const auto combined=centre(renderer.render(scene,view));
+            check(direct[0]>.001f,"empty direct lighting reference");
+            for(int i=0;i<3;++i)
+                check(std::abs(combined[i]-direct[i]-specular[i]-bounce[i])<.025f*direct[i]+.0001f,
+                    "visible direct lobe missing, tinted incorrectly or applied twice");
+        }
+    }
+}
+
+void visibilityOwners(NativeVoxelRenderer& renderer,NativeVoxelView view) {
+    auto scene=ground();
+    view.layer=NativeVoxelLayer::BaseColor;
+    view.minimumSolidCellPixels=0;
+    const auto base=renderer.render(scene,view);
+    auto page=std::make_shared<NativeGeometryPage>();
+    page->vertices={{{1,0,1},{0,1,0},{0,0}},{{7,0,1},{0,1,0},{1,0}},
+                    {{1,0,7},{0,1,0},{0,1}},{{7,0,7},{0,1,0},{1,1}}};
+    page->indices={0,2,1,1,2,3};
+    page->sphere=nativePageSphere(*page);
+    scene.geometry={page};
+    auto& panel=scene.draws.emplace_back();
+    panel.object="owner-test-panel";
+    panel.tint={.75f,.01f,.01f,1.f};
+    const auto center=extent.width*(extent.height/2)+extent.width/2;
+    const auto sample=[&](float height,bool masked) {
+        panel.pose[13]=height;
+        panel.surface[3]=masked?.5f:0.f;
+        panel.tint[3]=masked?.05f:1.f;
+        ++scene.revision;++scene.contentRevision;
+        auto result=renderer.render(scene,view);
+        bool visible=height>1.f&&!masked;
+        check(result.objects.at(result.objectIds[center])==(visible?panel.object:"ground"),
+            "visibility owner disagrees with depth or alpha");
+        if(visible)check(result.depth[center]>base.depth[center]&&centre(result)[0]>centre(result)[1]*8.f,
+            "front surface failed to suppress hidden voxel shading");
+        else check(result.depth[center]==base.depth[center]&&centre(result)==centre(base),
+            "hidden surface overwrote the packed voxel hit");
+    };
+    sample(.35f,false);sample(2.f,false);sample(2.f,true);sample(2.f,false);
+    // Exactly coincident primitives in one draw must select the last
+    // surviving primitive (reverse Z GEQUAL), not the first matching depth.
+    auto pair=std::make_shared<NativeGeometryPage>(*page);
+    for(auto v:page->vertices) {
+        v.normal={.6f,.8f,0.f};
+        pair->vertices.push_back(v);
+    }
+    for(auto index:page->indices)pair->indices.push_back(index+4);
+    scene.geometry={pair};
+    view.layer=NativeVoxelLayer::SurfaceNormal;
+    ++scene.revision;++scene.contentRevision;
+    const auto tilted=renderer.render(scene,view);
+    auto swapped=std::make_shared<NativeGeometryPage>(*pair);
+    std::rotate(swapped->indices.begin(),swapped->indices.begin()+6,swapped->indices.end());
+    scene.geometry={swapped};
+    ++scene.revision;++scene.contentRevision;
+    const auto flat=renderer.render(scene,view);
+    check(centre(tilted)[0]>.77f&&std::abs(centre(flat)[0]-.5f)<.01f&&
+          tilted.depth==flat.depth&&tilted.objectIds==flat.objectIds,
+          "coplanar primitives in one draw selected the wrong surface");
+}
+
+void temporalPresentation(NativeVoxelView view) {
+    // Odd sizes expose unguarded history edges and differences in workgroup
+    // rounding. The source is smaller, but every published pixel must exist.
+    constexpr VkExtent2D target{97,97};
+    NativeVoxelRenderer renderer(extent,NativeVoxelRenderer::DisplayWorker{target});
+    auto scene=ground();
+    view.layer=NativeVoxelLayer::Combined;
+    view.minimumSolidCellPixels=0;
+    const auto mode=NativeVoxelReadback::DisplayRgba8;
+    const auto verify=[](const NativeVoxelFrame& f) {
+        check(f.temporalResolved&&f.hostReadbackBytes==97*97*4&&f.displayRgba.size()==97*97*4&&
+              f.extent.width==97&&f.extent.height==97,"wrong temporal presentation grid");
+        for(size_t i=3;i<f.displayRgba.size();i+=4)check(f.displayRgba[i]==255,"unwritten upscale pixel");
+    };
+    renderer.enqueue(scene,view,mode);
+    renderer.enqueue(scene,view,mode);
+    const auto a=renderer.collect(),b=renderer.collect();
+    verify(a);verify(b);
+    if(a.hybridLighting)check(!a.radianceHistoryBound&&b.radianceHistoryBound,
+        "screen radiance cache was not exchanged at the frame boundary");
+    check(a.serial<b.serial&&!renderer.tryCollect(),"out of order packed delivery");
+    for(int i=0;i<3;++i)verify(renderer.render(scene,view,mode));
+    renderer.resetHistory();
+    const auto again=renderer.render(scene,view,mode);
+    verify(again);
+    check(!again.radianceHistoryBound,"reset retained the radiance cache");
+    check(a.displayRgba==again.displayRgba,"reset retained a stale jitter phase or history");
+    if(a.hybridLighting) {
+        view.pointLights={{{6,4,4.2f},{36,18,9},.1f,12.f}};
+        check(!renderer.render(scene,view,mode).radianceHistoryBound,
+            "lamp change inherited previous bounce");
+        check(renderer.render(scene,view,mode).radianceHistoryBound,
+            "steady lamp did not warm the radiance history");
+        scene=ground(82);
+        ++scene.contentRevision;
+        ++scene.revision;
+        check(!renderer.render(scene,view,mode).radianceHistoryBound,
+            "edited receiver inherited the previous material response");
+        renderer.selectView(137);
+        check(!renderer.render(scene,view,mode).radianceHistoryBound,
+            "second camera read another view's radiance");
+        renderer.selectView(0);
+        check(!renderer.render(scene,view,mode).radianceHistoryBound,
+            "returning camera read another view's radiance");
+    }
+}
+
 void displayReadback(NativeVoxelRenderer& renderer,NativeVoxelView view) {
     const auto scene=ground();
     view.layer=NativeVoxelLayer::Direct;
@@ -791,10 +1196,12 @@ void displayReadback(NativeVoxelRenderer& renderer,NativeVoxelView view) {
 }
 
 int main() try {
+    screenReliefReceivers();
     movingLampBounce();
     streamedLightingPages();
     diagonalTerrainShadow();
     terrainShadowDemand();
+    shoreChartResidency();
     std::unique_ptr<NativeVoxelRenderer> renderer;
     try {
         renderer=std::make_unique<NativeVoxelRenderer>(extent);
@@ -820,8 +1227,14 @@ int main() try {
     specularFootprint(*renderer);
     projectedSkinContinuity(*renderer);
     probeSchedule(*renderer,view);
+    if(!std::getenv("VSGRAYSIM_NO_GPU_COMPUTE_CACHE"))sharedProbeSchedule(view);
     subpixelEdgeCoverage(*renderer);
+    visibleRoughSun(*renderer,view);
+    worldTransport(*renderer,view);
+    rotatedCanopyWind(*renderer);
+    visibilityOwners(*renderer,view);
     displayReadback(*renderer,view);
+    temporalPresentation(view);
     std::cout<<"Verified solid and clipped shadows, geometric light falloff, solid HDR emission, specular filtering, offscreen reflection, glass absorption, and bounded dirty radiance probes on "
         <<renderer->deviceName()<<'\n';
     return 0;

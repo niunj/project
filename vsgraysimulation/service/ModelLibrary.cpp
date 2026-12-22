@@ -149,17 +149,24 @@ void requireEmbeddedGlb(const QByteArray& bytes) {
 }
 }
 
-ModelLibrary::ModelLibrary(QString root) : root_(std::move(root)),
+ModelLibrary::ModelLibrary(QString root, QString account) : root_(std::move(root)),
     models_(QDir(QDir(root_).filePath("models")).canonicalPath()),
     profiles_(QDir(models_).filePath(".profiles")), imports_(QDir(models_).filePath("Imports")) {
     if (models_.isEmpty()) throw std::runtime_error("missing repository models directory");
-    migrateLegacy(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/model-library");
+    if (account.isEmpty()) migrateLegacy(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/model-library");
+    else {
+        const auto folder=QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)+"/users/"+account;
+        profiles_=folder+"/profiles";
+        imports_=folder+"/imports";
+    }
 }
 
 QString ModelLibrary::assetPath(const QString& relative) const {
-    const QFileInfo file(QDir(models_).filePath(relative));
+    const bool imported=relative.startsWith("Imports/");
+    const auto root=imported?imports_:models_;
+    const QFileInfo file(QDir(root).filePath(imported?relative.mid(8):relative));
     const auto path=file.canonicalFilePath();
-    return file.isFile() && path.startsWith(models_ + "/") ? path : QString{};
+    return file.isFile() && path.startsWith(root + "/") ? path : QString{};
 }
 
 void ModelLibrary::migrateLegacy(const QString& directory) {
@@ -377,6 +384,28 @@ ModelLibrary::Json ModelLibrary::renderSpec(const std::string& id, const std::st
             sensorPreview.value("sensor_regions",profile.at("sensor_regions")))}};
         spec["rotation_deg"]=rotation(sensorPreview.value("rotation_deg",profile.at("rotation_deg")));
         spec["sensor_preview"]["temporary_voxels"]=!asset.contains("voxel_scene");
+        // Heat zones are authored in the source mesh's local metre frame.
+        // Load its scale, axes and chart together, before the user's overrides.
+        if (!terrain && (band=="MWIR" || band=="LWIR")) {
+            const auto catalog=read(QDir(root_).filePath("config/deployment/catalog.json"));
+            if (catalog.contains("models") && catalog.at("models").contains(id)) {
+                const auto& model=catalog.at("models").at(id);
+                if (model.contains("sensor_materials")) {
+                    auto source=model.at("source");
+                    const auto relative=text(source,"path");
+                    const auto path=relative.startsWith("models/")?assetPath(relative.mid(7)):QString{};
+                    if (path.isEmpty()) throw WorkspaceError{404,"model_missing","红外模型源文件不可用"};
+                    source["path"]=path.toStdString();
+                    const Json specimen={{"id","preview"},{"role","target"},{"source",source},
+                        {"material",model.at("material")},{"sensor_materials",model.at("sensor_materials")},
+                        {"rotation_deg",spec.at("rotation_deg")},{"physics",{{"motion","static"}}}};
+                    spec["definition"]={{"format","voxel-scene-v1"},{"utc_origin",{{"hours_utc",12.}}},
+                                        {"objects",Json::array({specimen})}};
+                    spec["sensor_preview"]["temporary_voxels"]=false;
+                    return spec;
+                }
+            }
+        }
     }
     if (representation == "original" || !asset.contains("voxel_scene")) {
         const auto path=assetPath(text(asset,"asset"));

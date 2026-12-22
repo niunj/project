@@ -15,6 +15,7 @@ public:
                        rockyenv::sensor::SensorDevicePtr sharedDevice=nullptr,const std::string& participant="voxel-sensors",
                        std::shared_ptr<rockyenv::sensor::SensorCloudSource> cloud={});
     ~VoxelSensorSession();
+    void retune(const rockyenv::sensor::GpuSensorSpec&);
     void advanceTo(double time,const Aperture&,const rockyenv::sensor::GpuSensorRuntime::Environment&,
                    const rockyenv::sensor::GpuSensorRuntime::Sink&,
                    const std::function<bool(uint32_t)>& enabled={});

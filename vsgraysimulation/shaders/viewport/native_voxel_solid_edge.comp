@@ -22,6 +22,7 @@ layout(push_constant) uniform EdgeRegion {
     uvec4 bounds;
     uint singleTarget;
     uint cacheMode; // 0 disabled, 1 initialize, 2 reuse
+    uint extraCoverage;
 } region;
 
 #define NATIVE_SOLID_EDGE_OPAQUE 1
@@ -110,7 +111,8 @@ vec4 edgeSample(ivec2 localPixel,ivec2 pixel,ivec2 extent,uint sampleIndex,uint 
         if(!matchingSurface(sampleSurface,witness,sampleTolerance)||witness.depth+blockerTolerance<blockerDepth)
             continue;
         ivec2 position=clamp(pixel+edgeTaps[j],ivec2(0),extent-1);
-        float weight=max(0.0,1.75-length(vec2(position-pixel)-offset));
+        float weight=edgeWitnessWeight(vec2(position-pixel)-offset,
+            sampleSurface.solidDistance-witness.solidDistance,max(sampleTolerance,.015*sampleSurface.solidDistance));
         radiance+=texelFetch(sceneColor,position,0).rgb*weight;
         support+=weight;
     }
@@ -205,7 +207,7 @@ void main() {
                     sum+=tap.rgb;
                     changed=changed||tap.a>0.0;
                 }
-                trace=batch==0u&&changed&&(entry&interfaceMarker)!=0u;
+                trace=batch==0u&&(region.extraCoverage!=0u||(changed&&(entry&interfaceMarker)!=0u));
                 if(sub==0u&&!trace&&(changed||batch==1u))
                     imageStore(targetColor,pixel,vec4(sum*(batch==0u?.25:.125),1));
             }

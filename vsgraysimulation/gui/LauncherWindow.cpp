@@ -4,6 +4,7 @@
 #include "LauncherWindow.h"
 #include <vsgraysim/process/Process.h>
 #include <QTimer>
+#include <QProcess>
 #include <QStandardPaths>
 #include "HealthPanel.h"
 
@@ -324,6 +325,11 @@ void LauncherWindow::buildUi()
 
     // 底部版本信息
     auto* bottom_bar = new QHBoxLayout();
+    auto* workspace=new QPushButton(tr("在线工作空间"),this);
+    bottom_bar->addWidget(workspace);
+    connect(workspace,&QPushButton::clicked,this,[]{
+        QProcess::startDetached(QCoreApplication::applicationFilePath(),{"--workspace"});
+    });
     auto* lbl_ver = new QLabel(
         tr("多进程独立部署  ·  Unix Domain Socket + POSIX 共享内存 IPC  ·  ProcessRuntime 生命周期管理"), this);
     lbl_ver->setStyleSheet("font-size: 11px; color: #5d6675;");

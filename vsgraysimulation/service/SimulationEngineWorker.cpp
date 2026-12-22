@@ -88,7 +88,15 @@ int runSimulationEngineWorker(int argc,char** argv) {
         const auto clouds=project.document.value("clouds",json::object());
         json engineOptions={{"archive_directory",(directory/"geometry").string()},
             {"measurement_worker",std::filesystem::canonical("/proc/self/exe").string()},
+            {"coastal_radar_preview",managed&&qEnvironmentVariableIntValue("VSGRAYSIM_COASTAL_PREVIEW")==1},
+            {"instance_helpers",managed?qEnvironmentVariableIntValue("VSGRAYSIM_INSTANCE_HELPERS"):1},
             {"measurement_queue_capacity",4},{"incremental_geometry_publication",managed}};
+        if(managed){
+            bool configured=false;
+            const int slotsRequested=qEnvironmentVariableIntValue("VSGRAYSIM_MEASUREMENT_WORKERS",&configured);
+            engineOptions["measurement_slots"]=configured?std::clamp(slotsRequested,1,4):2;
+            engineOptions["measurement_generation"]=generation;
+        }
         json deployment;
         if(argc==5&&std::filesystem::is_regular_file(directory/"layout.json")){
             std::ifstream layout(directory/"layout.json");
@@ -122,10 +130,36 @@ int runSimulationEngineWorker(int argc,char** argv) {
             cloud=std::make_unique<LocalCloudField>(cloudTick(source->snapshot()),clouds,cloudDirectory,generation);
             source->deferEarthContextToHost();
         }
+        // Operator policy survives explicit checkpoint recovery. Transient
+        // display leases always belong to the current generation.
+        const auto policyFile=directory/"measurement-policy.json";
+        json policies=json::object();
+        if(argc>5){
+            std::ifstream stored(std::filesystem::path(argv[5]).parent_path()/"measurement-policy.json");
+            if(stored){
+                auto record=json::parse(stored);
+                if(record.at("tick")==initialTick){
+                    policies=record.at("streams");
+                    if(record.contains("drives"))for(const auto& [key,data]:record.at("drives").items())
+                        if(data.value("active",false))source->stationCommand("restore_drive",uint32_t(std::stoul(key)),data);
+                    for(const auto& [key,policy]:policies.items()){
+                        const auto id=uint32_t(std::stoul(key));
+                        for(const auto& consumer:policy.at("consumers"))
+                            source->controlMeasurement(id,"require",consumer.get<std::string>());
+                        source->controlMeasurement(id,policy.at("action").get<std::string>(),{});
+                        if(policy.contains("receiver"))source->stationCommand("set_receiver",id,policy.at("receiver"));
+                        // A one-shot is never replayed on restart. No held frame crosses generations.
+                        if(policy.value("acquisition","continuous")!=std::string("continuous"))
+                            source->controlMeasurement(id,"acquisition","standby");
+                    }
+                }
+            }
+        }
         const auto recovery=directory/"recovery.json";
         double checkpointDrainMs=0.;
         auto checkpoint=[&]{
             const auto saved=source->saveRecovery(recovery.string());
+            atomicJson(policyFile,{{"tick",saved.tick},{"streams",policies},{"drives",source->stationState().at("platforms")}});
             checkpointDrainMs=saved.drainMs;
             status["checkpoint_ms"]=saved.writeMs;
             status["recovery_checkpoint"]=recovery.string();
@@ -134,23 +168,68 @@ int runSimulationEngineWorker(int argc,char** argv) {
         checkpoint();status["load_ms"]=millis(started);status["initialized"]=true;status["state"]="paused";status["stage"]="ready";
         bool running=false,requested=false,quit=false;uint64_t stopAtTick=0;
         bool managedWorld=false;
-        std::set<uint32_t> desiredProducts,previewedProducts;
+        std::set<uint32_t> desiredProducts,previewedProducts,unavailable;
         uint64_t previewedRevision=std::numeric_limits<uint64_t>::max();
         uint64_t previewedGpuPublications=0;
+        std::deque<uint64_t> displayHistory;
+        // The render process reads status.json asynchronously. Pin exactly the
+        // products visible at publication, before exposing the matching pose.
+        // QSaveFile replaces frame files atomically, so links stay immutable.
+        auto retainDisplay=[&](const auto& state){
+            namespace fs=std::filesystem;
+            const auto tick=state->tick;
+            const auto folder=directory/("display-"+std::to_string(tick));
+            if(displayHistory.empty()||displayHistory.back()!=tick){
+                displayHistory.push_back(tick);
+                if(displayHistory.size()>48){
+                    std::error_code ec;
+                    fs::remove_all(directory/("display-"+std::to_string(displayHistory.front())),ec);
+                    displayHistory.pop_front();
+                }
+            }
+            fs::create_directories(folder);
+            auto pinned=json::array();
+            for(auto id:desiredProducts){
+                if(unavailable.count(id))continue;
+                const auto name="frame-"+std::to_string(id)+".json";
+                std::error_code ec;
+                fs::remove(folder/(name+".new"),ec);
+                fs::create_hard_link(directory/name,folder/(name+".new"),ec);
+                if(ec)continue;
+                fs::rename(folder/(name+".new"),folder/name,ec);
+                if(!ec)pinned.push_back(id);
+            }
+            atomicJson(folder/"world.json",{{"generation_id",generation},{"tick",std::to_string(tick)},
+                {"content_revision",std::to_string(state->contentRevision)},{"sim_time_s",state->timeSeconds()},
+                {"platforms",status.at("platforms")},{"pinned",std::move(pinned)}});
+        };
         std::set<uint32_t> navigationIds;
         auto navigation=json::array();
         for(const auto& device:equipment.navigation){
             navigation.push_back({{"id",device.id},{"name",device.name},{"platform_id",device.platformId}});
             navigationIds.insert(device.id);
         }
-        auto demand=[&]{return net.hasTaskDemand() || (managed && (managedWorld || !desiredProducts.empty()));};
+        // An authenticated play command owns a background run independently of UI connections.
+        const bool accountRun=managed && qEnvironmentVariableIntValue("VSGRAYSIM_ACCOUNT_RUN")==1;
+        bool internalDemand=false;
+        auto demand=[&]{return accountRun || internalDemand || net.hasTaskDemand() || (managed && (managedWorld || !desiredProducts.empty()));};
         uint64_t ack=0;std::string input;double tickMs=0;
         std::optional<BrowserEarthSurface> browserEarth;
         if (managed && std::getenv("VSGRAYSIM_WEB_EARTH_ROOT")) browserEarth.emplace(directory,generation);
-        const bool hasGpuMeasurements=!equipment.visualOnly&&!equipment.equipment.empty();
-        std::deque<double> timings,cycles;
+        const bool coastalPreview=source->diagnostics().value("coastal_radar_preview",false);
+        status["coastal_radar_preview"]=coastalPreview;
+        const bool hasMeasurementPool=source->diagnostics().contains("gpu_pool");
+        std::deque<double> timings,cycles,wallIntervals;
+        std::optional<Clock::time_point> lastAdvance;
+        auto rateStart=Clock::now();
+        std::map<std::string,uint64_t> rateBase;
+        std::map<std::string,double> rates;
         std::deque<double> radioSceneTimes,radioPublicationTimes;
-        std::map<std::string,std::deque<double>> measurementTimings;
+        std::map<std::string,std::deque<double>> measurementTimings,stageTimes;
+        std::map<std::string,uint64_t> stageCount,stageLanes;
+        std::map<unsigned,std::deque<double>> laneTimes;
+        const std::vector<std::pair<std::string,std::string>> stages={{"motion","轨迹预测"},{"environment","风浪响应"},
+            {"physics","物理求解"},{"publication","状态发布"},{"equipment","海岸回波采样"}};
         std::optional<Clock::time_point> blockedSince;
         uint64_t backpressureEpisodes=0;
         double backpressureMs=0;
@@ -160,19 +239,24 @@ int runSimulationEngineWorker(int argc,char** argv) {
             blockedSince.reset();
         };
         auto update=[&]{
-            if(hasGpuMeasurements){
+            if(hasMeasurementPool){
                 source->idleMeasurements();
-                for(const auto& sample:source->takeMeasurementTimings())
+                for(const auto& sample:source->takeMeasurementTimings()){
+                    auto& times=laneTimes[sample.at("slot").get<unsigned>()];
+                    times.push_back(sample.at("roundtrip_ms").get<double>());
+                    if(times.size()>600)times.pop_front();
                     for(const auto& [key,value]:sample.items()){
+                        if(key=="slot")continue;
                         auto& values=measurementTimings[key];
                         values.push_back(value.get<double>());
                         if(values.size()>600)values.pop_front();
                     }
+                }
             }
             const auto publishedWorld=source->worldRuntime()->read();
             const auto& state=publishedWorld->frame->scene;
             net.setSimMeta(std::filesystem::path(argv[2]).filename().string(),state->timeSeconds(),tickMs>0?1000./tickMs:0,running);
-            if (cloud) status["local_cloud"]=cloud->publish();
+            if (cloud) status["local_cloud"]=cloud->publish(accountRun&&running);
             if (browserEarth) browserEarth->submit(state);
             const auto meta=net.lastSimMeta();status["running"]=running;status["sim_time"]=state->timeSeconds();status["tick"]=state->tick;status["frames"]=state->tick-initialTick;
             status["fixed_step_seconds"]=state->fixedStep;status["content_revision"]=state->contentRevision;status["source"]=source->diagnostics();status["platforms"]=publishedWorld->frame->platforms;status["world_serial"]=publishedWorld->serial;status["earth"]=cloud?source->hostEarthContext():json::parse(meta.earth_json);status["scene_session_id"]=meta.scene_session_id;
@@ -194,14 +278,51 @@ int runSimulationEngineWorker(int argc,char** argv) {
                 status["equipment"].push_back({{"id",e.equipment_id},{"name",e.name},{"frames",s.published_frames},{"subscribed",SimDataBroker::instance().isSubscribed(e.equipment_id)},{"powered",e.powered}});
             }
             if(managed){
+                std::set<uint32_t> blocked;
+                internalDemand=false;
+                if(hasMeasurementPool)for(const auto& lane:status.at("source").at("gpu_pool").at("workers")){
+                    for(const auto& [key,stream]:lane.at("streams").items()){
+                        const auto id=uint32_t(std::stoul(key));
+                        const auto acquisition=stream.value("acquisition",std::string("continuous"));
+                        const bool held=acquisition=="held"&&stream.at("policy")!="stopped";
+                        const bool ready=held||(stream.at("demand")==true&&!stream.value("awaiting_sample",false)
+                            &&lane.at("state")!="fault"&&lane.at("state")!="recovering");
+                        if(!ready)blocked.insert(id);
+                        if(stream.at("policy")=="continuous"||
+                           (stream.at("policy")=="auto"&&!stream.at("consumers").empty()))internalDemand=true;
+                        for(auto& e:status["equipment"])if(e.at("id")==id){
+                            e["sample_available"]=ready;
+                            e["task_policy"]=stream.at("policy");
+                            if(ready&&stream.contains("range_track"))e["range_track"]=stream.at("range_track");
+                            e["acquisition"]=acquisition;
+                            e["mode_tick"]=std::to_string(stream.at("mode_tick").get<uint64_t>());
+                            e["mode_revision"]=stream.at("mode_revision");
+                            if(stream.contains("first_frame"))e["first_mode_frame"]=stream.at("first_frame");
+                        }
+                    }
+                }
+                if(blocked!=unavailable){unavailable=std::move(blocked);previewedRevision=UINT64_MAX;}
                 status["state_revision"]=state->revision;
                 status["prescribed_controls"]=source->prescribedControls();
+                const auto stations=source->stationState();
+                for(auto& [key,control]:status["prescribed_controls"].items())
+                    if(stations.at("platforms").contains(key))control["station"]=stations.at("platforms").at(key);
                 for(auto& row:status["equipment"]){
                     const auto info=EquipmentRegistry::instance().findById(row.at("id").get<uint32_t>());
                     if(!info)continue;
                     row["platform_id"]=info->platform_id;
                     row["kind"]=sensorTypeName(info->type);
-                    row["preview_supported"]=info->type==SensorType::VIS||info->type==SensorType::IR||info->type==SensorType::SONAR;
+                    if(coastalPreview)for(const auto& spec:equipment.equipment)
+                        if(spec.sensor.id==info->equipment_id)row["waveform"]=spec.previewWaveform.name();
+                    const auto key=std::to_string(info->equipment_id);
+                    if(stations.at("equipment").contains(key)){
+                        const auto& station=stations.at("equipment").at(key);
+                        row["station"]=station;
+                        if(row.contains("range_track"))row["station"]["range_track"]=row.at("range_track");
+                        if(station.contains("actual")&&station.at("actual").contains("waveform"))
+                            row["waveform"]=station.at("actual").at("waveform");
+                    }
+                    row["preview_supported"]=info->type==SensorType::VIS||info->type==SensorType::IR||info->type==SensorType::SONAR||info->type==SensorType::RADAR;
                 }
                 for(auto row:navigation){
                     const auto id=row.at("id").get<uint32_t>();
@@ -211,8 +332,9 @@ int runSimulationEngineWorker(int argc,char** argv) {
                 }
                 const auto gpuPublications=status.at("source").value("gpu_pool",json::object()).value("published",uint64_t(0));
                 if(previewedRevision!=state->revision||previewedProducts!=desiredProducts||previewedGpuPublications!=gpuPublications){
-                    refreshPreviewProducts(directory,desiredProducts,status.at("platforms"),navigation,
+                    refreshPreviewProducts(directory,desiredProducts,status.at("platforms"),navigation,status.at("equipment"),
                         state->tick,state->contentRevision,state->timeSeconds());
+                    retainDisplay(state);
                     previewedRevision=state->revision;
                     previewedProducts=desiredProducts;
                     previewedGpuPublications=gpuPublications;
@@ -232,8 +354,22 @@ int runSimulationEngineWorker(int argc,char** argv) {
             const auto& sourceStatus=status.at("source");
             const bool visualOnly=sourceStatus.value("visual_only",false);
             const auto gpu=sourceStatus.value("gpu_pool",json{{"pid",0},{"state","idle"},{"capacity",1}});
-            if(hasGpuMeasurements)
+            auto lanes=gpu.value("workers",json::array());
+            for(auto& lane:lanes){
+                const int pid=lane.at("pid").get<int>();
+                if(pid<=0||lane.value("remote",false))continue;
+                std::ifstream stat("/proc/"+std::to_string(pid)+"/statm");
+                uint64_t pages=0,resident=0;
+                if(stat>>pages>>resident)lane["rss_mib"]=resident*uint64_t(::sysconf(_SC_PAGESIZE))/(1024*1024);
+            }
+            std::map<uint32_t,json> assignments;
+            for(const auto& lane:lanes)
+                for(const auto& id:lane.at("equipment_ids"))assignments.emplace(id.get<uint32_t>(),lane);
+            if(hasMeasurementPool)
                 status["measurement_pipeline"]={{"capacity",gpu.at("capacity")},{"pending",gpu.at("pending")},
+                    {"staged_ticks",gpu.value("staged_ticks",0u)},{"rpc_batches",gpu.value("rpc_batches",uint64_t(0))},
+                    {"truth_ticks",gpu.value("jobs",uint64_t(0))},{"worker_count",lanes.size()},
+                    {"active_workers",std::count_if(lanes.begin(),lanes.end(),[](const auto& lane){return lane.at("pid")!=0;})},
                     {"high_watermark",gpu.at("high_watermark")},{"completed_tick",gpu.at("completed_tick")},
                     {"backpressure_episodes",backpressureEpisodes},
                     {"backpressure_wait_ms",backpressureMs+(blockedSince?millis(*blockedSince):0.)},
@@ -242,13 +378,70 @@ int runSimulationEngineWorker(int argc,char** argv) {
                     {"broker_publish",distribution(measurementTimings["publish_ms"])}};
             json workers=json::array();
             workers.push_back({{"kind","world_time_and_physics"},{"pid",::getpid()},{"backend","CPU / existing collision precision"},{"state",running?"running":requested?"waiting_lease":"paused"}});
-            const bool gpuTask=!visualOnly&&!equipment.equipment.empty();
-            if(gpuTask)
-                workers.push_back({{"kind","gpu_measurements"},{"pid",gpu.value("pid",0)},{"backend",gpu.value("backend",std::string("not allocated"))},{"state",gpu.value("state",std::string("idle"))}});
-            status["process_pool"]={{"gpu_capacity",gpuTask?1:0},{"gpu_allocation","on data demand; shared scene across equipment jobs"},{"workers",std::move(workers)}};
+            for(const auto& lane:lanes) {
+                workers.push_back({{"node",lane.at("node")},{"remote",lane.at("remote")},{"kind",coastalPreview?"coastal_measurements":"gpu_measurements"},
+                    {"slot",lane.at("slot")},{"pid",lane.at("pid")},{"state",lane.at("state")},
+                    {"backend",lane.at("backend")},{"equipment_ids",lane.at("equipment_ids")},
+                    {"completed_tick",lane.at("completed_tick")},{"published",lane.at("published")},
+                    {"failures",lane.at("failures")},{"skipped_steps",lane.at("skipped_steps")},
+                    {"pending",lane.at("pending")},{"rpc_batches",lane.at("rpc_batches")},
+                    {"sample_items",lane.at("sample_items")},{"roundtrip_ms",lane.at("roundtrip_ms")},
+                    {"initialization_ms",lane.at("initialization_ms")},{"rss_mib",lane.value("rss_mib",0u)},
+                    {"reserved_ram_mib",lane.at("reserved_ram_mib")},{"reserved_gpu_mib",lane.at("reserved_gpu_mib")}});
+            }
+            status["process_pool"]={{"gpu_capacity",coastalPreview?0:lanes.size()},
+                {"measurement_capacity",lanes.size()},{"gpu_allocation","lease-driven, bounded ordered measurement partitions"},
+                {"workers",std::move(workers)}};
             status["tasks"]=json::array();const auto worldState=running?"running":requested?"waiting_lease":"paused";
             status["tasks"].push_back({{"id","world.time"},{"type","time_advance"},{"state",worldState},{"pid",::getpid()},{"backend","CPU"},{"period_seconds",state->fixedStep},{"published",state->tick}});
-            for(const auto& platform:equipment.platforms)status["tasks"].push_back({{"id","platform."+std::to_string(platform.id)},{"name",platform.name},{"type","platform_motion"},{"state",worldState},{"pid",::getpid()},{"backend","CPU / authoritative physics"},{"period_seconds",state->fixedStep},{"published",state->tick}});
+            if(cloud) {
+                const auto& field=status.at("local_cloud");
+                const auto fieldTick=std::stoull(field.at("field_tick").get<std::string>());
+                status["tasks"].push_back({{"id","world.cloud"},{"name","云场发布"},{"type","cloud_field"},
+                    {"state",worldState},{"pid",::getpid()},{"backend","GPU / CPU"},
+                    {"field_tick",fieldTick},{"mode","第 "+std::to_string(fieldTick)+" 步"},
+                    {"published",std::stoull(field.at("revision").get<std::string>())}});
+            }
+            for(const auto& [key,title]:stages) {
+                if(key=="equipment"&&(!coastalPreview||hasMeasurementPool))continue;
+                json row={{"id","stage."+key},{"name",title},{"type","cpu_stage"},{"state",worldState},
+                    {"pid",::getpid()},{"backend","CPU"},{"published",stageCount[key]},
+                    {"peak_lanes",stageLanes[key]}};
+                row["depends_on"]=json::array({key=="motion"?"world.time":key=="environment"?"stage.motion":
+                    key=="physics"?"stage.environment":key=="publication"?"stage.physics":"stage.publication"});
+                row["completed_tick"]=state->tick;
+                if(!stageTimes[key].empty())row["p95_ms"]=distribution(stageTimes[key]).at("p95_ms");
+                status["tasks"].push_back(std::move(row));
+            }
+            for(const auto& lane:lanes) {
+                const auto slot=lane.at("slot").get<unsigned>();
+                status["tasks"].push_back({{"id","worker."+std::to_string(slot)},{"type","measurement_worker"},
+                    {"name","装备计算进程 "+std::to_string(slot+1)},{"pid",lane.at("pid")},{"state",lane.at("state")},
+                    {"backend",lane.at("backend")},{"mode","完成第 "+lane.at("completed_tick").dump()+" 步 · 排队 "+lane.at("pending").dump()},
+                    {"published",lane.at("published")},{"equipment_ids",lane.at("equipment_ids")},
+                    {"sample_items",lane.at("sample_items")},{"completed_tick",lane.at("completed_tick")}});
+                auto& row=status["tasks"].back();
+                if(!laneTimes[slot].empty())row["p95_ms"]=distribution(laneTimes[slot]).at("p95_ms");
+                if(lane.contains("rss_mib"))row["mode"]=row.at("mode").get<std::string>()+" · "+lane.at("rss_mib").dump()+" MiB";
+                for(const auto key:{"failures","retry_attempts","last_error","failed_tick","skipped_steps","starts","remote","node","snapshot_bytes","result_bytes"})
+                    row[key]=lane.at(key);
+                row["initialization_ms"]=lane.at("initialization_ms");
+                if(lane.value("remote",false)){
+                    if(!lane.at("node").get<std::string>().empty())
+                        row["mode"]=lane.at("node").get<std::string>()+" · "+row.at("mode").get<std::string>();
+                } else row["rss_mib"]=lane.value("rss_mib",0u);
+            }
+            for(const auto& platform:equipment.platforms){
+                const auto found=state->objects.find(platform.object);
+                if(found==state->objects.end())continue;
+                const auto& object=found->second;
+                const auto response=object.motionResponse;
+                const auto mode=response==earth::VoxelMotionResponse::Waves?"轨迹 + 海浪":
+                    response==earth::VoxelMotionResponse::Gusts?"轨迹 + 阵风":object.poseTrack?"轨迹":object.body.motion.c_str();
+                status["tasks"].push_back({{"id","platform."+std::to_string(platform.id)},{"name",platform.name},
+                    {"type","platform_motion"},{"depends_on",{"stage.motion","stage.environment"}},{"completed_tick",state->tick},{"model",platform.modelId},{"mode",mode},{"state",worldState},
+                    {"pid",::getpid()},{"backend","CPU / authoritative physics"},{"period_seconds",state->fixedStep},{"published",state->tick}});
+            }
             for(const auto& unit:equipment.navigation)
                 status["tasks"].push_back({{"id","navigation."+std::to_string(unit.id)},{"name",unit.name},
                     {"type","navigation_truth"},{"state",worldState},{"pid",::getpid()},{"backend","CPU / scenario snapshot"},
@@ -274,13 +467,70 @@ int runSimulationEngineWorker(int argc,char** argv) {
                 const bool active=info&&info->powered&&SimDataBroker::instance().isSubscribed(spec.sensor.id);
                 const auto counts=SimDataBroker::instance().channelStats(spec.sensor.id);
                 const auto type=spec.equipment.type;
+                const auto lane=assignments.find(spec.sensor.id);
+                const int pid=lane!=assignments.end()?lane->second.at("pid").get<int>():int(::getpid());
                 status["tasks"].push_back({{"id",id},{"name",spec.equipment.name},
                     {"type",type==SensorType::IR?"infrared":type==SensorType::RADAR?"radar":type==SensorType::SAR?"sar":"optical"},
-                    {"state",!info||!info->powered?"off":!active?"waiting_lease":!requested?"paused":gpu.value("pid",0)>0?"enabled":"queued"},
-                    {"pid",gpu.value("pid",0)},{"backend","Vulkan GPU"},
+                    {"state",!info||!info->powered?"off":!active?"waiting_lease":!requested?"paused":pid>0?"enabled":"queued"},
+                    {"pid",pid},{"backend",coastalPreview?"CPU / coastal surface preview":"Vulkan GPU"},
                     {"period_seconds",spec.sensor.period_seconds},{"published",counts.published_frames}});
+                auto& task=status["tasks"].back();
+                if(lane!=assignments.end()) {
+                    const auto& worker=lane->second;
+                    const auto& stream=worker.at("streams").at(std::to_string(spec.sensor.id));
+                    task.update(stream);
+                    task["equipment_id"]=spec.sensor.id;
+                    task["failures"]=worker.at("failures");
+                    task["last_error"]=worker.at("last_error");
+                    task["depends_on"]={"stage.publication","platform."+std::to_string(spec.equipment.platform_id)};
+                    if(stream.at("policy")=="stopped")task["state"]="stopped";
+                    else if(info&&info->powered&&(stream.at("acquisition")=="standby"||stream.at("acquisition")=="held"))
+                        task["state"]=stream.at("acquisition");
+                    else if(info&&info->powered&&stream.at("demand")==true){
+                        if(worker.at("state")=="fault"||worker.at("state")=="recovering")task["state"]=worker.at("state");
+                        else task["state"]=!requested?"paused":pid<=0?"queued":stream.at("awaiting_sample")==true?"warming":"enabled";
+                    }
+                    task["node"]=worker.at("node");
+                    task["remote"]=worker.at("remote");
+                    task["worker_slot"]=lane->second.at("slot");
+                    task["completed_tick"]=lane->second.at("completed_tick");
+                }
+                task["platform_id"]=spec.equipment.platform_id;
+                task["model"]=spec.equipment.model_id;
+                if(spec.sensor.radar) {
+                    const auto& radar=*spec.sensor.radar;
+                    task.update({{"mode",spec.previewWaveform.name()},{"bandwidth_hz",radar.bandwidth_hz},
+                        {"prf_hz",radar.prf},{"pulse_width_s",radar.pulse_width_s},{"samples",radar.n_fast}});
+                } else {
+                    const auto& p=spec.sensor.profile;
+                    task.update({{"mode",spec.equipment.model_id},{"exposure_ms",p.detector.integration_ms},
+                        {"netd_mk",p.detector.netd_mk},{"width",p.width},{"height",p.height},
+                        {"wavelength_um",{p.band.lambda_min*1e6,p.band.lambda_max*1e6}}});
+                }
+            }
+            const auto sampled=Clock::now();
+            const double elapsed=millis(rateStart,sampled)*.001;
+            const bool refreshRates=rateBase.empty() || elapsed>=1.;
+            for(auto& task:status["tasks"]){
+                const auto key=task.at("id").get<std::string>();
+                const auto total=task.at("published").get<uint64_t>();
+                if(refreshRates){
+                    const auto prior=rateBase.find(key);
+                    if(prior!=rateBase.end() && total>=prior->second && elapsed>0)
+                        rates[key]=double(total-prior->second)/elapsed;
+                    else rates.erase(key);
+                    rateBase[key]=total;
+                }
+                if(rates.contains(key)) task["published_per_s"]=rates.at(key);
+            }
+            if(refreshRates){rateStart=sampled;status["telemetry_window_s"]=elapsed;}
+            if(!wallIntervals.empty()){
+                auto sorted=std::vector<double>(wallIntervals.begin(),wallIntervals.end());
+                std::sort(sorted.begin(),sorted.end());
+                status["wall_interval_p95_ms"]=sorted[size_t((sorted.size()-1)*.95)];
             }
             status["task_types"]={{{"type","time_advance"},{"supported",true}},{{"type","platform_motion"},{"supported",true}},{{"type","infrared"},{"supported",true}},{{"type","radar"},{"supported",true}},{{"type","optical"},{"supported",true}},{{"type","sar"},{"supported",true},{"product","P0 echo acquisition"}},{{"type","isar"},{"supported",false},{"reason","voxel runtime does not yet provide ISAR motion compensation and imaging"}}};
+            status["task_types"].push_back({{"type","cpu_stage"},{"supported",true}});
             status["task_types"].push_back({{"type","navigation_truth"},{"supported",true},
                 {"product","WGS84 coordinate and scene-frame velocity in platform telemetry"}});
             status["task_types"].push_back({{"type","sonar_depth"},{"supported",true},
@@ -290,13 +540,26 @@ int runSimulationEngineWorker(int argc,char** argv) {
         auto tick=[&]{
             const auto begin=Clock::now();
             if(!source->tick(running,[&](const auto& state){
-                if(cloud)cloud->advance(cloudTick(state));
+                if(cloud) {
+                    cloud->advance(cloudTick(state));
+                    if(accountRun&&running)cloud->stageDisplay();
+                }
             }))throw std::runtime_error(source->diagnostics().dump());
             tickMs=millis(begin);
             timings.push_back(tickMs);
             if(timings.size()>600)timings.pop_front();
+            const auto report=source->diagnostics();
+            if(report.contains("stages"))for(const auto& [key,stage]:report.at("stages").items()){
+                const auto items=stage.at("items").get<uint64_t>();
+                if(!items)continue;
+                stageCount[key]+=items;
+                stageLanes[key]=std::max(stageLanes[key],stage.at("lanes").get<uint64_t>());
+                auto& samples=stageTimes[key];
+                samples.push_back(stage.at("ms").get<double>());
+                if(samples.size()>600)samples.pop_front();
+            }
             if(radioValidation) {
-                const auto stages=source->diagnostics();
+                const auto& stages=report;
                 radioSceneTimes.push_back(stages.at("scene_ms").get<double>());
                 radioPublicationTimes.push_back(stages.at("scene_publication_ms").get<double>());
                 if(radioSceneTimes.size()>600) {radioSceneTimes.pop_front();radioPublicationTimes.pop_front();}
@@ -331,10 +594,53 @@ int runSimulationEngineWorker(int argc,char** argv) {
                 const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
                 if(managed&&now>=command.at("valid_until_ms").get<int64_t>())
                     status["command_error"]="control lease expired";
+                else if(managed&&op=="equipment_task"){
+                    try{
+                        const auto id=command.at("equipment_id").get<uint32_t>();
+                        const auto action=command.at("action").get<std::string>();
+                        const auto consumer=command.value("consumer",std::string{});
+                        source->controlMeasurement(id,action,consumer);
+                        const auto key=std::to_string(id);
+                        auto policy=policies.value(key,json{{"action","auto"},{"consumers",json::array()}});
+                        auto consumers=policy.at("consumers").get<std::set<std::string>>();
+                        if(action=="require")consumers.insert(consumer);
+                        else if(action=="release")consumers.erase(consumer);
+                        else policy["action"]=action=="restart"?"start":action;
+                        policy["consumers"]=consumers;
+                        policies[key]=std::move(policy);
+                        previewedRevision=UINT64_MAX;
+                    }catch(const std::invalid_argument& error){status["command_error"]=error.what();}
+                }
+                else if(managed&&(op=="set_drive"||op=="set_receiver")){
+                    try{
+                        const auto id=command.at(op=="set_drive"?"platform_id":"equipment_id").get<uint32_t>();
+                        source->stationCommand(op,id,command.at("arguments"));
+                        if(op=="set_receiver"){
+                            const auto key=std::to_string(id);
+                            auto policy=policies.value(key,json{{"action","auto"},{"consumers",json::array()}});
+                            policy["receiver"]=command.at("arguments");
+                            policies[key]=std::move(policy);
+                        }
+                        previewedRevision=UINT64_MAX;
+                    }catch(const std::invalid_argument& e){status["command_error"]=e.what();}
+                }
+                else if(managed&&op=="set_acquisition"){
+                    try{
+                        const auto id=command.at("equipment_id").get<uint32_t>();
+                        const auto mode=command.at("mode").get<std::string>();
+                        source->controlMeasurement(id,"acquisition",mode);
+                        const auto key=std::to_string(id);
+                        auto policy=policies.value(key,json{{"action","auto"},{"consumers",json::array()}});
+                        policy["acquisition"]=mode;
+                        policies[key]=std::move(policy);
+                        previewedRevision=UINT64_MAX;
+                    }catch(const std::invalid_argument& error){status["command_error"]=error.what();}
+                }
                 else if(managed&&op=="set_prescribed_course"){
                     try {
                         source->setPrescribedCourse(command.at("platform_id").get<uint32_t>(),
-                            command.at("heading_deg").get<double>(),command.at("speed_mps").get<double>());
+                            command.at("heading_deg").get<double>(),command.at("speed_mps").get<double>(),
+                            command.contains("climb_mps")?std::optional<double>{command.at("climb_mps").get<double>()}:std::nullopt);
                     } catch(const std::invalid_argument& e) {status["command_error"]=e.what();}
                 }
                 else if(managed&&op=="radio_validation"){
@@ -342,7 +648,7 @@ int runSimulationEngineWorker(int argc,char** argv) {
                         source->setRadioValidationMode(command.at("mode").get<std::string>());
                     } catch(const std::invalid_argument& e) {status["command_error"]=e.what();}
                 }
-                else if(op=="play"||op.rfind("play_to:",0)==0){stopAtTick=op=="play"?0:std::stoull(op.substr(8));if(op!="play"&&(!stopAtTick||stopAtTick<=source->snapshot()->tick||stopAtTick-source->snapshot()->tick>100000)){stopAtTick=0;status["command_error"]="target tick must be in the future and within 100000 steps";}else {requested=true;running=demand();status["state"]=running?"running":"waiting_for_leases";source->setPaused(!running);next=Clock::now();}}
+                else if(op=="play"||op.rfind("play_to:",0)==0){stopAtTick=op=="play"?0:std::stoull(op.substr(8));if(op!="play"&&(!stopAtTick||stopAtTick<=source->snapshot()->tick||stopAtTick-source->snapshot()->tick>100000)){stopAtTick=0;status["command_error"]="target tick must be in the future and within 100000 steps";}else {requested=true;running=demand();status["state"]=running?"running":"waiting_for_leases";source->setPaused(!running);next=Clock::now()+wallStep;}}
                 else if(op=="pause"){stopAtTick=0;requested=false;running=false;source->setPaused(true);endBackpressure();checkpoint();status["state"]="paused";}
                 else if(op=="step"){
                     if(managed&&(requested||source->snapshot()->tick!=command.at("expected_tick").get<uint64_t>()))
@@ -355,11 +661,11 @@ int runSimulationEngineWorker(int argc,char** argv) {
                 }
                 else if(op=="checkpoint")checkpoint();
                 else if(op=="reset_metrics"){
-                    timings.clear();cycles.clear();measurementTimings.clear();radioSceneTimes.clear();radioPublicationTimes.clear();
+                    timings.clear();cycles.clear();wallIntervals.clear();stageTimes.clear();stageLanes.clear();lastAdvance.reset();status.erase("wall_interval_p95_ms");measurementTimings.clear();laneTimes.clear();radioSceneTimes.clear();radioPublicationTimes.clear();
                     source->takeMeasurementTimings();
                     backpressureMs=0;backpressureEpisodes=0;blockedSince.reset();
                 }
-                else if(op=="stop"){requested=false;running=false;endBackpressure();checkpoint();source->stop();status["state"]="stopped";}
+                else if(op=="stop"){if(accountRun)quit=true;requested=false;running=false;endBackpressure();checkpoint();source->stop();status["state"]="stopped";}
                 else if(op=="shutdown"){requested=false;running=false;quit=true;source->stop();status["state"]="stopped";}
                 else throw std::runtime_error("unknown worker command: "+op);
                 ack=seq;
@@ -371,26 +677,43 @@ int runSimulationEngineWorker(int argc,char** argv) {
                 }
                 update();published=Clock::now();
             }
-            const bool shouldRun=requested&&demand();if(shouldRun!=running){running=shouldRun;source->setPaused(!running);next=Clock::now();status["state"]=running?"running":requested?"waiting_for_leases":"paused";}
-            const bool measurementSlot=!hasGpuMeasurements||source->pollMeasurements();
+            if(!running)lastAdvance.reset();
+            const bool shouldRun=requested&&demand();if(shouldRun!=running){running=shouldRun;source->setPaused(!running);next=Clock::now()+wallStep;status["state"]=running?"running":requested?"waiting_for_leases":"paused";}
+            const bool measurementSlot=!hasMeasurementPool||source->pollMeasurements();
             const bool tickDue=running&&Clock::now()>=next;
             if(tickDue&&!measurementSlot){
                 if(!blockedSince){blockedSince=Clock::now();++backpressureEpisodes;}
             }else endBackpressure();
             if(tickDue&&measurementSlot){
-                tick();advanced=true;next+=wallStep;
-                // Acquisitions are periodic bursts, not a constant-cost step.
-                // Keep a bounded deadline debt so inexpensive steps can recover
-                // from one expensive acquisition. Every numerical step remains
-                // exactly fixed; never enlarge dt or discard a physics tick.
-                const auto oldest=Clock::now()-4*wallStep;
-                if(next<oldest){next=oldest;status["deadline_reanchors"]=status.value("deadline_reanchors",uint64_t(0))+1;}
-                status["pacing_policy"]="bounded_catch_up_4";
+                const auto startedStep=Clock::now();
+                tick();advanced=true;
+                const auto completed=Clock::now();
+                if(lastAdvance){
+                    wallIntervals.push_back(millis(*lastAdvance,completed));
+                    if(wallIntervals.size()>600)wallIntervals.pop_front();
+                }
+                lastAdvance=completed;
+                // No accumulated wall-clock debt. Heavy steps slow this run only.
+                next=startedStep+wallStep;
+                status["pacing_policy"]="fixed_1x_no_catch_up";
                 if(stopAtTick&&source->snapshot()->tick>=stopAtTick){stopAtTick=0;requested=false;running=false;source->setPaused(true);checkpoint();status["state"]="paused";update();published=Clock::now();}
             }
             if(millis(published)>=100){update();published=Clock::now();}
             if(advanced){cycles.push_back(millis(cycleBegin));if(cycles.size()>600)cycles.pop_front();}
-            pollfd pipe{STDIN_FILENO,POLLIN,0};::poll(&pipe,1,running?1:10);
+            // Commands wake the pipe immediately. Sleep to the next deadline
+            // instead of polling the scene owner at 1 kHz while it is idle.
+            auto delay=std::chrono::milliseconds(10);
+            if(running) {
+                const auto left=next-Clock::now();
+                delay=left<=Clock::duration::zero()?std::chrono::milliseconds(measurementSlot?0:1):
+                    std::min(delay,std::chrono::duration_cast<std::chrono::milliseconds>(left));
+            }
+            if(input.find('\n')!=input.npos)continue;
+            pollfd pipe{STDIN_FILENO,POLLIN,0};
+            timespec timeout{0,delay.count()*1000000};
+            if(running&&delay.count()==0&&next>Clock::now())
+                timeout.tv_nsec=std::max<int64_t>(0,std::chrono::duration_cast<std::chrono::nanoseconds>(next-Clock::now()).count());
+            ::ppoll(&pipe,1,&timeout,nullptr);
         }
         source->stop();source.reset();net.stop();return 0;
     } catch(const std::exception& error) {

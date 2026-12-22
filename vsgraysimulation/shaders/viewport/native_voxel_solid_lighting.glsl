@@ -1,8 +1,8 @@
 #ifndef NATIVE_VOXEL_SOLID_LIGHTING_GLSL
 #define NATIVE_VOXEL_SOLID_LIGHTING_GLSL
 
-#include "native_voxel_light_queries.glsl"
 #include "native_voxel_reflectance.glsl"
+#include "native_voxel_light_queries.glsl"
 
 float nativeSolidSunVisibility(vec3 point,vec3 geometryNormal,float cellSize,bool disk) {
     // Only structural occlusion is evaluated here. nativeSunAt applies the
@@ -10,11 +10,6 @@ float nativeSolidSunVisibility(vec3 point,vec3 geometryNormal,float cellSize,boo
     float reach=max(voxelFrame.shadowEnds.w,4096.0);
     float radius=tan(clamp(voxelFrame.atmosphere.z,.0001,.05));
     return nativeVoxelSolarVisibility(point,geometryNormal,cellSize,voxelFrame.sunDirection.xyz,radius,reach,disk);
-}
-
-vec3 nativeSolidCellAlbedo(uint rgba) {
-    vec3 rgb=unpackUnorm4x8(rgba).rgb;
-    return mix(pow((rgb+.055)/1.055,vec3(2.4)),rgb/12.92,lessThanEqual(rgb,vec3(.04045)));
 }
 
 vec3 nativeSolidSecondaryRadiance(NativeVoxelQueryHit hit,vec3 position,vec3 outgoing) {

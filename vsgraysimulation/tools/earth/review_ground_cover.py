@@ -56,6 +56,21 @@ VIEWS = {
     'gust': ((-560, 9.38, -10), (-559.7, 11.6, -19.7), 58),
 }
 
+# Paired material reviews use the local terrain without the optional global
+# backdrop. A cold first frame does not yet have the reference probe field.
+MATERIAL_VIEWS = {
+    'roofline': ((-174, 11, 150), (-181, 8, 174), 52),
+    'casement': ((-174, 6.5, 156), (-181, 5.9, 172), 52),
+    'industrial': ((-302.3, 8.1, 113.2), (-312.95, 7.6, 106.86), 58),
+    'entrance': ((-186, 6.13, 175), (-183.44, 5.69, 169.61), 52),
+    'canopyBase': ((-216.9, 12.5, 283), (-218, 13.7, 291), 52),
+    'leafBed': ((-216.9, 12.4, 283), (-218, 10.8, 285.7), 52),
+    'woodland': ((-147.5, 37, 85), (-181, 28, 174), 52),
+    'crownLight': ((-558.2, 12.8, -17.23), (-559.9, 13.9, -19.85), 58),
+    'distantStand': ((-236., 101., 425.), (-233., 74.2, 379.75), 57),
+    'groundCover': ((-494., 71.89, 447.3), (-494., 71.53, 445.6), 56),
+}
+MATERIAL_WARMUP = 48
 VIEWS['rimWind'] = VIEWS['grassRim']
 WIND_CLIPS = {'wind', 'gust', 'distantWind', 'rimWind'}
 
@@ -63,6 +78,8 @@ WIND_CLIPS = {'wind', 'gust', 'distantWind', 'rimWind'}
 def capture(executable, name, scene, folder, resolution=(1280, 720)):
     if name in PULLS:
         eye,target,fov=VIEWS[PULLS[name][0]]
+    elif name in MATERIAL_VIEWS:
+        eye, target, fov = MATERIAL_VIEWS[name]
     elif name in VIEWS:
         eye, target, fov = VIEWS[name]
     else:
@@ -74,11 +91,14 @@ def capture(executable, name, scene, folder, resolution=(1280, 720)):
                '--readback', 'display', '--exposure', 1, '--utc-date', 2026, 12, 8,
                '--utc-hour', 5.8 if name in ('leaf', 'chips') else 6.7 if name in ('evening', 'backlight', 'grassRim', 'rimWind') else 0,
                '--wind-speed-mps', 8 if name in PULLS or name in WIND_CLIPS or name in ('evening', 'grassRim') else 0,
-               '--weather', 'clear', '--terrain-imagery-tiers', REGION / scene['terrain_imagery_tiers'],
-               '--water-appearance', REGION / scene['water_appearance'], '--earth-map', REGION / scene['earth_map'],
+               '--weather', 'clear', '--terrain-imagery-tiers', REGION / scene['terrain_imagery_tiers']]
+    if name in MATERIAL_VIEWS:
+        command.extend(['--warmup', MATERIAL_WARMUP])
+    else:
+        command.extend(['--water-appearance', REGION / scene['water_appearance'], '--earth-map', REGION / scene['earth_map'],
                '--earth-patch-bounds', *scene['bounds_xz_m'], '--earth-patch-blend-m', 100,
                '--earth-visible-tiles', 120, '--earth-tile-wait-ms', 5000,
-               '--estimated-shore-floor-cutoff', scene['estimated_shore_floor_cutoff_m']]
+               '--estimated-shore-floor-cutoff', scene['estimated_shore_floor_cutoff_m']])
     if name in PULLS:
         route=folder/'pull.txt'
         end=PULLS[name][1]
@@ -95,12 +115,19 @@ def capture(executable, name, scene, folder, resolution=(1280, 720)):
         command.extend(['--route', route])
     command.append(REGION / scene['voxel'])
     subprocess.run(list(map(str, command)), env=dict(os.environ, VSGRAYSIM_SYNC_IMAGERY='1'), check=True)
-    report = (out / 'frame-1/frame.txt').read_text()
+    frame = out / f'frame-{1 + (MATERIAL_WARMUP if name in MATERIAL_VIEWS else 0)}'
+    report = (frame / 'frame.txt').read_text()
+    for line in report.splitlines():
+        if line.startswith(("world-radiance-patches ", "device ")): print(name, executable.name, line, flush=True)
+    if name in MATERIAL_VIEWS:
+        for counter in ('pending-lighting-geometry', 'pending-lighting-probes'):
+            if f'{counter} 0\n' not in report:
+                raise RuntimeError(f'{name}: unsettled {counter}')
     if 'imagery-pending-pages 0\n' not in report:
         raise RuntimeError('incomplete imagery at ' + name)
     if name in ('turf', 'wind') and '/grass-canopy' not in report:
         raise RuntimeError('missing grass coverage')
-    return out
+    return out if name in PULLS or name in WIND_CLIPS else frame
 
 
 def main():
@@ -110,7 +137,7 @@ def main():
     parser.add_argument('--baseline', type=Path, help='old viewer for left-hand side')
     parser.add_argument('--resolution', type=int, nargs=2, metavar=('WIDTH', 'HEIGHT'),
                         default=(1280, 720), help='native render size of each view')
-    parser.add_argument('--shots', nargs='+', choices=[*VIEWS,*PULLS, 'ridge', 'coast'],
+    parser.add_argument('--shots', nargs='+', choices=[*VIEWS,*PULLS,*MATERIAL_VIEWS, 'ridge', 'coast'],
                         default=[*VIEWS, 'ridge', 'coast'])
     args = parser.parse_args()
     if any(n < 2 or n % 2 for n in args.resolution):
@@ -127,7 +154,7 @@ def main():
                 if shot in PULLS or shot in WIND_CLIPS:
                     cmd.extend(['-framerate', '24', '-start_number', '1', '-i', frames / 'frame-%d/color.ppm'])
                 else:
-                    cmd.extend(['-i', frames / 'frame-1/color.ppm'])
+                    cmd.extend(['-i', frames / 'color.ppm'])
             if args.baseline:
                 cmd.extend(['-filter_complex', 'hstack'])
             if shot in PULLS or shot in WIND_CLIPS:

@@ -1,3 +1,4 @@
+#include <vsgraysim/render/NativeMountedLight.h>
 #include <vsgraysim/render/NativeEarth.h>
 #include <vsgraysim/render/NativeEarthLayerQueue.h>
 #include <vsgraysim/render/NativeVoxelQuery.h>
@@ -7,9 +8,13 @@
 #include <vsgraysim/scene_runtime/NativeEarthColumns.h>
 #include "../lib/rendering/NativeBrickBounds.h"
 #include "../lib/rendering/NativeTerrainBuild.h"
+#include "../lib/rendering/NativeTerrainResidency.h"
 #include "../lib/rendering/NativeTerrainTexturePool.h"
 
 #include <algorithm>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -587,6 +592,242 @@ NativeVoxelScene rasterFixture(uint32_t variant) {
     return result;
 }
 
+// A synthetic 4x2 DEM cut exercises the virtual chart path independently
+// of the SDK topic's baked Kaikoura bricks. Never invent geographic data.
+NativeVoxelScene sharedCut(unsigned edit){
+    auto scene=rasterFixture(edit);
+    for(unsigned i=1;i<8;++i){
+        auto tile=rasterFixture(i);
+        scene.earthDemand->grids.insert(tile.earthDemand->grids.begin(),tile.earthDemand->grids.end());
+        auto& solid=tile.solids.front();
+        solid.object+="-"+std::to_string(i);
+        solid.pose[12]=8.f*float(i%4);
+        solid.pose[14]=8.f*float(i/4);
+        scene.solids.push_back(std::move(solid));
+    }
+    auto building=structure().solids.front();
+    building.pose[12]=5.f;
+    building.pose[14]=6.f;
+    scene.solids.push_back(std::move(building));
+    scene.revision=scene.contentRevision=edit+1;
+    return scene;
+}
+
+void partitionPackets(){
+    using Table=detail::TerrainResidency;
+    Table cold;
+    cold.capacity=Table::maxPages;
+    std::vector<Table::Item> items;
+    NativeSolidPage page;
+    uint64_t dem=0,coverage=0,bytes=0;
+    for(uint32_t i=0;i<cold.capacity;++i){
+        detail::ContentKey key{i+1u,0};
+        cold.ids.emplace(key,i);
+        items.push_back({key,0,0,nullptr,0,page.cells});
+    }
+    cold.models=cold.capacity;
+    // Exercise out-of-order aliases including the wide directory encoding
+    // and fourteen empty patch ranges. Import must not transmit cell data.
+    cold.patches={{1u<<22,cold.capacity-1},{5,0},{7,cold.capacity-1}};
+    const auto imported=cold.packet(items,nullptr,false,dem,coverage,true,&bytes);
+    auto offsets=8+cold.capacity;
+    require(imported[3]==2&&!imported[6]&&!bytes&&imported[offsets+16]==offsets+17+6,
+            "wide partition packet bounds");
+    require(imported[imported[offsets]]==5&&imported[imported[offsets+15]]==(1u<<22)&&
+            imported[imported[offsets+15]+1]==1023,"wide alias remapping");
+    const auto repeated=cold.packet({},&cold,true,dem,coverage);
+    require(repeated[8]==25&&repeated[24]==repeated.size(),"unchanged partition aliases");
+    // Remove the first page and compact the last request into its hole.
+    // Its old ordinal must not index the unrelated first shard.
+    auto shrunk=cold;
+    shrunk.patches.clear();
+    shrunk.ids.erase(items.front().key);
+    items.erase(items.begin());
+    --shrunk.models;
+    shrunk.retainOrdinals(items,cold);
+    const auto hot=shrunk.packet(items,&cold,false,dem,coverage,false,&bytes);
+    require(shrunk.ids.at(items.back().key)==0&&!(hot[8]&0x80000000u)&&
+            hot[8+1024]==0x80000000u&&bytes==sizeof(page.cells),"unsafe cross-shard hit");
+}
+
+int shardedResidency(){
+    setenv("VSGRAYSIM_NO_DYNAMIC_PAGES","1",1);
+    auto scene=structure();
+    auto& model=scene.solids.front();
+    model.dimensions={64*8,8,33*8};
+    model.pages.clear();
+    auto brick=[](uint32_t i){
+        auto page=std::make_shared<NativeSolidPage>();
+        page->cells.fill(authored(0xff000000u|((i*2654435761u)&0xffffffu)));
+        return page;
+    };
+    constexpr uint32_t n=2049;
+    for(uint32_t i=0;i<64*33;++i)
+        model.pages.push_back(i<n?brick(i):model.pages[(i-n)*32]);
+    auto camera=nativePerspectiveView({128,155,66},{128,0,66},{0,0,-1},1.f,1.6f,.1f,500.f);
+    camera.layer=NativeVoxelLayer::BaseColor;
+    camera.solidPageBudgetBytes=n*sizeof(NativeSolidPage::Cells);
+    NativeVoxelRenderer gpu({256,160}),cpu({256,160});
+    auto check=[&](unsigned expected){
+        auto frame=gpu.render(scene,camera);
+        std::cout<<"pages="<<frame.modelDevicePages<<" misses="<<frame.modelDeviceMisses
+                 <<" evictions="<<frame.terrainDeviceEvicted<<" payload="<<frame.solidUploadBytes<<std::endl;
+        require(frame.brickPartitions==3&&frame.modelDevicePages==n&&frame.modelDeviceMisses==expected,"partitioned allocator misses");
+        require(frame.solidUploadBytes==expected*sizeof(NativeSolidPage::Cells),"unexpected model upload");
+        setenv("VSGRAYSIM_CPU_MODEL_SLOTS","1",1);
+        const auto ref=cpu.render(scene,camera);
+        unsetenv("VSGRAYSIM_CPU_MODEL_SLOTS");
+        require(!ref.modelDevicePages&&ref.solidInstances&&frame.rgba==ref.rgba&&frame.depth==ref.depth&&
+                frame.motion==ref.motion&&frame.objectIds==ref.objectIds,"partition address mismatch");
+        return frame.terrainDeviceEvicted;
+    };
+    check(n);
+    check(0);
+    check(0);
+    std::swap(model.pages[1023],model.pages[2048]);
+    ++scene.contentRevision;
+    ++scene.revision;
+    check(0);
+    model.pages[9]=brick(n+2);
+    model.pages[1025]=brick(n+3);
+    model.pages[2048]=brick(n+4);
+    ++scene.contentRevision;
+    ++scene.revision;
+    require(check(3)==3,"expected one eviction in each full partition");
+    check(0);
+    return 0;
+}
+
+int dynamicIpc(){
+    if(std::getenv("VSGRAYSIM_NO_DYNAMIC_PAGES"))return 77;
+    int pair[2];
+    require(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair),"dynamic page IPC");
+    setenv("VSGRAYSIM_COMPUTE_GROUP",("dynamic-"+std::to_string(getpid())).c_str(),1);
+    const auto pid=fork();
+    require(pid>=0,"fork dynamic test");
+    const bool consumer=pid==0;
+    const int fd=pair[consumer];
+    ::close(pair[!consumer]);
+    // Cold driver caches compile both one- and two-bank pipelines in separate processes.
+    alarm(270);
+    auto sendWord=[fd](uint64_t value){require(send(fd,&value,sizeof(value),MSG_NOSIGNAL)==sizeof(value),"send frame identity");};
+    auto readWord=[fd](){uint64_t value=0;require(recv(fd,&value,sizeof(value),0)==sizeof(value),"missing frame identity");return value;};
+    auto identity=[](const NativeVoxelFrame& frame){
+        detail::ContentKey h;
+        h.add(std::as_bytes(std::span(frame.rgba)));
+        h.add(std::as_bytes(std::span(frame.depth)));
+        h.add(std::as_bytes(std::span(frame.objectIds)));
+        h.add(std::as_bytes(std::span(frame.motion)));
+        return h.digest;
+    };
+    const auto scene=sharedCut(0);
+    auto camera=nativePerspectiveView({16,30,8},{16,0,8},{0,0,-1},1.1f,1.6f,.1f,80.f);
+    camera.layer=NativeVoxelLayer::BaseColor;
+    NativeVoxelRenderer renderer({256,160});
+    uint64_t expected=0;
+    if(consumer)expected=readWord();
+    if(consumer&&!expected)return 77;
+    const auto first=renderer.render(scene,camera);
+    std::cout<<"consumer="<<consumer<<" hash="<<identity(first)<<" bank="<<first.adoptedSolidBytes
+             <<" atlas="<<first.adoptedChartBytes<<" DEM="<<first.terrainDevicePages
+             <<" models="<<first.modelDevicePages<<" modelMisses="<<first.modelDeviceMisses
+             <<" misses="<<first.terrainDeviceMisses<<" upload="<<first.terrainTextureUploads
+             <<" slots="<<first.solidPagesResident<<" shared="<<first.sharedPageCount<<std::endl;
+    if(!consumer){
+        const bool supported=first.sharedPageCount&&first.terrainDeviceMapping&&first.terrainDevicePages;
+        if(supported)require(first.modelDevicePages==1&&first.modelDeviceMisses==1,"cold model allocation missing");
+        sendWord(supported?identity(first):0);
+        if(supported){
+            require(readWord()==1,"consumer aborted COW");
+            const auto unchanged=renderer.render(scene,camera);
+            require(unchanged.rgba==first.rgba&&unchanged.objectIds==first.objectIds&&unchanged.depth==first.depth,
+                    "peer mutation leaked into original view");
+        }
+        int status=0;
+        require(waitpid(pid,&status,0)==pid&&WIFEXITED(status),"consumer failed");
+        return WEXITSTATUS(status);
+    }
+    require(identity(first)==expected&&first.adoptedSolidBytes&&first.adoptedChartBytes&&
+        !first.terrainTextureUploads&&!first.solidUploadBytes&&!first.terrainDeviceMisses&&
+        first.modelDevicePages==1&&!first.modelDeviceMisses,
+        "GPU bank/atlas were not adopted intact");
+    auto changed=sharedCut(9);
+    renderer.enqueue(changed,camera);
+    renderer.enqueue(scene,camera);
+    const auto edited=renderer.collect(),restored=renderer.collect();
+    std::cout<<"cow="<<edited.solidCowBytes<<" chartCow="<<edited.chartCowBytes
+             <<" dirtyCharts="<<edited.terrainTextureUploads<<" dirtyDEM="<<edited.terrainDeviceMisses<<std::endl;
+    require(!edited.solidBankDetaches&&edited.chartCowBytes&&!edited.solidCowBytes&&
+        edited.privateBrickBytes==sizeof(NativeSolidPage::Cells)&&
+        edited.terrainTextureUploads==1&&edited.terrainDeviceMisses==1&&
+        edited.chartCowBytes==8*detail::NativeTerrainTexturePool::bytes&&edited.rgba!=first.rgba&&edited.depth!=first.depth,
+        "private edit failed");
+    require(!restored.solidBankDetaches&&!restored.chartCowBytes&&restored.rgba==first.rgba&&
+        restored.depth==first.depth&&restored.objectIds==first.objectIds,"stale physical mapping after rollback");
+    // Split a second reader on a model-only edit. The chart stays shared and
+    // the DEM tail must not be regenerated just because a roof disappeared.
+    NativeVoxelRenderer second({256,160});
+    const auto original=second.render(scene,camera);
+    require(original.adoptedSolidBytes&&original.adoptedChartBytes&&identity(original)==expected,
+            "model editor did not start from the published version");
+    auto opened=scene;
+    auto& roof=opened.solids.back().pages.front();
+    auto page=std::make_shared<NativeSolidPage>(*roof);
+    for(size_t z=1;z<7;++z)for(size_t x=1;x<7;++x)page->cells[(z*8+7)*8+x]={};
+    roof=page;
+    ++opened.revision;
+    ++opened.contentRevision;
+    const auto damage=second.render(opened,camera);
+    std::cout<<"modelUpload="<<damage.solidUploadBytes<<" retained="<<damage.solidCowBytes
+             <<" modelGPU="<<damage.modelDeviceMisses<<" private="<<damage.privateBrickBytes<<" modelDEM="<<damage.terrainDeviceMisses<<" modelAtlas="<<damage.chartCowBytes<<std::endl;
+    require(!damage.solidBankDetaches&&!damage.solidCowBytes&&damage.modelDeviceMisses==1&&
+            damage.modelDevicePages==1&&damage.solidUploadBytes==sizeof(NativeSolidPage::Cells)&&
+            !damage.chartCowBytes&&!damage.terrainTextureUploads&&!damage.terrainDeviceMisses&&
+            damage.depth!=original.depth,"model-only edit dirtied terrain or failed to remove the roof");
+    const auto stable=second.render(opened,camera);
+    require(stable.rgba==damage.rgba&&!stable.solidUploadBytes&&!stable.modelDeviceMisses,
+            "unchanged overlay uploaded twice");
+    auto painted=opened;
+    auto paint=std::make_shared<NativeSolidPage>(*page);
+    for(auto& c:paint->cells)if(c.rgba==blue)c.rgba=orange;
+    painted.solids.back().pages.front()=paint;
+    ++painted.revision;
+    ++painted.contentRevision;
+    const auto replaced=second.render(painted,camera);
+    require(replaced.modelDeviceMisses==1&&replaced.terrainDeviceEvicted==1&&
+            replaced.rgba!=damage.rgba&&replaced.depth==damage.depth,"GPU did not replace private slot");
+    const auto rolled=second.render(scene,camera);
+    require(rolled.rgba==original.rgba&&rolled.depth==original.depth&&!rolled.solidUploadBytes&&
+            !rolled.solidCowBytes,"model rollback did not reuse original slots");
+    auto mixed=sharedCut(9);
+    mixed.solids.back().pages.front()=paint;
+    ++mixed.revision;
+    ++mixed.contentRevision;
+    second.resetHistory(); // compare two fresh temporal histories
+    const auto combined=second.render(mixed,camera);
+    require(combined.modelDeviceMisses==1&&combined.terrainDeviceMisses==1&&
+            combined.privateBrickBytes==2*sizeof(NativeSolidPage::Cells)&&
+            !combined.solidCowBytes,"mixed DEM and model overlay allocation failed");
+    NativeVoxelRenderer reference({256,160});
+    const auto full=reference.render(mixed,camera);
+    auto difference=[](const auto& a,const auto& b){
+        size_t count=0,first=a.size();
+        double peak=0;
+        for(size_t i=0;i<a.size();++i)if(a[i]!=b[i]){
+            ++count;first=std::min(first,i);
+            peak=std::max(peak,std::abs(double(a[i])-double(b[i])));
+        }
+        std::cout<<count<<"/"<<peak<<"/"<<first;
+    };
+    std::cout<<"mixed differences color=";difference(full.rgba,combined.rgba);
+    std::cout<<" depth=";difference(full.depth,combined.depth);
+    std::cout<<" id=";difference(full.objectIds,combined.objectIds);std::cout<<std::endl;
+    require(full.rgba==combined.rgba&&full.depth==combined.depth&&full.objectIds==combined.objectIds,
+            "layered directory differs from full rebuild");
+    sendWord(1);
+    return 0;
+}
+
 void terrainPageTests() {
     {
         const auto terrain=saddleColumns();
@@ -688,9 +929,31 @@ void cpu() {
     require(cut&&cut->cap&&close(cut->distance,4.5f),"section did not expose the measured column interior");
     oceanCoverage();
     const auto scene=structure();
+    auto moved=scene;
+    moved.solids[0].pose={0,0,-1,0, 0,1,0,0, 1,0,0,0, 10,11,12,1};
+    NativeVoxelView mounted;
+    const NativeMountedLight fixtures[]={{"layered-structure",{{1,2,3},{1,1,1}}},
+                                         {"missing",{{1,2,3},{1,1,1}}}};
+    appendNativeLights(mounted,moved,fixtures);
+    require(mounted.pointLights.size()==1&&mounted.pointLights[0].position==NativeVec3{13,13,11},
+            "fixture must follow the owner pose and disappear with its owner");
     const NativeVoxelQuerySection section{"layered-structure",{1,0,0},2};
     const NativeVoxelQueryRay voidRay{{-2,2.75f,2},{1,0,0}};
     const NativeVoxelQueryRay capRay{{-2,1.25f,2},{1,0,0}};
+    const auto span=nativeOccupiedSpan(scene.solids.front(),{4,2,4});
+    require(span&&*span==NativeVec3{4.f,2.f,1.f},"section span must stop at the first void");
+    require(!nativeOccupiedSpan(scene.solids.front(),{4,5,4})&&
+            !nativeOccupiedSpan(scene.solids.front(),{8,0,0}),"empty and out-of-grid cells have no span");
+    auto thin=structure();
+    auto cells=std::make_shared<NativeSolidPage>(*thin.solids.front().pages[0]);
+    cells->cells[(4*8+2)*8+4].surface|=NativeSolidCell::Thin<<24;
+    thin.solids.front().pages[0]=cells;
+    const auto regular=nativeQuerySolid(thin,capRay,section);
+    auto diagnostic=section;
+    diagnostic.occupancy=true;
+    const auto grid=nativeQuerySolid(thin,capRay,diagnostic);
+    require(regular&&!regular->cap&&grid&&grid->cap&&grid->coordinate[0]==4,
+        "only the grid section should expose unshaded occupied cells");
     auto hit=nativeQuerySolid(scene,capRay);
     require(hit && !hit->cap && close(hit->distance,2) && hit->coordinate[0]==0,"outside shell hit");
     hit=nativeQuerySolid(scene,capRay,section);
@@ -1052,6 +1315,26 @@ void gpu(const std::filesystem::path& directory) {
         camera.layer=NativeVoxelLayer::BaseColor;
         require(!renderer.render(repainted,camera).solidPrimaryReused,"camera change reused stale primary hits");
         writeCapture(directory/"height-column.ppm",direct);
+        // Regional terrain is eligible for the virtual chart pool even
+        // without an earth/ object name. A non-interactive replay still
+        // exercises the original atlas and must agree on hit geometry.
+        auto local=terrain;
+        local.solids.front().object="regional/saddle";
+        camera.layer=NativeVoxelLayer::Combined;
+        const auto reference=renderer.render(local,camera);
+        camera.frameBudgetMs=1000.f;
+        camera.resourcePriority=2;
+        const auto live=renderer.render(local,camera);
+        if(live.qualityBudgetMs>0){
+            const auto stable=renderer.render(local,camera);
+            require(live.terrainTextureCapacity&&stable.terrainTextureReused==1&&
+                    !stable.terrainTextureUploads&&stable.depth==reference.depth&&
+                    stable.objectIds==reference.objectIds,"regional page mapping altered hit geometry or reuploaded");
+            camera.frameBudgetMs=0;
+            const auto restored=renderer.render(local,camera);
+            require(!restored.terrainTextureCapacity&&restored.depth==reference.depth&&
+                    restored.objectIds==reference.objectIds,"regional reference replay retained a virtual page");
+        }
     }
     {
         auto a=rasterFixture(0),b=rasterFixture(1);
@@ -1191,6 +1474,20 @@ void gpu(const std::filesystem::path& directory) {
     require(sectioned.rgba[centre*4]>sectioned.rgba[centre*4+2],"GPU cap shows orange authored material");
     require(sectioned.solidUploadBytes==0,"moving plane does not upload solid pages");
     writeCapture(directory/"section.ppm",sectioned);
+    auto inspected=structure();
+    auto gridPage=std::make_shared<NativeSolidPage>(*inspected.solids.front().pages.front());
+    for(auto& cell:gridPage->cells)if(cell.rgba==orange)cell.surface|=NativeSolidCell::Thin<<24;
+    inspected.solids.front().pages[0]=gridPage;
+    ++inspected.revision;
+    const auto sheet=renderer.render(inspected,view);
+    view.section->occupancy=true;
+    const auto gridCut=renderer.render(inspected,view);
+    auto gridSection=section;
+    gridSection.occupancy=true;
+    const auto gridCap=nativeQuerySolid(inspected,{view.eye,{1,0,0}},gridSection);
+    require(gridCap&&gridCap->cap&&close(gridCut.depth[centre],depthAt(view,*gridCap),2.e-6f)&&
+        gridCut.depth[centre]>sheet.depth[centre]&&gridCut.solidUploadBytes==0,
+        "occupancy section must match CPU and expose the physical partition without reupload");
     view=nativePerspectiveView({-5,2.75f,2},{2,2.75f,2},.8f,1.f,.1f,100.f);
     view.layer=NativeVoxelLayer::BaseColor;
     view.section=NativeVoxelSection{"layered-structure",0,.5f,false};
@@ -1200,6 +1497,54 @@ void gpu(const std::filesystem::path& directory) {
         "GPU opens cavity to CPU reference back-wall depth");
     require(cavity.rgba[centre*4]<cavity.rgba[centre*4+2],"GPU cavity exposes blue rear wall");
     writeCapture(directory/"cavity.ppm",cavity);
+    auto interior=view;
+    interior.layer=NativeVoxelLayer::Combined;
+    interior.sunlight={};interior.skyLight={};
+    const auto darkRoom=renderer.render(scene,interior);
+    const NativeMountedLight bulb{"layered-structure",{{2.6f,2.75f,2.f},{8,8,8},.05f,5.f}};
+    appendNativeLights(interior,scene,{&bulb,1});
+    const auto litRoom=renderer.render(scene,interior);
+    interior.pointLights.front().position[0]=-.4f;
+    const auto behindWall=renderer.render(scene,interior);
+    require(litRoom.rgba[4*centre+2]>darkRoom.rgba[4*centre+2]+.01f&&
+            litRoom.rgba[4*centre+2]>behindWall.rgba[4*centre+2]+.01f&&
+            litRoom.depth==darkRoom.depth&&litRoom.objectIds==darkRoom.objectIds&&litRoom.solidUploadBytes==0,
+            "interior lamp must light cavity, be shadowed by wall and preserve geometry");
+    // The inspection plane hides the front wall only for the eye. It
+    // must not leak daylight into a sealed room. Open a real window in
+    // the same wall, then close it and verify visibility is invalidated.
+    auto openRoom=scene;
+    auto aperture=std::make_shared<NativeSolidPage>(*scene.solids.front().pages.front());
+    for(size_t z:{3,4})for(size_t y:{5,6})
+        aperture->cells[(z*NativeSolidPage::edge+y)*NativeSolidPage::edge]={};
+    openRoom.solids.front().pages[0]=aperture;
+    ++openRoom.revision;
+    auto daylight=interior;
+    daylight.pointLights.clear();
+    daylight.sunDirection={-.9950372f,.09950372f,0};
+    daylight.sunlight={3,3,3};
+    const auto closed=renderer.render(scene,daylight);
+    const auto window=renderer.render(openRoom,daylight);
+    auto glazed=openRoom;
+    auto tinted=std::make_shared<NativeSolidPage>(*aperture);
+    for(size_t z:{3,4})for(size_t y:{5,6}) {
+        auto& pane=tinted->cells[(z*NativeSolidPage::edge+y)*NativeSolidPage::edge];
+        pane=authored(0x80ffffffu);
+        pane.normal=127u;
+        pane.surface|=(NativeSolidCell::Contour|NativeSolidCell::Glass|NativeSolidCell::Thin)<<24;
+    }
+    glazed.solids.front().pages[0]=tinted;
+    glazed.revision+=2;
+    const auto filtered=renderer.render(glazed,daylight);
+    require(filtered.rgba[4*centre+2]>closed.rgba[4*centre+2]+.01f &&
+            filtered.rgba[4*centre+2]<window.rgba[4*centre+2]-.01f &&
+            filtered.depth[centre]==window.depth[centre],
+            "glass must attenuate direct daylight between an open window and a sealed wall");
+    const auto resealed=renderer.render(scene,daylight);
+    require(window.rgba[4*centre+2]>closed.rgba[4*centre+2]+.01f&&
+            close(closed.rgba[4*centre+2],resealed.rgba[4*centre+2],.001f)&&
+            window.depth[centre]==closed.depth[centre],
+            "actual aperture must let sunlight into the room while a view section must not");
     auto enlarged=scene;
     auto extra=enlarged.solids.front();
     extra.object="second-structure";
@@ -1368,6 +1713,29 @@ void gpu(const std::filesystem::path& directory) {
     }
     instanceHierarchyGpu(renderer,centre);
     movingSurfaceColor(renderer,centre);
+    {
+        auto room=structure();
+        room.solids.front().dimensions[0]=32;
+        room.solids.front().pages.resize(4);
+        auto eye=nativePerspectiveView({2,2.75f,2},{3,2.75f,2},.8f,1.f,.1f,100.f);
+        eye.layer=NativeVoxelLayer::Indirect;
+        eye.sunlight={}; eye.skyLight={};
+        const auto entering=renderer.render(room,eye);
+        const auto stable=renderer.render(room,eye);
+        require(entering.solidProbeRefreshed>=256 && stable.solidProbeRefreshed<=48 &&
+                stable.solidUploadBytes==0, "near lighting bank did not initialize and reuse its cells");
+        appendNativeLights(eye,room,{&bulb,1});
+        const auto switched=renderer.render(room,eye);
+        require(switched.solidProbeRefreshed>=256 && switched.solidUploadBytes==0,
+                "lamp change did not refresh near probes independently of geometry");
+        require(switched.rgba[4*centre+2]>stable.rgba[4*centre+2]+.0001f,
+                "interior lamp produced no indirect radiance on the visible wall");
+        auto far=nativePerspectiveView({-5,2.75f,2},{3,2.75f,2},.8f,1.f,.1f,100.f);
+        far.layer=NativeVoxelLayer::Combined;
+        require(renderer.render(room,far).solidProbeRefreshed<=48 &&
+                renderer.render(room,eye).solidProbeRefreshed>=256,
+                "near lighting bank did not deactivate and repopulate on reentry");
+    }
     std::cout<<"GPU section fixtures on "<<renderer.deviceName()<<" GPU ms "
              <<exterior.gpuMs<<' '<<sectioned.gpuMs<<' '<<cavity.gpuMs<<'\n';
     std::cout<<"GPU page budget fixture bytes initial/grown/limited/released "
@@ -1380,6 +1748,9 @@ void gpu(const std::filesystem::path& directory) {
 int main(int argc,char** argv) {
     try {
         require(argc==1 || argc==2,"usage: sim_native_voxel_query_tests [GPU_CAPTURE_DIR]");
+        if(argc==2&&std::string_view(argv[1])=="--sharded")return shardedResidency();
+        if(argc==2&&std::string_view(argv[1])=="--dynamic-ipc")return dynamicIpc();
+        partitionPackets();
         publishedTextureIdentity();
         hierarchyTopology();
         cpu();

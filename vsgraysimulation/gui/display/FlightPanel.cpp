@@ -116,6 +116,7 @@ QString FlightPanel::commandStatusText()const {
     return system_status_.isEmpty()?ack_->text():system_status_+tr("  |  ")+ack_->text();
 }
 void FlightPanel::useCockpitToolbar() {
+    cockpit_toolbar_=true;
     auto* root=qobject_cast<QVBoxLayout*>(layout());
     // Retain one controller/lease. Reparent its live controls into a toolbar;
     // hidden numeric editors still supply the exact same command snapshots.
@@ -327,6 +328,12 @@ void FlightPanel::updateControlUi() {
     const bool capability=flag(fc,"available");controls_->setVisible(!fc.empty());
     const auto owner=text(fc,"owner",text(fc,"owner_client_id"));const auto local=localOwners.find(ownerKey(session_id_,platforms_->currentData().toUInt()));const bool otherLocal=local!=localOwners.end()&&local->second&&local->second!=this;
     take_->setEnabled(controllable()&&!active_&&!otherLocal&&(owner.empty()||owner==client_id_));release_->setEnabled(active_);
+    if(cockpit_toolbar_){
+        take_->setVisible(!active_&&capability);
+        release_->setVisible(active_);
+        mode_->setVisible(active_);
+        apply_->setVisible(active_);
+    }
     mode_->setEnabled(active_);manual_->setVisible(mode_->currentData().toString()=="manual");hold_->setVisible(mode_->currentData().toString()=="altitude_hold");
     manual_->setEnabled(active_);hold_->setEnabled(active_);apply_->setEnabled(active_);neutral_->setEnabled(active_&&mode_->currentData().toString()=="manual");
     if(auto* items=qobject_cast<QStandardItemModel*>(mode_->model()))items->item(2)->setEnabled(flag(fc,"has_route"));
@@ -339,6 +346,8 @@ void FlightPanel::updateControlUi() {
         .arg(finiteNumber(actual,"throttle")*100,0,'f',1).arg(finiteNumber(actual,"elevator")*100,0,'f',1).arg(finiteNumber(actual,"aileron")*100,0,'f',1).arg(finiteNumber(actual,"rudder")*100,0,'f',1):tr("执行器状态尚未同步"))+
         tr("\n模式 %1 · 控制权 %2%3").arg(modeLabel,ownership,flag(fc,"failsafe")?tr(" · 租约保护生效"):QString()));
     model_->setText(capability?tr("简化飞行控制律 · 舵量为归一化需求，执行器状态以遥测为准"):tr("当前平台不提供飞行控制能力：%1").arg(QString::fromStdString(text(fc,"unavailable_reason",text(fc,"reason","unsupported")))));
-    if(!active_&&request_id_.empty()&&!fc.empty())ack_->setText(!controllable()?tr("控制不可用：请检查服务、平台能力与遥测时效"):otherLocal||!owner.empty()?tr("其他操作台持有控制权；释放后可接管"):tr("只读遥测 · 点击接管后开始操纵；隐藏面板会释放控制"));
+    if(cockpit_toolbar_&&!active_&&request_id_.empty()&&!capability)
+        ack_->setText(online_?tr("只读遥测 · 当前平台未开放手动操纵"):tr("等待仿真连接"));
+    else if(!active_&&request_id_.empty()&&!fc.empty())ack_->setText(!controllable()?tr("控制不可用：请检查服务、平台能力与遥测时效"):otherLocal||!owner.empty()?tr("其他操作台持有控制权；释放后可接管"):tr("只读遥测 · 点击接管后开始操纵；隐藏面板会释放控制"));
 }
 }

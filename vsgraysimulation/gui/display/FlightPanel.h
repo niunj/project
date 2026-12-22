@@ -46,6 +46,7 @@ private:
     QLabel *actual_,*ack_,*model_;
     QTimer* control_timer_;
     nlohmann::json samples_=nlohmann::json::array();
+    bool cockpit_toolbar_=false;
     bool online_=false,running_=false,available_=false,active_=false,last_release_=false,last_route_=false,observed_own_=false;
     uint32_t controlled_id_=0;
     std::string last_payload_,session_id_,client_id_,request_id_,result_key_;

@@ -15,8 +15,9 @@ layout(std430,set=0,binding=4) readonly buffer SpatialDemand {uint cameraCoverag
 #include "native_voxel_query.glsl"
 
 layout(local_size_x=8,local_size_y=8) in;
-layout(push_constant) uniform PrimaryRegion {uvec2 origin; uint summaries; uint flags; vec4 ceiling;} region;
+layout(push_constant) uniform PrimaryRegion {uvec2 origin; uint summaries; uint flags; vec4 ceiling; uint occupancy[18];} region;
 shared uint coverageFlags;
+shared uint closestHit,furthestHit;
 // The staging directory may reside on the other side of PCIe. Merge
 // votes locally so that one tile sends one atomic per touched mask word.
 shared uint chartDemand[64];
@@ -88,11 +89,20 @@ uint tracePixel(uvec2 pixel) {
     bool section = view.sectionState.x!=0u;
     bool opaqueOnly=nativeSolidSingleHit();
     uint interfaces=opaqueOnly?queryOpaque:queryOpaque|queryGlass;
-    nativeVoxelTraceScene(ray,minimum,maximum,interfaces,section,true,false,solid,glass);
+    // Leave the normal miss records and water classification intact. This
+    // mask is camera-only and must never restrict offscreen light transport.
+    uvec2 bin=(pixel*uvec2(32u,18u))/view.frame.xy;
+    if((region.occupancy[bin.y]&(1u<<bin.x))!=0u)
+        nativeVoxelTraceScene(ray,minimum,maximum,interfaces,section,true,false,solid,glass);
     uint index=pixel.y*view.frame.x+pixel.x;
     uint offset=opaqueOnly?index:2u*index;
     NativePackedSolidHit hit=describeHit(solid,ray,uv);
     result.hits[offset]=hit;
+    if(view.frame.w!=0u&&region.summaries!=0u&&hit.instancePlusOne!=0u) {
+        // Positive ray distances preserve order under floatBitsToUint.
+        atomicMin(closestHit,floatBitsToUint(hit.distance));
+        atomicMax(furthestHit,floatBitsToUint(hit.distance));
+    }
     // A 256-byte, per-frame feedback mailbox follows the packed page map.
     // Only visible chart hits vote. No readback of individual pixels.
     if((region.flags&2u)!=0u&&hit.instancePlusOne!=0u&&(solid.cell.surface&solidColorPatch)!=0u) {
@@ -137,6 +147,8 @@ uint tileLightMask() {
         vec4 p=vec4(view.lights[i].positionRadius.xyz,1.);
         vec4 d=vec4(dot(l,p),dot(r,p),dot(b,p),dot(t,p));
         float radius=view.lights[i].intensityRange.w+.001+length(p.xyz)*2.e-6;
+        float centre=distance(view.eye.xyz,p.xyz);
+        if(centre+radius<uintBitsToFloat(closestHit)||centre-radius>uintBitsToFloat(furthestHit))continue;
         if(!any(lessThan(d,-radius*scales)))mask|=1u<<i;
     }
     return mask;
@@ -147,7 +159,7 @@ void main() {
     bool feedback=(region.flags&2u)!=0u;
     if(region.summaries==0u&&!feedback){tracePixel(p);return;}
     if(feedback)chartDemand[gl_LocalInvocationIndex]=0u;
-    if(gl_LocalInvocationIndex==0u)coverageFlags=0u;
+    if(gl_LocalInvocationIndex==0u){coverageFlags=0u;closestHit=0x7f800000u;furthestHit=0u;}
     barrier();
     uint mask=tracePixel(p);
     if(region.summaries!=0u&&mask!=0u)atomicOr(coverageFlags,mask);

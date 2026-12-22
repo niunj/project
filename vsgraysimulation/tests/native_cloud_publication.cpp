@@ -25,5 +25,16 @@ int main(){
     if(!f.open(QIODevice::ReadOnly)||f.size()!=96*64*96*16)throw std::runtime_error("published cloud size");
     const auto hash=QCryptographicHash::hash(f.readAll(),QCryptographicHash::Sha256).toHex().toStdString();
     if(live.at("sha256")!=hash)throw std::runtime_error("cloud publication hash");
+    field.advance({13,.26,std::nullopt});
+    field.stageDisplay();
+    field.advance({15,.30,std::nullopt});
+    field.stageDisplay();
+    const auto partial=field.publish(true);
+    if(std::stoull(partial.at("field_tick").get<std::string>())>13)throw std::runtime_error("in-flight revision replaced");
+    const auto final=field.publish();
+    if(final.at("field_tick")!="15" || field.publish()!=final)throw std::runtime_error("pause barrier lost last field");
+    QFile latest(dir.filePath("cloud-session-7.bin"));
+    if(!latest.open(QIODevice::ReadOnly) || QCryptographicHash::hash(latest.readAll(),QCryptographicHash::Sha256).toHex().toStdString()!=final.at("sha256"))
+        throw std::runtime_error("asynchronous cloud hash mismatch");
     std::cout<<live.dump()<<"\n";
 }

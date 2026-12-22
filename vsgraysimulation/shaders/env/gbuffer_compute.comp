@@ -76,13 +76,15 @@ void main() {
     const mat3 normalMatrix = transpose(mat3(instances[bestInstance].worldToObject));
     vec3 normal=normalize(normalMatrix*localNormal);
     if(dot(normal,direction)>0) normal=-normal;
-    float heatNormal = 0.0;
+    float heatNormal = 0.0, heatLoad = 0.0;
     if (shadingNormals.length() > 1) {
-        const vec3 local = shadingNormals[i.x].xyz * bary.x + shadingNormals[i.y].xyz * bary.y + shadingNormals[i.z].xyz * bary.z;
+        const vec4 skin = shadingNormals[i.x] * bary.x + shadingNormals[i.y] * bary.y + shadingNormals[i.z] * bary.z;
+        const vec3 local = skin.xyz;
+        heatLoad = skin.w;
         heatNormal = packThermalNormal(normalMatrix * local);
     }
     vec2 uv=uvs[i.x]*bary.x+uvs[i.y]*bary.y+uvs[i.z]*bary.z;
     imageStore(outG0,pixel,vec4(property,closest,1));
     imageStore(outG1,pixel,vec4(origin+direction*closest,float(materialIds[i.x])));
-    imageStore(outG2,pixel,vec4(normal,heatNormal)); imageStore(outG3,pixel,vec4(uv,float(slots[i.x]),0));
+    imageStore(outG2,pixel,vec4(normal,heatNormal)); imageStore(outG3,pixel,vec4(uv,float(slots[i.x]),heatLoad));
 }

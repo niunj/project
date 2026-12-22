@@ -1,3 +1,4 @@
+#include <vsgraysim/render/NativeMountedLight.h>
 #include <vsgraysim/nature/Landscape.h>
 #include "native_voxel_view.h"
 #include "earth/coastal_edge_profile.h"
@@ -402,6 +403,7 @@ void writeCapture(const std::filesystem::path& directory,NativeVoxelFrame& frame
         <<"\nsolid-pool-bytes "<<frame.solidPoolBytes<<"\nsolid-pool-peak-bytes "<<frame.solidPoolPeakBytes
         <<"\nsolid-working-set-bytes "<<frame.solidWorkingSetBytes<<"\nsolid-page-budget-bytes "<<frame.solidPageBudgetBytes
         <<"\nsolid-hit-buffer-bytes "<<frame.solidHitBufferBytes<<"\nsolid-pool-copy-bytes "<<frame.solidPoolCopyBytes
+        <<"\npoint-visibility-bytes "<<frame.pointVisibilityBytes<<"\npoint-visibility-reused "<<frame.pointVisibilityReused
         <<"\nsolid-primary-reused "<<frame.solidPrimaryReused<<"\nmaterial-fit-bytes "<<frame.materialFitBytes<<"\nmaterial-fit-reused "<<frame.materialFitReused
         <<"\nopaque-order-reused "<<frame.opaqueOrderReused<<"\nsurface-tile-capacity "<<frame.surfaceTileCapacity<<"\nsurface-queue-reused "<<frame.surfaceQueueReused
         <<"\ngpu-material-tables "<<frame.gpuMaterialTables<<"\ngpu-tables-reused "<<frame.gpuTablesReused
@@ -410,7 +412,7 @@ void writeCapture(const std::filesystem::path& directory,NativeVoxelFrame& frame
         <<"\nwater-sprays "<<frame.waterSprays<<"\nwater-zones "<<frame.waterZones
         <<"\nocean-workgroups "<<frame.oceanWorkgroups<<"\nocean-indirect "<<frame.oceanIndirect<<"\nocean-compute "<<frame.oceanCompute<<"\nocean-history-eligible "<<frame.oceanHistoryEligible
         <<"\nsolid-terrain-tiles "<<frame.solidTileClasses[0]<<"\nsolid-model-tiles "<<frame.solidTileClasses[1]
-        <<"\nsolid-mixed-tiles "<<frame.solidTileClasses[2]
+        <<"\nsolid-mixed-tiles "<<frame.solidTileClasses[2]<<"\nsolid-cached-model-tiles "<<frame.cachedModelTiles
         <<"\nsolid-tiles-submitted "<<frame.solidTilesSubmitted<<"\nocean-tiles-submitted "<<frame.oceanTilesSubmitted
         <<"\nsolid-directory-reused "<<frame.solidDirectoryReused
         <<"\nsolid-pages-resident "<<frame.solidPagesResident<<"\nsolid-pages-evicted "<<frame.solidPagesEvicted
@@ -425,6 +427,8 @@ void writeCapture(const std::filesystem::path& directory,NativeVoxelFrame& frame
         <<"\ncloud-transport-bytes "<<frame.cloudTransportBytes<<"\nresident-page-bytes "<<frame.residentPageBytes<<"\npage-budget-bytes "<<frame.pageBudgetBytes
         <<"\ngpu-projection-reuses "<<frame.gpuProjectionReuses<<"\ngpu-commands-reused "<<frame.gpuCommandsReused<<"\ngpu-indirect-batches "<<frame.gpuIndirectBatches<<"\ngpu-indirect-slots "<<frame.gpuIndirectSlots<<"\ngpu-counted-slots "<<frame.gpuCountedSlots<<"\ngeometry-budget-overflow "<<frame.geometryBudgetOverflow
         <<"\npending-geometry-promotions "<<frame.pendingGeometryPromotions<<"\nhybrid-lighting "<<frame.hybridLighting
+        <<"\nradiance-history-bound "<<frame.radianceHistoryBound
+        <<"\nworld-radiance-patches "<<frame.worldRadiancePatches
         <<"\ncloud-visible-objects "<<frame.cloudVisibleObjects<<"\ncloud-field-objects "<<frame.cloudFieldObjects
         <<"\ncloud-field-updates "<<frame.cloudFieldUpdates
         <<"\ncloud-shadow-tiles-updated "<<frame.cloudShadowTilesUpdated
@@ -474,6 +478,35 @@ void writeCapture(const std::filesystem::path& directory,NativeVoxelFrame& frame
         <<"\nsky-diffuse-irradiance-over-pi "<<view.skyLight[0]<<' '<<view.skyLight[1]<<' '<<view.skyLight[2]
         <<"\nmoon-angular-radius "<<view.moonAngularRadius
         <<"\nmoon-phase "<<view.moonPhase<<'\n';
+    info<<"point-lights "<<view.pointLights.size()<<'\n';
+    for(const auto& lamp:view.pointLights)
+        info<<"light-position-m "<<lamp.position[0]<<' '<<lamp.position[1]<<' '<<lamp.position[2]<<'\n';
+    if(view.section)if(const auto* solid=nativeSectionTarget(scene,*view.section)) {
+        info<<"section-origin "<<solid->origin[0]<<' '<<solid->origin[1]<<' '<<solid->origin[2]
+            <<"\nsection-dimensions "<<solid->dimensions[0]<<' '<<solid->dimensions[1]<<' '<<solid->dimensions[2]
+            <<"\nsection-pose ";
+        for(float x:solid->pose)info<<x<<' ';
+        info<<'\n';
+        info<<"section-object "<<std::quoted(solid->object)<<"\nsection-cell-m "<<solid->cellSize
+            <<"\nsection-occupancy "<<view.section->occupancy<<'\n';
+#ifdef VSGRAYSIM_CAPTURE_EARTH_CATALOG
+        // Report the centre pick only. Never substitute another voxel when
+        // the camera looks through a cavity or the cut is occluded.
+        const auto plane=nativeSectionPlane(*solid,*view.section);
+        NativeVec3 direction{};
+        for(size_t i=0;i<3;++i)direction[i]=view.viewProjection[i*4+3];
+        const float length=std::hypot(direction[0],direction[1],direction[2]);
+        if(length>0.f) {
+            for(float& d:direction)d/=length;
+            const auto hit=nativeQuerySolid(scene,{view.eye,direction,.1f,5.e7f},
+                NativeVoxelQuerySection{solid->object,{plane[0],plane[1],plane[2]},plane[3],view.section->occupancy});
+            if(hit&&hit->cap&&solid==&scene.solids[hit->instance]) {
+                if(const auto span=nativeOccupiedSpan(*solid,hit->coordinate))
+                    info<<"section-centre-span-local-m "<<(*span)[0]<<' '<<(*span)[1]<<' '<<(*span)[2]<<'\n';
+            }
+        }
+#endif
+    }
     info<<"lunar-prime";
     for(float v:view.lunarSurface.primeMeridian)info<<' '<<v;
     info<<"\nlunar-pole";
@@ -625,14 +658,14 @@ int captureNativeEarth(int argc,char** argv) try {
             "[--cloud-variation DENSITY_SCALE ALTITUDE_OFFSET_M FOOTPRINT_AREA_SCALE] "
             "[--aim-cloud] [--no-regional-cloud-shadow] [--utc-date YEAR MONTH DAY] [--utc-hour HOURS] [--elapsed SECONDS] [--warmup N] [--pipeline|--serial] [--route FILE] "
             "[--fov DEGREES] [--exposure EV_SCALE] [--layer NAME] [--sun X Y Z] [--triangle-primary] [--linear-solid-instances] "
-            "[--readback all|hdr-color|display|display-copy] [--solid-lod-pixels PX] "
+            "[--readback all|hdr-color|display|display-copy] [--solid-lod-pixels PX] [--solid-budget-mib MIB] [--object-light OBJECT X Y Z R G B RADIUS RANGE] "
             "[--planetary] [--earth-map GEODETIC_TILE_CATALOG] [--earth-voxel-columns|--earth-reference-surface] [--earth-patch-bounds X0 Z0 X1 Z1] "
             "[--earth-patch-blend-m M] [--earth-tile-wait-ms N] [--earth-activation-budget N] "
             "[--cloud-layer BASE_M TOP_M COVER] [--earth-visible-tiles N] [--terrain-imagery-tiers MANIFEST] [--water-appearance MANIFEST] [--nature PROFILE.json] [--water-zones LANDSCAPE.json] [--water-impact X Z BIRTH_S RADIUS_M SPEED_MPS] "
             "[--estimated-shore-floor-cutoff M] [--ocean-render-half-extent M] "
             "[--weather clear|overcast|light-rain|rain|storm|thunderstorm|light-snow|snow|blizzard] "
             "[--weather-track FILE] [--wind-speed-mps N] [--object-overlay FRAME.vxdraw] [--display-track FILE [--water-hull]] [--foliage-bindings FILE] "
-            "[--rain-mm-hour N] [--snow-mm-hour N] [--section OBJECT AXIS POSITION] [--section-reverse] FRAME.vxdraw...\n";
+            "[--rain-mm-hour N] [--snow-mm-hour N] [--section OBJECT AXIS POSITION] [--section-reverse] [--section-occupancy] FRAME.vxdraw...\n";
         return 2;
     }
     const VkExtent2D extent{number<uint32_t>(argv[2]),number<uint32_t>(argv[3])};
@@ -641,6 +674,7 @@ int captureNativeEarth(int argc,char** argv) try {
     const auto vec=[&](int i){return NativeVec3{number<float>(argv[i]),number<float>(argv[i+1]),number<float>(argv[i+2])};};
     const auto eye=vec(4),target=vec(7);
     NativeVoxelView view;
+    std::vector<NativeMountedLight> lamps;
     auto readbackMode=NativeVoxelReadback::AllAttachments;
     float fovDegrees=60.f;
     Component selected=Component::Combined;
@@ -669,7 +703,7 @@ int captureNativeEarth(int argc,char** argv) try {
     std::vector<vsgraysim::capture::WeatherSample> weatherTrack;
     std::optional<bool> requestedPipeline;
     uint32_t warmup=0;
-    bool aimCloud=false,reverseSection=false,planetary=false,disableRegionalShadow=false;
+    bool aimCloud=false,reverseSection=false,occupancySection=false,planetary=false,disableRegionalShadow=false;
     std::optional<NativeVec3> overrideSun;
     int input=10;
     while(input<argc&&std::string_view(argv[input]).starts_with("--")) {
@@ -744,6 +778,8 @@ int captureNativeEarth(int argc,char** argv) try {
             weatherTrack=readWeatherTrack(argv[input++]);
         } else if(option=="--triangle-primary") {
             view.traceSolidVoxels=false;
+        } else if(option=="--solid-budget-mib"&&input<argc) {
+            view.solidPageBudgetBytes=uint64_t(number<uint32_t>(argv[input++]))<<20;
         } else if(option=="--solid-lod-pixels"&&input<argc) {
             view.minimumSolidCellPixels=number<float>(argv[input++]);
             if(view.minimumSolidCellPixels<0.f||view.minimumSolidCellPixels>128.f)
@@ -814,6 +850,13 @@ int captureNativeEarth(int argc,char** argv) try {
             else if(value=="display")readbackMode=NativeVoxelReadback::MappedDisplay;
             else if(value=="display-copy")readbackMode=NativeVoxelReadback::DisplayRgba8;
             else throw std::invalid_argument("unknown native voxel readback mode");
+        } else if(option=="--object-light"&&input+8<argc) {
+            auto& lamp=lamps.emplace_back();
+            lamp.object=argv[input++];
+            for(auto& v:lamp.source.position)v=number<float>(argv[input++]);
+            for(auto& v:lamp.source.intensity)v=number<float>(argv[input++]);
+            lamp.source.radiusM=number<float>(argv[input++]);
+            lamp.source.rangeM=number<float>(argv[input++]);
         } else if(option=="--section"&&input+2<argc) {
             const std::string id=argv[input++];
             const auto axis=number<uint32_t>(argv[input++]);
@@ -822,13 +865,16 @@ int captureNativeEarth(int argc,char** argv) try {
             view.section=NativeVoxelSection{id,axis,position};
         } else if(option=="--section-reverse") {
             reverseSection=true;
+        } else if(option=="--section-occupancy") {
+            occupancySection=true;
         } else throw std::invalid_argument("unknown or incomplete view option");
     }
     if(input==argc)throw std::invalid_argument("a native scene snapshot is required");
-    if(reverseSection&&!view.section)throw std::invalid_argument("--section-reverse requires a section");
+    if((reverseSection||occupancySection)&&!view.section)throw std::invalid_argument("section options require --section");
     if(view.section) {
         if(!view.traceSolidVoxels)throw std::invalid_argument("section requires the native voxel query");
         view.section->reverse=reverseSection;
+        view.section->occupancy=occupancySection;
     }
     if((aimCloud||cloudIndex||cloudVariation)&&selected!=Component::Cloud)
         throw std::invalid_argument("cloud selection requires --component cloud");
@@ -1024,6 +1070,10 @@ int captureNativeEarth(int argc,char** argv) try {
         frameView.viewProjection=nativePerspectiveView(frameEye,frameTarget,fov,
             float(extent.width)/extent.height,.1f,5.e7f).viewProjection;
         applyNativeEnvironment(frameView,environment);
+        const auto previousLights=frameView.pointLights.size();
+        appendNativeLights(frameView,scene,lamps);
+        if(frameView.pointLights.size()!=previousLights+lamps.size())
+            throw std::invalid_argument("no solid for requested object light");
         if(disableRegionalShadow&&frameView.sunlightBeforeClouds) {
             frameView.sunlight=*frameView.sunlightBeforeClouds;
             frameView.sunlightBeforeClouds.reset();

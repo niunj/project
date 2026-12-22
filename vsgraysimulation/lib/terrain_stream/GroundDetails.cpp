@@ -1,3 +1,6 @@
+#include <vsgraysim/engine/ComputedResources.h>
+#include <vsgraysim/asset_runtime/PageVersion.h>
+#include <bit>
 #include "GroundDetails.h"
 #include <vsgraysim/vegetation_runtime/WoodyPlant.h>
 #include <vsgraysim/vegetation_runtime/Understory.h>
@@ -5,6 +8,7 @@
 #include <vsgraysim/scene_runtime/ProjectedBounds.h>
 #include <nlohmann/json.hpp>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <set>
 #include <mutex>
@@ -26,17 +30,42 @@ Page plantPage(unsigned variant,unsigned band,vegetation::Species species,bool d
     const bool shrub=species==vegetation::Species::Scrub;
     auto& slot=slots[variant][band][size_t(species)][distant];
     std::call_once(slot.flag,[&]{
-        auto tree=vegetation::growPlant(0xcad9u+variant*23972u,shrub?.055f:.22f+.14f*band,shrub,distant,species);
         auto page=std::make_shared<NativeGeometryPage>();
-        page->indices=std::move(tree.indices);
-        page->vertices.reserve(tree.vertices.size());
-        // Decode the chart coordinate in the vertex stage, before interpolation.
-        for(const auto& v:tree.vertices) {
-            float packed=v.pigment<0?-1.f-v.across:2.f*std::round(v.pigment*127.f)+v.across;
-            page->vertices.push_back({v.position,v.normal,{packed,v.flexibility}});
+        const auto key=std::to_string(variant)+"/"+std::to_string(band)+"/"+
+                       std::to_string(unsigned(species))+"/"+std::to_string(distant);
+        static_assert(sizeof(NativeSurfaceVertex)==32&&std::is_trivially_copyable_v<NativeSurfaceVertex>);
+        const auto bytes=sdk::Resources::shared().reuse({"vegetation.prototype","grow-plant",key,1,{}},[&]{
+            auto tree=vegetation::growPlant(0xcad9u+variant*23972u,shrub?.055f:.22f+.14f*band,shrub,distant,species);
+            page->indices=std::move(tree.indices);
+            page->vertices.reserve(tree.vertices.size());
+            // Decode the chart coordinate in the vertex stage, before interpolation.
+            for(const auto& v:tree.vertices) {
+                float packed=v.pigment<0?-1.f-v.across:2.f*std::round(v.pigment*127.f)+v.across;
+                page->vertices.push_back({v.position,v.normal,{packed,v.flexibility}});
+            }
+            const uint32_t nv=page->vertices.size(),ni=page->indices.size();
+            const auto length=nv*sizeof(NativeSurfaceVertex);
+            sdk::Resources::Bytes out(8+length+ni*sizeof(uint32_t));
+            std::memcpy(out.data(),&nv,4);
+            std::memcpy(out.data()+4,&ni,4);
+            std::memcpy(out.data()+8,page->vertices.data(),length);
+            std::memcpy(out.data()+8+length,page->indices.data(),ni*4ull);
+            return out;
+        });
+        if(page->vertices.empty()){
+            if(bytes.size()<8)throw std::runtime_error("truncated tree prototype");
+            uint32_t nv,ni;
+            std::memcpy(&nv,bytes.data(),4);
+            std::memcpy(&ni,bytes.data()+4,4);
+            const auto length=nv*sizeof(NativeSurfaceVertex);
+            if(8+length+ni*4ull!=bytes.size())throw std::runtime_error("invalid tree prototype");
+            page->vertices.resize(nv);page->indices.resize(ni);
+            std::memcpy(page->vertices.data(),bytes.data()+8,length);
+            std::memcpy(page->indices.data(),bytes.data()+8+length,ni*4ull);
         }
         page->sphere=nativePageSphere(*page);
         page->sphere[3]+=.065f;
+        validateNativeGeometryPage(*page);
         slot.page=std::move(page);
     });
     return slot.page;
@@ -66,7 +95,7 @@ void GroundDetails::readTrees(const std::filesystem::path& path,const std::array
     }
 }
 
-void GroundDetails::resolveStands() {
+static void integrateShelter(std::vector<Crown>& plants) {
     // Project neighbouring crown envelopes onto the plant. Use the same
     // competition value in every camera, without moving any observations.
     using Cell=std::pair<int,int>;
@@ -93,6 +122,42 @@ void GroundDetails::resolveStands() {
             }
         t.shelter=1.f-std::exp(-competition*.41f);
         for(auto& v:t.occluder)v*=t.shelter/std::max(.001f,competition);
+    }
+}
+
+void GroundDetails::resolveStands() {
+    stand.reset();
+    optical.reset();
+    if(plants.empty())return;
+    // Crown order indexes the output. Include all neighbours, even those
+    // beyond the current frustum. Wind and sun are applied by the shader.
+    asset::PageVersion version;
+    for(const auto& tree:plants) {
+        const std::array shape{tree.root[0],tree.root[2],tree.width,tree.depth,tree.height};
+        version.add(std::as_bytes(std::span(shape)));
+    }
+    static const compute::Registry recipes({{"vegetation.shelter",1,compute::Scope::Persistent,{}}});
+    auto plan=recipes.plan({"vegetation.shelter"},[&](const auto&){
+        return compute::Stamp{{version.digest,version.second,plants.size(),std::endian::native==std::endian::little}};
+    });
+    using Moment=std::array<float,3>;
+    const auto size=plants.size()*sizeof(Moment);
+    auto recipe=sdk::persistentComputation(plan.jobs.back(),"vegetation.shelter",{},size);
+    auto data=sdk::Resources::shared().reuse(recipe,[&]{
+        integrateShelter(plants);
+        sdk::Resources::Bytes out(size);
+        for(size_t i=0;i<plants.size();++i) {
+            const auto& t=plants[i];
+            Moment m{t.shelter,t.occluder[0],t.occluder[1]};
+            std::memcpy(out.data()+i*sizeof(m),m.data(),sizeof(m));
+        }
+        return out;
+    });
+    for(size_t i=0;i<plants.size();++i) {
+        Moment m;
+        std::memcpy(m.data(),data.data()+i*sizeof(m),sizeof(m));
+        plants[i].shelter=m[0];
+        plants[i].occluder={m[1],m[2]};
     }
 }
 
@@ -157,12 +222,33 @@ uint32_t GroundDetails::drawPlants(NativeVoxelScene& frame,const NativeVoxelView
         if(added)frame.textures.push_back(page);
         return it->second;
     };
-    for(auto& c:plants) {
+    const auto& light=beamDirection(camera);
+    for(size_t index=0;index<plants.size();++index) {
+        const auto& c=plants[index];
         auto& r=c.root;
         float distance=std::hypot(camera.eye[0]-r[0],camera.eye[1]-r[1]-.5f*c.height,camera.eye[2]-r[2]);
         if(distance>=(c.shrub?38.f:1500.f))continue;
+        // Retain local occluders behind the camera, including trees whose
+        // high-detail draw has already been culled by another view.
+        if(distance<42.f&&c.height>.45f) {
+            const auto& tint=vegetation::speciesLibrary.at(size_t(c.species)).pigment;
+            const float start=std::clamp(float(c.base),0.f,c.height*.87f);
+            const float h=.5f*(c.height-start),rx=.5f*c.width,rz=.5f*c.depth;
+            frame.radiancePatches.push_back({{r[0],r[1]+start+h,r[2],std::max({rx,h,rz})},
+                {rx,h,rz,-1.f},{.089f*tint[0],.151f*tint[1],.053f*tint[2],.68f+.24f*c.shelter}});
+        }
         if(distance>15&&projectedCoverage({r[0]-c.width,r[1]-.8f,r[2]-c.depth},
             {r[0]+c.width,r[1]+c.height+.5f,r[2]+c.depth},1,camera.viewProjection,width,height).priority<=0)continue;
+        float sky=1.f-.25f*c.shelter;
+        float beam=1.f-.56f*std::clamp(light[0]*c.occluder[0]+light[2]*c.occluder[1],0.f,1.f);
+        if(optical&&optical->size()==plants.size()){
+            const auto& transport=(*optical)[index];
+            const auto flux=transport.sample(light);
+            // Long-range opaque occlusion and the leaf's own optical depth
+            // remain live. Only replace the inter-crown competition term.
+            sky=std::lerp(1.f,transport.sky,.65f);
+            beam=std::clamp(flux.direct+flux.scattered,0.f,1.f);
+        }
         const auto band=unsigned(std::clamp(std::lround((c.base/c.height-.22f)/.14f),0L,4L));
         if(atlas==UINT32_MAX&&color&&material) {
             atlas=uint32_t(frame.textures.size());
@@ -179,6 +265,17 @@ uint32_t GroundDetails::drawPlants(NativeVoxelScene& frame,const NativeVoxelView
             const float base=pine?.283f:type==vegetation::Species::Willow?.368f:.322f;
             const float delta=c.shrub?0.f:std::clamp(c.base/c.height-base,-.12f,.12f);
             const float fade=c.shrub?std::clamp((distance-24.f)/14.f,0.f,1.f):layers?vegetation::crownBlend(distance,c.height):0.f;
+            // Rotate in the normalized crown chart, then scale the world
+            // axes. Rotation preserves the measured ellipse, root and height.
+            // The real bark/leaf meshes and sliced LOD share a single pose.
+            const auto growthPose=[&](bool second) {
+                const float azimuth=float(c.seed>>8)*(6.28318530718f/16777216.f)+(second?2.39996323f:0.f);
+                const float scale=second?.84f:1.f;
+                const float cs=std::cos(azimuth)*scale,sn=std::sin(azimuth)*scale;
+                return NativeMatrix{cs*c.width,0,sn*c.depth,0,0,c.height*(second?.90f:1.f),0,0,
+                                    -sn*c.width,0,cs*c.depth,0,r[0],r[1],r[2],1};
+            };
+            const auto primaryPose=growthPose(false),lateralPose=growthPose(true);
             auto emit=[&](const TreeModel::Part& part,bool proxy,bool second) {
                 auto [it,added]=pages.try_emplace(part.page.get(),uint32_t(frame.geometry.size()));
                 if(added)frame.geometry.push_back(part.page);
@@ -186,8 +283,7 @@ uint32_t GroundDetails::drawPlants(NativeVoxelScene& frame,const NativeVoxelView
                 draw.object=c.name;
                 draw.geometry=it->second;
                 draw.detail=NativeSurfaceDraw::Detail::Wood;
-                const float flip=((c.seed&1)?-1.f:1.f)*(second?-.84f:1.f);
-                draw.pose={flip*c.width,0,0,0, 0,c.height*(second?.90f:1.f),0,0, 0,0,flip*c.depth,0,r[0],r[1],r[2],1};
+                draw.pose=second?lateralPose:primaryPose;
                 // Pigment remains independent of neighbouring trees. The
                 // response belongs in illumination, including the proxy LOD.
                 float variation=.90f+.23f*(c.seed&255)/255.f;
@@ -199,11 +295,9 @@ uint32_t GroundDetails::drawPlants(NativeVoxelScene& frame,const NativeVoxelView
                 draw.surfaceTexture=texture(part.surface);
                 // Wood is dielectric. Its otherwise unused metallic lane
                 // carries the complementary crossfade to both shadow and color.
-                const auto& sun=camera.sunDirection;
-                float facing=std::clamp(sun[0]*c.occluder[0]+sun[2]*c.occluder[1],0.f,1.f);
                 // The mapped lamina takes roughness from the material atlas.
                 // Its second lane supplies directional gap fraction instead.
-                draw.surface={1.f-.25f*c.shelter,part.foliage?1.f-.56f*facing:.8f,fade,proxy?(pine?.42f:.35f):part.foliage?(pine?.34f:.46f):0.f};
+                draw.surface={sky,part.foliage?beam:.8f,fade,proxy?(pine?.42f:.35f):part.foliage?(pine?.34f:.46f):0.f};
             };
             if(fade<1.f) {
                 const auto& parts=model->get();
@@ -250,7 +344,7 @@ uint32_t GroundDetails::drawPlants(NativeVoxelScene& frame,const NativeVoxelView
         for(int i=0;i<3;i++)draw.tint[i]*=profile.pigment[i];
         draw.woodyProfile=profile.material;
         if(atlas!=UINT32_MAX){draw.texture=atlas;draw.surfaceTexture=atlas+1;}
-        draw.surface={1,.86f,0,0};
+        draw.surface={sky,beam,0,0};
     }
     return atlas;
 }
@@ -267,15 +361,16 @@ void floorPiece(NativeGeometryPage& page,const ForestSample& item,float y,float 
         const float width=length*item.aspect;
         const uint32_t base=uint32_t(page.vertices.size());
         auto point=[&](float u,float v,float h){
-            const float l=live?length*(1+v):length*v;
+            const float l=length*v;
             float dx=c*l-s*u*width,dz=s*l+c*u*width;
-            const float t=live?item.rise*(.76f+.23f*std::cos(1.34f*f)):item.rise;
-            float slope=(live?.42f:0.f)*t/length;
-            float nx=-gx-c*slope-s*u*.24f,nz=-gz-s*slope+c*u*.24f;
+            const float t=item.rise;
+            float nx=-gx-s*u*.24f,nz=-gz+c*u*.24f;
             float scale=1/std::hypot(nx,nz,1.f);
             float U=mat?.5f:.5f+.49f*u,V=mat?float(h>0):.5f+.49f*v;
-            // The integer part selects the material before interpolation.
-            page.vertices.push_back({{item.x+dx,y+gx*dx+gz*dz+h*t,item.z+dz},
+            // Finish the feather above the tangent plane. Sinking the rim
+            // into the DTM depth-clipped the disk at non-zero opacity.
+            const float lift=mat?(.0025f+.43f*std::max(0.f,h)*t):h*t;
+            page.vertices.push_back({{item.x+dx,y+gx*dx+gz*dz+lift,item.z+dz},
                 {nx*scale,scale,nz*scale},{2.f*kind+U,V}});
         };
         if(mat) {
@@ -283,15 +378,38 @@ void floorPiece(NativeGeometryPage& page,const ForestSample& item,float y,float 
             for(int i=0;i<10;i++){
                 float a=i*.62831853f;
                 float radial=.82f+.18f*std::cos(4.3f*i+angle);
-                point(radial*std::cos(a),radial*std::sin(a),-.34f);
+                point(radial*std::cos(a),radial*std::sin(a),0.f);
                 page.indices.insert(page.indices.end(),{base,base+1+i,base+1+(i+1)%10});
             }
+        } else if(live) {
+            // Opposing blades rise steeply at the crown and bend outwards.
+            // Use the slope of the same arc for both lighting and placement.
+            const float bend=.49f+.34f*std::sin(angle*3.2f);
+            const float rise=item.rise*(.76f+.23f*std::cos(1.34f*f));
+            for(int j=0;j<5;++j) {
+                float t=j*.25f;
+                float span=.025f+.975f*std::sin(3.14159265f*t);
+                float h=rise*(t*(.74f+bend*(1-t))-.035f);
+                float slope=rise*(.74f+bend*(1-2*t))/(2*length);
+                for(float edge:{-1.f,1.f}) {
+                    float dx=2*length*t*c-s*edge*span*width;
+                    float dz=2*length*t*s+c*edge*span*width;
+                    float nx=-gx-c*slope-s*edge*.28f,nz=-gz-s*slope+c*edge*.28f;
+                    float scale=1/std::hypot(nx,1.f,nz);
+                    page.vertices.push_back({{item.x+dx,y+gx*dx+gz*dz+h,item.z+dz},
+                        {nx*scale,scale,nz*scale},{2.f*kind+.5f+edge*.48f*span,.01f+.98f*t}});
+                }
+                if(j) {
+                    uint32_t k=base+2*j;
+                    page.indices.insert(page.indices.end(),{k-2,k-1,k,k-1,k+1,k});
+                }
+            }
         } else {
-            point(0,-1,live?-.08f:.04f);
-            point(-1,-.21f,live?.66f:.27f);
-            point(1,-.21f,live?.68f:.16f);
-            point(0,1,live?1.06f:.09f);
-            point(0,-.21f,live?.84f:.91f);
+            point(0,-1,.04f);
+            point(-1,-.21f,.27f);
+            point(1,-.21f,.16f);
+            point(0,1,.09f);
+            point(0,-.21f,.91f);
             for(unsigned i:{0u,1u,4u,4u,1u,3u,4u,3u,2u,0u,4u,2u})page.indices.push_back(base+i);
         }
     }
@@ -324,7 +442,9 @@ void StoneCache::append(NativeVoxelScene& frame,size_t index,const NativeVec3& e
     const auto& page=*frame.geometry[draw.geometry];
     const auto& a=draw.pose;
     int cx=int(std::floor(eye[0]/4)),cz=int(std::floor(eye[2]/4));
-    if(source.lock().get()!=&page||x!=cx||z!=cz||pose!=a) {
+    const bool useChart=draw.groundMaterialDetail==5&&draw.woodyProfile[0]>0.f;
+    if(source.lock().get()!=&page||x!=cx||z!=cz||pose!=a||useChart!=chartActive) {
+        chartActive=useChart;
         auto mesh=std::make_shared<NativeGeometryPage>();
         auto bed=std::make_shared<NativeGeometryPage>(),mat=std::make_shared<NativeGeometryPage>();
         std::array<std::vector<ForestSample>,25> patches;
@@ -333,6 +453,7 @@ void StoneCache::append(NativeVoxelScene& frame,size_t index,const NativeVec3& e
             if(std::abs(r[0]-cx*4-2)>10+plant.width*.6f||
                std::abs(r[2]-cz*4-2)>10+plant.depth*.6f)continue;
             for(auto sample:vegetation::forestSamples(plant.seed,plant.species,plant.width,plant.depth)) {
+                if(useChart&&sample.kind==DebrisKind::Mat)continue;
                 sample.x+=r[0];sample.z+=r[2];
                 int i=int(std::floor(sample.x/4))-cx+2,j=int(std::floor(sample.z/4))-cz+2;
                 if(i>=0&&j>=0&&i<5&&j<5)patches[j*5+i].push_back(sample);
@@ -375,7 +496,10 @@ void StoneCache::append(NativeVoxelScene& frame,size_t index,const NativeVec3& e
                         auto b=boundary.rgba.data()+4*(texel(1,boundary.height,1)*boundary.width+texel(0,boundary.width,1));
                         auto m=surface.rgba.data()+4*(texel(1,surface.height,0)*surface.width+texel(0,surface.width,0));
                         if constexpr(std::is_same_v<std::remove_cvref_t<decltype(s)>,ForestSample>) {
-                            if(std::min(b[0],b[1])<int(102+s.radius*120)||m[2]>45||m[3]<58)continue;
+                            // Clearances are signed metres in [-0.8,1.6].
+                            // A bent rosette spans twice its radius from the stem.
+                            const float reach=(s.kind==DebrisKind::Rosette?2.02f:1.04f)*s.radius;
+                            if(std::min(b[0],b[1])<(1.02f+reach)*(255.f/2.4f)||m[2]>45||m[3]<58)continue;
                             floorPiece(s.kind==DebrisKind::Mat?*mat:*bed,s,p[1]+u*gy+v*hy,gx,gz);
                         } else {
                             // Profile 4 porosity separates paving (.09) and concrete (.20)
@@ -408,11 +532,16 @@ void StoneCache::append(NativeVoxelScene& frame,size_t index,const NativeVec3& e
         spread.detail=NativeSurfaceDraw::Detail::Wood;
         spread.woodyProfile={0,3,0,0};
         spread.texture=atlas;spread.surfaceTexture=atlas+1;
+        // Reuse the host's chart without adding a descriptor or an upload.
+        const auto& host=frame.draws[index];
+        if(soft&&host.groundMaterialDetail==5&&host.emissiveTexture!=UINT32_MAX&&
+           frame.textures.at(host.emissiveTexture)->height==4352)
+            spread.emissiveTexture=host.emissiveTexture;
         frame.geometry.push_back(page);
         frame.draws.push_back(std::move(spread));
     };
     publish(litter,false);
-    publish(mulch,true);
+    if(!useChart)publish(mulch,true);
     if(!geometry||geometry->vertices.empty())return;
     NativeSurfaceDraw detail;
     detail.object=frame.draws[index].object+"/gravel/"+std::to_string(index);

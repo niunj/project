@@ -24,6 +24,14 @@ void main(){
     uint work=8u+2u*gl_WorkGroupID.x,request=cmd[work],base=512u*cmd[work+1];
     uint grid=src[request+4],tile=src[request+5],chart=src[request+6],layoutWord=src[request+7];
     uint lane=gl_LocalInvocationIndex,x=lane%8u,z=lane/8u,stride=layoutWord>>16u;
+    if(layoutWord==0u){
+        // Each lane scatters eight packed cells of a GPU-selected model slot.
+        for(uint j=lane;j<512u;j+=64u){
+            uint p=grid+6u*j;
+            cells[base+j]=j<tile?Cell(src[p],src[p+1],src[p+2],src[p+3],src[p+4],src[p+5]):Cell(0,0,0,0,0,0);
+        }
+        return;
+    }
     uint start=grid+2u+(layoutWord&65535u)+z*stride+x;
     float low=uintBitsToFloat(src[grid]),dy=uintBitsToFloat(src[grid+1]);
     uint h00=heightAt(start,low,dy),h10=heightAt(start+1u,low,dy);

@@ -535,6 +535,10 @@ EarthSurfaceSnapshotPtr VoxelEarthPatch::makeSurface(std::shared_ptr<const Voxel
     mesh->stats.ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
     return mesh;
 }
+const std::vector<uint8_t>* voxelEarthVertexRoles(const EarthSurfaceSnapshot& surface) {
+    const auto* mesh=dynamic_cast<const PatchMesh*>(&surface);
+    return mesh && mesh->vertexRoles.size()==surface.vertices().size() ? &mesh->vertexRoles : nullptr;
+}
 VoxelEarthMeshStats voxelEarthMeshStats(const EarthSurfaceSnapshot& surface) {
     const auto* mesh=dynamic_cast<const PatchMesh*>(&surface);
     return mesh?mesh->stats:VoxelEarthMeshStats{};

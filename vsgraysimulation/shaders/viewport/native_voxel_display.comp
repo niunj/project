@@ -18,7 +18,7 @@ void main() {
     vec3 linear=max(texelFetch(sceneHdr,ivec2(pixel),0).rgb,vec3(0.0));
     vec3 display=filmicRadiance(linear*parameters.exposure);
     if(parameters.hasOverlay!=0u) {
-        vec4 overlay=texelFetch(overlayDisplayLinear,ivec2(pixel),0);
+        vec4 overlay=textureLod(overlayDisplayLinear,(vec2(pixel)+.5)/vec2(size),0.);
         display=overlay.rgb+(1.0-overlay.a)*display;
     }
     display=sceneLinearToSrgb(display);

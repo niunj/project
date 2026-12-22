@@ -58,7 +58,7 @@ void reportSolidPages(const earth::NativeVoxelPublication& publisher,const rende
              <<", solid-pages-reused "<<stats.solidPagesReused;
 }
 
-void exportScene(const char* path,const char* output,uint64_t steps) {
+void exportScene(const char* path,const char* output,uint64_t steps,std::string_view section={}) {
     if(steps>100000)throw std::invalid_argument("scene export step limit exceeded");
     auto runtime=earth::VoxelScene::open(path);
     const auto origin=runtime->snapshot()->tick;
@@ -69,7 +69,14 @@ void exportScene(const char* path,const char* output,uint64_t steps) {
         runtime->setPaused(true);
     }
     earth::NativeVoxelPublication publisher;
-    const auto& scene=publisher.update(runtime->snapshot());
+    if(!section.empty()&&!runtime->snapshot()->objects.contains(std::string(section)))
+        throw std::invalid_argument("section object missing from scene");
+    const auto& scene=publisher.update(runtime->snapshot(),section);
+    if(!section.empty()) {
+        const auto* volume=render::nativeSectionTarget(scene,{std::string(section)});
+        if(!volume)throw std::invalid_argument("section object has no voxel grid");
+        std::cout<<section<<" physical pitch "<<volume->cellSize<<" m\n";
+    }
     render::writeNativeVoxelScene(output,scene);
     if(!scene.solids.empty()) {
         std::cout<<std::filesystem::path(output).filename().string()<<" at "<<scene.timeSeconds<<" s";
@@ -717,6 +724,8 @@ int main(int argc,char** argv) try {
     const auto command=argc>1?std::string_view(argv[1]):std::string_view{};
     if(command=="scene"&&(argc==4||argc==5)) {
         exportScene(argv[2],argv[3],argc==5?number<uint64_t>(argv[4]):0);
+    } else if(command=="scene-section"&&(argc==5||argc==6)) {
+        exportScene(argv[2],argv[3],argc==6?number<uint64_t>(argv[5]):0,argv[4]);
     } else if(command=="model"&&(argc==4||argc==5)) {
         const auto model=earth::publishNativeModel(argv[2],argc==5?argv[4]:"y");
         render::writeNativeVoxelScene(argv[3],model);
@@ -758,6 +767,7 @@ int main(int argc,char** argv) try {
         composeDisplayPatch(argv[2],argv[3],argv[4],argv[5]);
     } else {
         std::cerr<<"Usage: vsgraysim_native_export scene SCENE OUTPUT.vxdraw [STEPS]\n"
+                    "       vsgraysim_native_export scene-section SCENE OUTPUT.vxdraw OBJECT [STEPS]\n"
                  <<"       vsgraysim_native_export model MODEL OUTPUT.vxdraw [y|z]\n"
                  <<"       vsgraysim_native_export series SCENE DIRECTORY FIRST_STEP STRIDE COUNT\n"
                  <<"       vsgraysim_native_export weather-preview SCENE DIRECTORY SECONDS...\n"

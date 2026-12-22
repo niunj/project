@@ -1,0 +1,79 @@
+{
+  "profiles_K_atm": [
+    [
+      288.15,
+      1.0
+    ],
+    [
+      268.65,
+      0.692
+    ],
+    [
+      236.15,
+      0.351
+    ],
+    [
+      216.65,
+      0.119
+    ]
+  ],
+  "reference_mole_fraction": {
+    "1": 0.01,
+    "2": 0.00042,
+    "3": 4e-08,
+    "4": 3.35e-07,
+    "5": 1e-07,
+    "6": 1.9e-06
+  },
+  "hapi_sha256": "3b3a18a8b173eda3b3b1c972e2c51dcc9c39054f50f90b7553f93be29cde0b20",
+  "bands": {
+    "lw": {
+      "url": "https://hitran.org/lbl/api?iso_ids_list=1,7,16,26,32,36&numin=680&numax=1280",
+      "sha256": "c03bfbae1e53f792102e6e94f7c6ce6ccd110bdb64b3aeef7f7cdab973bd1ce4",
+      "rows": 105833,
+      "molecules": [
+        1,
+        2,
+        3,
+        6
+      ],
+      "limits_cm": [
+        710,
+        1250
+      ],
+      "max_mean_transmission_error": 0.006067105446334375
+    },
+    "mw": {
+      "url": "https://hitran.org/lbl/api?iso_ids_list=1,7,21,26,32&numin=1975&numax=3360",
+      "sha256": "903259c098b503a334dce19f0c55d3f98b00f62a4cd54c5794562952aa6b4ea7",
+      "rows": 169975,
+      "molecules": [
+        1,
+        2,
+        4,
+        5,
+        6
+      ],
+      "limits_cm": [
+        2000,
+        3340
+      ],
+      "max_mean_transmission_error": 0.0034585163701618127
+    },
+    "sw": {
+      "url": "https://hitran.org/lbl/api?iso_ids_list=1,7,32&numin=3305&numax=10025",
+      "sha256": "6c2601ddc51fc7a1bb487583999a666226dcb9aac2ccd3a3d0c29bf9aae60d98",
+      "rows": 358776,
+      "molecules": [
+        1,
+        2,
+        6
+      ],
+      "limits_cm": [
+        3330,
+        10000
+      ],
+      "max_mean_transmission_error": 0.0010918465517337772
+    }
+  }
+}

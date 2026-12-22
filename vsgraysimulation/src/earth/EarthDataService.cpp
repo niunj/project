@@ -1,3 +1,4 @@
+#include <vsgraysim/engine/Resources.h>
 #include <vsgraysim/asset_runtime/File.h>
 #include "EarthSourcePaths.h"
 #include "vsgraysim/earth/EarthDataService.h"
@@ -437,17 +438,58 @@ EarthSurfaceSnapshotPtr EarthDataService::loadMap(const std::string& reference,c
         if(sources.layers.empty())throw std::runtime_error("Earth map has no elevation source");
         const double dx=(surface->max_x-surface->min_x)/(n-1),dz=(surface->max_z-surface->min_z)/(n-1);surface->resolution_m=std::max(dx,dz);
         surface->vertices_.reserve(std::size_t(n)*n);surface->valid_.reserve(std::size_t(n)*n);
-        for(uint32_t z=0;z<n;++z)for(uint32_t x=0;x<n;++x){
-            const double ex=surface->min_x+x*dx,ez=surface->min_z+z*dz;double local_y=0;bool valid=true,coarse=false;
-            for(int iteration=0;iteration<5;++iteration){
-                const auto ecef=simcore::geo::nativegeo::localToECEF(anchor,{ex,local_y,ez});const auto llh=simcore::geo::nativegeo::ecefToGeodetic(ecef.x,ecef.y,ecef.z);
-                double h=0,resolution=0;if(!sources.sample(llh.y,llh.x,h,resolution,coarse)){valid=false;break;}
-                surface->dem_spacing_m=std::max(surface->dem_spacing_m,resolution);
-                surface->resolution_m=std::max(surface->resolution_m,resolution);
-                const auto local=simcore::geo::nativegeo::ecefToLocal(anchor,simcore::geo::nativegeo::geodeticToECEF(llh.x,llh.y,h));
-                const double change=std::abs(local.y-local_y);local_y=local.y;if(change<1e-7)break;
+        const size_t count=size_t(n)*n;
+        auto& resources=sdk::Resources::shared();
+        // Only single-file local GeoTIFFs have a complete dependency set.
+        // Resolve GDAL metadata even on a hit so added sidecars bypass reuse.
+        bool eligible=resources.enabled()&&sources.layers.size()==1&&sources.layers.front().type=="GDALElevation";
+        const auto& uri=sources.layers.front().uri;
+        if(eligible){
+            const auto* raster=sources.raster(uri);
+            eligible=raster&&raster->sharePixels;
+        }
+        auto sampleGrid=[&] {
+            for(uint32_t z=0;z<n;++z)for(uint32_t x=0;x<n;++x){
+                const double ex=surface->min_x+x*dx,ez=surface->min_z+z*dz;double local_y=0;bool valid=true,coarse=false;
+                for(int iteration=0;iteration<5;++iteration){
+                    const auto ecef=simcore::geo::nativegeo::localToECEF(anchor,{ex,local_y,ez});const auto llh=simcore::geo::nativegeo::ecefToGeodetic(ecef.x,ecef.y,ecef.z);
+                    double h=0,resolution=0;if(!sources.sample(llh.y,llh.x,h,resolution,coarse)){valid=false;break;}
+                    surface->dem_spacing_m=std::max(surface->dem_spacing_m,resolution);
+                    surface->resolution_m=std::max(surface->resolution_m,resolution);
+                    const auto local=simcore::geo::nativegeo::ecefToLocal(anchor,simcore::geo::nativegeo::geodeticToECEF(llh.x,llh.y,h));
+                    const double change=std::abs(local.y-local_y);local_y=local.y;if(change<1e-7)break;
+                }
+                surface->vertices_.push_back({ex,valid?local_y:0,ez});surface->valid_.push_back(valid?(coarse?2:1):0);if(valid)surface->valid_samples++;
             }
-            surface->vertices_.push_back({ex,valid?local_y:0,ez});surface->valid_.push_back(valid?(coarse?2:1):0);if(valid)surface->valid_samples++;
+        };
+        if(!eligible)sampleGrid();
+        else {
+            // Store the exact doubles and per-node validity class. Indices,
+            // material selection and the snapshot hash still follow the normal path.
+            const auto params=json::array({anchor.lat_deg,anchor.lon_deg,anchor.alt_m,anchor.heading_deg,
+                surface->min_x,surface->min_z,surface->max_x,surface->max_z,n,GDALVersionInfo("RELEASE_NAME")}).dump();
+            constexpr auto stride=sizeof(double);
+            const size_t size=(count+1)*stride+count;
+            auto data=resources.reuse({"terrain.height","local-ellipsoid-f64",params,1,{{"dem",uri}},size},[&]{
+                sampleGrid();
+                sdk::Resources::Bytes out(size);
+                std::memcpy(out.data(),&surface->dem_spacing_m,stride);
+                for(size_t i=0;i<count;++i)
+                    std::memcpy(out.data()+(i+1)*stride,&surface->vertices_[i].y,stride);
+                std::memcpy(out.data()+(count+1)*stride,surface->valid_.data(),count);
+                return out;
+            });
+            if(surface->vertices_.empty()){
+                std::memcpy(&surface->dem_spacing_m,data.data(),stride);
+                surface->resolution_m=std::max(surface->resolution_m,surface->dem_spacing_m);
+                surface->valid_.assign(data.begin()+(count+1)*stride,data.end());
+                for(size_t i=0;i<count;++i){
+                    double y;
+                    std::memcpy(&y,data.data()+(i+1)*stride,stride);
+                    surface->vertices_.push_back({surface->min_x+(i%n)*dx,y,surface->min_z+(i/n)*dz});
+                    if(surface->valid_[i])++surface->valid_samples;
+                }
+            }
         }
         for(const auto& [path,raster]:sources.rasters)raster->generation.verify();
         for(const auto& [path,raster]:sources.rasters)if(!raster->fingerprint.unchanged(path))throw std::runtime_error("Earth elevation changed while loading; retry from a stable dataset");

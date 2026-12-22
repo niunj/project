@@ -2,7 +2,7 @@
 // 输入: raw 探测器电子图 (IR: b1 单通道 r=归一电子; TV: rgb=归一三色)。
 // 处理: AGC (32×32 网格采样 + 直方图分位拉伸) → ADC 量化 → Gamma。
 //       TV 波段 (ub.band.z=λc μm < 0.8) 锚 = max(P95, 参考白) + ACES filmic
-//       逐通道压缩 (§12.4 昼夜倒置修复); IR 保持单通道灰度 (逐位兼容旧输出)。
+//       逐通道压缩 (§12.4 昼夜倒置修复); IR 单通道灰度窗下限由探测器噪声决定。
 #version 460
 
 layout(set = 0, binding = 0) uniform SensorUBO { mat4 vp; vec4 cam; vec4 env;
@@ -29,24 +29,39 @@ float rawOfL(float L) {
          / max(ub.det.w * 1000.0, 1.0);
 }
 
+// Flat-field correction for thermal displays. Apply the same calibrated
+// gain to the signal and its noise estimate, including the AGC samples.
+// P3 still records the actual lens falloff and full-well clipping.
+vec3 displaySample(vec2 uv) {
+    vec3 raw = texture(inTex,uv).rgb;
+    if(ub.band.z<.8)return raw;
+    vec2 ray = (uv*2.-1.) * vec2(ub.cam.w,1.) * ub.cam.z;
+    float cos2 = 1./(1.+dot(ray,ray));
+    float gain = 1./max(.25,1.-ub.optics.w*(1.-cos2*cos2));
+    return raw*gain;
+}
+
 void main() {
     // TV 判别: band.z = λc (μm), 可见光波段 < 0.8 (192B UBO 约束下的波段标识)
     const bool isTV = ub.band.z < 0.8;
     const vec3 W = isTV ? LUMA_W : vec3(1.0, 0.0, 0.0);
 
 #ifdef SENSOR_SHARED_AGC
-    vec2 bounds = texelFetch(agcBounds, ivec2(0), 0).rg;
+    vec4 bounds = texelFetch(agcBounds, ivec2(0), 0);
     float x_lo = bounds.r, x_hi = bounds.g;
+    float center = bounds.b, knee = bounds.a;
 #else
     // ---- AGC: 网格统计 min/max → 直方图 → 分位拉伸 ----
     const int GRID = 32;
-    // TV 256 bins (P95 锚需 ~0.4% bin 宽); IR 保持 32 bins 逐位兼容旧输出
-    const int BINS = isTV ? 256 : 32;
-    float mn = 1e9, mx = -1e9;
+    const int BINS = 256;
+    float center=0., knee=0.;
+    float mn = 1e9, mx = -1e9, sigmaSum = 0.0;
     for (int y = 0; y < GRID; ++y)
         for (int x = 0; x < GRID; ++x) {
             vec2 uv = (vec2(float(x), float(y)) + 0.5) / float(GRID);
-            float v = dot(texture(inTex, uv).rgb, W);
+            vec3 rawSample=displaySample(uv);
+            float v=dot(rawSample,W);
+            if(!isTV)sigmaSum+=rawSample.b;
             mn = min(mn, v); mx = max(mx, v);
         }
     float range = max(mx - mn, 1e-6);
@@ -56,8 +71,8 @@ void main() {
     for (int y = 0; y < GRID; ++y)
         for (int x = 0; x < GRID; ++x) {
             vec2 uv = (vec2(float(x), float(y)) + 0.5) / float(GRID);
-            float v = dot(texture(inTex, uv).rgb, W);
-            int idx = int(clamp((v - mn) / range * float(BINS - 1), 0.0, float(BINS - 1)));
+            float v = dot(displaySample(uv), W);
+            int idx = int(clamp((v - mn) / range * float(BINS), 0.0, float(BINS - 1)));
             hist[idx]++;
         }
 
@@ -89,6 +104,9 @@ void main() {
             }
         }
         x_hi = max(x_hi, rawOfL(1.0));
+        // Reserve a toe below the darkest percentile rather than forcing
+        // an entire dark airframe to digital black. Preserve a zero black input.
+        x_lo = max(0.,x_lo-.045*max(0.,x_hi-x_lo));
     } else {
         acc = 0.0;
         for (int i = 0; i < BINS; ++i) {
@@ -99,11 +117,54 @@ void main() {
             }
         }
     }
+    // Raw IR B carries estimated noise sigma in electrons. On uniform
+    // surfaces do not stretch detector noise across the entire display.
+    if(!isTV){
+        float sigmaDn=sigmaSum/(total*max(ub.det.w*1000.,1.));
+        // Center the P4 tone curve on the background median. Limit the
+        // slope in noise units, keeping the conversion monotone on both sides.
+        acc=0.;
+        for(int i=0;i<BINS;i++){
+            acc+=float(hist[i]);
+            if(acc>=.5*total){center=mn+(float(i)+.5)*range/float(BINS);break;}
+        }
+        // A nearly uniform cold sky can occupy most of the histogram.
+        // Measure the separated foreground distribution on the same RAW
+        // samples. No scene labels, range mask or true temperatures enter AGC.
+        float subject=0.;
+        if(ub.band.z>2.5 && range>48.*sigmaDn) {
+            float cold=0.;
+            for(int i=0;i<10;++i)cold+=float(hist[i]);
+            float rest=total-cold;
+            if(cold>.25*total && rest>.025*total) {
+                float count=0., low=0., middle=0., high=0.;
+                for(int i=10;i<BINS;++i){
+                    count+=float(hist[i]);
+                    float code=(float(i)+.5)/float(BINS);
+                    if(count<rest*.08)low=code;
+                    if(count<rest*.50)middle=code;
+                    if(count<rest*.99)high=code;
+                }
+                subject=smoothstep(.12,.32,low)*smoothstep(.25,.42,cold/total)*
+                        smoothstep(.025,.065,rest/total);
+                float pad=max(.1*(high-low)*range,6.*sigmaDn);
+                x_lo=mix(x_lo,mn+low*range-pad,subject);
+                x_hi=mix(x_hi,mn+high*range+pad,subject);
+                center=mix(center,mn+middle*range,subject);
+            }
+        }
+        float width=max(x_hi-x_lo,24.*sigmaDn);
+        float mid=.5*(x_hi+x_lo);
+        x_lo=mid-.54*width;
+        x_hi=mid+.54*width;
+        center=clamp(center,x_lo,x_hi);
+        knee=max(mix(7.,4.,subject)*sigmaDn,mix(.04,.026,subject)*width);
+    }
     x_lo = min(x_lo, x_hi - 1e-6);
 #endif
 
 #ifdef SENSOR_AGC_STATS
-    outColor = vec4(x_lo, x_hi, 0.0, 1.0);
+    outColor = vec4(x_lo, x_hi, center, knee);
 #else
     // ---- ADC 量化 (adcBits) + Gamma, 逐通道 ----
     float levels = exp2(clamp(ub.det2.z, 4.0, 16.0));
@@ -113,14 +174,60 @@ void main() {
         // 逐通道归一 → Narkowicz ACES filmic 近似: 高光平滑压缩 (耀斑核心
         // 渐近饱和无削顶硬边), 低端 toe 提升暗部; 逐通道应用 (ACES 惯例,
         // 高光去饱和为胶片特性)。替换旧线性 luma-gain (太阳盘/夜帧双向拉偏)。
-        vec3 c = max(texture(inTex, vUv).rgb - x_lo, vec3(0.0)) / max(x_hi - x_lo, 1e-6);
+        // Mild, bounded compensation for the configured optical PSF. Reduce
+        // gain near the noise floor and at silhouettes to avoid ringing.
+        vec2 texel=1./ub.elec.zw;
+        vec3 signal=texture(inTex,vUv).rgb;
+        vec3 surround=vec3(0.);
+        const vec2 axis[4]=vec2[](vec2(1,0),vec2(-1,0),vec2(0,1),vec2(0,-1));
+        for(int i=0;i<4;i++)
+            surround+=.25*texture(inTex,clamp(vUv+axis[i]*texel,.5*texel,1.-.5*texel)).rgb;
+        float well=max(ub.det.w*1000.,1.);
+        float sigma=sqrt(max(0.,dot(signal,LUMA_W))*well+ub.det2.x*ub.det2.x)/well;
+        float local=abs(dot(signal-surround,LUMA_W));
+        float span=max(x_hi-x_lo,1.e-6);
+        float gain=.65*clamp(ub.optics.z,0.,1.)*smoothstep(sigma,3.*sigma+1.e-8,local)
+            *(1.-smoothstep(.04*span,.15*span,local));
+        vec3 c = max(signal+gain*(signal-surround)-x_lo,vec3(0.0))/span;
+        // Keep midtones below the filmic shoulder where ground texture is resolved.
+        c*=.70;
         vec3 col = clamp(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
         col = floor(col * levels) / levels;
         col = pow(col, vec3(gamma));
         outColor = vec4(col, 1.0);
     } else {
-        float v = texture(inTex, vUv).r;
-        float val = clamp((v - x_lo) / max(x_hi - x_lo, 1e-6), 0.0, 1.0);
+        // P4 only. Retain radiance, RAW and strong thermal edges.
+        vec3 raw=displaySample(vUv);
+        float sigma=max(1e-9,raw.b/max(ub.det.w*1000.,1.));
+        float sum=0.,second=0.,weight=0.;
+        vec2 texel=1./ub.elec.zw;
+        // Accumulate noise-normalized differences for numerical stability.
+        // Reject samples across thermal boundaries, then apply a local
+        // Wiener estimate. Flat backgrounds get more averaging than edges.
+        for(int y=-2;y<=2;y++)for(int x=-2;x<=2;x++){
+            vec2 d=vec2(x,y);
+            if(dot(d,d)>5.)continue;
+            float neighbor=displaySample(clamp(vUv+d*texel,.5*texel,1.-.5*texel)).r;
+            float delta=(neighbor-raw.r)/sigma;
+            float w=(1.-smoothstep(3.,5.,abs(delta)))/(1.+.22*dot(d,d));
+            sum+=w*delta;second+=w*delta*delta;weight+=w;
+        }
+        float mean=sum/max(weight,1.);
+        float variance=max(0.,second/max(weight,1.)-mean*mean);
+        float v=raw.r+sigma*mean*min(1.,1.25/max(variance,1.e-5));
+        float scale=max(knee,1.e-8);
+        float lo=asinh((x_lo-center)/scale);
+        float hi=asinh((x_hi-center)/scale);
+        float val=(asinh((v-center)/scale)-lo)/max(hi-lo,1.e-6);
+        if (ub.band.z > 2.5) {
+            // A small motor or vent can fall between histogram samples.
+            // Give both tails a continuous slope instead of clipping every
+            // sample beyond the percentiles to the same display code.
+            const float toe=0.18;
+            if (val<toe) val=toe*toe/(2.*toe-val);
+            else if (val>1.-toe) val=1.-toe*toe/(val-1.+2.*toe);
+        }
+        val=clamp(val,0.,1.);
         val = floor(val * levels) / levels;
         val = pow(val, gamma);
         outColor = vec4(val, val, val, 1.0);

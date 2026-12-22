@@ -94,7 +94,7 @@ def verify(url, output):
         client.close()
 
 
-def main(probe=verify):
+def main(probe=verify, *, coastal_preview=False, configure_topic=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("service", type=Path)
     parser.add_argument("output", type=Path)
@@ -108,10 +108,12 @@ def main(probe=verify):
         test_topic = Path(tmp) / "kaikoura.vtopic.json"
         for key in ("scene", "earth_map"):
             entry[key] = str((topic.parent / entry[key]).resolve())
+        if configure_topic:
+            configure_topic(entry, Path(tmp))
         test_topic.write_text(json.dumps(entry))
         catalog = Path(tmp) / "catalog.json"
         catalog.write_text(json.dumps(dict(format="vsgraysim-service-projects-v1", projects=[
-            dict(project_id="kaikoura", name="Kaikoura", area="Kaikoura", description="Native terrain",
+            dict(project_id="kaikoura", coastal_radar_preview=coastal_preview, name="Kaikoura", area="Kaikoura", description="Native terrain",
                  published_revision_id="initial", topic=str(test_topic.relative_to(ROOT)))])))
         with (args.output / "service.log").open("w") as log:
             process = subprocess.Popen([str(args.service.resolve()), "--port", "0", "--catalog",

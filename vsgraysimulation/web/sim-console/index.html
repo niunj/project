@@ -15,9 +15,11 @@
   <header class="glass topbar">
     <div class="brand"><span class="brand-mark" aria-hidden="true">V</span><div><strong>VSG 场景设计</strong></div></div>
     <nav aria-label="应用入口">
+      <a href="/workspace">工作空间</a>
       <a id="tab-design" aria-current="page" href="/design">场景设计</a>
       <a id="tab-simulation" href="/simulation">仿真主控</a>
       <a id="tab-display" href="/display">显控</a>
+      <a href="/manager">任务管理</a>
     </nav>
     <div class="top-actions"><span id="connection">连接中</span><button id="toggle-panels" type="button" aria-pressed="false">隐藏面板</button></div>
   </header>
@@ -33,6 +35,10 @@
       <div class="panel-section design-project">
         <div class="section-title"><h2 id="workspace-name">场景工程</h2><span id="layout-version"></span></div>
         <p id="edit-author" class="subline"></p>
+        <details id="collaboration" hidden><summary>协同编辑 · 目标位置</summary>
+          <form class="op-form" id="invite-editor"><input id="editor-account" required maxlength="48" placeholder="同服务账号"><button>邀请编辑</button></form>
+          <div id="editors"></div>
+        </details>
         <div class="design-view-actions">
           <a id="back-to-gallery" href="/design">场景列表</a>
           <a id="open-models" href="/models">模型工作台 <span aria-hidden="true">↗</span></a>
@@ -46,6 +52,11 @@
         <h3 id="design-object-name">选择场景对象</h3>
         <p id="design-object-id" class="subline"></p>
         <dl id="object-position" class="object-position" hidden></dl>
+        <form id="move-object" hidden>
+          <div class="move-fields"><label>东 X<input type="number" step="any" required></label><label>上 Y<input type="number" step="any" required></label><label>南 Z<input type="number" step="any" required></label></div>
+          <div class="version-actions"><button type="submit">保存位置</button><button id="revert-move" type="button">撤销移动</button><button type="reset">重读位置</button></div>
+          <p class="subline" id="move-hint"></p>
+        </form>
         <button id="focus-object" type="button" hidden>定位对象</button>
         <div id="sensor-binding" class="sensor-binding" hidden>
           <p id="binding-note" class="subline"></p>
@@ -72,7 +83,7 @@
       <form id="smart-layout">
         <label for="smart-instruction" id="deployment-label">智能部署</label>
         <div class="deployment-row">
-          <textarea id="smart-instruction" rows="1" required maxlength="4096" placeholder="添加 skywalker-x8 到 (20, 250, 50) 米"></textarea>
+          <textarea id="smart-instruction" rows="1" required maxlength="4096" placeholder="凯库拉可输入“多速率仿真示例”、“飞机雷达示例”或“船舶雷达示例”"></textarea>
           <button type="submit" class="primary">预检</button>
         </div>
         <div id="smart-preview" class="smart-preview" hidden></div>

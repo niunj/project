@@ -161,21 +161,24 @@ vec3 nativeAirglow(float height,float mu,float sunMu) {
 
 // Same spherical column and angular closure tables for the sky, ocean,
 // terrain and the direct beam. Squared sampling resolves the horizon.
+#include "native_voxel_lighting_tables.glsl"
 vec3 nativeColumnLut(float h,float mu) {
+    if(voxelFrame.options.z==0u)return vec3(0);
     vec2 q=sqrt(clamp(vec2(mu,h/EARTH_AIR_TOP),0.,1.))*vec2(31,23);
     ivec2 ij=min(ivec2(q),ivec2(30,22));
     int i=ij.x+32*ij.y;
     vec2 f=q-vec2(ij);
-    return mix(mix(voxelFrame.airColumns[i].xyz,voxelFrame.airColumns[i+1].xyz,f.x),
-               mix(voxelFrame.airColumns[i+32].xyz,voxelFrame.airColumns[i+33].xyz,f.x),f.y);
+    return mix(mix(opticalDepth.airColumns[i].xyz,opticalDepth.airColumns[i+1].xyz,f.x),
+               mix(opticalDepth.airColumns[i+32].xyz,opticalDepth.airColumns[i+33].xyz,f.x),f.y);
 }
 vec3 nativeDiffuseLut(float h,float mu) {
+    if(voxelFrame.options.z==0u)return vec3(0);
     vec2 q=clamp(vec2(.8*(mu+.25),sqrt(max(0.,h/EARTH_AIR_TOP))),0.,1.)*vec2(23,15);
     ivec2 ij=min(ivec2(q),ivec2(22,14));
     int i=ij.x+24*ij.y;
     vec2 f=q-vec2(ij);
-    return mix(mix(voxelFrame.airDiffuse[i].xyz,voxelFrame.airDiffuse[i+1].xyz,f.x),
-               mix(voxelFrame.airDiffuse[i+24].xyz,voxelFrame.airDiffuse[i+25].xyz,f.x),f.y);
+    return mix(mix(opticalResponse.airDiffuse[i].xyz,opticalResponse.airDiffuse[i+1].xyz,f.x),
+               mix(opticalResponse.airDiffuse[i+24].xyz,opticalResponse.airDiffuse[i+25].xyz,f.x),f.y);
 }
 
 vec3 nativeAirBeam(float height,float mu,float radius) {

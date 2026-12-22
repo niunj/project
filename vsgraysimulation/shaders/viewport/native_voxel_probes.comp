@@ -5,9 +5,9 @@
 #define NATIVE_QUERY_DIRECTORY_BINDING 1
 #define NATIVE_QUERY_CELLS_BINDING 2
 #include "native_voxel_query.glsl"
-#include "native_voxel_light_queries.glsl"
 #define NATIVE_VOXEL_REFLECTANCE_NO_TABLE
 #include "native_voxel_reflectance.glsl"
+#include "native_voxel_light_queries.glsl"
 #include "native_voxel_probe_data.glsl"
 
 layout(local_size_x=16) in;
@@ -26,13 +26,14 @@ shared uint insideSurface[nativeProbeRays];
 void main() {
     ivec4 key=jobs.keys[gl_WorkGroupID.x];
     uint index=gl_LocalInvocationID.x;
-    uint slot=nativeProbeSlot(key.xyz);
-    if(key.w==0) {
-        if(index==0u) probes.values[slot].key=key;
+    bool interior=abs(key.w)==2;
+    uint slot=nativeProbeSlot(key.xyz)+(interior?uint(nativeProbeLevelSize):0u);
+    if(key.w<=0) {
+        if(index==0u) probes.values[slot].key=ivec4(key.xyz,0);
         return;
     }
 
-    vec3 origin=nativeProbeCentre(key.xyz);
+    vec3 origin=(vec3(key.xyz)+.5)*(interior?nativeInteriorSpacing:nativeProbeSpacing);
     uvec3 cell=uvec3(key.xyz);
     uint phase=cell.x*1664525u ^ cell.y*2246822519u ^ cell.z*3266489917u;
     float spin=6.28318530718*float(phase>>8u)/16777216.0;
@@ -40,43 +41,65 @@ void main() {
     float radius=sqrt(max(0.0,1.0-y*y));
     float angle=spin+2.39996323*float(index);
     vec3 ray=vec3(radius*cos(angle),y,radius*sin(angle));
-    NativeVoxelQueryHit hit=nativeVoxelTraceClosest(origin,ray,0.0,nativeProbeRange,queryOpaque);
-    bool open=hit.instance==0xffffffffu;
-    float range=open?nativeProbeRange:hit.distance;
-    vec3 radiance=vec3(0);
-    solarTransfer[index]=skyTransfer[index]=vec3(0);
+    vec3 firstRay=ray;
+    float range=nativeProbeRange;
+    vec3 radiance=vec3(0),solar=vec3(0),sky=vec3(0),throughput=vec3(1);
+    float openSky=0.;
     bool backFace=false;
-    if(!open) {
-        vec3 face=nativeVoxelWorldNormal(hit);
-        backFace=dot(face,ray)>=0.0||range<.005;
-        if(!backFace) {
-            vec3 position=fma(ray,vec3(range),origin);
-            float bias=clamp(view.instances[hit.instance].originCell.w*.015,.0006,.045);
-            float nl=max(0.0,dot(face,light.sunDirection.xyz));
-            vec3 sun=vec3(0);
-            if(nl>0.0&&
-                !nativeVoxelTraceOccluded(position+(face+light.sunDirection.xyz*.5)*bias,
-                    light.sunDirection.xyz,bias*.25,1024.0))
-                sun=vec3(nl/3.14159265);
-            vec3 lamps=vec3(0);
-            for(uint lamp=0u;lamp<view.frame.w;++lamp) {
-                vec3 direction;
-                vec3 flux=nativeSolidPointAt(view.lights[lamp],position,face,view.instances[hit.instance].originCell.w,false,direction);
-                lamps+=flux*(max(0.0,dot(face,direction))/3.14159265);
-            }
-            vec4 material=unpackUnorm4x8(hit.cell.surface);
-            vec3 base=unpackUnorm4x8(hit.cell.rgba).rgb;
-            base=mix(pow((base+.055)/1.055,vec3(2.4)),base/12.92,lessThanEqual(base,vec3(.04045)));
-            float sky=material.z*mix(.37,1.0,face.y*.5+.5);
-            float f0=nativeDielectricReflectance(nativeSolidSpecularStrength(hit.cell.shadingNormal),0.0).x;
-            vec3 diffuse=base*(1.0-material.y)*(1.0-f0);
-            solarTransfer[index]=diffuse*sun;
-            skyTransfer[index]=diffuse*sky;
-            radiance=diffuse*lamps+nativeSolidCellEmission(hit.cell);
+    // Deterministic cosine sampling: albedo already contains the diffuse
+    // BRDF times cosine divided by its PDF. Never add the old unoccluded
+    // sky estimate on top of a blocked secondary path.
+    for(int segment=0;segment<3;++segment) {
+        float reach=segment==0?nativeProbeRange:(segment==1?8.:5.);
+        NativeVoxelQueryHit hit=nativeVoxelMiss(reach),pane=nativeVoxelMiss(reach);
+        nativeVoxelTraceScene(Ray(origin,ray),0.,reach,queryOpaque|queryGlass,false,true,false,hit,pane);
+        bool filtered=pane.instance!=queryInvalidInstance&&pane.distance<hit.distance;
+        if(filtered)throughput*=paneThroughput(pane,ray);
+        if(hit.instance==queryInvalidInstance) {
+            if(segment==0&&!filtered)openSky=1.;
+            else if(segment==0)sky+=throughput;
+            else sky+=throughput*mix(.37,1.,ray.y*.5+.5);
+            break;
         }
+        if(segment==0)range=hit.distance;
+        vec3 face=nativeVoxelWorldNormal(hit);
+        if(dot(face,ray)>=0.||hit.distance<.005) {
+            backFace=segment==0;
+            break;
+        }
+        vec3 position=fma(ray,vec3(hit.distance),origin);
+        float cellSize=view.instances[hit.instance].originCell.w;
+        float bias=nativeSolidRayBias(cellSize);
+        vec4 material=unpackUnorm4x8(hit.cell.surface);
+        float f0=nativeDielectricReflectance(nativeSolidSpecularStrength(hit.cell.shadingNormal),0.).x;
+        radiance+=throughput*nativeSolidCellEmission(hit.cell);
+        throughput*=nativeSolidCellAlbedo(hit.cell.rgba)*((1.-material.y)*(1.-f0));
+        float nl=dot(face,light.sunDirection.xyz);
+        if(nl>0.) {
+            vec3 from=nativeSolidRayOrigin(position,face,light.sunDirection.xyz,bias);
+            solar+=throughput*(nl/3.14159265)*nativeLightPath(from,light.sunDirection.xyz,bias*.25,1024.);
+        }
+        for(uint lamp=0u;lamp<view.frame.w;++lamp) {
+            vec3 direction;
+            vec3 flux=nativeSolidPointAt(view.lights[lamp],position,face,cellSize,false,direction);
+            radiance+=throughput*flux*(max(0.,dot(face,direction))/3.14159265);
+        }
+        throughput*=material.z;
+        if(segment==2) {
+            sky+=throughput*mix(.37,1.,face.y*.5+.5);
+            break;
+        }
+        if(max(max(throughput.x,throughput.y),throughput.z)<.001)break;
+        float u=fract((float(index)+.5)*.618033989+.27+.41421356*float(segment));
+        float phi=angle*2.3+float(segment)*2.39996323;
+        vec3 t=nativeSolidUnitTangent(face);
+        ray=face*sqrt(1.-u)+sqrt(u)*(t*cos(phi)+cross(face,t)*sin(phi));
+        origin=nativeSolidRayOrigin(position,face,ray,bias);
     }
-    tracedDirection[index]=vec4(ray,range);
-    tracedRadiance[index]=vec4(radiance,open?1.0:0.0);
+    tracedDirection[index]=vec4(firstRay,range);
+    tracedRadiance[index]=vec4(radiance,openSky);
+    solarTransfer[index]=solar;
+    skyTransfer[index]=sky;
     insideSurface[index]=backFace?1u:0u;
     barrier();
 
@@ -102,7 +125,7 @@ void main() {
     if(index==0u) {
         uint backs=0u;
         for(int sampleIndex=0;sampleIndex<nativeProbeRays;++sampleIndex) backs+=insideSurface[sampleIndex];
-        key.w=backs>nativeProbeRays/2?0:1;
+        key.w=backs>nativeProbeRays/2?(interior?-2:0):key.w;
         probes.values[slot].key=key;
     }
 }

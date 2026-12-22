@@ -27,6 +27,7 @@ struct History {
     detail::NativeComputeImage color,depth,objectId;
     HistoryState state=HistoryState::Empty;
 
+    bool direct=false;
     std::array<NativeGraphImageId,3> import(NativeFrameGraph& graph) const {
         constexpr auto colorRange=detail::computeColorRange;
         if(state==HistoryState::Empty)return {graph.importImage({color.image,colorRange}),
@@ -37,8 +38,8 @@ struct History {
             graph.importImage({objectId.image,colorRange,shaderRead,compute,VK_ACCESS_SHADER_READ_BIT})};
         // The produced color was also copied to the opaque color attachment.
         // Depth and identity had no consumer after the resolve wrote them.
-        return {graph.importImage({color.image,colorRange,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,compute|transfer,
-                                  VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT}),
+        return {graph.importImage({color.image,colorRange,direct?shaderRead:VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,compute|transfer,
+                                  VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_SHADER_READ_BIT}),
             graph.importImage({depth.image,colorRange,VK_IMAGE_LAYOUT_GENERAL,compute,VK_ACCESS_SHADER_WRITE_BIT}),
             graph.importImage({objectId.image,colorRange,VK_IMAGE_LAYOUT_GENERAL,compute,VK_ACCESS_SHADER_WRITE_BIT})};
     }
@@ -60,8 +61,9 @@ constexpr auto bindings=[] {
 struct Push {
     std::array<float,2> jitterDelta{};
     uint32_t historyValid=0,compareObjectIds=0;
+    std::array<float,2> currentJitter{};
 };
-static_assert(sizeof(Push)==16);
+static_assert(sizeof(Push)==24);
 
 NativeGraphImageUse input(NativeGraphImageId id,VkImageLayout layout=shaderRead) {
     return {id,{},compute,VK_ACCESS_SHADER_READ_BIT,layout,NativeGraphAccess::Read};
@@ -124,8 +126,13 @@ void NativeTemporalResolve::resize(VkExtent2D extent) {
     reset();
 }
 
+VkImageView NativeTemporalResolve::nextColorView() const {
+    const auto& s=*impl_;
+    return s.slots[s.latest?1u-*s.latest:0u]->color.view;
+}
+
 NativeGraphPassId NativeTemporalResolve::append(NativeFrameGraph& graph,const NativeTemporalInputs& sources,
-                                               NativeGraphPassId after,const NativeTemporalFrame& frame) {
+                                               NativeGraphPassId after,const NativeTemporalFrame& frame,NativeGraphImageId* presentation) {
     auto& state=*impl_;
     state.pending.reset();
     if(!state.slots[0]||!sources.colorImage||!sources.colorView||!sources.motionView||!sources.depthView||!sources.objectIdView)
@@ -135,7 +142,7 @@ NativeGraphPassId NativeTemporalResolve::append(NativeFrameGraph& graph,const Na
     const bool useHistory=frame.allowHistory&&state.latest.has_value();
     const auto* previous=useHistory?state.slots[*state.latest].get():nullptr;
     const Push push{{frame.currentJitterUv[0]-frame.previousJitterUv[0],frame.currentJitterUv[1]-frame.previousJitterUv[1]},
-        uint32_t(useHistory),uint32_t(frame.compareObjectIds)};
+        uint32_t(useHistory),uint32_t(frame.compareObjectIds),frame.currentJitterUv};
     if(!std::isfinite(push.jitterDelta[0])||!std::isfinite(push.jitterDelta[1]))
         throw std::invalid_argument("native temporal jitter is not finite");
     // When history is invalid, use format-compatible descriptors pointing
@@ -163,6 +170,12 @@ NativeGraphPassId NativeTemporalResolve::append(NativeFrameGraph& graph,const Na
         dispatch->dispatch(commands,0,{(size.width+7)/8,(size.height+7)/8,1},std::as_bytes(std::span(&push,1)));
     };
     const auto resolved=graph.addPass(std::move(resolve));
+    next.direct=presentation!=nullptr;
+    if(presentation) {
+        *presentation=writeTargets.front();
+        state.pending=Impl::Pending{writeSlot,useHistory?state.latest:std::nullopt};
+        return resolved;
+    }
     const auto copied=graph.addPass({"publish opaque temporal color",{
             {writeTargets.front(),{},transfer,VK_ACCESS_TRANSFER_READ_BIT,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,NativeGraphAccess::Read},
             {sources.color,{},transfer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,NativeGraphAccess::Write}},

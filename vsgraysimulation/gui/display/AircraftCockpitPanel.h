@@ -23,6 +23,7 @@ public:
     PlatformInstruments* instrumentPanel()const{return instruments_;}
     bool loadCockpitProfile(const QString& path,QString& error);
     QString cockpitProfilePath()const{return profilePath_;}
+    void showSituationInstruments();
     void releaseControl(const QString& reason);
     void useSharedSceneView(bool);
     void setSharedSceneTarget(EarthPanel*,viewport3d::Viewport3DView*);

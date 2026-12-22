@@ -3,15 +3,18 @@
 #include <vsgraysim/engine/World.h>
 #include <vsgraysim/world/WorldRuntime.h>
 #include <stdexcept>
+#include <mutex>
 
 namespace vsgraysim::engine {struct ViewCache;}
 namespace vsgraysim::sdk {
+void configureSurveyData();
 struct Environment {
     std::string catalog;
     engine::Json sky,clouds,ocean;
 };
 struct WorldViews {
     std::shared_ptr<const Environment> environment;
+    std::once_flag initializeCache;
     std::shared_ptr<engine::ViewCache> cache;
 };
 BusinessFrame describeBusiness(const world::ReadFrame&,Version);

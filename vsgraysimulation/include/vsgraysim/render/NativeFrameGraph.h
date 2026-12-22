@@ -2,6 +2,7 @@
 
 #include <vsgraysim/render/VulkanFrameSubmission.h>
 
+#include <vsgraysim/compute/Recipe.h>
 #include <array>
 #include <utility>
 #include <cstdint>
@@ -132,6 +133,10 @@ public:
     NativeGraphPoolId transientPool(std::span<const NativeGraphImage>);
     NativeGraphImageId transientImage(NativeGraphPoolId);
     NativeGraphImageId importImage(NativeGraphImage);
+    // A requested product is a publication root. An already published image
+    // needs no producer. Subsequent consumers must keep it shader-readable.
+    NativeGraphImageId computedImage(const compute::Key&,NativeGraphImage,
+        const std::function<NativeGraphPass(NativeGraphImageId)>&);
     NativeGraphBufferId importBuffer(NativeGraphBuffer);
     NativeGraphPassId addPass(NativeGraphPass);
     NativeFramePlan compile() const;
@@ -140,6 +145,7 @@ private:
     struct Pool {uint32_t first,count;};
     std::vector<Pool> pools_;
     std::vector<std::pair<uint32_t,uint32_t>> temporaries_;
+    std::map<std::string,NativeGraphImageId> products_;
     std::vector<NativeGraphImage> images_;
     std::vector<NativeGraphBuffer> buffers_;
     std::vector<NativeGraphPass> passes_;

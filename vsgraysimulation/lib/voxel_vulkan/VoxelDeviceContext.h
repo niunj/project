@@ -2,6 +2,7 @@
 #include <vsgraysim/foundation/DeviceId.h>
 #include <vsgraysim/render/VulkanSceneDevice.h>
 #include "VoxelGpuAllocator.h"
+#include "GpuComputedResourcePool.h"
 #include <mutex>
 #include <array>
 #include <atomic>
@@ -40,6 +41,7 @@ private:
     std::mutex transferLock,computeLock;
 public:
     VoxelGpuAllocator& allocator;
+    GpuComputedResourcePool computed;
     std::atomic_uint32_t viewCount{0};
 };
 }

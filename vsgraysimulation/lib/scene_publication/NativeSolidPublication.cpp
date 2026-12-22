@@ -6,9 +6,20 @@
 
 namespace vsgraysim::earth::detail {
 using namespace render;
+
+bool hasLocalDisplayRegion(const VoxelSceneObject& object) {
+    if(!object.volume||object.role=="terrain"||!object.provenance.contains("visual_detail_region"))return false;
+    const auto appearance=object.volume->appearance();
+    const auto base=object.provenance.value("visual_voxel_subdivision",1u);
+    const auto fine=object.provenance.at("visual_detail_region").at("subdivision").get<uint32_t>();
+    return appearance&&appearance->detailed()&&base>1&&fine>base&&validVisualVoxelSubdivision(base)&&
+        validVisualVoxelSubdivision(fine)&&supportsVisualVoxelSubdivision(object.volume->dimensions(),fine);
+}
+
+
 NativeSolidInstance publishSolid(const VoxelSceneObject& object,const NativeMatrix& pose,
                                   const VoxelSceneObject* old,const NativeSolidInstance* previous,
-                                  NativeVoxelPublicationStats& stats,bool allowSubdivision) {
+                                  NativeVoxelPublicationStats& stats,bool allowSubdivision,bool inner) {
     const auto& volume=*object.volume;
     const auto& surface=object.surface();
     const auto tint=object.material.value("color_rgba",std::array<float,4>{1,1,1,1});
@@ -26,14 +37,18 @@ NativeSolidInstance publishSolid(const VoxelSceneObject& object,const NativeMatr
     const auto requested=object.provenance.value("visual_voxel_subdivision",1u);
     const bool canRefine=allowSubdivision&&thin&&!terrain&&requested>1&&validVisualVoxelSubdivision(requested)&&
         supportsVisualVoxelSubdivision(physicalGrid.dimensions,requested);
-    const uint32_t subdivision=canRefine?requested:1u;
+    const auto region=object.provenance.value("visual_detail_region",nlohmann::json{});
+    const bool split=canRefine&&hasLocalDisplayRegion(object);
+    if(inner&&!split)throw std::invalid_argument("invalid visual detail grid");
+    const uint32_t subdivision=inner?region.at("subdivision").get<uint32_t>():(canRefine?requested:1u);
     const SolidGrid grid(physicalGrid.dimensions,subdivision);
     const auto origin=volume.gridOrigin();
     const double cellSize=volume.resolution_m/double(subdivision);
     const std::array dimensions{uint32_t(grid.dimensions[0]),uint32_t(grid.dimensions[1]),uint32_t(grid.dimensions[2])};
     const auto paint=object.provenance.value("visual_paint",nlohmann::json::array());
     const auto oldPaint=old?old->provenance.value("visual_paint",nlohmann::json::array()):nlohmann::json::array();
-    const bool compatible=old&&old->volume&&previous&&previous->dimensions==dimensions&&
+    const bool compatible=old&&old->volume&&previous&&
+        old->provenance.value("visual_detail_region",nlohmann::json{})==region&&previous->dimensions==dimensions&&
         previous->cellSize==float(cellSize)&&old->volume->dimensions()==physicalGrid.dimensions&&
         old->volume->gridOrigin()==origin&&old->volume->resolution_m==volume.resolution_m&&previous->terrain==terrain;
     const bool sameTint=compatible&&tint==old->material.value("color_rgba",std::array<float,4>{1,1,1,1});
@@ -130,11 +145,31 @@ NativeSolidInstance publishSolid(const VoxelSceneObject& object,const NativeMatr
         }
         return true;
     };
+    // Partition by canonical owner, never by clipped triangle centroid.
+    // Two neighbouring grids share the exact same physical cell boundary.
+    // Both keep the object's pose, material and ID; neither changes occupancy.
+    std::array<double,3> lower{},upper{};
+    if(split) {
+        lower=region.at("min_m").get<std::array<double,3>>();
+        upper=region.at("max_m").get<std::array<double,3>>();
+    }
+    const auto partitioned=[&](size_t i,std::array<SolidSurfaceVertex,3>& out) {
+        if(split) {
+            const auto at=physicalGrid.xyz(owners[i]);
+            bool inside=true;
+            for(size_t axis=0;axis<3;++axis) {
+                const auto centre=origin[axis]+(double(at[axis])+.5)*volume.resolution_m;
+                inside&=centre>=lower[axis]&&centre<upper[axis];
+            }
+            if(inside!=inner)return false;
+        }
+        return triangle(i,out);
+    };
     const SolidPageSource source{volume.cells(),surface.imagery_rgba,surface.normal_rgba,
         surface.mr_rgba,surface.emissive_rgba,surface.imagery_width,surface.imagery_height,
         surface.hdrEmission,surface.hasMaterialBlend,hasNormals,
         owners.size()==indices.size()/3?std::span<const uint32_t>(owners):std::span<const uint32_t>{},
-        triangle,{origin.x,origin.y,origin.z},volume.resolution_m,subdivision,tint,thin,bakeTexels,requestedFineTexels,marks};
+        partitioned,{origin.x,origin.y,origin.z},volume.resolution_m,subdivision,tint,thin,bakeTexels,requestedFineTexels,marks};
     const auto counts=compileSolidPages(source,physicalGrid,dirty,compatible?previous:nullptr,result);
     stats.solidPagesBuilt+=counts.built;
     stats.solidPagesReused+=counts.reused;
