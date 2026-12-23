@@ -1,9 +1,16 @@
+#include "ViewportPeer.h"
 #include <vsgraysim/engine/ViewportStream.h>
 #include "SimulationService.h"
+#include "WorldWeather.h"
+#include "LobbyPublication.h"
 #include <vsgraysim/model_packages/stations/StationFields.h>
 #include "RunHistory.h"
 #include "BrowserEarthSurface.h"
 #include <QDateTime>
+#include <QRegularExpression>
+#include <QCryptographicHash>
+#include <QStandardPaths>
+#include <QThread>
 #include "WebWorkspace.h"
 #include "ModelLibrary.h"
 #include <Deployment.h>
@@ -91,6 +98,8 @@ QHttpServerResponse frameResponse(WebWorkspace::Frame frame) {
     auto headers = result.headers();
     for (const auto& [name,field] : {std::pair{"X-Frame-Sequence","sequence"}, {"X-Frame-Token","token"}, {"X-Sim-Tick","tick"}})
         headers.append(name, QByteArray::fromStdString(frame.stamp.at(field).get<std::string>()));
+    if(frame.stamp.contains("snapshot_revision"))
+        headers.append("X-Snapshot-Revision",QByteArray::fromStdString(frame.stamp.at("snapshot_revision").get<std::string>()));
     if (frame.stamp.contains("cloud_pass_ms"))
         headers.append("X-Cloud-Pass-Ms",QByteArray::fromStdString(frame.stamp.at("cloud_pass_ms").dump()));
     if (frame.stamp.contains("cloud_field"))
@@ -136,7 +145,14 @@ QHttpServerResponse frameResponse(WebWorkspace::Frame frame) {
     headers.append("X-Render-Ms", QByteArray::number(frame.stamp.value("render_ms", 0.), 'f', 1));
     for(const auto& [name,key]:{std::pair{"X-Gpu-Ms","gpu_ms"},{"X-Render-Readback-Ms","render_readback_ms"}})
         if(frame.stamp.contains(key))headers.append(name,QByteArray::number(frame.stamp.at(key).get<double>(),'f',3));
+    for(const auto& [name,key]:{std::pair{"X-Internal-Width","internal_width"},{"X-Internal-Height","internal_height"}})
+        if(frame.stamp.contains(key))headers.append(name,QByteArray::number(frame.stamp.at(key).get<unsigned>()));
+    headers.append("X-Terrain-Async",frame.stamp.value("terrain_async",false)?"1":"0");
+    headers.append("X-Late-Camera",frame.stamp.value("late_camera",false)?"1":"0");
     headers.append("X-Frame-Codec",video?engine::stream::avcCodec:"jpeg");
+    if(frame.stamp.contains("surface_slot"))headers.append("X-Video-Slot",QByteArray::number(frame.stamp.at("surface_slot").get<unsigned>()));
+    if(frame.stamp.contains("cpu_stages"))
+        headers.append("X-Render-Cpu",QByteArray::fromStdString(frame.stamp.at("cpu_stages").dump()));
     if(frame.stamp.contains("first_stage_ms"))
         headers.append("X-First-Stage-Ms",QByteArray::fromStdString(frame.stamp.at("first_stage_ms").dump()));
     headers.append("X-Encode-Ms", QByteArray::number(frame.stamp.value("encode_ms", 0.), 'f', 3));
@@ -202,6 +218,24 @@ struct SimulationService::MonitorStream {
     }
 };
 
+static QByteArray avcRecord(const QHttpServerResponse& result) {
+    const auto headers=result.headers();
+    Json fields=Json::object();
+    for(qsizetype i=0;i<headers.size();++i) {
+        const auto name=headers.nameAt(i);
+        if(name.startsWith(QLatin1StringView("x-"),Qt::CaseInsensitive))
+            fields[std::string(name.data(),name.size())]=headers.valueAt(i).toByteArray().toStdString();
+    }
+    const auto metadata=QByteArray::fromStdString(fields.dump());
+    const auto payload=result.data();
+    QByteArray record(engine::stream::prefixSize,Qt::Uninitialized);
+    qToBigEndian<quint32>(metadata.size(),record.data());
+    qToBigEndian<quint32>(payload.size(),record.data()+4);
+    record.append(metadata);
+    record.append(payload);
+    return record;
+}
+
 struct SimulationService::FrameWait {
     QByteArray after;
     Clock::time_point deadline;
@@ -223,19 +257,7 @@ struct SimulationService::FrameWait {
             }
             const auto headers=result.headers();
             after=headers.value("X-Frame-Token").toByteArray();
-            Json fields=Json::object();
-            for(qsizetype i=0;i<headers.size();++i) {
-                const auto name=headers.nameAt(i);
-                if(name.startsWith(QLatin1StringView("x-"),Qt::CaseInsensitive))
-                    fields[std::string(name.data(),name.size())]=headers.valueAt(i).toByteArray().toStdString();
-            }
-            const auto metadata=QByteArray::fromStdString(fields.dump());
-            const auto payload=result.data();
-            QByteArray record(engine::stream::prefixSize,Qt::Uninitialized);
-            qToBigEndian<quint32>(metadata.size(),record.data());
-            qToBigEndian<quint32>(payload.size(),record.data()+4);
-            record.append(metadata);
-            record.append(payload);
+            auto record=avcRecord(result);
             bytes+=size_t(record.size());
             if(++packets>=engine::stream::maxBurstFrames||bytes>=engine::stream::burstByteThreshold||Clock::now()>=deadline) {
                 responder.writeEndChunked(record);
@@ -263,15 +285,36 @@ struct SimulationService::SurfaceWait {
 };
 
 struct SimulationService::Run {
-    std::string account;
+    // Control may move to another participant. Admission stays charged to the creator.
+    std::string account,creator;
+    std::map<std::string,uint32_t> applications;
+    std::string successor;
     std::string id, project, publishedRevision, layoutSnapshotId, generation, pendingJob, startOwner;
     QString topic, directory, checkpoint;
     Json status, demand, initialLayout = Json::object();
+    std::string scenario,scenarioName;
+    void labelWorld(Json& out)const{
+        if(scenario.empty())return;
+        out["scenario_id"]=scenario;
+        out["scenario_name"]=scenarioName;
+    }
+    std::set<std::string> excluded; // Explicit seat revocation also blocks self-rejoin.
     Json browserSurface, lastAck;
+    mutable Json metrics;
+    mutable std::string metricsGeneration,metricsState;
+    mutable Clock::time_point metricsDeadline{};
     RunHistory history;
     std::map<std::string,uint32_t> seats; // 0 = observer, otherwise one delegated platform
+    // Independent operator overrides take precedence over the platform driver.
+    std::map<uint32_t,std::string> operators;
+    bool operates(const std::string& user)const{
+        return std::any_of(operators.begin(),operators.end(),[&](const auto& e){return e.second==user;});
+    }
     uint64_t seatRevision=0;
     bool checkpointDirty=false;
+    QString committedPin;
+    uint64_t committedSeats=0;
+    bool committedStop=false;
     std::string parentArchive;
     bool visible(const std::string& user)const{return user==account||seats.contains(user);}
     bool canDrive(const std::string& user,uint32_t platform)const{
@@ -282,11 +325,13 @@ struct SimulationService::Run {
     bool canOperate(const std::string& user,uint32_t id)const{
         if(!status.contains("equipment"))return false;
         const auto* equipment=findId(status.at("equipment"),"id",id);
-        return equipment&&equipment->contains("acquisition")&&canDrive(user,equipment->value("platform_id",0u));
+        if(!equipment||!equipment->contains("acquisition"))return false;
+        auto assigned=operators.find(id);
+        return assigned!=operators.end()?assigned->second==user:canDrive(user,equipment->value("platform_id",0u));
     }
     Json controlStatus(const std::string& user)const{
         const bool host=account==user;
-        Json result={{"role",host?"owner":seats.at(user)?"pilot":"observer"},
+        Json result={{"role",host?"owner":seats.at(user)?"pilot":operates(user)?"operator":"observer"},
                      {"owner",account},{"revision",seatRevision}};
         if(host){
             result["members"]=seats;
@@ -301,7 +346,7 @@ struct SimulationService::Run {
         status["events"]=history.tail(12);
         status["parent_archive"]=parentArchive;
         if(status.contains("equipment"))for(auto& unit:status["equipment"])
-            if(unit.contains("acquisition"))unit["can_operate"]=canDrive(user,unit.value("platform_id",0u));
+            if(unit.contains("acquisition"))unit["can_operate"]=canOperate(user,unit.at("id").get<uint32_t>());
         if(status.contains("prescribed_controls")){
             auto& controls=status.at("prescribed_controls");
             for(auto it=controls.begin();it!=controls.end();)
@@ -311,7 +356,7 @@ struct SimulationService::Run {
         if(user!=account){
             Json allowed=Json::object();
             for(auto field:{"run_id","generation_id","project_id","published_revision_id","clock","fixed_step_s",
-                    "platforms","equipment","prescribed_controls","initialized","state","geo_anchor","access","events","local_cloud"})
+                    "platforms","equipment","prescribed_controls","initialized","state","geo_anchor","access","events","local_cloud","lifecycle","scenario_id","scenario_name","world_weather","resource_summary"})
                 if(status.contains(field))allowed[field]=status.at(field);
             return allowed;
         }
@@ -332,6 +377,22 @@ struct SimulationService::Run {
     int64_t queueMs = 0;
     bool recovered = false, coastalPreview = false;
 
+    std::string phase()const{
+        return !startArguments.isEmpty()?"queued":status.value("state","loading");
+    }
+    bool durable()const{
+        return !committedPin.isEmpty()&&!status.contains("persistence_error");
+    }
+    bool canRecover(){
+        const auto state=phase();
+        return (state=="fault"||state=="stopped")&&pendingJob.empty()&&queued.empty()&&
+            !process.running()&&QFileInfo::exists(checkpoint);
+    }
+    Json lifecycle()const{
+        return {{"phase",phase()},{"restored",recovered},{"durable",durable()},
+            {"checkpoint_tick",status.value("recovery_tick",uint64_t{})},
+            {"checkpoint_pending",checkpointDirty||phase()=="running"||!pendingJob.empty()}};
+    }
     bool send(const Json& request) {
         return process.running()&&process.send(request.dump()+"\n");
     }
@@ -339,7 +400,10 @@ struct SimulationService::Run {
 
 SimulationService::SimulationService(QString root, QString web, QString catalogFile)
     : root_(std::move(root)), web_(QDir(root_).absoluteFilePath(web)),
-      catalogFile_(catalogFile.isEmpty() ? QStringLiteral("config/service/projects.json") : std::move(catalogFile)),
+      catalogFile_(catalogFile.isEmpty()
+          ? (QDir(root_).exists("config/service/kaikoura-projects.json")
+              ? QStringLiteral("config/service/kaikoura-projects.json") : QStringLiteral("config/service/projects.json"))
+          : std::move(catalogFile)),
       models_(std::make_unique<ModelLibrary>(root_)),
       maxWorldWorkers_(configuredSlots("VSGRAYSIM_WORLD_WORKERS", 4, 16)),
       maxConcurrentLoads_(std::min(configuredSlots("VSGRAYSIM_WORLD_LOADS", 1, 16), maxWorldWorkers_)),
@@ -411,6 +475,7 @@ WebWorkspace& SimulationService::workspaceFor(const std::string& account) {
         const auto name=QString::fromStdString(account);
         space.models=std::make_unique<ModelLibrary>(root_,name);
         space.workspace=std::make_unique<WebWorkspace>(root_,cache_.path(),*space.models,scheduler_,name);
+        space.workspace->shareRunRenderers(*workspace_);
         space.workspace->setFrameNotification([this]{flushFrameWaiters();});
     }
     return *space.workspace;
@@ -423,7 +488,25 @@ SimulationService::~SimulationService() {
     surfaceWaiters_.clear();
     spaces_.clear();
     workspace_.reset();
-    for(auto& [id,run]:runs_)run->process.closeInput();
+    std::set<std::string> suspending;
+    for(auto& [id,r]:runs_){
+        if(!stateRoot_.isEmpty()&&r->status.value("initialized",false)&&r->status.value("state","")!="stopped"&&
+           (r->checkpointDirty||!r->pendingJob.empty()||r->status.value("running",false))&&
+           r->send({{"command","suspend_service"},{"generation",r->generation}}))suspending.insert(id);
+        else r->process.closeInput();
+    }
+    const auto deadline=Clock::now()+20s;
+    for(const auto& id:suspending){
+        auto& r=*runs_.at(id);
+        while(r.process.running()&&Clock::now()<deadline)QThread::msleep(20);
+        r.process.closeInput();
+        const auto finalStatus=readJson(r.directory+"/status.json");
+        if(finalStatus.is_object()&&finalStatus.value("generation","")==r.generation&&finalStatus.contains("recovery_checkpoint")){
+            r.status=finalStatus;
+            r.checkpoint=QString::fromStdString(finalStatus.at("recovery_checkpoint").get<std::string>());
+            persist(r);
+        }
+    }
     for(auto& [id,run]:runs_)run->process.stop(2000);
 }
 
@@ -461,7 +544,31 @@ quint16 SimulationService::listen(quint16 port) {
             (!file.endsWith(".vtopic.json") && !file.endsWith(".vsimscene"))) return 0;
     }
     catalog_ = published.at("projects");
+    // A standalone service owns the whole catalogue. In a cluster only the
+    // declared host may start a scenario, even while another node is down.
+    const auto node=qEnvironmentVariable("VSGRAYSIM_NODE_ID","local").toStdString();
+    try {
+        lobby_.clear();
+        std::set<std::string> ids;
+        for (auto scenario:published.value("scenarios",Json::array())) {
+            const auto id=scenario.at("scenario_id").get<std::string>();
+            if (id.empty() || id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_")!=std::string::npos
+                || !ids.insert(id).second || scenario.at("access")!="participants"
+                || !versions.contains({scenario.at("project_id").get<std::string>(),scenario.at("published_revision_id").get<std::string>()}))
+                return 0;
+            if(node!="local" && scenario.at("host_node")!=node)continue;
+            const auto path=QFileInfo(QDir(root_).filePath(QString::fromStdString(scenario.at("plan").get<std::string>()))).canonicalFilePath();
+            if(!path.startsWith(root+"/"))return 0;
+            scenario["plan"]=readJson(path);
+            if(scenario.at("plan").at("format")!="scene-deployment-v1" || !scenario.at("name").is_string()
+                || !scenario.at("environment").at("weather").contains("initial") ||
+                !scenario.at("environment").contains("utc_origin"))return 0;
+            lobby_.emplace(id,std::move(scenario));
+        }
+    }catch(const std::exception& e){qCritical("Invalid scenario catalogue: %s",e.what());return 0;}
     if (!cache_.isValid() || !socket_.listen(QHostAddress::LocalHost, port) || !http_.bind(&socket_)) return 0;
+    // Anonymous ephemeral ports are also used by independent preview processes.
+    if((accounts_.enabled()||port||!qEnvironmentVariableIsEmpty("VSGRAYSIM_STATE_DIR"))&&!restoreRuns(catalog,node))return 0;
     timer_.start(75);
     return socket_.serverPort();
 }
@@ -528,28 +635,81 @@ QHttpServerResponse SimulationService::dispatch(const QHttpServerRequest& reques
         poll();
         if (sessions_.size() >= 64) throw ApiError{429, "session_limit", "Too many active client sessions"};
         const auto id = uniqueId();
-        const auto kind = request.body().isEmpty() ? std::string() : bodyOf(request).value("client_kind",std::string());
+        const auto config=request.body().isEmpty()?Json::object():bodyOf(request);
+        const auto kind=config.value("client_kind",std::string());
         const auto author = kind == "browser" ? "B/S" : kind == "qt" ? "Qt" : "API";
         const auto identity=accounts_.identify(request.value("Authorization"));
         if(!identity) throw ApiError{401,"account_required","请输入有效的仿真访问令牌"};
-        sessions_.emplace(id, Session{Clock::now() + sessionDuration, {},std::string(author) + " · " + id.substr(0,6),*identity});
-        return response(201, {{"client_id", id},{"account",*identity}});
+        Session opened{Clock::now() + sessionDuration, {},std::string(author) + " · " + id.substr(0,6),*identity};
+        if(config.contains("instrument")){
+            const auto& pin=config.at("instrument");
+            opened.instrumentRun=pin.at("run_id").get<std::string>();
+            opened.instrumentGeneration=pin.at("generation_id").get<std::string>();
+            opened.instrumentId=number<uint32_t>(pin.at("equipment_id"));
+            const auto r=runs_.find(opened.instrumentRun);
+            if(r==runs_.end()||!r->second->visible(*identity))
+                throw ApiError{403,"instrument_scope","无法访问该装备所在的仿真"};
+            const auto& run=*r->second;
+            const auto* unit=run.status.contains("equipment")?findId(run.status.at("equipment"),"id",opened.instrumentId):nullptr;
+            if(!opened.instrumentId||!unit||run.generation!=opened.instrumentGeneration)
+                throw ApiError{409,"instrument_changed","仿真实例或装备已变更，请从平台重新打开"};
+            opened.instrumentPlatform=unit->at("platform_id").get<uint32_t>();
+            if(pin.contains("platform_id")&&pin.at("platform_id")!=opened.instrumentPlatform)
+                throw ApiError{409,"instrument_changed","挂载平台已变更，请重新打开"};
+        }
+        sessions_.emplace(id,std::move(opened));
+        const auto node=qEnvironmentVariable("VSGRAYSIM_NODE_ID","local").toStdString();
+        return response(201, {{"client_id", id},{"account",*identity},{"node",node}});
     }
     if (first == "capabilities" && parts.size() == 1 && method == Method::Get)
         return response(200, {{"api_version", "1"}, {"deployment", "localhost"},
             {"features", {{"account_isolation",accounts_.enabled()},{"multi_run", true}, {"run_control", true}, {"platform_telemetry", true},
-                          {"shared_run_control", true}, {"draft_edit", true}, {"live_view", workspace_->available()}, {"avc_stream",workspace_->available()},
+                          {"shared_run_control", true}, {"world_lobby", !lobby_.empty()||!stateRoot_.isEmpty()}, {"lobby_publications",!stateRoot_.isEmpty()}, {"seat_coordination",true}, {"draft_edit", true}, {"live_view", workspace_->available()}, {"avc_stream",workspace_->available()},
                           {"shared_drafts", true}, {"layout_publications", true}, {"local_worker_queue", true},
-                          {"distributed_workers", !qEnvironmentVariableIsEmpty("VSGRAYSIM_MEASUREMENT_HUB")}, {"equipment_task_control",true}, {"monitor_stream",true},{"measurement_partitions", true}, {"radio_models", true},
+                          {"distributed_workers", !qEnvironmentVariableIsEmpty("VSGRAYSIM_MEASUREMENT_HUB")}, {"equipment_task_control",true}, {"monitor_stream",true},{"director_status",true},{"runtime_weather",true},{"measurement_partitions", true}, {"radio_models", true},
                           {"web_voxel_earth", !qEnvironmentVariableIsEmpty("VSGRAYSIM_WEB_EARTH_ROOT") &&
                               QFileInfo(QDir(qEnvironmentVariable("VSGRAYSIM_WEB_EARTH_ROOT")).filePath("manifest.json")).isFile()},
-                          {"frozen_view", false}, {"webrtc", false}, {"continuous_platform_input", false}}},
+                          {"frozen_view", false}, {"webrtc", ViewportPeer::available()}, {"continuous_platform_input", false}}},
             {"models", Json::array()}, {"limits", {{"max_active_runs", maxWorldWorkers_},
                 {"max_concurrent_world_loads", maxConcurrentLoads_}, {"max_run_records", maxRunRecords_}}},
             {"equipment_previews", {"visible", "infrared", "navigation", "depth_sounder", "radar"}},
             {"equipment_command_ids", {"set_acquisition","set_receiver"}},{"platform_command_ids", {"set_prescribed_course","set_drive"}}});
     if (session == sessions_.end()) throw ApiError{401, "session_required", "Open a client session"};
     const auto account=session->second.account;
+    const auto& pin=session->second;
+    if(pin.instrumentId){
+        // Allow-list routes before workspace, world and renderer dispatch. Lease
+        // renewal/deletion still verifies ownership in the common handler.
+        const bool get=method==Method::Get, post=method==Method::Post;
+        bool allowed=(first=="sessions"&&method==Method::Delete&&parts.size()==2&&parts[1].toStdString()==client)||
+            (first=="leases"&&((parts.size()==2&&method==Method::Delete)||(parts.size()==3&&post&&parts[2]=="renew")));
+        if(first=="jobs"&&get&&parts.size()==2){
+            const auto job=jobs_.find(parts[1].toStdString());
+            allowed=job!=jobs_.end()&&job->second.value("run_id","")==pin.instrumentRun&&
+                job->second.value("generation_id","")==pin.instrumentGeneration&&
+                job->second.value("equipment_id","")==std::to_string(pin.instrumentId);
+        }
+        if(first=="runs"&&parts.size()>=2&&parts[1].toStdString()==pin.instrumentRun){
+            const auto r=runs_.find(pin.instrumentRun);
+            if(r==runs_.end()||!r->second->visible(account))
+                throw ApiError{403,"instrument_scope","装备所属会话已关闭"};
+            const auto& run=*r->second;
+            const auto* unit=run.status.contains("equipment")?findId(run.status.at("equipment"),"id",pin.instrumentId):nullptr;
+            if(run.generation!=pin.instrumentGeneration||!unit||unit->value("platform_id",0u)!=pin.instrumentPlatform)
+                throw ApiError{409,"instrument_changed","仿真实例或挂载关系已变更，请重新打开"};
+            const auto id=QString::number(pin.instrumentId);
+            allowed=(get&&(parts.size()==2||(parts.size()==3&&parts[2]=="equipment")||
+                        (parts.size()==6&&parts[2]=="display"&&parts[5]==id)))||
+                (post&&parts.size()==5&&parts[2]=="equipment"&&parts[3]==id&&parts[4]=="commands");
+            if(post&&parts.size()==3&&parts[2]=="leases"){
+                const auto data=bodyOf(request);
+                const auto kind=data.value("kind","");
+                allowed=(kind=="equipment_data"||kind=="equipment_control")&&data.contains("equipment_id")&&
+                    number<uint32_t>(data.at("equipment_id"))==pin.instrumentId;
+            }
+        }
+        if(!allowed)throw ApiError{403,"instrument_scope","装备窗口只能订阅和操作当前装备"};
+    }
     auto& workspace=workspaceFor(account);
     auto& models=account.empty()?*models_:*spaces_.at(account).models;
     if(first=="archives"&&method==Method::Delete&&parts.size()==2){
@@ -676,8 +836,8 @@ QHttpServerResponse SimulationService::dispatch(const QHttpServerRequest& reques
         if (instruction.size() > 4096) throw ApiError{400,"plan_length","指令过长"};
         Json plan;
         try {
-            if (project=="kaikoura" && (instruction=="飞机雷达示例" || instruction=="船舶雷达示例" || instruction=="多速率仿真示例")) {
-                const auto file=instruction=="多速率仿真示例"?"kaikoura-multirate.json":instruction=="飞机雷达示例"?"kaikoura-wing.json":"kaikoura-ship.json";
+            if (project=="kaikoura" && (instruction=="凯库拉六人协同" || instruction=="飞机雷达示例" || instruction=="船舶雷达示例" || instruction=="多速率仿真示例")) {
+                const auto file=instruction=="凯库拉六人协同"?"kaikoura-six.json":instruction=="多速率仿真示例"?"kaikoura-multirate.json":instruction=="飞机雷达示例"?"kaikoura-wing.json":"kaikoura-ship.json";
                 plan=readJson(QDir(root_).filePath("config/deployment/"+QString::fromLatin1(file)));
                 if (!plan.is_object()) throw ApiError{503,"sample_missing","凯库拉示例文件缺失"};
             } else if (instruction.startsWith('{')) plan = scene_deployment::parse(instruction.toStdString());
@@ -751,7 +911,10 @@ QHttpServerResponse SimulationService::dispatch(const QHttpServerRequest& reques
     if (first == "views" && parts.size() == 1 && method == Method::Post) {
         const auto body = bodyOf(request);
         const auto camera = body.value("camera", Json::object());
-        const bool video=body.value("video",std::string{})=="h264";
+        const auto transport=body.value("video",std::string{});
+        const bool video=transport=="h264"||transport=="webrtc";
+        if(transport=="webrtc"&&!ViewportPeer::available())
+            throw ApiError{503,"rtc_unavailable","WebRTC worker unavailable"};
         const auto channel = body.value("channel", "viewport");
         const bool measurement = channel == "measurement" && body.contains("model_id") && body.value("representation","original") == "sensor";
         if (channel != "viewport" && !measurement) throw ApiError{400,"invalid_view_channel","视口通道与请求类型不匹配"};
@@ -760,7 +923,7 @@ QHttpServerResponse SimulationService::dispatch(const QHttpServerRequest& reques
                                                  body.value("representation","original"),
                                                  body.value("sensor_preview",Json(nullptr)),
                                                  body.value("rotation_deg",Json(nullptr)));
-            auto opened=workspace.open(client,{}, {},camera,Json::object(),spec,Json::object(),nullptr,nullptr,measurement);
+            auto opened=workspace.open(client,{}, {},camera,Json::object(),spec,Json::object(),nullptr,nullptr,measurement,video,transport=="webrtc");
             if(!measurement)session->second.sharedView.clear();
             return response(201,opened);
         }
@@ -770,8 +933,8 @@ QHttpServerResponse SimulationService::dispatch(const QHttpServerRequest& reques
             const auto& run = *found->second;
             if (body.at("expected_generation_id") != run.generation)
                 throw ApiError{409, "generation_mismatch", "会话版本已更新"};
-            auto opened=workspace.open(client, run.topic, run.directory + "/status.json", camera, Json::object(),nullptr,Json::object(),nullptr,nullptr,false,video);
-            session->second.sharedView=run.account==account?std::string{}:run.id;
+            auto opened=workspace.open(client, run.topic, run.directory + "/status.json", camera, Json::object(),nullptr,Json::object(),nullptr,nullptr,false,video,transport=="webrtc");
+            session->second.sharedView=run.id;
             return response(201,opened);
         }
         const auto project = body.at("project_id").get<std::string>();
@@ -786,7 +949,7 @@ QHttpServerResponse SimulationService::dispatch(const QHttpServerRequest& reques
             // overwrite it on a publish of the same catalog project.
             draft["snapshot_id"]="editor-"+host+"-"+draft.at("revision").dump();
             auto opened=workspace.open(client,topic,{},camera,draft.at("positions"),nullptr,
-                draft.at("model_bindings"),source.deployment(draft),draft,false,video);
+                draft.at("model_bindings"),source.deployment(draft),draft,false,video,transport=="webrtc");
             session->second.sharedView=Json::array({host,project,revision}).dump();
             return response(201,opened);
         }
@@ -795,7 +958,7 @@ QHttpServerResponse SimulationService::dispatch(const QHttpServerRequest& reques
             : workspace.layout(topic, project, revision);
         const auto shared = camera.value("preset",std::string()) == "workspace" ? layout : Json(nullptr);
         auto opened=workspace.open(client,topic,{},camera,layout.at("positions"),nullptr,
-            layout.at("model_bindings"),workspace.deployment(layout),shared,false,video);
+            layout.at("model_bindings"),workspace.deployment(layout),shared,false,video,transport=="webrtc");
         session->second.sharedView.clear();
         return response(201,opened);
     }
@@ -805,6 +968,11 @@ QHttpServerResponse SimulationService::dispatch(const QHttpServerRequest& reques
     }
     if (first == "views" && parts.size() == 3) {
         const auto id = parts[1].toStdString();
+        if(parts[2]=="rtc" && method==Method::Post)
+            return response(200,workspace.rtc(client,id,bodyOf(request,96*1024),[](WebWorkspace::Frame f){
+                return avcRecord(frameResponse(std::move(f)));
+            }));
+        if(parts[2]=="rtc" && method==Method::Get)return response(200,workspace.rtc(client,id));
         if (parts[2] == "camera" && method == Method::Put) {
             workspace.camera(client, id, bodyOf(request));
             return response(204);
@@ -853,8 +1021,57 @@ QHttpServerResponse SimulationService::dispatch(const QHttpServerRequest& reques
         for (const auto& [id, run] : runs_) if (run->visible(account)) list.push_back(run->forViewer(runStatus(*run),account));
         return response(200, {{"runs", list}});
     }
-    if (first == "runs" && parts.size() == 1 && method == Method::Post) {
-        const auto data = bodyOf(request);
+    if(first=="lobby" && parts.size()==1 && method==Method::Get)
+        return response(200,{{"node",qEnvironmentVariable("VSGRAYSIM_NODE_ID","local").toStdString()},
+                             {"scenarios",lobbyRows(account)}});
+    if(first=="lobby" && method==Method::Post &&
+       (parts.size()==1 || (parts.size()==3 && (parts[2]=="rename" || parts[2]=="offline")))){
+        if(stateRoot_.isEmpty())throw ApiError{409,"listing_storage","请连接启用持久化目录的仿真服务"};
+        const auto data=bodyOf(request);
+        if(parts.size()==1){
+            if(!data.is_object()||data.size()!=4)throw ApiError{400,"listing_fields","仅接受名称、工程、版本和发布快照"};
+            const auto project=data.at("project_id").get<std::string>();
+            const auto revision=data.at("published_revision_id").get<std::string>();
+            const auto snapshot=data.at("layout_snapshot_id").get<std::string>();
+            const auto topic=findTopic(project,revision);
+            const auto label=listing::name(data.at("name"),lobby_,account);
+            const auto payload=workspace.publicationPayload(project,revision,snapshot);
+            const auto stored=workspace.checkedPayload(topic,project,revision,snapshot,payload);
+            const auto id="pub-"+uniqueId();
+            Json entry={{"scenario_id",id},{"name",label},{"publisher",account},{"access","participants"},
+                {"host_node",qEnvironmentVariable("VSGRAYSIM_NODE_ID","local").toStdString()},
+                {"project_id",project},{"published_revision_id",revision},{"layout_snapshot_id",snapshot},
+                {"layout_revision",stored.at("revision")},{"payload",payload},{"listing_revision",1},
+                {"online_at",QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs).toStdString()}};
+            listing::store(stateRoot_,entry);
+            lobby_.emplace(id,entry);
+            return response(201,listing::summary(entry));
+        }
+        const auto id=parts[1].toStdString();
+        auto it=lobby_.find(id);
+        if(it==lobby_.end())throw ApiError{404,"scenario_missing","场景已下线或不存在"};
+        auto& entry=it->second;
+        if(!entry.contains("publisher") || entry.at("publisher")!=account)
+            throw ApiError{403,"listing_owner","仅发布者可管理本人上线的场景"};
+        if(data.at("expected_revision")!=entry.at("listing_revision"))
+            throw ApiError{409,"listing_changed","场景名称已更新，请刷新大厅后重试"};
+        if(parts[2]=="offline"){
+            if(!QFile::remove(listing::path(stateRoot_,id)))
+                throw ApiError{503,"listing_storage","无法从后台目录下线场景"};
+            lobby_.erase(it);
+            return response(200,{{"scenario_id",id},{"online",false}});
+        }
+        auto changed=entry;
+        changed["name"]=listing::name(data.at("name"),lobby_,account,id);
+        changed["listing_revision"]=entry.at("listing_revision").get<uint64_t>()+1;
+        listing::store(stateRoot_,changed);
+        entry=std::move(changed);
+        return response(200,listing::summary(entry));
+    }
+    const bool lobbyJoin=first=="lobby" && parts.size()==3 && parts[2]=="join";
+    if(lobbyJoin && !lobby_.contains(parts[1].toStdString()))throw ApiError{404,"scenario_missing","场景已下线或不存在"};
+    if (((first == "runs" && parts.size() == 1) || lobbyJoin) && method == Method::Post) {
+        auto data = bodyOf(request);
         const auto key = request.value("Idempotency-Key").toStdString();
         auto& submissions = session->second.submissions;
         if (!key.empty()) {
@@ -862,12 +1079,37 @@ QHttpServerResponse SimulationService::dispatch(const QHttpServerRequest& reques
             if (const auto it = submissions.find(key); it != submissions.end()) {
                 if (it->second.path != path.toStdString() || it->second.body != request.body())
                     throw ApiError{409, "idempotency_conflict", "Key already used with another request"};
+                if(lobbyJoin){
+                    auto* current=activeWorld(parts[1].toStdString());
+                    if(!current || current->generation!=it->second.response.at("generation_id") || !current->visible(account))
+                        throw ApiError{409,"membership_changed","共享世界或席位已变化，请刷新大厅"};
+                }
                 return response(202, it->second.response);
             }
             if (submissions.size() >= 128) throw ApiError{429, "submission_limit", "Too many keys in this session"};
         }
+        const auto scenario=lobbyJoin?parts[1].toStdString():std::string{};
+        if(lobbyJoin) {
+            if(!data.is_object() || !data.empty())throw ApiError{400,"sealed_scenario","共享场景由发布版本决定，不能覆盖参数"};
+            if(auto* current=activeWorld(scenario)){
+                if(current->excluded.contains(account))throw ApiError{403,"seat_removed","主控已移除该账号"};
+                if(!current->visible(account)) {
+                    if(current->seats.size()>=16)throw ApiError{409,"seat_limit","协作席位已满"};
+                    current->seats.emplace(account,0);
+                    ++current->seatRevision;
+                    persist(*current);
+                    current->history.append(current->status,"seat","加入观察席",account);
+                }
+                Json result={{"run_id",current->id},{"generation_id",current->generation},
+                    {"scenario_id",scenario},{"created",false},{"role",current->controlStatus(account).at("role")}};
+                if(!key.empty())submissions.emplace(key,Submission{path.toStdString(),request.body(),result});
+                return response(202,result);
+            }
+            data=lobby_.at(scenario);
+            data.erase("layout_revision"); // Display metadata. Always launch the sealed snapshot.
+        }
         if (accounts_.size()>1 && size_t(std::count_if(runs_.begin(),runs_.end(),[&](const auto& item) {
-                return item.second->account==account;
+                return item.second->creator==account;
             })) >= maxRunRecords_-1)
             throw ApiError{429,"account_run_limit","请先关闭本账号已停止的实例"};
         if (runs_.size() >= maxRunRecords_) throw ApiError{409, "run_limit", "Close a stopped run first"};
@@ -879,10 +1121,17 @@ QHttpServerResponse SimulationService::dispatch(const QHttpServerRequest& reques
         if (data.contains("checkpoint_id")) throw ApiError{400, "unsupported_checkpoint_id", "Use recover on an existing run"};
         auto run = std::make_unique<Run>();
         run->id = "r" + std::to_string(++nextRun_);
-        run->account = account;
+        run->account = run->creator = account;
         run->coastalPreview = found->value("coastal_radar_preview",false);
         run->startOwner = client;
         run->project = project;
+        if(lobbyJoin){
+            run->scenario=scenario;
+            run->scenarioName=data.at("name").get<std::string>();
+            if(!data.contains("payload"))run->initialLayout={{"positions",Json::object()},{"model_bindings",Json::object()},
+                {"deployment",{{"catalog",QDir(root_).filePath("config/deployment/catalog.json").toStdString()},
+                    {"plan",data.at("plan")},{"world_environment",data.at("environment")}}}};
+        }
         run->publishedRevision = found->at("published_revision_id").get<std::string>();
         run->topic = QDir(root_).filePath(QString::fromStdString(found->at("topic").get<std::string>()));
         if (!QFileInfo::exists(run->topic)) throw ApiError{503, "scene_missing", "Published scene file is unavailable"};
@@ -891,8 +1140,9 @@ QHttpServerResponse SimulationService::dispatch(const QHttpServerRequest& reques
         if (data.contains("layout_revision") || data.contains("layout_snapshot_id")) {
             const bool published = data.contains("layout_snapshot_id");
             if (published) run->layoutSnapshotId = data.at("layout_snapshot_id").get<std::string>();
-            const auto layout = published
-                ? workspace.publishedLayout(run->topic, project, run->publishedRevision, run->layoutSnapshotId)
+            const auto layout = lobbyJoin
+                ? workspace.checkedPayload(run->topic,project,run->publishedRevision,run->layoutSnapshotId,data.at("payload"))
+                : published ? workspace.publishedLayout(run->topic, project, run->publishedRevision, run->layoutSnapshotId)
                 : workspace.layout(run->topic, project, run->publishedRevision);
             if (!published && data.at("layout_revision") != layout.at("revision"))
                 throw ApiError{409, "layout_conflict", "启动前请重新打开最新草稿"};
@@ -916,7 +1166,8 @@ QHttpServerResponse SimulationService::dispatch(const QHttpServerRequest& reques
         }
         launch(*run,branch);
         run->pendingJob = newJob(*run, "initialize");
-        const Json result = {{"job_id", run->pendingJob}, {"run_id", run->id}, {"generation_id", run->generation}};
+        Json result = {{"job_id", run->pendingJob}, {"run_id", run->id}, {"generation_id", run->generation}};
+        if(lobbyJoin)result.update({{"created",true},{"scenario_id",scenario},{"role","owner"}});
         runs_.emplace(run->id, std::move(run));
         admitStarts();
         if (!key.empty()) submissions.emplace(key, Submission{path.toStdString(), request.body(), result});
@@ -948,6 +1199,10 @@ QHttpServerResponse SimulationService::dispatch(const QHttpServerRequest& reques
                     run.process.running())
                     throw ApiError{409, "run_closing", "Worker is exiting, retry shortly"};
                 const auto runDirectory = QDir(cache_.path()).filePath(parts[1]);
+                if(!stateRoot_.isEmpty()){
+                    QDir folder(stateRoot_+"/"+parts[1]);
+                    if(folder.exists()&&!folder.removeRecursively())throw ApiError{503,"storage_unavailable","无法清理实例检查点"};
+                }
                 runs_.erase(it);
                 QDir(runDirectory).removeRecursively();
                 return response(204);
@@ -958,17 +1213,164 @@ QHttpServerResponse SimulationService::dispatch(const QHttpServerRequest& reques
     throw ApiError{404, "not_found", "API resource not found"};
 }
 
+void SimulationService::pruneControls(const Run& run) {
+        std::erase_if(leases_,[&](const auto& entry){
+            const auto& lease=entry.second;
+            if(lease.run!=run.id)return false;
+            const auto s=sessions_.find(lease.owner);
+            return s==sessions_.end()||!run.visible(s->second.account)||
+                (lease.kind=="run_control" && s->second.account!=run.account)||
+                (lease.kind=="platform_control"&&!run.canDrive(s->second.account,lease.target))||
+                (lease.kind=="equipment_control"&&!run.canOperate(s->second.account,lease.target));
+        });
+}
+
+bool SimulationService::online(const std::string& account) const {
+    const auto now=Clock::now();
+    return std::any_of(sessions_.begin(),sessions_.end(),[&](const auto& item){
+        return item.second.account==account && item.second.expiry>now;
+    });
+}
+
+QHttpServerResponse SimulationService::coordinate(Run& r,const std::string& user,const Json& data) {
+    if(data.at("expected_generation_id")!=r.generation)
+        throw ApiError{409,"generation_mismatch","实例已更新"};
+    if(data.at("expected_revision")!=r.seatRevision)
+        throw ApiError{409,"seat_conflict","席位已更新，请重新确认"};
+    const auto action=data.at("action").get<std::string>();
+    const auto member=data.value("account",std::string{});
+    const bool host=r.account==user;
+    const auto forbidden=[] {throw ApiError{403,"seat_forbidden","当前账号没有该操作权限"};};
+    const auto idle=[&] {
+        if(!r.pendingJob.empty() || !r.queued.empty())
+            throw ApiError{409,"busy","请等待在途命令完成后再交接"};
+    };
+    const auto checkPlatform=[&](uint32_t id) {
+        if(!id || !r.status.value("initialized",false) || !r.status.contains("prescribed_controls") ||
+           !r.status.at("prescribed_controls").contains(std::to_string(id)) || !r.process.running())
+            throw ApiError{409,"platform_unavailable","平台尚未就绪或不可操纵"};
+    };
+    std::string note;
+    if(action=="assign_equipment"||action=="return_equipment"){
+        idle();
+        const auto id=number<uint32_t>(data.at("equipment_id"));
+        if(!r.status.contains("equipment"))throw ApiError{409,"equipment_unavailable","装备尚未就绪"};
+        const auto* unit=findId(r.status.at("equipment"),"id",id);
+        if(!unit||!unit->contains("acquisition"))throw ApiError{409,"equipment_unavailable","装备不可独立操作"};
+        if(action=="assign_equipment"){
+            if(!host)forbidden();
+            if(!r.seats.contains(member)||!online(member))throw ApiError{409,"member_offline","请选择在线协作成员"};
+            r.operators[id]=member;
+            note=member+" · 接管装备 #"+std::to_string(id);
+        }else{
+            const auto it=r.operators.find(id);
+            if(it==r.operators.end()||(!host&&it->second!=user))forbidden();
+            note=it->second+" · 交还装备 #"+std::to_string(id);
+            r.operators.erase(it);
+        }
+    }else if(action=="request"){
+        if(host)forbidden();
+        const auto platform=number<uint32_t>(data.at("platform_id"));
+        checkPlatform(platform);
+        if(r.seats.at(user)==platform)throw ApiError{409,"already_assigned","已持有该席位"};
+        r.applications[user]=platform;
+        note="申请操纵平台 #"+std::to_string(platform);
+    }else if(action=="cancel" || action=="deny" || action=="approve"){
+        if((action=="cancel")==host)forbidden();
+        const auto& applicant=host?member:user;
+        auto it=r.applications.find(applicant);
+        if(it==r.applications.end())throw ApiError{409,"request_missing","申请已失效"};
+        const auto target=it->second;
+        if(action=="approve"){
+            idle();
+            checkPlatform(target);
+            if(!online(applicant))throw ApiError{409,"member_offline","申请人已离线"};
+            for(auto& [_,pid]:r.seats)if(pid==target)pid=0;
+            r.seats.at(applicant)=target;
+        }
+        note=applicant+(action=="approve"?" · 批准":action=="deny"?" · 驳回":" · 撤回")+"平台申请 #"+std::to_string(target);
+        r.applications.erase(it);
+    }else if(action=="release" || action=="recall"){
+        if((action=="release")==host)forbidden();
+        idle();
+        const auto& pilot=host?member:user;
+        if(!r.seats.contains(pilot) || !r.seats.at(pilot))throw ApiError{409,"seat_missing","席位已释放"};
+        note=pilot+" · 归还平台 #"+std::to_string(r.seats.at(pilot));
+        r.seats.at(pilot)=0;
+    }else if(action=="offer"){
+        if(!host)forbidden();
+        if(!r.seats.contains(member)||!online(member))throw ApiError{409,"member_offline","请选择在线协作成员"};
+        if(!r.successor.empty())throw ApiError{409,"handoff_pending","请先撤回已有交接"};
+        r.successor=member;
+        note="邀请 "+member+" 接任主控";
+    }else if(action=="withdraw" || action=="accept"){
+        if(r.successor.empty() || (!host && r.successor!=user))forbidden();
+        if(action=="accept"){
+            if(host)forbidden();
+            idle();
+            const auto previous=r.account;
+            r.seats.erase(user);
+            std::erase_if(r.operators,[&](const auto& e){return e.second==user;});
+            r.seats[previous]=0;
+            r.account=user;
+            r.applications.erase(user);
+            note=previous+" → "+user+" · 主控已交接";
+        }else note="取消主控交接";
+        r.successor.clear();
+    }else throw ApiError{400,"unknown_action","未知席位操作"};
+    ++r.seatRevision;
+    persist(r);
+    pruneControls(r);
+    r.history.append(r.status,"seat",note,user);
+    for(auto& [id,stream]:monitors_)if(sessions_.contains(id)&&r.visible(sessions_.at(id).account))stream->urgent=true;
+    return response(200,r.controlStatus(user));
+}
+
+SimulationService::Json SimulationService::roster(const Run& r,const std::string& user) const {
+    const bool host=user==r.account;
+    Json result={{"revision",r.seatRevision},{"owner",r.account},{"successor",r.successor},
+                 {"people",Json::array()},{"stations",Json::array()}};
+    auto add=[&](const std::string& who,uint32_t id){
+        Json person={{"account",who},{"online",online(who)},{"platform_id",id}};
+        person["operator"]=r.operates(who);
+        if((host||user==who)&&r.applications.contains(who))person["request"]=r.applications.at(who);
+        result["people"].push_back(std::move(person));
+    };
+    add(r.account,0);
+    for(const auto& [who,id]:r.seats)add(who,id);
+    if(r.status.contains("platforms"))for(const auto& p:r.status.at("platforms")){
+        const auto id=p.value("platform_id",0u);
+        const bool operable=r.status.contains("prescribed_controls")&&r.status.at("prescribed_controls").contains(std::to_string(id));
+        auto pilot=r.account;
+        for(const auto& [who,pid]:r.seats)if(pid && pid==id)pilot=who;
+        Json station={{"id",id},{"name",p.value("name",std::to_string(id))},{"pilot",pilot},
+                      {"operable",operable},{"equipment",Json::array()}};
+        if(r.status.contains("equipment"))for(const auto& e:r.status.at("equipment"))
+            if(e.value("platform_id",0u)==id){
+                const auto eid=e.at("id").get<uint32_t>();
+                station["equipment"].push_back(e.value("name",std::to_string(eid)));
+                if(e.contains("acquisition"))station["devices"].push_back({{"id",eid},{"name",e.at("name")},
+                    {"assigned",r.operators.contains(eid)},{"owner",r.operators.contains(eid)?r.operators.at(eid):pilot}});
+            }
+        result["stations"].push_back(std::move(station));
+    }
+    return result;
+}
+
 QHttpServerResponse SimulationService::runRequest(const QHttpServerRequest& request, Run& run,
                                                   const QStringList& parts) {
     const auto method = request.method();
     const auto owner = request.value("X-Client-Id").toStdString();
     const auto& user=sessions_.at(owner).account;
     const bool host=user==run.account;
+    if(parts.size()==3 && method==Method::Post && parts[2]=="coordination" && !run.scenario.empty())
+        return coordinate(run,user,bodyOf(request));
     if(!host && parts.size()>=3 && (parts[2]=="native-preview"||parts[2]=="commands"))
         throw ApiError{403,"host_only","该操作仅限实例所有者"};
     if(parts.size()==3 && parts[2]=="events" && method==Method::Get)
         return response(200,{{"generation_id",run.generation},{"events",run.history.events}});
-    if(parts.size()==3 && method==Method::Post && (parts[2]=="seats"||parts[2]=="events"||parts[2]=="archives")){
+    const bool leave=parts.size()==3 && parts[2]=="leave" && !run.scenario.empty() && !host;
+    if(parts.size()==3 && method==Method::Post && (parts[2]=="seats"||parts[2]=="events"||parts[2]=="archives"||leave)){
         const auto data=bodyOf(request);
         if(data.at("expected_generation_id")!=run.generation)throw ApiError{409,"generation_mismatch","实例已更新"};
         if(parts[2]=="events"){
@@ -977,7 +1379,7 @@ QHttpServerResponse SimulationService::runRequest(const QHttpServerRequest& requ
             run.history.append(run.status,"note",text.toStdString(),user);
             return response(201,run.history.events.back());
         }
-        if(!host)throw ApiError{403,"host_only","该操作仅限实例所有者"};
+        if(!host&&!leave)throw ApiError{403,"host_only","该操作仅限实例所有者"};
         if(parts[2]=="archives"){
             const auto phase=run.status.value("state","");
             if(run.checkpointDirty||!run.pendingJob.empty()||!run.queued.empty()||(phase!="paused"&&phase!="stopped")||
@@ -997,35 +1399,51 @@ QHttpServerResponse SimulationService::runRequest(const QHttpServerRequest& requ
             run.history.append(run.status,"archive",name.toStdString(),user);
             return response(201,meta);
         }
-        const auto guest=data.at("account").get<std::string>();
-        if(guest==user||!accounts_.contains(guest))throw ApiError{400,"unknown_account","请选择同一服务上的其他账号"};
-        if(data.at("expected_revision")!=run.seatRevision)throw ApiError{409,"seat_conflict","席位已更新，请重新确认"};
-        const bool revoke=data.at("platform_id").is_null();
+        const auto guest=leave?user:data.at("account").get<std::string>();
+        if(!leave && (guest==user||!accounts_.contains(guest)))throw ApiError{400,"unknown_account","请选择同一服务上的其他账号"};
+        if(!leave && data.at("expected_revision")!=run.seatRevision)throw ApiError{409,"seat_conflict","席位已更新，请重新确认"};
+        const bool revoke=leave||data.at("platform_id").is_null();
         const auto target=revoke?0u:number<uint32_t>(data.at("platform_id"));
         if(target && !run.status.value("prescribed_controls",Json::object()).contains(std::to_string(target)))
             throw ApiError{400,"unknown_platform","该平台不可操纵"};
         if(!run.pendingJob.empty()||!run.queued.empty())throw ApiError{409,"busy","请等待在途命令完成后再交接"};
         if(!revoke&&!run.seats.contains(guest)&&run.seats.size()>=16)throw ApiError{409,"seat_limit","已达到 16 个协作席位"};
-        if(revoke)run.seats.erase(guest);
-        else{
+        if(revoke){
+            run.seats.erase(guest);
+            std::erase_if(run.operators,[&](const auto& e){return e.second==guest;});
+            if(!leave && !run.scenario.empty())run.excluded.insert(guest);
+        }else{
+            run.excluded.erase(guest);
             if(target)for(auto& [name,id]:run.seats)if(id==target)id=0;
             run.seats[guest]=target;
         }
+        run.applications.erase(guest);
+        if(revoke && run.successor==guest)run.successor.clear();
         ++run.seatRevision;
-        std::erase_if(leases_,[&](const auto& entry){
-            const auto& lease=entry.second;
-            if(lease.run!=run.id)return false;
-            const auto s=sessions_.find(lease.owner);
-            return s==sessions_.end()||!run.visible(s->second.account)||
-                (lease.kind=="platform_control"&&!run.canDrive(s->second.account,lease.target))||
-                (lease.kind=="equipment_control"&&!run.canOperate(s->second.account,lease.target));
-        });
+        persist(run);
+        pruneControls(run);
         if(revoke)for(auto& [client,s]:sessions_)if(s.account==guest&&s.sharedView==run.id){
             workspaceFor(guest).close(client);
             s.sharedView.clear();
         }
         run.history.append(run.status,"seat",guest+(revoke?" · 已移出":target?" · 接管平台 #"+std::to_string(target):" · 观察席"),user);
+        if(leave)return response(200,{{"left",true}});
         return response(200,run.controlStatus(user));
+    }
+    const auto& pin=sessions_.at(owner);
+    if(pin.instrumentId&&method==Method::Get&&parts.size()<=3){
+        auto unit=*findId(run.status.at("equipment"),"id",pin.instrumentId);
+        unit["can_operate"]=run.canOperate(user,pin.instrumentId);
+        Json result={{"run_id",run.id},{"generation_id",run.generation},{"equipment",Json::array({unit})}};
+        if(parts.size()==2){
+            const auto status=runStatus(run);
+            for(auto key:{"clock","project_id","scenario_name","state","initialized","error"})
+                if(status.contains(key))result[key]=status.at(key);
+            result["platforms"]=Json::array();
+            for(const auto& p:status.at("platforms"))if(p.at("platform_id")==pin.instrumentPlatform)
+                result["platforms"].push_back({{"platform_id",pin.instrumentPlatform},{"name",p.at("name")}});
+        }
+        return response(200,result);
     }
     const auto world = run.status.value("platforms", Json::array());
     const auto devices = run.status.value("equipment", Json::array());
@@ -1088,16 +1506,24 @@ QHttpServerResponse SimulationService::runRequest(const QHttpServerRequest& requ
                    data.value("platform_id",0u)==device->value("platform_id",0u)&&
                    data.at("content_revision")==snapshot.at("content_revision")&&
                    data.at("sim_time_s").get<double>()<=snapshot.at("sim_time_s").get<double>()+1e-9){
-                    if(run.status.value("coastal_radar_preview",false)&&data.value("kind","")==std::string("radar")){
+                    if(data.value("kind","")=="infrared")data["measurement_model"]="vulkan_spectral";
+                    else if(run.status.value("coastal_radar_preview",false)&&(data.contains("image")||data.value("kind","")==std::string("radar"))){
                         data["measurement_model"]="coastal_surface_preview";
                     }
                     data.update({{"run_id",run.id},{"generation_id",run.generation},{"through_tick",std::to_string(tick)}});
                     snapshot["product"]=std::move(data);
                 }
             }
+            if(pin.instrumentId){
+                Json output=Json::object();
+                for(auto key:{"run_id","generation_id","tick","content_revision","sim_time_s","product"})
+                    if(snapshot.contains(key))output[key]=std::move(snapshot[key]);
+                return response(200,output);
+            }
             snapshot.erase("pinned");
             return response(200,snapshot);
         }
+        if (parts.size()==3 && parts[2]=="director")return response(200,directorStatus(run,user));
         if (parts.size() == 3 && parts[2] == "native-preview") return response(200,run.forViewer(runStatus(run,true),user));
         if (parts.size() == 3 && parts[2] == "platforms")
             return response(200, {{"run_id", run.id}, {"generation_id", run.generation}, {"platforms", world},
@@ -1125,7 +1551,8 @@ QHttpServerResponse SimulationService::runRequest(const QHttpServerRequest& requ
             const double time = tick * run.status.value("fixed_step_seconds", 0.);
             if (data.at("sim_time_s").get<double>() > time + 1e-9)
                 throw ApiError{404, "product_pending", "No preview published through the requested tick"};
-            if(run.status.value("coastal_radar_preview",false) && data.value("kind","")==std::string("radar")){
+            if(data.value("kind","")=="infrared")data["measurement_model"]="vulkan_spectral";
+            else if(run.status.value("coastal_radar_preview",false) && data.value("kind","")==std::string("radar")){
                 data["measurement_model"]="coastal_surface_preview";
             }
             data.update({{"run_id", run.id}, {"generation_id", run.generation}, {"through_tick", std::to_string(tick)}});
@@ -1186,9 +1613,11 @@ QHttpServerResponse SimulationService::runRequest(const QHttpServerRequest& requ
             requireLease(run, owner, leaseId, "run_control", 0);
             operation = data.at("command").get<std::string>();
             if (operation == "recover") {
-                if (!run.pendingJob.empty() || !run.queued.empty() ||
-                    run.process.running() || !QFileInfo::exists(run.checkpoint))
+                if (!run.canRecover())
                     throw ApiError{409, "recovery_unavailable", "Worker must be offline with a recovery checkpoint"};
+                if(!run.scenario.empty())for(const auto& [_,other]:runs_)
+                    if(other.get()!=&run && other->scenario==run.scenario && other->status.value("state","")!="stopped")
+                        throw ApiError{409,"world_active","场景已有活动世界"};
                 launch(run, run.checkpoint);
                 run.startOwner = owner;
                 run.pendingJob = newJob(run, "initialize");
@@ -1198,9 +1627,18 @@ QHttpServerResponse SimulationService::runRequest(const QHttpServerRequest& requ
                 return response(202, result);
             }
             if (operation != "play" && operation != "pause" && operation != "step" &&
-                operation != "checkpoint" && operation != "stop" && operation != "radio_validation" && operation != "equipment_task")
+                operation != "checkpoint" && operation != "stop" && operation != "radio_validation" && operation != "equipment_task" && operation!="set_weather")
                 throw ApiError{400, "unsupported_command", "Unknown run command"};
             command = {{"command", operation}};
+            if(operation=="set_weather"){
+                const auto revision=number<uint64_t>(data.at("expected_weather_revision"));
+                if(!run.status.contains("world_weather")||run.status.at("world_weather").at("revision")!=std::to_string(revision))
+                    throw ApiError{409,"weather_conflict","环境已更新，请刷新后重试"};
+                try {weather::validate(data.at("arguments"));}
+                catch(const std::invalid_argument& e){throw ApiError{400,"invalid_weather",e.what()};}
+                command["expected_weather_revision"]=revision;
+                command["arguments"]=data.at("arguments");
+            }
             if(operation=="equipment_task"){
                 const auto id=number<uint32_t>(data.at("equipment_id"));
                 const auto action=data.at("action").get<std::string>();
@@ -1259,6 +1697,7 @@ QHttpServerResponse SimulationService::runRequest(const QHttpServerRequest& requ
         auto result = queue(run, operation, std::move(command), leaseId);
         auto& job=jobs_.at(result.at("job_id").get<std::string>());
         job["operator"]=user;
+        if(operation=="set_weather")job["setpoint"]=settings;
         if(platform){
             job["platform_id"]=parts[3].toStdString();
             if(!settings.is_null())job["setpoint"]=settings;
@@ -1278,6 +1717,138 @@ QHttpServerResponse SimulationService::runRequest(const QHttpServerRequest& requ
     throw ApiError{404, "not_found", "Run resource not found"};
 }
 
+// One manifest is the commit point for the complete world and its seat map.
+// Sessions, applications, jobs, leases and GPU handles never survive a restart.
+void SimulationService::persist(Run& r) {
+    if(stateRoot_.isEmpty()||r.checkpoint.isEmpty()||!r.status.contains("recovery_tick"))return;
+    const auto path=stateRoot_+"/"+QString::fromStdString(r.id);
+    const auto pin=QFileInfo(r.checkpoint).absoluteDir().dirName();
+    const bool stopped=r.phase()=="stopped";
+    if(pin==r.committedPin && r.committedSeats==r.seatRevision && stopped==r.committedStop)return;
+    if(pin==r.committedPin&&r.committedStop&&!stopped)return;
+    if(r.checkpoint!=path+"/"+pin+"/recovery.json")return;
+    const Json manifest={{"version",1},{"id",r.id},{"owner",r.account},{"creator",r.creator},
+        {"seats",r.seats},{"equipment_operators",r.operators},{"excluded",r.excluded},{"revision",r.seatRevision},
+        {"scenario",r.scenario},{"scenario_name",r.scenarioName},
+        {"deployed",QFileInfo::exists(path+"/"+pin+"/deployment-equipment.json")},{"project",r.project},{"publication",r.publishedRevision},
+        {"layout",r.layoutSnapshotId},{"parent",r.parentArchive},{"pin",pin.toStdString()},
+        {"tick",r.status.at("recovery_tick")},{"stopped",stopped}};
+    QSaveFile file(path+"/manifest.json");
+    const auto bytes=QByteArray::fromStdString(manifest.dump());
+    if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit()){
+        r.status["persistence_error"]="无法提交实例恢复记录";
+        return;
+    }
+    r.status.erase("persistence_error");
+    if(!r.committedPin.isEmpty() && pin!=r.committedPin)QDir(path+"/"+r.committedPin).removeRecursively();
+    r.committedPin=pin;
+    r.committedSeats=r.seatRevision;
+    r.committedStop=stopped;
+}
+
+bool SimulationService::restoreRuns(const QString& catalog,const std::string& node) {
+    auto base=qEnvironmentVariable("VSGRAYSIM_STATE_DIR",QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)+"/live-v1");
+    const auto key=QCryptographicHash::hash(catalog.toUtf8()+'\0'+QByteArray::fromStdString(node)+'\0'+
+        QFileInfo(qEnvironmentVariable("VSGRAYSIM_ACCOUNTS_FILE")).canonicalFilePath().toUtf8(),QCryptographicHash::Sha256);
+    stateRoot_=QDir(base).absoluteFilePath(QString::fromLatin1(key.toHex()));
+    if(!QDir().mkpath(stateRoot_))return false;
+    QFile::setPermissions(stateRoot_,QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner);
+    stateLock_=std::make_unique<QLockFile>(stateRoot_+"/service.lock");
+    stateLock_->setStaleLockTime(0);
+    if(!stateLock_->tryLock()){qCritical("Instance store already in use");return false;}
+    // Restore shared snapshots before their worlds. Never merge a user's private draft on join.
+    const QRegularExpression listingId("^pub-[a-f0-9-]{36}$");
+    for(const auto& file:QDir(stateRoot_+"/listings").entryInfoList({"pub-*.json"},QDir::Files|QDir::NoSymLinks)){
+        try{
+            const auto entry=readJson(file.absoluteFilePath());
+            const auto id=file.completeBaseName().toStdString();
+            const auto publisher=entry.at("publisher").get<std::string>();
+            if(!listingId.match(file.completeBaseName()).hasMatch()||entry.at("scenario_id")!=id||
+               entry.at("host_node")!=node||entry.at("access")!="participants"||
+               (accounts_.enabled()?!accounts_.contains(publisher):!publisher.empty())||
+               !entry.at("listing_revision").is_number_unsigned()||!entry.at("payload").is_object()||
+               !entry.at("layout_snapshot_id").is_string()||lobby_.contains(id))
+                throw std::runtime_error("invalid identity");
+            listing::name(entry.at("name"),lobby_,publisher);
+            listing::summary(entry);
+            lobby_.emplace(id,entry);
+        }catch(...){qWarning("Skipping invalid lobby publication %s",qPrintable(file.fileName()));}
+    }
+    const QRegularExpression validPin("^[a-f0-9-]{36}-[0-9]+$");
+    for(const auto& dir:QDir(stateRoot_).entryInfoList({"r*"},QDir::Dirs|QDir::NoSymLinks)){
+        const auto id=dir.fileName();
+        bool ok=false;
+        const uint64_t n=id.mid(1).toULongLong(&ok);
+        if(!ok||!n||id!="r"+QString::number(n))continue;
+        nextRun_=std::max(nextRun_,n);
+        const auto path=dir.absoluteFilePath();
+        if(!QFileInfo::exists(path+"/manifest.json"))continue;
+        try{
+            const auto m=readJson(path+"/manifest.json");
+            auto run=std::make_unique<Run>();
+            auto& r=*run;
+            r.id=id.toStdString();
+            r.account=m.at("owner");
+            r.creator=m.at("creator");
+            r.scenario=m.at("scenario");
+            r.project=m.at("project");
+            r.publishedRevision=m.at("publication");
+            r.parentArchive=m.at("parent");
+            r.layoutSnapshotId=m.at("layout");
+            r.committedPin=QString::fromStdString(m.at("pin").get<std::string>());
+            const auto valid=[&](const std::string& user){return accounts_.enabled()?accounts_.contains(user):user.empty();};
+            const auto project=std::find_if(catalog_.begin(),catalog_.end(),[&](const Json& item){
+                return item.at("project_id")==r.project&&item.at("published_revision_id")==r.publishedRevision;
+            });
+            if(m.at("version")!=1||m.at("id")!=r.id||!valid(r.account)||!valid(r.creator)||
+               !validPin.match(r.committedPin).hasMatch()||project==catalog_.end())throw std::runtime_error("identity or version");
+            const auto folder=path+"/"+r.committedPin;
+            r.checkpoint=folder+"/recovery.json";
+            const auto policy=readJson(folder+"/measurement-policy.json");
+            if(!QFileInfo::exists(r.checkpoint)||policy.at("tick")!=m.at("tick")||
+               (policy.contains("cloud")&&!QFileInfo::exists(folder+"/cloud-state.bin")))
+                throw std::runtime_error("incomplete checkpoint");
+            r.topic=QDir(root_).filePath(QString::fromStdString(project->at("topic").get<std::string>()));
+            r.coastalPreview=project->value("coastal_radar_preview",false);
+            r.seats=m.at("seats").get<decltype(r.seats)>();
+            std::erase_if(r.seats,[&](const auto& seat){return !valid(seat.first);});
+            if(m.contains("equipment_operators")){
+                r.operators=m.at("equipment_operators").get<decltype(r.operators)>();
+                std::erase_if(r.operators,[&](const auto& e){return !r.seats.contains(e.second);});
+            }
+            r.excluded=m.at("excluded").get<decltype(r.excluded)>();
+            r.committedSeats=m.at("revision");
+            r.seatRevision=r.committedSeats+1;
+            r.committedStop=m.at("stopped");
+            if(!r.scenario.empty()){
+                // Delisting stops admission, never invalidates an existing checkpoint.
+                if((!r.committedStop&&activeWorld(r.scenario)) ||
+                   (m.value("deployed",true)&&!QFileInfo::exists(folder+"/deployment-equipment.json")))
+                    throw std::runtime_error("scenario mismatch");
+                if(!r.layoutSnapshotId.empty()&&r.scenario.starts_with("pub-")){
+                    r.scenarioName=m.at("scenario_name");
+                }else{
+                    const auto& s=lobby_.at(r.scenario);
+                    if(s.at("project_id")!=r.project||s.at("published_revision_id")!=r.publishedRevision)
+                        throw std::runtime_error("scenario version");
+                    r.scenarioName=s.at("name");
+                }
+            }
+            if(r.committedStop){
+                r.generation=uniqueId();
+                r.directory=folder;
+                r.status={{"generation",r.generation},{"state","stopped"},{"initialized",false},
+                    {"running",false},{"tick",m.at("tick")},{"recovery_tick",m.at("tick")}};
+            }else{
+                launch(r,r.checkpoint);
+                r.pendingJob=newJob(r,"initialize");
+            }
+            runs_.emplace(id.toStdString(),std::move(run));
+        }catch(...){qWarning("Skipped invalid or incompatible instance %s",qPrintable(id));}
+    }
+    return true;
+}
+
 void SimulationService::launch(Run& run, const QString& checkpoint) {
     const auto previous = run.generation;
     const auto generation = uniqueId();
@@ -1295,6 +1866,11 @@ void SimulationService::launch(Run& run, const QString& checkpoint) {
     }
     run.directory = directory;
     run.generation = generation;
+    if(!previous.empty()){
+        run.applications.clear();
+        run.successor.clear();
+        ++run.seatRevision;
+    }
     run.history={};
     run.checkpointDirty=false;
     run.history.append(Json::object(),!oldCheckpoint.isEmpty()?"recover":"launch",run.id,run.account);
@@ -1317,6 +1893,7 @@ void SimulationService::launch(Run& run, const QString& checkpoint) {
     run.launch.workingDirectory=root_.toStdString();
     run.launch.executable=QCoreApplication::applicationFilePath().toStdString();
     auto& environment=run.launch.environment;
+    if(!stateRoot_.isEmpty())environment["VSGRAYSIM_INSTANCE_ROOT"]=stateRoot_.toStdString()+"/"+run.id;
     environment["VSGRAYSIM_IPC_DIRECTORY"]=ipc.toStdString();
     // Keep frequently replaced volume pages off persistent storage where tmpfs is available.
     // The supervisor owns this generation's directory, including after a worker crash.
@@ -1342,10 +1919,10 @@ void SimulationService::admitStarts() {
     while(!startupQueue_.empty()){
         if(accounts_.size()>1) {
             std::map<std::string,size_t> live;
-            for(const auto& [id,run]:runs_) if(run->ticket) ++live[run->account];
+            for(const auto& [id,run]:runs_) if(run->ticket) ++live[run->creator];
             const auto eligible=std::find_if(startupQueue_.begin(),startupQueue_.end(),[&](const auto& id) {
                 const auto it=runs_.find(id);
-                return it==runs_.end() || live[it->second->account]<accountSlots_;
+                return it==runs_.end() || live[it->second->creator]<accountSlots_;
             });
             if(eligible==startupQueue_.end()) break;
             std::rotate(startupQueue_.begin(),eligible,std::next(eligible));
@@ -1404,6 +1981,25 @@ void SimulationService::admitStarts() {
     }
 }
 
+SimulationService::Json SimulationService::clusterStatus() const {
+    Json cluster={{"enabled",false}};
+    const auto socket=qEnvironmentVariable("VSGRAYSIM_MEASUREMENT_HUB");
+    if(!socket.isEmpty()){
+        cluster={{"enabled",true},{"online",false},{"nodes",Json::array()}};
+        const auto path=socket+".json";
+        const QFileInfo info(path);
+        if(info.isFile()&&info.size()<131072&&info.lastModified().msecsTo(QDateTime::currentDateTime())<4000){
+            QFile file(path);
+            if(file.open(QIODevice::ReadOnly)){
+                auto report=Json::parse(file.read(131072).toStdString(),nullptr,false);
+                if(report.is_object()&&report.contains("protocol")&&report["protocol"]==1&&report["nodes"].is_array())
+                    cluster=std::move(report);
+            }
+        }
+    }
+    return cluster;
+}
+
 SimulationService::Json SimulationService::schedulerStatus(const std::string& account) const {
     Json workers = Json::array();
     Json waiting = Json::array();
@@ -1423,21 +2019,7 @@ SimulationService::Json SimulationService::schedulerStatus(const std::string& ac
     auto used=scheduler_.nodeUsage();
     auto limit=scheduler_.limits().total;
     const auto& load=scheduler_.pressure();
-    Json cluster={{"enabled",false}};
-    const auto socket=qEnvironmentVariable("VSGRAYSIM_MEASUREMENT_HUB");
-    if(!socket.isEmpty()){
-        cluster={{"enabled",true},{"online",false},{"nodes",Json::array()}};
-        const auto path=socket+".json";
-        const QFileInfo info(path);
-        if(info.isFile()&&info.size()<131072&&info.lastModified().msecsTo(QDateTime::currentDateTime())<4000){
-            QFile file(path);
-            if(file.open(QIODevice::ReadOnly)){
-                auto report=Json::parse(file.read(131072).toStdString(),nullptr,false);
-                if(report.is_object()&&report.contains("protocol")&&report["protocol"]==1&&report["nodes"].is_array())
-                    cluster=std::move(report);
-            }
-        }
-    }
+    const auto cluster=clusterStatus();
     return {{"cluster",cluster},{"node", qEnvironmentVariable("VSGRAYSIM_NODE_ID","local").toStdString()}, {"max_world_workers", maxWorldWorkers_},{"account_world_limit",accountSlots_},
             {"renderers",account.empty()?workspace_->workerStatus():spaces_.at(account).workspace->workerStatus()},
             {"resources",{{"cpu_slots",limit.cpu},{"cpu_reserved",used.cpu},{"cpu_busy_pct",load.cpuBusy},
@@ -1446,6 +2028,82 @@ SimulationService::Json SimulationService::schedulerStatus(const std::string& ac
               {"gpu_free_mib",load.freeGpuMiB},{"gpu_busy_pct",load.gpuBusy},{"deferred_checks",scheduler_.deferred()},
               {"last_limit",scheduler_.reason()}}},
             {"max_concurrent_loads", maxConcurrentLoads_}, {"workers", std::move(workers)}, {"waiting", std::move(waiting)}};
+}
+
+// The service event loop owns world reservations, including loading and faulted worlds.
+SimulationService::Run* SimulationService::activeWorld(const std::string& scenario) const {
+    for(const auto& [_,r]:runs_)
+        if(r->scenario==scenario && r->status.value("state","")!="stopped")return r.get();
+    return nullptr;
+}
+
+SimulationService::Json SimulationService::lobbyRows(const std::string& account) const {
+    auto rows=Json::array();
+    for(const auto& [id,entry]:lobby_) {
+        Json item=Json::object();
+        for(const auto* field:{"scenario_id","name","project_id","published_revision_id","host_node","access","environment"})
+            if(entry.contains(field))item[field]=entry.at(field);
+        if(entry.contains("publisher")){
+            item.update(listing::summary(entry));
+            item["can_manage"]=entry.at("publisher")==account;
+        }
+        item["state"]="idle";
+        if(auto* r=activeWorld(id)) {
+            if(r->excluded.contains(account)){
+                if(item.value("can_manage",false)){
+                    item["restricted"]=true;
+                    item["state"]="restricted";
+                    rows.push_back(std::move(item));
+                }
+                continue;
+            }
+            item["state"]=r->phase();
+            item["members"]=r->seats.size()+1;
+            item["role"]=r->visible(account)?r->controlStatus(account).at("role"):Json("available");
+            item["tick"]=std::to_string(r->status.value("tick",uint64_t{}));
+            item["seconds"]=r->status.value("sim_time",0.);
+            if(r->status.contains("world_weather"))item["sample"]=r->status.at("world_weather");
+            if(r->visible(account)){
+                item["roster"]=roster(*r,account);
+                item["recovered"]=r->recovered;
+                item["durable"]=r->durable();
+                item["lifecycle"]=r->lifecycle();
+                if(account==r->account){
+                    item["recoverable"]=r->canRecover();
+                    for(auto k:{"recovery_tick","simulation_cycle_p95_ms","wall_interval_p95_ms","error"})
+                        if(r->status.contains(k))item[k]=r->status.at(k);
+                    // Publish a bounded summary. Detailed process paths, PIDs and consumer IDs stay in the manager.
+                    auto& compute=item["compute"]=Json::array();
+                    size_t total=0;
+                    if(r->status.contains("tasks"))for(const auto& task:r->status.at("tasks")){
+                        const auto key=task.value("id","");
+                        if(key!="world.time" && !key.starts_with("platform.") && !key.starts_with("equipment.") &&
+                           !key.starts_with("worker."))continue;
+                        if(++total>16)continue;
+                        Json row;
+                        for(auto k:{"id","name","backend","state","remote","node","published","published_per_s","p95_ms","type"})
+                            if(task.contains(k))row[k]=task.at(k);
+                        if(item["state"]=="fault"){row["state"]="fault";row["published_per_s"]=0.;}
+                        compute.push_back(std::move(row));
+                    }
+                    item["task_count"]=total;
+                }
+                item["run_id"]=r->id;
+                item["generation_id"]=r->generation;
+                for(const auto* field:{"platforms","equipment"})
+                    item[field]=r->status.contains(field)?r->status.at(field).size():0;
+                if(account!=r->account && r->seats.at(account)!=0){
+                    const auto seat=r->seats.at(account);
+                    item["platform_id"]=seat;
+                    if(r->status.contains("platforms"))
+                        if(auto* p=findId(r->status.at("platforms"),"platform_id",seat))
+                            item["platform_name"]=p->value("name","");
+                }
+            }
+        }
+        rows.push_back(std::move(item));
+    }
+    return rows;
 }
 
 SimulationService::Json SimulationService::monitorSnapshot(const std::string& account,bool brief) const {
@@ -1459,7 +2117,8 @@ SimulationService::Json SimulationService::monitorSnapshot(const std::string& ac
         for(const auto* field:{"state","initialized","error","single_step_complete_ms","checkpoint_ms"})
             if(status.contains(field)) summary[field]=status.at(field);
         summary["role"]=run->controlStatus(account).at("role");
-        if(!brief)for(const auto* field:{"tasks","process_pool","measurement_pipeline","worker_tick_p95_ms","simulation_cycle_p95_ms",
+        run->labelWorld(summary);
+        if(!brief)for(const auto* field:{"tasks","process_pool","measurement_pipeline","time_alignment","persistence_error","worker_tick_p95_ms","simulation_cycle_p95_ms",
                 "wall_interval_p95_ms","telemetry_window_s","pacing_policy"})
             if(status.contains(field)) summary[field]=status.at(field);
         if(!brief&&run->lastAck.is_object())summary["last_ack"]=run->lastAck;
@@ -1467,9 +2126,9 @@ SimulationService::Json SimulationService::monitorSnapshot(const std::string& ac
             summary.erase("error");
             summary.erase("layout_snapshot_id");
         }
-        summary["recoverable"]=account==run->account && run->startArguments.isEmpty() && run->pendingJob.empty() &&
-            !run->process.running() && QFileInfo::exists(run->checkpoint);
-        if (!run->startArguments.isEmpty()) summary["state"]="queued";
+        summary["recoverable"]=account==run->account && run->canRecover();
+        summary["state"]=run->phase();
+        summary["lifecycle"]=run->lifecycle();
         if (summary.value("state","")==std::string("stopped") || summary.value("state","")==std::string("fault")) {
             if (summary.contains("tasks")) for(auto& task:summary["tasks"]) {
                 task["state"]=summary["state"]; task["pid"]=0; task["published_per_s"]=0.;
@@ -1487,10 +2146,153 @@ SimulationService::Json SimulationService::monitorSnapshot(const std::string& ac
     auto scheduler=schedulerStatus(account);
     if(brief){
         for(auto key:{"workers","renderers","resources"})scheduler.erase(key);
+        const auto& load=scheduler_.pressure();
+        if(load.gpuBusy>=0)scheduler["gpu_busy_pct"]=load.gpuBusy;
+        if(load.deviceMiB)scheduler["gpu_free_mib"]=load.freeGpuMiB;
         if(scheduler["cluster"].contains("nodes"))
-            for(auto& node:scheduler["cluster"]["nodes"])node=Json{{"id",node.at("id")}};
+            for(auto& node:scheduler["cluster"]["nodes"]){
+                Json summary;
+                for(auto k:{"id","active","slots","gpu_pct","gpu_free_mib","heartbeat_ms","draining"})
+                    if(node.contains(k))summary[k]=node.at(k);
+                node=std::move(summary);
+            }
     }
-    return {{"account",account},{"runs",std::move(list)},{"scheduler",std::move(scheduler)}};
+    Json snapshot={{"account",account},{"runs",std::move(list)},{"scheduler",std::move(scheduler)}};
+    if(brief)snapshot["scenarios"]=lobbyRows(account);
+    return snapshot;
+}
+
+// Bounded, read-only projection shared by Qt and browser. Do not expose worker
+// paths, other accounts' jobs, process IDs or scheduling controls to observers.
+SimulationService::Json SimulationService::resourceSummary(const Run& r) const {
+    const auto& status=r.status;
+    const auto& load=scheduler_.pressure();
+    Json out={{"node",qEnvironmentVariable("VSGRAYSIM_NODE_ID","local").toStdString()},
+        {"tasks",status.contains("tasks")?status.at("tasks").size():0}};
+    if(status.contains("process_pool")&&status.at("process_pool").contains("workers")){
+        std::set<std::string> nodes;
+        for(const auto& worker:status.at("process_pool").at("workers"))
+            if(worker.value("remote",false)&&worker.value("pid",0)>0&&worker.contains("node"))nodes.insert(worker.at("node").get<std::string>());
+        out["remote_nodes"]=nodes;
+    }
+    if(load.gpuBusy>=0)out["gpu_busy_pct"]=load.gpuBusy;
+    if(load.cpuBusy>=0)out["cpu_busy_pct"]=load.cpuBusy;
+    if(status.contains("simulation_cycle_p95_ms"))out["cycle_p95_ms"]=status.at("simulation_cycle_p95_ms");
+    if(status.contains("measurement_pipeline")){
+        const auto& p=status.at("measurement_pipeline");
+        for(const auto* k:{"active_workers","pending"})if(p.contains(k))out[k]=p.at(k);
+    }
+    return out;
+}
+
+// Resource detail has the same authority boundary as the world. Work units
+// stay separate: summing render submissions, world ticks and products would
+// yield a rate that cannot be interpreted.
+SimulationService::Json SimulationService::resourceDetails(const Run& r) const {
+    const auto now=Clock::now();
+    const auto& status=r.status;
+    const auto state=status.value("state","");
+    if(r.metricsGeneration==r.generation&&r.metricsState==state&&now<r.metricsDeadline)
+        return r.metrics;
+    const auto local=qEnvironmentVariable("VSGRAYSIM_NODE_ID","local").toStdString();
+    const auto& load=scheduler_.pressure();
+    Json rows=Json::array(),devices=Json::array(),nodes=Json::array();
+    Json host={{"node",local},{"kind","node"},{"state","online"},{"local",true}};
+    if(load.gpuBusy>=0)host["gpu_pct"]=load.gpuBusy;
+    if(load.cpuBusy>=0)host["cpu_pct"]=load.cpuBusy;
+    if(load.availableMiB)host["available_mib"]=load.availableMiB;
+    if(load.deviceMiB)host["gpu_free_mib"]=load.freeGpuMiB;
+    nodes.push_back(std::move(host));
+    const auto cluster=clusterStatus();
+    if(cluster.contains("nodes"))for(const auto& item:cluster.at("nodes")){
+        if(!item.is_object()||!item.contains("id")||!item.at("id").is_string())continue;
+        Json row={{"node",item.at("id")},{"kind","node"},{"local",false},
+                  {"state",item.value("draining",false)?"draining":"online"}};
+        for(auto k:{"cpu_pct","gpu_pct","heartbeat_ms","slots","active","available_mib","gpu_free_mib"})
+            if(item.contains(k)&&item.at(k).is_number())row[k]=item.at(k);
+        nodes.push_back(std::move(row));
+    }
+    std::set<int> owners;
+    const auto path=r.directory+"/status.json";
+    if(!r.directory.isEmpty()){
+        workspace_->appendRunProcesses(path,rows,owners);
+        for(const auto& [_,space]:spaces_)if(space.workspace)
+            space.workspace->appendRunProcesses(path,rows,owners);
+    }
+    for(auto& row:rows){row["node"]=local;row["local"]=true;}
+    if(r.process.pid()>0&&status.contains("tasks"))for(const auto& task:status.at("tasks")){
+        const auto id=task.value("id","");
+        const bool world=id=="world.time",worker=id.starts_with("worker.");
+        if(!world&&!worker&&!id.starts_with("equipment."))continue;
+        const bool remote=task.value("remote",false);
+        const auto node=remote?task.value("node",""):local;
+        const auto kind=world?"world":worker?"measurement":"equipment";
+        Json row={{"id",id},{"node",node},{"kind",kind},{"local",!remote},
+                  {"state",task.value("state","")},{"unit",world?"step":"product"}};
+        if(task.value("pid",0)>0)row["pid"]=task.at("pid");
+        for(auto k:{"name","published","rss_mib","shared_batches","compute_samples","worker_slot",
+                    "device_uuid","active_queues_peak","graph_tasks","trace_strips","shared_refits","queue_submissions"})
+            if(task.contains(k))row[k]=task.at(k);
+        if(task.contains("published_per_s"))row["rate"]=task.at("published_per_s");
+        if(world){
+            if(status.contains("simulation_cycle_p95_ms"))row["p95_ms"]=status.at("simulation_cycle_p95_ms");
+            if(r.ticket){
+                row["cpu_pct"]=r.ticket->usage.cpuPercent;
+                row["rss_mib"]=r.ticket->usage.rss/1048576;
+            }
+        }else{
+            if(task.contains("compute_p95_ms"))row["p95_ms"]=task.at("compute_p95_ms");
+            if(worker&&task.contains("p95_ms"))row["rpc_p95_ms"]=task.at("p95_ms");
+        }
+        if(world||worker)rows.push_back(std::move(row));
+        else devices.push_back(std::move(row));
+    }
+    // Separate a remote agent from the host even when both have the same name.
+    for(const auto& row:rows){
+        if(row.at("node")==""||!row.contains("pid"))continue;
+        auto it=std::find_if(nodes.begin(),nodes.end(),[&](const auto& n){
+            return n.at("local")==row.at("local")&&n.at("node")==row.at("node");
+        });
+        if(it==nodes.end()){
+            nodes.push_back({{"node",row.at("node")},{"local",false},{"kind","node"},{"state","offline"}});
+            it=nodes.end()-1;
+        }
+        auto& n=*it;
+        n["processes"]=n.value("processes",0)+1;
+        if(row.at("kind")=="world"&&!n.contains("unit")){
+            n["unit"]="step";
+            for(auto key:{"p95_ms","rate"})if(row.contains(key))n[key]=row.at(key);
+        }
+        if(row.at("kind")!="measurement")continue;
+        if(n.value("unit","")=="step"){n.erase("rate");n.erase("p95_ms");}
+        n["unit"]="product";
+        if(row.contains("rate"))n["rate"]=n.value("rate",0.)+row.at("rate").get<double>();
+        if(row.contains("p95_ms"))n["p95_ms"]=std::max(n.value("p95_ms",0.),row.at("p95_ms").get<double>());
+    }
+    r.metricsGeneration=r.generation;
+    r.metricsState=state;
+    r.metricsDeadline=now+400ms;
+    r.metrics={{"nodes",std::move(nodes)},{"processes",std::move(rows)},{"devices",std::move(devices)},
+               {"cluster_enabled",cluster.value("enabled",false)},{"cluster_online",cluster.value("online",false)}};
+    return r.metrics;
+}
+
+SimulationService::Json SimulationService::directorStatus(Run& r,const std::string& account) const {
+    const auto& status=r.status;
+    Json state={{"run_id",r.id},{"generation_id",r.generation},{"project_id",r.project},
+        {"published_revision_id",r.publishedRevision},{"clock",{{"tick",std::to_string(status.value("tick",uint64_t{}))},
+        {"sim_time_s",status.value("sim_time",0.)},{"content_revision",std::to_string(status.value("content_revision",uint64_t{}))}}}};
+    r.labelWorld(state);
+    state["recoverable"]=r.account==account&&r.canRecover();
+    state["resource_summary"]=resourceSummary(r);
+    if(account==r.account)state["resource_details"]=resourceDetails(r);
+    state["clock"]["state_revision"]=std::to_string(status.value("state_revision",uint64_t{}));
+    for(auto field:{"platforms","prescribed_controls","equipment","initialized","state","error","radio_validation","local_cloud","world_weather","fixed_step_seconds"})
+        if(status.contains(field))state[field]=status.at(field);
+    if(status.contains("earth")&&status.at("earth").contains("geo_anchor"))
+        state["geo_anchor"]=status.at("earth").at("geo_anchor");
+    if(!r.startArguments.isEmpty())state["state"]="queued";
+    return r.forViewer(std::move(state),account);
 }
 
 void SimulationService::pushMonitors(){
@@ -1520,16 +2322,7 @@ void SimulationService::pushMonitors(){
             if(stream.control){
                 auto list=Json::array();
                 for(const auto& [_,r]:runs_)if(r->visible(account)){
-                    const auto& status=r->status;
-                    Json state={{"run_id",r->id},{"generation_id",r->generation},{"project_id",r->project},
-                        {"published_revision_id",r->publishedRevision},{"clock",{{"tick",std::to_string(status.value("tick",uint64_t{}))},
-                        {"sim_time_s",status.value("sim_time",0.)},{"content_revision",std::to_string(status.value("content_revision",uint64_t{}))}}}};
-                    for(auto field:{"platforms","prescribed_controls","equipment","initialized","state","error","radio_validation","local_cloud"})
-                        if(status.contains(field))state[field]=status.at(field);
-                    if(status.contains("earth")&&status.at("earth").contains("geo_anchor"))
-                        state["geo_anchor"]=status.at("earth").at("geo_anchor");
-                    if(!r->startArguments.isEmpty())state["state"]="queued";
-                    list.push_back(r->forViewer(std::move(state),account));
+                    list.push_back(directorStatus(*r,account));
                 }
                 snapshot={{"account",account},{"runs",std::move(list)}};
             }else snapshot=monitorSnapshot(account,stream.brief);
@@ -1633,6 +2426,7 @@ void SimulationService::refresh(Run& run) {
     }
     if (run.status.contains("recovery_checkpoint"))
         run.checkpoint = QString::fromStdString(run.status.at("recovery_checkpoint").get<std::string>());
+    persist(run);
     const bool workerExited = !run.process.running();
     if(workerExited)run.ticket.reset();
     else if(run.ticket)run.ticket->loading=!run.status.value("initialized",false);
@@ -1648,7 +2442,7 @@ void SimulationService::refresh(Run& run) {
     const bool acknowledged = startup ? run.status.value("initialized", false) :
         run.status.value("ack", uint64_t(0)) == run.seq;
     if (acknowledged) {
-        const auto error = startup ? std::string{} : run.status.value("command_error", std::string{});
+        const auto error = run.status.value("persistence_error",startup ? std::string{} : run.status.value("command_error", std::string{}));
         job["state"] = error.empty() ? "succeeded" : "failed";
         if (startup) job["phase"] = "worker_ready";
         job["applied_at"] = runStatus(run).at("clock");
@@ -1809,6 +2603,9 @@ const SimulationService::Lease& SimulationService::requireLease(const Run& run, 
 
 SimulationService::Json SimulationService::runStatus(const Run& run, bool native) const {
     auto out = run.status;
+    out["lifecycle"]=run.lifecycle();
+    out["resource_summary"]=resourceSummary(run);
+    run.labelWorld(out);
     out.update({{"node",qEnvironmentVariable("VSGRAYSIM_NODE_ID","local").toStdString()},{"account",run.account},{"run_id", run.id}, {"generation_id", run.generation}, {"project_id", run.project},
         {"published_revision_id", run.publishedRevision}, {"recovered", run.recovered},
         {"play_requested", out.value("run_requested", false)},
@@ -1831,6 +2628,7 @@ SimulationService::Json SimulationService::runStatus(const Run& run, bool native
     if (out.contains("earth") && out.at("earth").is_object() && out.at("earth").contains("geo_anchor"))
         out["geo_anchor"]=out.at("earth").at("geo_anchor");
     out.erase("earth");
+    out["durable"]=run.durable();
     out.erase("recovery_checkpoint");
     out.erase("source");
     out.erase("subscription_leases");

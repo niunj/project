@@ -1,0 +1,51 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_voxel_solid_hit.glsl"
+#define NATIVE_QUERY_SET 0
+#define NATIVE_QUERY_VIEW_BINDING 0
+#define NATIVE_QUERY_DIRECTORY_BINDING 1
+#define NATIVE_QUERY_CELLS_BINDING 2
+#include "native_voxel_query.glsl"
+#include "native_voxel_probe_data.glsl"
+#define NATIVE_VOXEL_REFLECTANCE_NO_TABLE
+#include "native_voxel_reflectance.glsl"
+#include "native_voxel_light_queries.glsl"
+
+layout(local_size_x=8,local_size_y=8) in;
+layout(std430,binding=3) readonly buffer PrimaryHits {NativePackedSolidHit hits[];} primary;
+layout(std430,binding=4) writeonly buffer SolidLightingField {
+    NativeVoxelProbe probes[nativeProbeCount];
+    uint visibility[];
+} field;
+
+layout(push_constant) uniform PaneRange {float reach;} sun;
+
+// A pane and the opaque receiver behind it have different light paths.
+// Cache transmittance alone. Colour, intensity and the BRDF stay live.
+void main() {
+    uvec2 p=gl_GlobalInvocationID.xy;
+    if(any(greaterThanEqual(p,view.frame.xy)))return;
+    uint pixels=view.frame.x*view.frame.y;
+    uint tile=2u*pixels+gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    if(tile<uint(primary.hits.length())&&(primary.hits[tile].surface&16u)==0u)return;
+    uint index=p.y*view.frame.x+p.x;
+    NativePackedSolidHit pane=primary.hits[2u*index+1u];
+    if(pane.instancePlusOne==0u)return;
+    vec2 uv=(vec2(p)+.5)*(1./vec2(view.frame.xy));
+    vec3 ray=nativeSolidCameraDirection(uv,view.inverseClip,view.eye.xyz);
+    vec3 point=fma(ray,vec3(pane.distance),view.eye.xyz);
+    vec3 normal=nativeDecodeSolidNormal(pane.geometricNormal);
+    if(dot(normal,view.eye.xyz-point)<0.)normal=-normal;
+    float size=view.instances[pane.instancePlusOne-1u].originCell.w;
+    uint plane=gl_WorkGroupID.z;
+    uint address=(5u+view.frame.w+plane)*pixels+index;
+    bool disk=distance(point,view.eye.xyz)<60.;
+    if(plane==0u) {
+        float vis=nativeVoxelSolarVisibility(point,normal,size,view.solarVisibility.xyz,
+            abs(view.solarVisibility.w),sun.reach,disk);
+        field.visibility[address]=floatBitsToUint(vis);
+    } else {
+        vec3 vis=nativeSolidPointVisibility(view.lights[plane-1u],point,normal,size,disk);
+        field.visibility[address]=nativePackPointVisibility(vis);
+    }
+}

@@ -2,9 +2,12 @@
 #include <rocky_env/SensorDevice.h>
 #include <VoxelGpuAllocator.h>
 #include <span>
+#include <vector>
+#include <functional>
 
 namespace rockyenv::sensor {
 
+namespace native {class SensorTaskTimer;}
 class SensorSubmission;
 class SensorReadback {
 public:
@@ -21,8 +24,11 @@ public:
         VkImageSubresourceRange range{};
         VkExtent3D extent{};
         VkFormat format{};
+        // Grow from completed staging bytes, avoiding a separate zero-fill.
+        std::vector<float>* rgba{};
     };
-    void copy(const SensorDevice&,SensorSubmission&,std::span<const Source>,uint64_t timeout);
+    void copy(const SensorDevice&,SensorSubmission&,std::span<const Source>,uint64_t timeout,
+              const std::function<void(VkCommandBuffer)>& executeAndWait={},const native::SensorTaskTimer* timer=nullptr);
 private:
     VkCommandBuffer begin(const SensorDevice&,VkDeviceSize);
     VkBuffer buffer() const {return buffer_;}

@@ -5,7 +5,7 @@ import {motionText, type Platform, type Run} from './run-data';
 const usesSeaInstruments=(p:Platform)=>!!(p.surface_motion||p.submersible_motion||
   [p.kind,p.category,p.model_id].some(key=>key&&['ship','boat','vessel','naval_vessel','NavalVessel','surface-vessel','survey-vessel','cg57','submersible','submarine','alvin','cc0-diesel-submarine'].includes(key)));
 const usesGroundInstruments=(p:Platform)=>[p.kind,p.category,p.model_id].some(key=>key&&
-  ['vehicle','tank','ground_vehicle','GroundVehicle','ground-vehicle','mercedes-amg-g63','m1a2'].includes(key));
+  ['person','vehicle','tank','ground_vehicle','GroundVehicle','ground-vehicle','mercedes-amg-g63','m1a2'].includes(key));
 const normalize=(n:number)=>((Math.round(n*10)%3600+3600)%3600)/10;
 const deg=Math.PI/180;
 function drawInstrument(canvas:HTMLCanvasElement,p:Platform,compass:boolean){
@@ -180,7 +180,7 @@ export function platformStation(client:BrowserSession, earth:EarthViewport) {
       return line;
     };
     const speedMps=platform.speed;
-    const velocity=field(sea?'对地航速':ground?'车速':'地速',ground?'km/h':'kt',
+    const velocity=field(sea?'对地航速':platform.kind==='person'?'步速':ground?'车速':'地速',ground?'km/h':'kt',
       speedMps==null?undefined:speedMps*(ground?3.6:3600/1852));
     velocity.title='平台 #'+platform.platform_id+' · speed · '+(speedMps==null?'未回传':speedMps.toFixed(4)+' m/s');
     const course=field('航迹角','°',platform.course_deg==null?undefined:normalize(platform.course_deg));

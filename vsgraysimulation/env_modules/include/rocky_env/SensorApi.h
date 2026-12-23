@@ -83,6 +83,16 @@ struct EnvRequest {
     double hours_utc = 4.0;        ///< UTC 时刻 (h, 驱动昼夜)
 };
 
+struct ApertureMedium {
+    bool enabled=false, ocean=false;
+    float airK=293.15f, base=0, top=0, density=0, windX=0, windZ=0, speed=0;
+    float pixelAngle=0, seaWind=0;
+    std::array<float,16> sceneToCloud{};
+    std::vector<std::array<float,16>> clouds;
+    unsigned waves=0, wakes=0;
+    std::array<std::array<float,6>,16> harmonics{};
+    std::array<std::array<float,8>,24> wakePackets{};
+};
 struct EnvAnswer {
     double sigma_per_km = 0.0;     ///< 波段消光系数 (1/km)
     double sky_radiance = 0.0;     ///< 天空背景辐亮度 (W/m²/sr)
@@ -109,6 +119,7 @@ struct EnvAnswer {
     // Header (active, datum height, temperature K, reserved), then 6 altitudes x
     // 8 ranges of (optical depth, thermal source fraction) in the band UBO.
     std::array<float,100> spectral_path{};
+    ApertureMedium medium{};
     /// 沿路径透过率 τ(R) = exp(-σ·R_km)
     static double transmittance(double sigma_per_km, double range_m);
 };

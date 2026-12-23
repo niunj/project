@@ -12,8 +12,12 @@ namespace vsgraysim {
 // checkpoint decodes existing geometry; this consumer never advances physics.
 class VoxelSceneReadView {
 public:
+    using Projection=earth::VoxelSceneSnapshotPtr (*)(earth::VoxelLiveArchiveReader&,
+        const nlohmann::json&,const std::string&,earth::VoxelSceneSnapshotPtr);
+    explicit VoxelSceneReadView(Projection projection=nullptr):projection_(projection){}
     earth::VoxelSceneSnapshotPtr update(const nlohmann::json& descriptor);
 private:
+    Projection projection_;
     std::shared_ptr<const render::PublishedCloudVolume> cloud_;
     std::string archivePath_;
     earth::VoxelSceneSnapshotPtr geometry_;

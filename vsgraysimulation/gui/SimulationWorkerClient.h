@@ -17,8 +17,11 @@ public:
     explicit SimulationWorkerClient(QObject* parent=nullptr);
     ~SimulationWorkerClient() override;
     void start(const QString& project,bool recover=false);
+    void connectDirector(const QUrl&,const QString& run,const QString& node);
+    bool director() const {return director_;}
+    void setWeather(const std::string& revision,const nlohmann::json& args);
     void connectService(const QUrl&, const QString& run);
-    void connectEquipmentControls(const QUrl&,const QString& run,const QString& generation);
+    void connectEquipmentControls(const QUrl&,const QString& run,const QString& generation,uint32_t id);
     void sendStationSettings(bool equipment,uint32_t id,const nlohmann::json& args);
     void setAcquisition(uint32_t equipment,const QString& mode);
     void connectPlatformControls(const QUrl&, const QString& run, const QString& generation);
@@ -46,7 +49,10 @@ private:
     QString runPath(const QString& tail = {}) const;
     QNetworkAccessManager network_;
     QUrl serviceUrl_;
-    bool equipmentStation_=false;
+    friend class SimulationDirectorWindow;
+    bool director_=false;
+    QString directorNode_;
+    uint32_t equipmentStation_=0;
     QString pinnedGeneration_;
     QString serviceRun_, serviceClient_, serviceGeneration_, serviceJob_;
     std::map<std::pair<QString, uint32_t>, QString> serviceLeases_;

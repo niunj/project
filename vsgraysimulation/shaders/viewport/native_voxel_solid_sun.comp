@@ -19,7 +19,31 @@ layout(std430,set=0,binding=4) writeonly buffer SolidLightingField {
     uint visibility[];
 } field;
 
-layout(push_constant) uniform SunRange {float reach; float diskRange;} sun;
+layout(std430,set=0,binding=6) readonly buffer OldReceivers {uint words[];} oldField;
+layout(std430,set=0,binding=7) writeonly buffer NewReceivers {uint words[];} newField;
+layout(push_constant) uniform SunRange {
+    float reach; float diskRange; uint stride; uint valid; mat4 previousClip;
+} sun;
+
+// RGB10 is visibility, not radiance. Re-light on every frame. Never move
+// a cached receiver along with successive reprojections (shadow dragging).
+bool lookupReceiver(vec3 point,uint face,uint cell,uint instance,float size,uint mask,
+                    out uint address,out vec3 anchor) {
+    if(sun.valid==0u)return false;
+    vec4 clip=sun.previousClip*vec4(point,1.);
+    if(clip.w<=0.||clip.z<0.||clip.z>clip.w)return false;
+    vec2 uv=.5+.5*clip.xy/clip.w;
+    if(any(lessThan(uv,vec2(0)))||any(greaterThanEqual(uv,vec2(1))))return false;
+    uvec2 p=min(uvec2(uv*vec2(view.frame.xy)),view.frame.xy-1u);
+    address=(p.y*view.frame.x+p.x)*sun.stride;
+    if(oldField.words[address]!=instance||oldField.words[address+1u]!=cell||
+       oldField.words[address+2u]!=face||((oldField.words[address+4u]>>16u)&mask)!=mask)return false;
+    uint xy=oldField.words[address+3u],z=oldField.words[address+4u];
+    anchor=vec3(ivec3(xy<<16u,xy,z<<16u)>>16)/4096.;
+    vec3 delta=(point-view.instances[(instance&0x7fffffffu)-1u].pose[3].xyz)-anchor;
+    float limit=min(.0015,size*.12);
+    return dot(delta,delta)<=limit*limit;
+}
 
 NativePackedSolidHit solidHitAt(ivec2 pixel,int pitch) {
     return primary.hits[nativeSolidPrimaryHitIndex(uint(pixel.y*pitch+pixel.x))];
@@ -35,6 +59,8 @@ void main() {
     // Resolve only reads full-rate visibility on occupied pixels. Half-rate
     // filtering reads neighbouring samples too: publish a zero witness but
     // avoid fetching a 40-byte hit for each empty sample.
+    uint dst=(pixel.y*view.frame.x+pixel.x)*sun.stride;
+    if(sun.stride!=0u)newField.words[dst]=0u;
     uint offset=nativeSolidPrimaryHitIndex(view.frame.x*view.frame.y);
     uint group=(pixel.y/8u)*((view.frame.x+7u)/8u)+pixel.x/8u;
     if(offset+group<uint(primary.hits.length())&&(primary.hits[offset+group].surface&1u)==0u) {
@@ -63,12 +89,36 @@ void main() {
             // frustum and depth interval. Never read a culled light's slot.
             uint mask=(1u<<view.frame.w)-1u;
             if(offset+group<uint(primary.hits.length()))mask&=primary.hits[offset+group].cellIndex;
+            uint old=0u;
+            bool reuse=false;
+            // Signed 16-bit world offsets relative to the instance translation.
+            // Outside this 16 m window or below quantization precision, retrace.
+            vec3 local=point-view.instances[instance].pose[3].xyz;
+            bool record=sun.stride!=0u&&mask!=0u&&size>=.002&&all(lessThan(abs(local),vec3(7.999)));
+            if(record) {
+                uint identity=hit.instancePlusOne|(hit.distance<60.?0x80000000u:0u);
+                uint face=nativeEncodeSolidNormal(normal);
+                vec3 anchor;
+                reuse=lookupReceiver(point,face,hit.cellIndex,identity,size,mask,old,anchor);
+                if(!reuse)anchor=local;
+                newField.words[dst]=identity;
+                newField.words[dst+1u]=hit.cellIndex;
+                newField.words[dst+2u]=face;
+                uvec3 p=uvec3(ivec3(round(anchor*4096.)))&65535u;
+                newField.words[dst+3u]=p.x|(p.y<<16u);
+                newField.words[dst+4u]=p.z|(mask<<16u);
+            }
             while(mask!=0u) {
                 uint lamp=uint(findLSB(mask));
                 mask&=mask-1u;
-                vec3 v=nativeSolidPointVisibility(view.lights[lamp],point,normal,size,hit.distance<60.);
-                uvec3 q=uvec3(round(clamp(v,0.,1.)*1023.));
-                field.visibility[(5u+lamp)*pixels+pixel.y*view.frame.x+pixel.x]=q.x|(q.y<<10u)|(q.z<<20u);
+                uint rgb;
+                if(reuse)rgb=oldField.words[old+5u+lamp];
+                else {
+                    vec3 v=nativeSolidPointVisibility(view.lights[lamp],point,normal,size,hit.distance<60.);
+                    rgb=nativePackPointVisibility(v);
+                }
+                if(record)newField.words[dst+5u+lamp]=rgb;
+                field.visibility[(5u+lamp)*pixels+pixel.y*view.frame.x+pixel.x]=rgb;
             }
         }
         if(full&&view.instances[instance].flags.y==0u&&field.visibility.length()/5u>=pixels) {

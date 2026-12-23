@@ -1,0 +1,29 @@
+.fleet-heading,#worlds .host,#worlds footer { display:flex;align-items:center;gap:12px;flex-wrap:wrap }
+.fleet-heading { color:#a6bed6;font-size:14px;margin:4px 0 13px }
+.fleet-heading h2 { margin:0 auto 0 0;color:#f2f7ff }
+#worlds { display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,365px),1fr));gap:16px }
+#worlds article { padding:19px 22px 17px;border-radius:14px;border:1px solid #365570;background:#112339;overflow-wrap:anywhere }
+#worlds article.clear { background:linear-gradient(115deg,#112839,#163753 88%);border-top:2px solid #e7c487 }
+#worlds article.rain { background:linear-gradient(115deg,#14243c,#283953 88%);border-top:2px solid #8eafed }
+#worlds h3 { font-size:23px;letter-spacing:.02em;margin:12px 0 4px }
+#worlds .host {justify-content:space-between;font-size:13px;color:#afc6df }
+#worlds strong { color:#92e2d1 }
+#worlds p { margin:0 0 11px;color:#c4d8eb }
+#worlds time { display:block;color:#a5caed;font-size:14px;margin-top:5px }
+#worlds footer { margin-top:14px;padding-top:12px;border-top:1px solid #a1c7ed30;min-height:46px }
+#worlds a { padding:3px 12px 3px 0;color:#b4f3ec }
+#worlds button { font-size:14px;padding:6px 14px;border-color:#61839f;background:#173348 }
+#worlds a + button { margin-left:auto;background:transparent }
+#lobby-message { padding:8px 0;min-height:23px;color:#a8c6df;font-size:14px }
+#coordination:not([hidden]) {display:grid;grid-template-columns:minmax(310px,2fr) minmax(0,3fr);gap:24px;margin-bottom:22px}
+#worlds button[aria-expanded=true] {background:#7ddcca;color:#10263b}
+#seat-board h3 {margin:0 0 12px}
+#seat-board>div {display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 0;border-top:1px solid #345066;overflow-wrap:anywhere}
+#seat-board>div>div {flex:1;min-width:145px}
+#coordination small {display:block;color:#a4c0d6}
+#seat-board button {font-size:14px;padding:5px 10px}
+#seat-board button[data-action=approve],#seat-board button[data-action=accept] {color:#8ce7d6}
+#workload p {margin:0 0 10px}
+#workload td,#workload th {padding:6px 9px;font-size:13px}
+#workload td:first-child {max-width:225px;white-space:normal}
+@media(max-width:960px){#coordination:not([hidden]){grid-template-columns:minmax(0,1fr)}}

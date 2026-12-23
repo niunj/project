@@ -115,8 +115,9 @@ function show(data:Snapshot) {
   element('node').textContent = (data.account || '本地单用户') + '  /  世界节点 ' + data.scheduler.node + fleet;
   element('node').title=cluster?.nodes?.map(v=>v.id+' · '+v.active+'/'+v.slots+' · 心跳 '+v.heartbeat_ms+' ms').join('\n') || '';
   element('logout').hidden = !data.account;
-  current = data.runs.find(r => r.run_id === selected) || data.runs[0];
-  selected = current?.run_id || '';
+  // Losing a host seat must never retarget the next clock command to a private run.
+  current = selected ? data.runs.find(r => r.run_id === selected) : data.runs[0];
+  if(current)selected=current.run_id;
   diagnostics(data);
   history.replaceState(null, '', runUrl('/manager', selected));
   element<HTMLAnchorElement>('display').href = runUrl('/display', selected);
@@ -127,16 +128,16 @@ function show(data:Snapshot) {
   runs.dataset.key=signature;
   runs.replaceChildren(...data.runs.map(r => {
     const b = document.createElement('button');
-    b.textContent = r.project_id + ' · ' + r.run_id + ' / ' + (names[r.state] || r.state);
+    b.textContent = (r.scenario_name||r.project_id) + ' · ' + r.run_id + ' / ' + (names[r.state] || r.state);
     b.setAttribute('aria-current',String(r.run_id === selected));
     b.onclick = () => { selected = r.run_id; feedback.textContent=''; if(latest)show(latest); };
     b.disabled = busy;
     return b;
   }));
-  if (!current) runs.textContent = '请先在场景设计或仿真主控中启动场景。';
+  if (!data.runs.length) runs.textContent = '请先在场景设计或仿真主控中启动场景。';
   }
   const r = current;
-  element('title').textContent = r ? r.project_id + ' / ' + r.run_id + ' · ' + (names[r.state] || r.state) : '暂无仿真实例';
+  element('title').textContent = r ? (r.scenario_name||r.project_id) + ' / ' + r.run_id + ' · ' + (names[r.state] || r.state) : selected ? '实例已关闭或主控已交接，请重新选择' : '暂无仿真实例';
   const devices=r?.tasks?.filter(t=>t.policy&&t.equipment_id)||[];
   element('equipment-actions').hidden=!data.account||!devices.length;
   const options=devices.map(t=>[String(t.equipment_id),t.name||t.id]);

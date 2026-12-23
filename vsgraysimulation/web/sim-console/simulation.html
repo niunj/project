@@ -13,7 +13,7 @@
   <div id="earth-message" class="glass earth-message" role="status">正在准备三维视口</div>
 
   <header class="glass topbar">
-    <div class="brand"><span class="brand-mark" aria-hidden="true">V</span><div><strong>VSG 仿真主控</strong><small>运行会话与在线装备</small></div></div>
+    <div class="brand"><span class="brand-mark" aria-hidden="true">V</span><div><strong>VSG 仿真主控</strong><small>全局观察 · 世界控制</small></div></div>
     <nav aria-label="应用入口">
       <a href="/workspace">工作空间</a>
       <a id="tab-design" href="/design">场景设计</a>
@@ -47,6 +47,35 @@
       </section>
     </aside>
     <aside class="glass dock dock-right" id="detail" hidden>
+      <section class="panel-section" id="world-environment">
+        <div class="section-title"><h2>世界环境</h2><span id="director-role"></span></div>
+        <output id="weather-sample"></output>
+        <form id="weather-edit" hidden>
+          <label>天气<select id="weather-preset">
+            <option value="">保持当前天气</option><option value="clear">晴天</option><option value="cloudy">多云</option>
+            <option value="overcast">阴天</option><option value="fog">雾</option>
+            <option value="light_rain">小雨</option><option value="rain">中雨</option><option value="heavy_rain">大雨</option>
+            <option value="thunderstorm">雷雨</option><option value="light_snow">小雪</option>
+            <option value="snow">中雪</option><option value="heavy_snow">大雪</option>
+          </select></label>
+          <div class="utc-picker" role="group" aria-label="指定 UTC 时刻">
+            <span>UTC 时刻（24 小时制）</span>
+            <select id="utc-time" aria-label="UTC 时"><option value="">保持</option></select>
+            <select id="utc-minute" aria-label="UTC 分" disabled></select>
+            <select id="utc-second" aria-label="UTC 秒" disabled></select>
+          </div>
+          <div class="weather-values">
+            <label>气温 °C<input id="air-temp" type="number" step="0.1" min="-80" max="60" placeholder="随预设"></label>
+            <label>过渡时间 s<input id="weather-duration" type="number" min="0" max="3600" step="0.1" value="0" required></label>
+          </div>
+          <button id="apply-weather" type="submit" class="primary">应用到整个世界</button>
+        </form>
+      </section>
+      <section class="panel-section">
+        <div class="section-title"><h2>计算资源</h2><a id="director-manager" href="/manager">任务管理 ↗</a></div>
+        <output id="director-resources"></output>
+        <button id="compute-open" hidden>节点、进程与装备明细</button>
+      </section>
       <section class="panel-section">
         <h2>平台状态</h2>
         <div id="platforms" class="rows"></div>
@@ -102,5 +131,11 @@
     <span id="render-status" aria-live="off">等待 Vulkan 帧</span>
     <span>拖动旋转 · Shift 拖动平移 · 滚轮缩放</span>
   </footer>
+  <dialog id="compute-detail" aria-labelledby="compute-title">
+    <div class="section-title"><h2 id="compute-title">实例计算资源　<span id="compute-cluster"></span></h2><input type="button" id="compute-close" value="关闭"></div>
+    <div class="compute-scroll"><table><thead><tr><th>对象</th><th>节点 / PID</th><th>状态</th><th>P95 (ms)</th><th>吞吐量</th><th>资源与计时</th></tr></thead>
+    <tbody id="compute-rows"></tbody></table></div>
+    <p>节点显示最慢装备进程 P95 和总产出，无装备时显示世界推演。共享批次耗时不可相加，未采样项显示为 —。</p>
+  </dialog>
 </body>
 </html>

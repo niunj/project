@@ -60,6 +60,16 @@ VoxelDeviceContext::VoxelDeviceContext(std::shared_ptr<VulkanInstance> instance,
         vkGetDeviceQueue(vk(),a.transfer,0,&transfer);
     if(a.present!=VK_QUEUE_FAMILY_IGNORED)vkGetDeviceQueue(vk(),a.present,0,&present);
 }
+VkResult VoxelDeviceContext::submitLane(uint32_t lane,const VkSubmitInfo& info,VkFence fence) {
+    if(lane>=queueCount())return VK_ERROR_FEATURE_NOT_PRESENT;
+    if(!lane)return submit(info,fence);
+    VkQueue queue{};
+    vkGetDeviceQueue(vk(),owner->adapter.graphics,lane,&queue);
+    // Keep device-idle and external users synchronized. This lock covers only
+    // vkQueueSubmit, never the execution of the work on the GPU.
+    std::lock_guard guard(*lock);
+    return vkQueueSubmit(queue,1,&info,fence);
+}
 VkResult VoxelDeviceContext::submit(const VkSubmitInfo& info,VkFence fence) {
     std::lock_guard guard(*lock);
     return vkQueueSubmit(graphics,1,&info,fence);

@@ -40,7 +40,10 @@ struct NativeDisplaySelection;
 struct NativeVoxelFrame {
     uint32_t cachedModelTiles=0; // subset of solidTileClasses[1]
     uint64_t materialFitBytes=0;
-    uint64_t pointVisibilityBytes=0;
+    uint32_t glassTilesSubmitted=0,visibleMaterialGroups=0;
+    uint64_t receiverHistoryBytes=0;
+    bool receiverHistoryEligible=false;
+    uint64_t pointVisibilityBytes=0,glassVisibilityBytes=0;
     bool pointVisibilityReused=false;
     uint32_t surfaceTileCapacity=0,solidTilesSubmitted=0,oceanTilesSubmitted=0,oceanWorkgroups=0;
     std::array<uint32_t,3> solidTileClasses{}; // terrain, model, mixed
@@ -49,7 +52,7 @@ struct NativeVoxelFrame {
     uint32_t waterGpuSteps=0,waterShoal=0,waterHulls=0,waterTrailSegments=0,waterSprays=0,waterZones=0;
     bool oceanIndirect=false,oceanCompute=false,oceanHistoryEligible=false; // actual acceptance is per-pixel
     bool materialFitReused=false;
-    VkExtent2D extent{};
+    VkExtent2D extent{}, renderExtent{}; // delivered pixels and internal shading grid
     uint64_t serial = 0, revision = 0, contentRevision = 0, tick = 0;
     uint32_t draws = 0, uploadedGeometryPages = 0, uploadedTexturePages = 0;
     uint32_t retiredGeometryPages = 0, retiredTexturePages = 0;
@@ -191,6 +194,7 @@ public:
     struct DisplayWorker { VkExtent2D presentationExtent{}; };
     NativeVoxelRenderer(VkExtent2D,DisplayWorker);
     NativeVoxelRenderer(VkExtent2D,float expectedExposure);
+    NativeVoxelRenderer(VkExtent2D renderExtent,float expectedExposure,VkExtent2D outputExtent);
     NativeVoxelRenderer(VkExtent2D initialRenderExtent,std::shared_ptr<VulkanInstance>,
         std::shared_ptr<VulkanSurface>);
     NativeVoxelRenderer(VkExtent2D initialRenderExtent,std::shared_ptr<VulkanInstance>,
@@ -232,7 +236,7 @@ public:
     // Wait for the FIFO head only. Timeout leaves its frame and lease intact.
     std::optional<NativeVoxelFrame> collectFor(uint64_t timeoutNs);
     NativeVoxelPresentResult present(const NativeVoxelScene&,const NativeVoxelView&,VkExtent2D windowExtent,
-        uint64_t acquireTimeoutNs=0,bool sampleGpu=false);
+        uint64_t acquireTimeoutNs=0,bool sampleGpu=false,bool latestOnly=false);
     void replaceSurface(std::shared_ptr<VulkanSurface>);
     void setOverlayFactory(NativeOverlayFactory);
     void setPresentationCallbacks(void* context,NativeVoxelPresentCallback before,NativeVoxelPresentCallback after);
@@ -240,6 +244,9 @@ public:
     void resetHistory();
     // Ordered offscreen views share device pages, never temporal inputs.
     // Switch after submission. Release only after collecting all frames.
+    // Call before display submission. False means that the owner must
+    // collect outstanding frames before changing the shared shading grid.
+    bool trySetInteraction(const NativeVoxelView&,bool moving);
     void selectView(uint64_t key);
     void releaseView(uint64_t key);
     uint64_t terrainImageryBudgetBytes() const;

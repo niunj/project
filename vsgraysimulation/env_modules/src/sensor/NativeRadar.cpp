@@ -43,7 +43,7 @@ void fftRef(std::vector<std::complex<double>>& a, bool inverse) {
 }
 }
 Radar::Radar(Trace& t,const RadarChainParams& settings):trace(t),config(settings),
-    paramsBuffer(t.scene.context.host,(kMaxAnt*8+16)*4,true,true) {
+    paramsBuffer(t.scene.context.host,(kMaxAnt*12+16)*4,true,true) {
     auto host=t.scene.context.host;
     config.sample_rate_hz=RadarSampling::make(config.bandwidth_hz,config.sample_rate_hz).rate_hz;
     if (!std::isfinite(config.transmit_power_w) || config.transmit_power_w<0 ||
@@ -267,13 +267,21 @@ Radar::Radar(Trace& t,const RadarChainParams& settings):trace(t),config(settings
     step(resolve,"radar_product.comp",{buf("rdInfo").bind(0), buf("prodInfo").bind(1), buf("gmaxInfo").bind(2)},
             {nGroupsProd, 1, 1}, prodPush2);
     clear=[ops=std::move(reset)](auto cb){for(auto& op:ops)op(cb);};
-    pulse=[this,ops=std::move(acquire)](auto cb){trace.record(cb);for(auto& op:ops)op(cb);};
+    acquireOnly=[ops=std::move(acquire)](auto cb){for(auto& op:ops)op(cb);};
+    pulse=[this](auto cb){trace.record(cb);acquireOnly(cb);};
     process=[ops=std::move(resolve)](auto cb){for(auto& op:ops)op(cb);};
 }
 void Radar::selectPulse(int pulse) {
     if(pulse < -1||pulse>=int(config.cpi_pulses))throw std::invalid_argument("radar pulse outside CPI");
     paramsBuffer.mapped<float>()[kMaxAnt*8+11]=float(pulse+1);
     reduce.w=kEchoSeg|(uint32_t(pulse+1)<<16);
+}
+void Radar::setPulseWeather(uint32_t i,const PulseWeather& w) {
+    if(i>=kMaxAnt)throw std::out_of_range("invalid weather pulse");
+    auto* f=paramsBuffer.mapped<float>();
+    auto* p=f+kMaxAnt*8+16+i*4;
+    p[0]=w.startM;p[1]=w.endM;p[2]=w.dbKm;p[3]=w.rmsAtOneM;
+    f[kMaxAnt*4+i*4+3]=w.phase;
 }
 void Radar::setPulses(const std::vector<glm::dvec3>& antPos, bool enable,
                            const std::vector<glm::dvec3>& beamDirs, float beam_width_rad, uint32_t receiver_seed) {
@@ -290,7 +298,7 @@ void Radar::setPulses(const std::vector<glm::dvec3>& antPos, bool enable,
     for (uint32_t i = 0; i < nb; ++i) {
         const glm::dvec3 d = glm::normalize(beamDirs[i]);
         float* b = f + kMaxAnt * 4 + i * 4;
-        b[0] = float(d.x); b[1] = float(d.y); b[2] = float(d.z); b[3] = 0.0f;
+        b[0] = float(d.x); b[1] = float(d.y); b[2] = float(d.z); b[3] = 0.0f;setPulseWeather(i,{});
     }
     f[kMaxAnt * 8 + 6] = enable ? 1.0f : 0.0f;
     const double width = beam_width_rad > 0.0f ? beam_width_rad : config.beam_width_rad;

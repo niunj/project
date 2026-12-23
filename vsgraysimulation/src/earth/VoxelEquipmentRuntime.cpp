@@ -1,3 +1,4 @@
+#include "PulseWeather.h"
 #include <vsgraysim/earth/VoxelEquipmentRuntime.h>
 #include <vsgraysim/model_packages/stations/SensorSettings.h>
 #include <vsgraysim/earth/VoxelOcean.h>
@@ -486,8 +487,14 @@ void VoxelEquipmentRuntime::advanceMeasurements(){
     auto find=[&](uint32_t id)->const VoxelEquipmentSpec&{for(const auto& s:config_.equipment)if(s.sensor.id==id)return s;throw std::logic_error("unknown product equipment id");};
     auto aperture=[&](uint32_t id,double t){
         const auto& spec=find(id);
-        if(spec.mountObject.empty()&&!spec.scan&&spec.referenceObject.empty())return spec.aperture;
-        return voxelEquipmentAperture(spec,*scene_.sample(t));
+        const auto snapshot=scene_.sample(t);
+        auto view=spec.mountObject.empty()&&!spec.scan&&spec.referenceObject.empty()?
+            spec.aperture:voxelEquipmentAperture(spec,*snapshot);
+        if(spec.sensor.radar){
+            const auto velocity=spec.mountObject.empty()?glm::dvec3(0.):snapshot->objects.at(spec.mountObject).velocity;
+            view.precipitation=pulseWeather(*snapshot,*spec.sensor.radar,view,t,velocity);
+        }
+        return view;
     };
     auto environment=[&](uint32_t id,double t,const BandSpec& band) {
         return sampleEquipmentAtmosphere(*scene_.sample(t),aperture(id,t).position,t,config_.visibilityM,band);

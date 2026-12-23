@@ -128,3 +128,7 @@ body:not(.device-mode) #readings,body:not(.device-mode) #image-tools,.device-mod
  #drive-instruments small {font-size:10px;display:block;margin:0}
 }
 #pixel-probe {position:absolute;bottom:10px;left:10px;padding:6px 10px;border-radius:5px;pointer-events:none;background:#05111ede;color:#b5f0df;font:12px ui-monospace,monospace}
+
+.instrument-window .station-home,.instrument-window .station-modes,.instrument-window #display-run,
+.instrument-window #display-binding,.instrument-window #open-simulation { display:none }
+#instrument-host { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--accent) }

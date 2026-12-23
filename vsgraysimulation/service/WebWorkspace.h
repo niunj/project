@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 
 namespace vsgraysim::service {
 class ModelLibrary;
@@ -26,7 +27,10 @@ public:
     };
 
     WebWorkspace(QString projectRoot, QString scratch, const ModelLibrary&, scheduling::ResourceScheduler&, QString account = {});
+    // Only the same service event loop may share owners for a live world.
+    void shareRunRenderers(WebWorkspace& root){runRenderers_=root.runRenderers_;}
     Json workerStatus() const;
+    void appendRunProcesses(const QString& statusPath,Json& rows,std::set<int>& owners) const;
     ~WebWorkspace();
 
     bool available() const;
@@ -44,13 +48,18 @@ public:
     Json publications(const QString& topic, const std::string& project, const std::string& revision) const;
     Json publishedLayout(const QString& topic, const std::string& project, const std::string& revision,
                          const std::string& snapshotId) const;
+    Json publicationPayload(const std::string& project, const std::string& revision, const std::string& id) const;
+    Json checkedPayload(const QString& topic, const std::string& project, const std::string& revision,
+                        const std::string& id, const Json& payload) const;
     Json previewDeployment(Json layout, const Json& plan) const;
     Json deployment(const Json& layout) const;
     Json bindModel(const QString& topic, const std::string& project, const std::string& revision, const Json&, const std::string& author);
     Json open(const std::string& owner, const QString& topic, const QString& statusPath,
               const Json& camera, const Json& positions, const Json& model = nullptr,
               const Json& bindings = Json::object(), const Json& deployment = nullptr, const Json& sharedLayout = nullptr,
-              bool measurement = false, bool video = false);
+              bool measurement = false, bool video = false, bool rtcOnly = false);
+    Json rtc(const std::string& owner,const std::string& id,const Json& offer=nullptr,
+             std::function<QByteArray(Frame)> pack={});
     void camera(const std::string& owner, const std::string& id, const Json&);
     Frame frame(const std::string& owner, const std::string& id, const QByteArray& after);
     void close(const std::string& owner);
@@ -59,6 +68,8 @@ public:
 
 private:
     struct View;
+    struct RunRenderers;
+    std::shared_ptr<RunRenderers> runRenderers_;
     View& view(const std::string& owner, const std::string& id);
     void write(View&);
     void restart(View&);

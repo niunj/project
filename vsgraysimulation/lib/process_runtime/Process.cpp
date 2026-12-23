@@ -21,11 +21,12 @@ struct Actions {
     Actions(){checked(posix_spawn_file_actions_init(&data));}
     ~Actions(){posix_spawn_file_actions_destroy(&data);}
 };
+constexpr int maxPassedFds=32;  // heartbeat pair and five descriptors per camera for six views
 struct Descriptors {
     std::vector<int> all;
     ~Descriptors(){for(int fd:all)if(fd>=0)::close(fd);}
     int save(int fd) {
-        int copy=fcntl(fd,F_DUPFD_CLOEXEC,32);
+        int copy=fcntl(fd,F_DUPFD_CLOEXEC,3+maxPassedFds);
         if(copy<0)checked(errno);
         all.push_back(copy);
         return copy;
@@ -35,7 +36,7 @@ struct Descriptors {
 Child::~Child(){stop(0);}
 void Child::start(const Launch& spec) {
     if(running())throw std::logic_error("worker already running");
-    if(spec.executable.empty()||spec.pass.size()>24)throw std::invalid_argument("invalid worker spec");
+    if(spec.executable.empty()||spec.pass.size()>maxPassedFds)throw std::invalid_argument("invalid worker spec");
     const bool reserve=spec.cost.cpu||spec.cost.ramMiB||spec.cost.gpuMiB;
     auto lease=reserve?NodeBudget(NodeBudget::hostCapacity()).reserve(spec.cost):nullptr;
     if(reserve&&!lease)throw std::system_error(EBUSY,std::generic_category(),"worker resource limit");

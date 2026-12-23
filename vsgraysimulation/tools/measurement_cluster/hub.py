@@ -13,8 +13,9 @@ import socketserver
 import struct
 import sys
 import threading
+import tempfile
 import time
-from protocol import (NODE, MIB, PROTOCOL, SceneSender, close_link, fingerprint,
+from protocol import (NODE, MIB, PROTOCOL, SceneSender, descriptors, close_link, fingerprint,
                       line, payload_size, read, require, transfer)
 
 HEARTBEAT_TIMEOUT=4.0
@@ -34,6 +35,8 @@ class Node:
     available_mib:int=0
     assigned:int=0
     metrics:dict=field(default_factory=dict)
+    shared_pages:bool=False
+    radar:bool=False
 
 
 class Hub:
@@ -71,6 +74,7 @@ class Hub:
         def eligible(n):
             return (n.name not in self.draining and now-n.heartbeat < HEARTBEAT_TIMEOUT*.75
                     and job['backend'] in n.backends and len(n.channels)>len(n.active)
+                    and (not job.get('requires_atomic') or n.radar)
                     and (not n.available_mib or n.available_mib>=job['ram']))
         def rank(n):
             m=n.metrics
@@ -124,6 +128,9 @@ class Hub:
         require(type(slots) is int and 1<=slots<=16 and backends and
                 backends<={'vulkan','coastal_preview'},'invalid resource declaration')
         node=Node(name,slots,backends,sock)
+        node.radar=hello.get('radar') is True
+        stat=self.path.stat()
+        node.shared_pages=hello.get("hub_identity")==[stat.st_dev,stat.st_ino]
         with self.changed:
             require(name not in self.nodes,'node already registered')
             self.nodes[name]=node
@@ -193,11 +200,16 @@ class Hub:
         sock.settimeout(225)
         # Every lease binds a single worker, epoch and ordered stream.
         while True:
-            sender.send(sock,message,lease)
-            readable=select.select([owner,sock],[],[],sock.gettimeout())[0]
-            if owner in readable or sock not in readable:
-                return
-            packet=read(stream)
+            with contextlib.ExitStack() as grants:
+                directory=None
+                if node.shared_pages and any(Path(d["checkpoint_file"])!=sender.current for d in descriptors(message)):
+                    directory=Path(grants.enter_context(tempfile.TemporaryDirectory(
+                        prefix="pages-",dir=self.path.parent)))
+                sender.send(sock,message,lease,links=directory)
+                readable=select.select([owner,sock],[],[],sock.gettimeout())[0]
+                if owner in readable or sock not in readable:
+                    return
+                packet=read(stream)
             require(packet['lease']==lease,'stale compute response')
             reply=packet['reply']
             if not reply.get('ok'):
@@ -238,6 +250,7 @@ class Hub:
         for platform in init['config'].get('platforms',[]):
             platform.pop('m1a2_display_rig',None)
         job=dict(socket=sock,stream=stream,init=init,backend=backend,claimed=False,
+                 requires_atomic=init['assignment'].get('requires_atomic',False),
                  ram=512 if backend=='vulkan' else 2048,done=threading.Event())
         with self.changed:
             require(len(self.pending)<128,'world queue full')

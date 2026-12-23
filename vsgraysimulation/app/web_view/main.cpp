@@ -1,3 +1,4 @@
+#include <vsgraysim/render/VulkanPlatform.h>
 #include <vsgraysim/engine/VideoInterop.h>
 #include <vsgraysim/render/ExternalDisplayBuffer.h>
 #include <vsgraysim/engine/GpuViewGroup.h>
@@ -19,6 +20,10 @@
 #include "ModelObservation.h"
 #include "NativeModelStudio.h"
 
+#include <sys/stat.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <QApplication>
 #include <QBuffer>
 #include <QElapsedTimer>
@@ -94,6 +99,10 @@ struct NativeWebCapture {
     bool retryTiles=false;
     bool refiningLight=false;
     bool streamingGeometry=false;
+    std::future<earth::NativeEarthViewFrame> preparing;
+    earth::NativeEarthViewRequest submitted;
+    QElapsedTimer prepareClock;
+    ~NativeWebCapture(){if(preparing.valid())preparing.wait();}
 };
 
 struct SceneInput {
@@ -103,6 +112,21 @@ struct SceneInput {
     Json appliedDeployment;
     int64_t layoutRevision=-1;
     bool layoutApplied=false,overlaysApplied=false;
+    // Engine workers publish via atomic rename. Poll only metadata between
+    // publications instead of decoding the entire status at every GPU wakeup.
+    struct stat observed{};
+    bool firstBinding=true;
+    void sample(const QString& path) {
+        struct stat current{};
+        if(::stat(QFile::encodeName(path).constData(),&current))return;
+        if(current.st_ino==observed.st_ino && current.st_dev==observed.st_dev &&
+           current.st_mtim.tv_sec==observed.st_mtim.tv_sec &&
+           current.st_mtim.tv_nsec==observed.st_mtim.tv_nsec && remote->error().empty())return;
+        const auto status=read(path);
+        if(!status.contains("earth")||!status.at("earth").contains("voxel_scene"))return;
+        remote->submit(status.at("earth").at("voxel_scene"));
+        observed=current;
+    }
 };
 
 // A group is scoped to one scene publication or one live simulation run.
@@ -115,11 +139,14 @@ struct SceneOwner {
     unsigned active=0;
     bool matching=false;
     uint64_t lastSerial=0;
+#if defined(__GLIBC__)
+    uint64_t trimmedContent=0;
+#endif
 };
 struct FrameCodec {
     std::unique_ptr<engine::IVideoEncoder> encoder_;
     bool videoFailed_=false,avc=false;
-    QByteArray encode(const QImage& image,bool video,foundation::DeviceId adapter){
+    QByteArray encode(const QImage& image,bool video,foundation::DeviceId adapter,bool strict=false){
         QByteArray payload;
         if(video&&!videoFailed_) {
             try {
@@ -133,6 +160,7 @@ struct FrameCodec {
             }
         }
         avc=!payload.isEmpty();
+        if(strict&&!avc)throw std::runtime_error("NVENC AVC unavailable");
         if(!avc) {
             QBuffer buffer(&payload);
             if(!buffer.open(QIODevice::WriteOnly)||!image.save(&buffer,"JPEG",86))throw std::runtime_error("JPEG conversion failed");
@@ -145,16 +173,22 @@ struct FrameCodec {
 
 class Capture {
     ExternalVideo external_;
+    vsgraysim::view_runtime::PreviewAdmission admission_;
     int videoSocket() const {return 5+4*engine::stream::groupSlots+slot_;}
 public:
     Capture(QString directory,process::Mailbox* output,SceneOwner* group=nullptr,unsigned slot=0)
         : directory_(std::move(directory)),output_(output),group_(group),slot_(slot) {}
 
-    bool awaitingReturn()const{return !external_.outstanding.empty();}
-    void update(const Json& request) {
+    bool matchesCamera(const Json& request)const {
+        return request.at("epoch")==epoch_&&request.at("camera_revision")==cameraRevision_;
+    }
+    bool awaitingReturn()const{return external_.pending();}
+    void update(const Json& request,const std::function<bool()>& newer={}) {
         if (!request.is_object()) return;
         parked_=request.value("parked",false);
         if(parked_)return;
+        if(native_&&native_->preparing.valid()&&
+           native_->preparing.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
         const bool globe = request.at("camera").at("preset") == "globe";
         const auto& input=request.at("camera");
         const bool visible=input.value("lighting_visible",true);
@@ -170,6 +204,8 @@ public:
                 external_=ExternalVideo{};
                 viewId_=request.at("id").get<std::string>();
                 epoch_=request.at("epoch").get<std::string>();
+                native_->preparing={};
+                native_->submitted={};
                 native_->sectionPick=nullptr;
                 native_->session->retain(0,{},{}); // invalidate retained picks
                 native_->showingGlobe.reset();
@@ -188,14 +224,15 @@ public:
             }
         }
         video_=request.value("video",false);
-        if(group_&&!external_.outstanding.empty()){
+        rtcOnly_=request.value("rtc_only",false);
+        if(group_&&external_.pending()){
             if(!external_.available(videoSocket()))return;
             if(external_.disabled){cameraRevision_=-1;pendingFrames_=4;}
         }
         frameIntervalMs_=request.value("frame_interval_ms",33);
         if(!visible)return;
         if (native_) {
-            updateNative(request,globe);
+            updateNative(request,globe,newer);
             return;
         }
         if (nativeModel_) {
@@ -219,17 +256,23 @@ public:
 
     int pollInterval() const { return parked_?500:12; }
 private:
-    bool parked_=false;
+    bool parked_=false,asyncTerrain_=false,lateCamera_=false;
     void updateNativeScene(const Json& request,bool needsLocal) {
         auto& native=*native_;
         auto& world=*source_->world;
         if (source_->remote) {
             // All cameras in the batch observe the very same immutable tick.
             if(!group_||!group_->sampled){
-                const auto status=read(statusPath_);
-                if (status.contains("earth")&&status.at("earth").contains("voxel_scene"))
-                    source_->remote->submit(status.at("earth").at("voxel_scene"));
-                if (auto snapshot=source_->remote->take())world.bind(std::move(snapshot));
+                source_->sample(statusPath_);
+                if (auto snapshot=source_->remote->take()){
+                    world.bind(std::move(snapshot));
+#if defined(__GLIBC__)
+                    // The decode arena is no longer needed. Reclaim it once,
+                    // before allocating the offscreen scene and its staging pages.
+                    if(source_->firstBinding)::malloc_trim(0);
+#endif
+                    source_->firstBinding=false;
+                }
                 if(group_)group_->sampled=true;
             }
             native.snapshot=world.snapshot();
@@ -258,7 +301,7 @@ private:
         native.snapshot=world.snapshot();
     }
 
-    void updateNative(const Json& request,bool globe) {
+    void updateNative(const Json& request,bool globe,const std::function<bool()>& newer) {
         auto& native=*native_;
         const auto& camera=request.at("camera");
         const double zoom=camera.at("zoom").get<double>();
@@ -266,6 +309,8 @@ private:
         QElapsedTimer stage;
         stage.start();
         if(native.globeConfig!=globe) {
+            native.preparing={};
+            native.submitted={};
             native.environment.apply(*native.session,native.config,globe);
             native.globeConfig=globe;
         }
@@ -277,13 +322,19 @@ private:
         const bool changed=projectionChanged||revision!=cameraRevision_||native.snapshot!=native.displayedSnapshot;
         // Finish the camera requested by the user before refining an older
         // pose. Start the grace period at delivery, not GPU submission.
-        if(!changed&&settleClock_.isValid()&&settleClock_.elapsed()<(group_&&group_->active>1?200:75))return;
+        if(!changed&&settleClock_.isValid()&&settleClock_.elapsed()<(group_?120:75))return;
         if (changed) pendingFrames_=4;
         if (!pendingFrames_&&!native.retryTiles&&!native.refiningLight&&!native.streamingGeometry) return;
-        if (captureClock_.isValid()) {
+        if (!native.preparing.valid()&&captureClock_.isValid()) {
             const auto minimum=(native.retryTiles||native.refiningLight||native.streamingGeometry)&&!changed?
                 std::max(frameIntervalMs_,100):frameIntervalMs_;
-            if (captureClock_.elapsed()<minimum) return;
+            // A paused environment intervention changes revision without
+            // advancing time. Deliver it ahead of background refinements.
+            const bool intervention=native.snapshot&&native.displayedSnapshot&&
+                native.snapshot->tick==native.displayedSnapshot->tick&&
+                native.snapshot->revision!=native.displayedSnapshot->revision;
+            const bool interactive=revision!=cameraRevision_&&frameIntervalMs_<=33;
+            if (!intervention&&!interactive&&captureClock_.elapsed()<minimum) return;
         }
         captureClock_.start();
 
@@ -320,6 +371,8 @@ private:
                 }
             }
         }
+        viewRequest.navigating=group_&&video_&&!projectionChanged&&cameraRevision_>=0&&
+            revision!=cameraRevision_&&!viewRequest.section&&!camera.contains("section_pick");
         auto delivery=[&] {
             QElapsedTimer renderReadback;
             renderReadback.start();
@@ -346,17 +399,54 @@ private:
                 if(!writeFrame(image,frame.tick,frame.contentRevision,time.nsecsElapsed()/1e6,&frame,&prepared,renderReadbackMs))return;
                 if(changed)settleClock_.start();
                 native.session->retain(frame.serial,cameraInput,std::move(prepared));
+#if defined(__GLIBC__)
+                // Cold publication allocates transient decode and mesh scratch.
+                // Trim once after initial upload, never on ordinary ticks.
+                if(group_&&source_->remote&&group_->trimmedContent==0&&frame.contentRevision){
+                    group_->trimmedContent=frame.contentRevision;
+                    ::malloc_trim(0);
+                }
+#endif
             };
         };
-        const auto arm=[this]{external_.submitted(videoSocket(),epoch_,sequence_+1,group_->queue.deviceId());};
         if(group_&&video_)external_.prepare(group_->queue);
+        std::function<void()> arm;
+        if(group_&&video_&&external_.surface())
+            arm=[this]{external_.submitted(videoSocket(),epoch_,sequence_+1,group_->queue.deviceId());};
         // Observation trails accumulate independently in each session.
-        const bool match=group_&&group_->matching&&video_&&external_.surface&&native.snapshot&&
+        const bool match=group_&&group_->matching&&(!video_||external_.surface())&&native.snapshot&&
                          !orbital&&!viewRequest.section&&!viewRequest.overlays.observedTracks;
-        if(match&&group_->queue.join(slot_,viewRequest,delivery(),external_.surface,arm))return;
+        viewPrepareMs_=0;
+        bool asyncPrepared=false,lateCamera=false;
+        asyncTerrain_=lateCamera_=false;
+        if(match&&!native.preparing.valid()&&group_->queue.join(slot_,viewRequest,delivery(),video_?external_.surface():nullptr,arm))return;
         stage.restart();
-        auto prepared=group_?group_->queue.prepare(*native.session,viewRequest):native.session->prepare(viewRequest);
-        if(first_) prepareMs_+=stage.nsecsElapsed()/1e6;
+        earth::NativeEarthViewFrame prepared;
+        const bool background=group_&&video_&&native.snapshot&&!orbital&&!match&&!viewRequest.section&&
+            !camera.contains("section_pick")&&!source_->remote&&viewRequest.navigating;
+        if(native.preparing.valid()){
+            auto previous=std::exchange(native.submitted,{});
+            auto frame=native.preparing.get();
+            if(background&&previous.snapshot==viewRequest.snapshot&&previous.overlays==viewRequest.overlays) {
+                lateCamera=previous.camera!=cameraInput&&earth::lateLatchNativeCamera(frame,previous.camera,cameraInput);
+                asyncPrepared=previous.camera==cameraInput||lateCamera;
+                if(asyncPrepared)prepared=std::move(frame);
+            }
+            // Teleports and edits rebuild immediately. Never label old pixels
+            // with a newer camera revision, even during a continuous drag.
+        }else if(background){
+            native.submitted=viewRequest;
+            native.prepareClock.start();
+            native.preparing=group_->queue.prepareAsync(*native.session,viewRequest);
+            return;
+        }
+        if(!asyncPrepared)
+            prepared=group_?group_->queue.prepare(*native.session,viewRequest):native.session->prepare(viewRequest);
+        asyncTerrain_=asyncPrepared;
+        lateCamera_=lateCamera;
+        viewPrepareMs_=(asyncPrepared?native.prepareClock:stage).nsecsElapsed()/1e6;
+        if(asyncPrepared)time=native.prepareClock;
+        if(first_) prepareMs_+=viewPrepareMs_;
         native.retryTiles=prepared.pendingTiles;
         if(!prepared.drawable) {
             if(!prepared.terrainError.empty())throw std::runtime_error(prepared.terrainError);
@@ -367,15 +457,26 @@ private:
             renderer_=std::make_unique<render::NativeVoxelRenderer>(nativeFrameExtent);
             deviceMs_=stage.nsecsElapsed()/1e6;
         }
+        // Scene preparation can take longer than an input interval. Cancel
+        // speculative work before Vulkan submission. Progressively moving
+        // cameras still get previews, even if the user never stops dragging.
+        if(newer&&!match&&(!changed||viewRequest.navigating)){
+            const bool superseded=newer();
+            if(admission_.defer(viewRequest.navigating,viewPrepareMs_,superseded)||
+               (!changed&&superseded)) {
+                captureClock_.invalidate();
+                return;
+            }
+        }
         auto deliver=delivery();
         if(group_){
             if(match){
                 group_->queue.stage(slot_,std::move(prepared),projectionChanged,std::move(deliver),
-                                    external_.surface,viewRequest,arm);
+                                    video_?external_.surface():nullptr,viewRequest,arm);
             } else {
                 group_->queue.submit(slot_,std::move(prepared),projectionChanged,std::move(deliver),
-                                     video_?external_.surface:nullptr);
-                if(video_&&external_.surface)arm();
+                                     video_?external_.surface():nullptr);
+                if(video_&&external_.surface())arm();
             }
         }
         else {
@@ -413,7 +514,18 @@ private:
         QElapsedTimer time;
         time.start();
         QByteArray payload;
-        if(!group_)payload=codec_.encode(image,video_&&world,renderer_?renderer_->deviceId():foundation::DeviceId{});
+        if(!group_) {
+            if(video_&&sensorPreview_&&!previewDevice_.valid()){
+                render::VulkanInstance vk;
+                const auto gpu=render::selectVulkanAdapter(vk.vk());
+                VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+                VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&ids};
+                vkGetPhysicalDeviceProperties2(gpu.physical,&properties);
+                std::copy_n(ids.deviceUUID,VK_UUID_SIZE,previewDevice_.uuid.begin());
+            }
+            auto adapter=nativeModel_?nativeModel_->deviceId():renderer_?renderer_->deviceId():previewDevice_;
+            payload=codec_.encode(image,video_,adapter,rtcOnly_);
+        }
         Json stamp = {{"view_id",viewId_},{"epoch",epoch_},{"sequence",std::to_string(++sequence_)},
                       {"tick",std::to_string(tick)},{"render_ms",ms},{"encode_ms",time.nsecsElapsed()/1e6}};
         stamp["codec"]=codec_.avc?"h264":"jpeg";
@@ -421,6 +533,10 @@ private:
         first_=false;
         if (native) {
             stamp["frame_output"]="vulkan_offscreen";
+            stamp["internal_width"]=native->renderExtent.width;
+            stamp["internal_height"]=native->renderExtent.height;
+            stamp["terrain_async"]=asyncTerrain_;
+            stamp["late_camera"]=lateCamera_;
             stamp["render_backend"]="native_voxel";
             stamp["frame_serial"]=std::to_string(native->serial);
             if(native->gpuMs>0.)stamp["gpu_ms"]=native->gpuMs;
@@ -507,7 +623,9 @@ private:
             stamp["gpu_slot"]=slot_;
             if(native->cpuTiming) {
                 const auto& timing=*native->cpuTiming;
-                stamp["cpu_stages"]={{"prepare_ms",timing.prepareMs},{"solid_demand_ms",timing.solidDemandMs},
+                stamp["cpu_stages"]={{"view_ms",viewPrepareMs_},{"setup_ms",timing.setupMs},
+                    {"uploads_ms",timing.uploadsMs},{"history_ms",timing.historyMs},{"retire_ms",timing.retireMs},
+                    {"page_index_ms",timing.pageIndexMs},{"prepare_ms",timing.prepareMs},{"solid_demand_ms",timing.solidDemandMs},
                     {"solid_trace_ms",timing.solidTraceMs},{"lighting_ms",timing.lightingMs},
                     {"geometry_plan_ms",timing.geometryPlanMs},{"shadow_plan_ms",timing.shadowPlanMs},
                     {"schedule_ms",timing.scheduleMs},{"record_ms",timing.recordMs},{"submit_ms",timing.submitMs},
@@ -516,6 +634,7 @@ private:
             stamp["in_flight"]=native->framesInFlight;
             stamp["adapter"]=group_->queue.deviceId().uuid;
             stamp["video"]=video_;
+            stamp["rtc_only"]=rtcOnly_;
             if(native->externalDisplay){
                 if(!external_.publish(videoSocket(),stamp)){
                     cameraRevision_=-1;
@@ -640,7 +759,9 @@ private:
 
     std::unique_ptr<render::NativeVoxelRenderer> renderer_;
     FrameCodec codec_;
-    bool video_=false,first_=true;
+    double viewPrepareMs_=0;
+    bool rtcOnly_=false,video_=false,first_=true;
+    foundation::DeviceId previewDevice_;
     double loadMs_=0,prepareMs_=0,deviceMs_=0;
     QString directory_, statusPath_;
     vsgraysim::process::Mailbox* output_;

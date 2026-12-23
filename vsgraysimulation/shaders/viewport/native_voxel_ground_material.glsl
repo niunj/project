@@ -163,6 +163,18 @@ float nativeWeatherCoating(vec3 position,vec3 face,vec3 up,float footprint,float
         surface.y=mix(surface.y,mix(.87,.60,slush),snow);
         surface.z*=1.0-snow;
         normal=nativeUnit(mix(normal,face,.57*snow),face);
+        if(snow>.01&&footprint<.42) {
+            // Wind-aligned drifts survive at oblique angles. A finer
+            // isotropic crust fades when its period falls below a pixel.
+            vec2 side=vec2(-along.y,along.x);
+            vec2 chart=vec2(dot(position.xz,along),dot(position.xz,side));
+            vec3 ridge=nativeGroundDetail(chart*vec2(mix(1.,.36,drive),1.),.58,footprint);
+            vec3 grains=nativeGroundDetail(position.xz,.058,footprint);
+            vec2 g=.060*drive*(along*.36*ridge.y+side*ridge.z)+.038*grains.yz;
+            vec3 slope=snow*(1.-.75*slush)*vec3(g.x,0,g.y);
+            normal=nativeUnit(normal-slope+face*dot(face,slope),face);
+            surface.y=clamp(surface.y+snow*(.075*grains.x+.048*ridge.x),.04,1.);
+        }
     }
     if(waterMm<=.008)return 0.0;
     float localWater=waterMm*capture*exposure*mix(1.0,.73,vegetation);
@@ -233,6 +245,30 @@ float nativeGroundMaterial(vec3 position,vec3 face,vec3 up,float footprint,float
     }
     vec2 gradient=amplitude*(.22*medium.yz+.52*aggregate.yz+.40*grain.yz);
     vec3 bump=voxelFrame.groundResponse.y*vec3(gradient.x,0,gradient.y);
+    // Project cliffs into the two vertical charts as well. Gradients are
+    // lifted back into the same world tangent plane before perturbing the
+    // shading normal. The collision surface and ortho coordinates stay fixed.
+    if(cliff>.001&&footprint<3.2) {
+        vec3 weights=face*face;
+        weights*=weights;
+        weights/=max(dot(weights,vec3(1)),.0001);
+        vec3 relief=vec3(medium.x,aggregate.x,grain.x)*weights.y;
+        vec3 slopes=vec3(gradient.x,0.,gradient.y)*weights.y;
+        for(int i=0;i<2;++i) {
+            float w=i==0?weights.x:weights.z;
+            if(w<.001)continue;
+            vec2 chart=i==0?position.zy:position.xy;
+            vec3 a=nativeGroundDetail(chart,4.7,footprint);
+            vec3 b=nativeGroundDetail(chart+vec2(17.3,4.9),.68,footprint);
+            vec3 c=nativeGroundDetail(chart+vec2(5.1,32.7),.11,footprint);
+            vec2 g=amplitude*(.22*a.yz+.52*b.yz+.40*c.yz);
+            slopes+=w*(i==0?vec3(0,g.y,g.x):vec3(g,0));
+            relief+=w*vec3(a.x,b.x,c.x);
+        }
+        bump=mix(bump,voxelFrame.groundResponse.y*slopes,cliff);
+        relief=mix(vec3(medium.x,aggregate.x,grain.x),relief,cliff);
+        medium.x=relief.x;aggregate.x=relief.y;grain.x=relief.z;
+    }
     normal=nativeUnit(normal-bump+face*dot(bump,face),face);
     meanLength=min(meanLength,1.0-.018*cliff*clamp(footprint/.66,0.0,1.0));
 
@@ -648,6 +684,28 @@ float nativeSurveyGroundMaterial(vec3 position,vec3 face,vec3 up,vec2 dx,vec2 dy
         surface.x*=1.-.29*organic*recess;
         surface.y=mix(surface.y,.94,organic*recess);
         base*=1.+organic*(.43*bed+smoothstep(.19,.47,bed)*vec3(.24,.081,-.079));
+    }
+    // Survey charts carry centimetre detail only close to the viewer.
+    // Keep metre-scale bedding on the hillside when the fine boundary
+    // atlas fades. Exclude paving, wall setbacks and live grass.
+    float incline=1.-clamp(dot(face,up),0.,1.);
+    float flank=smoothstep(.048,.32,incline)*(1.-smoothstep(1.15,3.8,surfaceFootprint));
+    flank*=smoothstep(.08,.52,min(clearance.x,clearance.y))*
+           (1.-clamp(max(concrete,asphalt)+paint,0.,1.))*(1.-.94*grass);
+    if(flank>.002) {
+        vec3 axis=face*face;
+        float ratio=axis.x/max(.0001,axis.x+axis.z);
+        vec3 fold=nativeGroundDetail(position.xz,8.6,surfaceFootprint);
+        float height=position.y+.97*fold.x;
+        vec3 a=nativeGroundDetail(vec2(position.x*.38,height),1.62,surfaceFootprint);
+        vec3 b=nativeGroundDetail(vec2(position.z*.38,height),1.62,surfaceFootprint);
+        float bed=mix(a.x,b.x,ratio);
+        vec3 gradient=mix(vec3(.38*a.y,a.z,0.),vec3(0.,b.z,.38*b.y),ratio);
+        gradient.xz+=(.97/8.6)*gradient.y*fold.yz;
+        tangentBump+=.15*flank*gradient;
+        base*=1.+flank*clamp(.23*fold.x+.36*bed,-.21,.19);
+        surface.x*=1.-.14*flank*smoothstep(.08,.38,-bed);
+        surface.y=mix(surface.y,.79+.15*bed,.52*flank);
     }
     tangentBump*=voxelFrame.groundResponse.y;
     normal=nativeUnit(normal-tangentBump+face*dot(tangentBump,face),face);

@@ -1,3 +1,4 @@
+import {listPublication} from './listing';
 import { type Api } from './earth-view';
 import { type Anchor } from './earth-geo';
 
@@ -44,6 +45,7 @@ export class DesignPanel {
   private readonly deploymentFeedback = child('#deployment-feedback');
   private readonly launch = child<HTMLButtonElement>('#run-layout');
   private readonly publish = child<HTMLButtonElement>('#publish-layout');
+  private readonly online = child<HTMLButtonElement>('#online-layout');
   private readonly launchPublication = child<HTMLButtonElement>('#run-published-layout');
   private readonly history = child<HTMLButtonElement>('#show-layout-history');
   private readonly revisions = child<HTMLSelectElement>('#layout-history-revisions');
@@ -73,6 +75,15 @@ export class DesignPanel {
     this.apply.addEventListener('click', () => void this.persist());
     this.launch.addEventListener('click', () => void this.start());
     this.publish.addEventListener('click', () => void this.publishDraft());
+    this.online.onclick=async()=>{
+      const {publication,project}=this;
+      if(!project||project.owner||!publication||this.busy)return;
+      this.setBusy(true);
+      try{
+        const result=await listPublication(this.api,project,publication.snapshot_id,'发布版 r'+publication.layout_revision);
+        if(result&&project===this.project)this.feedback.textContent=result;
+      }catch(e){this.report(e);}finally{this.setBusy(false);}
+    };
     this.launchPublication.addEventListener('click', () => void this.start(this.publication));
     this.history.addEventListener('click', () => void this.showHistory());
     this.restore.addEventListener('click', () => void this.restoreDraft());
@@ -343,6 +354,8 @@ export class DesignPanel {
     this.publish.disabled = !available;
     this.history.disabled = !available;
     this.restore.disabled = !available || !this.layout?.editable || !this.revisions.options.length;
+    this.online.hidden=!this.publication||!!this.project?.owner;
+    this.online.disabled=!available||!this.publication;
     this.launchPublication.hidden = !this.publication;
     this.launchPublication.disabled = !available || !this.publication;
     if (this.publication) this.launchPublication.textContent = `运行发布版 r${this.publication.layout_revision}`;

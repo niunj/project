@@ -1,3 +1,4 @@
+#include "SensorTaskTimer.h"
 #include "SensorReadback.h"
 #include <rocky_env/SensorSubmission.h>
 #include <cstring>
@@ -79,13 +80,16 @@ VkCommandBuffer SensorReadback::begin(const SensorDevice& host,VkDeviceSize byte
 }
 
 void SensorReadback::copy(const SensorDevice& host,SensorSubmission& queue,
-                          std::span<const Source> sources,uint64_t timeout) {
+                          std::span<const Source> sources,uint64_t timeout,
+                          const std::function<void(VkCommandBuffer)>& executeAndWait,const native::SensorTaskTimer* timer) {
     if(sources.empty())return;
     VkDeviceSize total=0;
     std::vector<VkDeviceSize> offsets;
     for(const auto& r:sources) {
-        if(bool(r.image)==bool(r.buffer)||!r.destination||!r.bytes||r.bytes%4||r.bytes>limit-total)
+        if(bool(r.image)==bool(r.buffer)||bool(r.destination)==bool(r.rgba)||!r.bytes||r.bytes%4||r.bytes>limit-total)
             throw std::invalid_argument("invalid sensor readback or batch exceeds 256 MiB");
+        if(r.rgba&&(!r.image||r.format!=VK_FORMAT_R32G32B32A32_SFLOAT))
+            throw std::invalid_argument("expected linear RGBA32F image");
         if(r.buffer&&r.bytes>r.capacity)throw std::invalid_argument("readback exceeds sensor buffer");
         if(r.image) {
             const auto level=r.range.baseMipLevel;
@@ -137,14 +141,24 @@ void SensorReadback::copy(const SensorDevice& host,SensorSubmission& queue,
     after.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
     after.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
     vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&after,0,nullptr,0,nullptr);
+    if(timer)timer->mark(cb,4);
     check(vkEndCommandBuffer(cb),"end batch readback");
-    VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    info.commandBufferCount=1;
-    info.pCommandBuffers=&cb;
-    queue.enqueue(info);
-    try {queue.wait(timeout);}
-    catch(...) {host.waitIdle();throw;}
-    for(size_t i=0;i<sources.size();++i)
-        std::memcpy(sources[i].destination,data()+offsets[i],size_t(sources[i].bytes));
+    if(executeAndWait)executeAndWait(cb);
+    else {
+        VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        info.commandBufferCount=1;
+        info.pCommandBuffers=&cb;
+        queue.enqueue(info);
+        try {queue.wait(timeout);}
+        catch(...) {host.waitIdle();throw;}
+    }
+    for(size_t i=0;i<sources.size();++i){
+        const auto& r=sources[i];
+        auto src=data()+offsets[i];
+        if(r.rgba){
+            auto first=reinterpret_cast<const float*>(src);
+            r.rgba->assign(first,first+r.bytes/sizeof(float));
+        }else std::memcpy(r.destination,src,size_t(r.bytes));
+    }
 }
 }

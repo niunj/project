@@ -603,7 +603,7 @@ const render::NativeVoxelScene& NativeVoxelPublication::update(VoxelSceneSnapsho
         while(selected!=wanted.end()&&*selected<id)++selected;
         if(selected==wanted.end())break;
         if(*selected!=id||!object.volume)continue;
-        const bool localDetail=id!=selectedSolid&&detail::hasLocalDisplayRegion(object);
+        const size_t localDetail=id==selectedSolid?0:detail::localDisplayCount(object);
         if(!localDetail&&!state.snapshot&&wanted.size()>=8&&object.volume->cellCount()<=262144) {
             initialSolids.push_back({&object,candidate.solids.size(),{}});
             candidate.solids.emplace_back();
@@ -619,10 +619,11 @@ const render::NativeVoxelScene& NativeVoxelPublication::update(VoxelSceneSnapsho
         // Section coordinates refer to the authoritative cell lattice.
         candidate.solids.push_back(detail::publishSolid(object,displayPose(object,*next,candidate.weather),old,
             previous!=state.scene.solids.end()&&previous->object==id?&*previous:nullptr,stats,id!=selectedSolid));
-        if(localDetail) {
-            const auto inner=previous!=state.scene.solids.end()&&previous->object==id?std::next(previous):state.scene.solids.end();
+        auto inner=previous;
+        for(size_t level=1;level<=localDetail;++level) {
+            if(inner!=state.scene.solids.end()&&inner->object==id)++inner;
             candidate.solids.push_back(detail::publishSolid(object,candidate.solids.back().pose,old,
-                inner!=state.scene.solids.end()&&inner->object==id?&*inner:nullptr,stats,true,true));
+                inner!=state.scene.solids.end()&&inner->object==id?&*inner:nullptr,stats,true,level));
         }
     }
     if(!initialSolids.empty()) {

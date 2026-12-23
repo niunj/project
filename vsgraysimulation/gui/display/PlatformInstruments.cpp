@@ -12,6 +12,7 @@
 #include <QRadialGradient>
 #include <algorithm>
 #include <array>
+#include <vector>
 #include <cmath>
 
 namespace vsgraysim::gui::display {
@@ -31,7 +32,7 @@ struct DriveMeter {
     double factor=1.;
     const char* command=nullptr;
 };
-using MeterList=std::array<DriveMeter,5>;
+using MeterList=std::vector<DriveMeter>;
 const MeterList* driveMeters(const nlohmann::json& state){
     if(!state.contains("flight_control")||!state["flight_control"].is_object()||
        state["flight_control"].value("mode","")!="manual_model")return nullptr;
@@ -42,7 +43,16 @@ const MeterList* driveMeters(const nlohmann::json& state){
         {"rudder_deg","实际舵角 °",-35,35,1,1,"flight_control.input.rudder_deg"},
         {"shaft_rpm","轴速 rpm",-60,150,1,1,"flight_control.actual.target_rpm"},
         {"turn_dps","转向率 °/min",-110,110,2,60},{"surge_mps","纵向速度 m/s",-6,12,2},{"sway_mps","横向速度 m/s",-2,2,3}}};
+    static const MeterList car{
+        {"speed_mps","车速 m/s",-5,25,2,1,"flight_control.input.speed_mps"},
+        {"steer_deg","前轮转角 °",-32,32,2,1,"flight_control.input.steer_deg"}};
+    static const MeterList rotor{
+        {"speed_mps","前飞速度 m/s",0,65,2,1,"flight_control.input.speed_mps"},
+        {"climb_mps","升降率 m/s",-8,8,2,1,"flight_control.input.climb_mps"},
+        {"turn_dps","偏航角速度 °/s",-45,45,2,1,"flight_control.input.turn_dps"}};
     const auto model=state.value("model_id","");
+    if(model=="mercedes-amg-g63")return &car;
+    if(model=="ah64d")return &rotor;
     if(model=="skywalker-x8")return &wing;
     if(model=="cg57"||model=="surface-vessel")return &ship;
     return nullptr;
@@ -268,7 +278,7 @@ bool PlatformInstruments::event(QEvent* event) {
     const auto col=help->pos().x()<h?-1:(help->pos().x()-h)*5/std::max(1,width()-h-8);
     QString source;
     if(meters&&help->pos().y()>=h){
-        const auto& m=(*meters)[std::clamp(help->pos().x()*5/std::max(1,width()),0,4)];
+        const auto& m=(*meters)[std::clamp(help->pos().x()*int(meters->size())/std::max(1,width()),0,int(meters->size())-1)];
         source=QString::fromStdString(state_["flight_control"].value("dynamics",""))+" · "+
                field("flight_control.sample_tick",tr("步"))+"\n"+field(QString("flight_control.actual.")+m.key,m.factor==60?"°/s × 60":"");
         if(m.command)source+="\n"+field(m.command,"");
@@ -300,7 +310,7 @@ void PlatformInstruments::drawSummary(QPainter& p) {
     if(meters){
         const auto tick=get("flight_control.sample_tick");
         const bool current=fresh_&&tick&&tick==get("time.tick");
-        const double cell=width()/5.;
+        const double cell=double(width())/meters->size();
         for(size_t i=0;i<meters->size();++i){
             const auto& m=(*meters)[i];
             auto v=measurement(state_,QString("flight_control.actual.")+m.key);

@@ -275,7 +275,7 @@ def main():
     destination.mkdir(parents=True, exist_ok=True)
     executable = root / args.build / "service/vsgraysim_sim_service"
     with (destination / "backend.log").open("w") as log:
-        with subprocess.Popen([executable, "--port", "0"], cwd=root, text=True,
+        with subprocess.Popen([executable, "--port", "0", "--catalog", "config/service/projects.json"], cwd=root, text=True,
                               stderr=log, stdout=subprocess.PIPE) as service:
             try:
                 address = service.stdout.readline().strip()

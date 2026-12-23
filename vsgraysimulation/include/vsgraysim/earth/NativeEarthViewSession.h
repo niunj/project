@@ -52,6 +52,9 @@ struct NativeEarthViewRequest {
     uint64_t imageryBudgetBytes=UINT64_MAX;
     std::shared_ptr<const render::NativeWaterAppearance> waterAppearance;
     std::optional<nature::Profile> natureOverride;
+    // Transient camera motion only. Captures, picks and settled views retain
+    // the normal streaming policy. Does not enter scene or snapshot identity.
+    bool navigating=false;
 };
 
 struct NativeEarthViewFrame {
@@ -66,7 +69,13 @@ struct NativeEarthViewFrame {
     std::string terrainError;
     std::vector<std::string> solidFallbackObjects;
     std::optional<terrain::TerrainImageryStream::Stats> imagery;
+    bool navigating=false;
 };
+
+// Only a bounded pose correction on a navigational preview. The next
+// settled frame always runs ordinary selection for the exact camera.
+bool lateLatchNativeCamera(NativeEarthViewFrame&,const NativeEarthCamera& prepared,
+                           const NativeEarthCamera& latest);
 
 std::optional<render::NativeVoxelQueryHit> pickNativeEarthSolid(
     const NativeEarthViewFrame&,const NativeEarthCamera&,double x,double y);

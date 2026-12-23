@@ -61,6 +61,7 @@ struct SolidPageSource {
     std::array<float,4> tint;
     bool thin,bakeTexels,requestedFineTexels;
     std::span<const SolidPaint> paint;
+    std::array<int,3> parentOffset{};
 };
 
 struct SolidPageStats { size_t built=0,reused=0; };

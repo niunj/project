@@ -10,5 +10,55 @@
       "published_revision_id": "initial",
       "topic": "config/topics/kaikoura-service.vtopic.json"
     }
+  ],
+  "scenarios": [
+    {
+      "scenario_id": "kaikoura-clear",
+      "name": "凯库拉 · 晴天",
+      "host_node": "air",
+      "project_id": "kaikoura",
+      "published_revision_id": "initial",
+      "plan": "config/deployment/kaikoura-lobby.json",
+      "access": "participants",
+      "environment": {
+        "utc_origin": {
+          "year": 2026,
+          "month": 12,
+          "day": 21,
+          "hours_utc": 21
+        },
+        "weather": {
+          "initial": {
+            "preset": "clear",
+            "temperature_k": 298.15,
+            "wind_speed_mps": 3
+          }
+        }
+      }
+    },
+    {
+      "scenario_id": "kaikoura-rain",
+      "name": "凯库拉 · 中雨",
+      "host_node": "sea",
+      "project_id": "kaikoura",
+      "published_revision_id": "initial",
+      "plan": "config/deployment/kaikoura-lobby.json",
+      "access": "participants",
+      "environment": {
+        "utc_origin": {
+          "year": 2026,
+          "month": 12,
+          "day": 21,
+          "hours_utc": 19
+        },
+        "weather": {
+          "initial": {
+            "preset": "rain",
+            "temperature_k": 289.15,
+            "wind_speed_mps": 8
+          }
+        }
+      }
+    }
   ]
 }

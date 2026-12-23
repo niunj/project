@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "SimulationControlWindow.h"
+#include "SimulationDirectorWindow.h"
 #include "SimulationEngineWorker.h"
 #include <vsgraysim/broker/VoxelEquipmentProcess.h>
 #include "SimStartDialog.h"
@@ -130,6 +131,11 @@ int main(int argc, char** argv) {
         }
     }
 
+    if(!service_run.isEmpty() && (argc<5||QString::fromUtf8(argv[4])!="--native-preview")){
+        vsgraysim::gui::SimulationDirectorWindow director(service_url,service_run,argc>=5?QString::fromUtf8(argv[4]):QString());
+        director.show();
+        return app.exec();
+    }
     // 支持命令行传入场景文件路径
     QString scenario_path;
     if (argc > 1 && service_run.isEmpty())

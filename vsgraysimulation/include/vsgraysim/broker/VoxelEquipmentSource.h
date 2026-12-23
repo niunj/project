@@ -64,6 +64,7 @@ public:
     nlohmann::json stationState();
     void stationCommand(const std::string&,uint32_t,const nlohmann::json&);
     void setPrescribedCourse(uint32_t platformId,double headingDeg,double speedMps,std::optional<double> climbMps={});
+    void applyWeather(const earth::SceneWeather&,uint64_t expectedRevision,const nlohmann::json& origin={});
     void setRadioValidationMode(const std::string&);
     // Serialized on the physics owner; existing atomic checkpoint format,
     // including pending events and solver state, is retained without resampling.
@@ -97,6 +98,7 @@ private:
     earth::VoxelEquipmentConfig equipment_config_, authoredEquipment_;
     nlohmann::json drive_=nlohmann::json::object(), tuning_=nlohmann::json::object();
     std::set<uint32_t> registeredSounders_;
+    std::map<uint32_t,std::string> sonarModes_;
     std::unique_ptr<tasks::InstanceTasks> instanceTasks_;
     std::string archiveDirectory_, archivePath_;
     std::unique_ptr<earth::VoxelLiveArchiveWriter> liveArchive_;

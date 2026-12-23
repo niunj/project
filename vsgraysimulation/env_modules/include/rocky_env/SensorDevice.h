@@ -2,6 +2,7 @@
 #include <memory>
 #include <vulkan/vulkan.h>
 
+namespace vsgraysim::gpu_tasks {class TaskRuntime;}
 namespace rockyenv::sensor {
 class SensorDevice;
 using SensorDevicePtr=std::shared_ptr<const SensorDevice>;
@@ -16,6 +17,7 @@ public:
     uint32_t queueFamily() const;
     VkResult submit(const VkSubmitInfo&) const;
     bool timeline() const;
+    std::unique_ptr<vsgraysim::gpu_tasks::TaskRuntime> taskRuntime() const;
     VkResult waitIdle() const;
     bool rayTracing() const;
     bool sharedFloatAdd() const;

@@ -19,7 +19,7 @@ if(VSGRAYSIM_BUILD_SERVICE)
     endif()
     find_package(Qt6 6.12 REQUIRED COMPONENTS HttpServer)
     add_executable(vsgraysim_sim_service main.cpp SimulationService.cpp WebWorkspace.cpp ModelLibrary.cpp)
-    target_link_libraries(vsgraysim_sim_service PRIVATE vsgraysim::resource_scheduler vsgraysim_engine_worker vsgraysim_radio_products Qt6::HttpServer Qt6::Network scene_deployment)
+    target_link_libraries(vsgraysim_sim_service PRIVATE vsgraysim::gpu_backend vsgraysim::resource_scheduler vsgraysim_engine_worker vsgraysim_radio_products Qt6::HttpServer Qt6::Network scene_deployment)
     target_compile_features(vsgraysim_sim_service PRIVATE cxx_std_20)
     target_compile_definitions(vsgraysim_sim_service PRIVATE QT_NO_KEYWORDS)
     set_target_properties(vsgraysim_sim_service PROPERTIES
@@ -27,4 +27,22 @@ if(VSGRAYSIM_BUILD_SERVICE)
         INSTALL_RPATH "$ORIGIN;$ORIGIN/../lib;${VSGRAYSIM_GUI_RPATH_DIRS}")
     target_link_options(vsgraysim_sim_service PRIVATE "-Wl,--disable-new-dtags")
     add_dependencies(vsgraysim_sim_service vsgraysim_assets voxel_scene)
+endif()
+
+if(TARGET vsgraysim_sim_service)
+    option(VSGRAYSIM_BUILD_WEBRTC "Build the WebRTC viewport transport" ON)
+    if(VSGRAYSIM_BUILD_WEBRTC)
+        find_program(VSGRAYSIM_GO go REQUIRED)
+        set(rtc_src "${PROJECT_SOURCE_DIR}/lib/media_runtime/rtc")
+        set(rtc_bin "${CMAKE_CURRENT_BINARY_DIR}/vsgraysim_rtc")
+        add_custom_command(OUTPUT "${rtc_bin}"
+            COMMAND "${VSGRAYSIM_GO}" build -mod=readonly -trimpath -o "${rtc_bin}" .
+            WORKING_DIRECTORY "${rtc_src}"
+            DEPENDS "${rtc_src}/main.go" "${rtc_src}/go.mod" "${rtc_src}/go.sum"
+            VERBATIM)
+        add_custom_target(vsgraysim_rtc_worker DEPENDS "${rtc_bin}")
+        add_dependencies(vsgraysim_sim_service vsgraysim_rtc_worker)
+        target_compile_definitions(vsgraysim_sim_service PRIVATE VSGRAYSIM_RTC=1)
+        install(PROGRAMS "${rtc_bin}" DESTINATION bin)
+    endif()
 endif()

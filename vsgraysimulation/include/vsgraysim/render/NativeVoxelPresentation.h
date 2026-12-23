@@ -29,6 +29,7 @@ struct NativeVoxelHdrSource {
     // Optional premultiplied display-linear overlay. It shares this extent
     // and must already be in shader-read layout, on the same producer queue.
     VkImageView displayOverlay=VK_NULL_HANDLE;
+    bool displayLinear=false; // sRGB image sampled by Vulkan, no second tone map
 };
 
 struct NativeVoxelPresentResult {

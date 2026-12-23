@@ -395,7 +395,12 @@ SolidPageStats compileSolidPages(const SolidPageSource& surface,const SolidGrid&
     const bool thin=surface.thin,terrain=result.terrain,refined=subdivision>1;
     const bool bakeTexels=surface.bakeTexels,requestedFineTexels=surface.requestedFineTexels;
     const bool hasNormals=surface.hasNormals,blended=surface.hasMaterialBlend;
-    const SolidGrid grid(physicalGrid.dimensions,subdivision);
+    const SolidGrid grid({int(dimensions[0]),int(dimensions[1]),int(dimensions[2])});
+    for(int axis=0;axis<3;++axis)
+        if(!subdivision||dimensions[axis]%subdivision||surface.parentOffset[axis]<0||
+           dimensions[axis]/subdivision+uint64_t(surface.parentOffset[axis])>uint64_t(physicalGrid.dimensions[axis])||
+           (!refined&&grid.dimensions[axis]!=physicalGrid.dimensions[axis]))
+            throw std::invalid_argument("solid display grid outside physical bounds");
     if(dirty.size()!=grid.pages()||result.pages.size()!=grid.pages()||
        (previous&&previous->pages.size()!=grid.pages())||
        occupancy.size()!=size_t(physicalGrid.dimensions[0])*physicalGrid.dimensions[1]*physicalGrid.dimensions[2])
@@ -529,7 +534,10 @@ SolidPageStats compileSolidPages(const SolidPageSource& surface,const SolidGrid&
             bakeTriangle(index,triangle);
             continue;
         }
-        const auto at=physicalGrid.xyz(index);
+        auto at=physicalGrid.xyz(index);
+        for(int axis=0;axis<3;++axis)at[axis]-=uint32_t(surface.parentOffset[axis]);
+        if(at[0]>=dimensions[0]/subdivision||at[1]>=dimensions[1]/subdivision||at[2]>=dimensions[2]/subdivision)
+            continue;
         const auto minimum=origin+surface.physicalCellSize*glm::dvec3(at[0],at[1],at[2]);
         subdivideSolidTriangle(triangle,minimum,surface.physicalCellSize,subdivision,[&](const auto& child,const auto& part) {
             const auto childIndex=grid.index(at[0]*subdivision+child[0],at[1]*subdivision+child[1],

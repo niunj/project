@@ -34,7 +34,7 @@ foreach(shader IN ITEMS native_voxel.vert native_voxel.frag native_voxel_hybrid.
         native_voxel_cloud_classify.comp native_voxel_cloud_integrate.comp
         native_voxel_cloud_trace.frag native_voxel_cloud_guide.frag native_voxel_cloud_guided.frag native_voxel_cloud_transport.comp native_voxel_cloud_diffusion.comp native_voxel_cloud_temporal16.comp native_voxel_cloud_temporal32.comp
         native_voxel_earth_queue.comp native_voxel_earth_demand.comp native_voxel_terrain_build.comp native_voxel_terrain_residency.comp native_voxel_chart_allocate.comp native_voxel_chart_publish.comp native_voxel_terrain_raster.comp native_voxel_spatial.comp native_voxel_clusters.comp native_voxel_world_density.comp native_voxel_world_exchange.comp native_voxel_world_radiance.comp native_voxel_screen16.comp native_voxel_screen32.comp native_voxel_ocean_sky.comp
-        native_voxel_shallow.comp native_voxel_breaker_splat.comp native_voxel_breaker_density.comp native_voxel_ocean_wake.comp native_voxel_ocean_bounds.comp native_voxel_surface_queue.comp native_voxel_solid.comp native_voxel_solid_sun.comp native_voxel_solid_resolve.frag native_voxel_solid_edge.frag
+        native_voxel_shallow.comp native_voxel_breaker_splat.comp native_voxel_breaker_density.comp native_voxel_ocean_wake.comp native_voxel_ocean_bounds.comp native_voxel_surface_queue.comp native_voxel_solid.comp native_voxel_solid_sun.comp native_voxel_solid_pane.comp native_voxel_solid_resolve.frag native_voxel_solid_edge.frag
         native_voxel_solid_edge.comp
         native_voxel_solid_hybrid.frag native_voxel_solid_deferred.comp native_voxel_solid_glass.frag native_voxel_probes.comp
         scene_depth_reduce.comp)

@@ -1,0 +1,15 @@
+{
+  "format": "scene-deployment-v1",
+  "actions": [
+    {"op":"add_target","id":"cg57","model":"survey-vessel","position":{"local_m":[500,0,-535]}},
+    {"op":"attach_sensor","object":"cg57","profile":"coastal-lfm-preview","name":"舰载雷达 · 海岸预览"},
+    {"op":"attach_sensor","object":"cg57","profile":"coastal-tv","name":"舰载 TV · 海岸预览"},
+    {"op":"attach_sensor","object":"cg57","profile":"coastal-mwir","name":"舰载中波红外 · MWIR"},
+    {"op":"attach_sensor","object":"cg57","profile":"hull-sounder","name":"舰底单波束测深"},
+    {"op":"add_target","id":"rotor","model":"ah64-coast","name":"AH-64 直升机","position":{"local_m":[345,70,-350]}},
+    {"op":"add_target","id":"x8","model":"skywalker-x8","position":{"local_m":[170,115,-230]}},
+    {"op":"route","object":"x8","speed_mps":16,"points":[{"local_m":[170,115,-230]},{"local_m":[410,115,-325]}]},
+    {"op":"add_target","id":"g63","model":"g63-coast","position":{"local_m":[151,0,497],"agl_m":0.03}},
+    {"op":"add_target","id":"pedestrian","model":"pedestrian","position":{"local_m":[157,0,496],"agl_m":0.01}}
+  ]
+}

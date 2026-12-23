@@ -375,7 +375,7 @@ private:
         request.overlays=overlays;
         // Keep the last successfully presented frame for picking. Preparing
         // static terrain and overlay data again on every redraw is unnecessary.
-        const bool reuse=!changed&&snapshot&&!lastFrame_->pendingTiles&&!inputs.appendCockpit;
+        const bool reuse=!changed&&snapshot&&!lastFrame_->navigating&&!lastFrame_->pendingTiles&&!inputs.appendCockpit;
         std::optional<earth::NativeEarthViewFrame> prepared;
         bool catchingUp=false;
         // Keep synchronous capture and live cockpit/section updates exact.
@@ -383,6 +383,7 @@ private:
         if(!reuse&&active_&&!capture&&!section_&&!globeOnly_&&snapshot&&snapshot==lastSnapshot_&&
            lastCamera_&&cameraInput!=*lastCamera_&&!inputs.appendCockpit&&
            cameraInput.width==lastCamera_->width&&cameraInput.height==lastCamera_->height) {
+            request.navigating=!timingProbe;
             prepared=executor_.session.prepareInteractive(request,cameraInput);
             if(!prepared) {
                 waiting_=true;

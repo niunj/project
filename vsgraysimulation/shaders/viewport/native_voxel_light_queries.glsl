@@ -95,6 +95,14 @@ vec3 nativeSolidPointVisibility(NativePointLight light,vec3 position,vec3 geomet
     return visibility;
 }
 
+uint nativePackPointVisibility(vec3 v) {
+    uvec3 q=uvec3(round(clamp(v,0.,1.)*1023.));
+    return q.x|(q.y<<10u)|(q.z<<20u);
+}
+vec3 nativeUnpackPointVisibility(uint v) {
+    return vec3(uvec3(v,v>>10u,v>>20u)&1023u)/1023.;
+}
+
 vec3 nativePointFlux(NativePointLight light,vec3 position,vec3 visibility,out vec3 direction) {
     vec3 offset=light.positionRadius.xyz-position;
     float distanceSquared=dot(offset,offset);

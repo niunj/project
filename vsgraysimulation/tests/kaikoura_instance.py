@@ -43,7 +43,7 @@ def verify(url, output):
         row=rows['stage.'+stage]
         assert row['published']==items*after['tick'] and row['p95_ms']>=0, row
     workers=[row for key,row in rows.items() if key.startswith('worker.')]
-    count=min(2,max(1,int(os.getenv('VSGRAYSIM_MEASUREMENT_WORKERS','2'))))
+    count=min(2,max(1,int(os.getenv('VSGRAYSIM_MEASUREMENT_WORKERS','2' if os.getenv('VSGRAYSIM_MEASUREMENT_HUB') else '1'))))
     assert len(workers)==count and len({w['pid'] for w in workers})==count, workers
     assert sorted(i for w in workers for i in w['equipment_ids'])==sorted(e['id'] for e in devices.values())
     for w in workers:

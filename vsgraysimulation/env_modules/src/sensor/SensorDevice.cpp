@@ -1,5 +1,7 @@
 #include "SensorDeviceState.h"
 #include "VoxelDeviceContext.h"
+#include <tasks/GpuDevices.h>
+#include <tasks/GpuTaskRuntime.h>
 #include <algorithm>
 #include <string_view>
 
@@ -15,7 +17,7 @@ SensorDevicePtr SensorDevice::create(bool validation) {
     auto instance=validation?std::make_shared<VulkanInstance>(std::span<const char* const>{},true)
                             :VoxelDeviceContext::defaultInstance();
     auto s=std::make_shared<State>();
-    s->context=VoxelDeviceContext::acquire(instance,selectVulkanAdapter(instance->vk()));
+    s->context=VoxelDeviceContext::acquire(instance,vsgraysim::gpu_tasks::choose(instance->vk(),vsgraysim::gpu_tasks::Role::Measurement).adapter);
     auto native=s->context->sceneDevice();
     s->device=native->device->vk();
     s->physical=native->adapter.physical;
@@ -27,6 +29,10 @@ SensorDevicePtr SensorDevice::create(bool validation) {
     });
     s->owned=std::move(native);
     return SensorDevicePtr(new SensorDevice(std::move(s)));
+}
+std::unique_ptr<vsgraysim::gpu_tasks::TaskRuntime> SensorDevice::taskRuntime() const {
+    if(state_->recorder||!state_->context)return {};
+    return std::make_unique<vsgraysim::gpu_tasks::TaskRuntime>(state_->context);
 }
 bool SensorDevice::timeline() const {return state_->timeline;}
 VkResult SensorDevice::submit(const VkSubmitInfo& info) const {

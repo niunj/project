@@ -33,12 +33,12 @@ struct History {
         if(state==HistoryState::Empty)return {graph.importImage({color.image,colorRange}),
             graph.importImage({depth.image,colorRange}),graph.importImage({objectId.image,colorRange})};
         if(state==HistoryState::Sampled)return {
-            graph.importImage({color.image,colorRange,shaderRead,compute,VK_ACCESS_SHADER_READ_BIT}),
+            graph.importImage({color.image,colorRange,shaderRead,compute|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT}),
             graph.importImage({depth.image,colorRange,shaderRead,compute,VK_ACCESS_SHADER_READ_BIT}),
             graph.importImage({objectId.image,colorRange,shaderRead,compute,VK_ACCESS_SHADER_READ_BIT})};
         // The produced color was also copied to the opaque color attachment.
         // Depth and identity had no consumer after the resolve wrote them.
-        return {graph.importImage({color.image,colorRange,direct?shaderRead:VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,compute|transfer,
+        return {graph.importImage({color.image,colorRange,direct?shaderRead:VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,compute|transfer|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                   VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_SHADER_READ_BIT}),
             graph.importImage({depth.image,colorRange,VK_IMAGE_LAYOUT_GENERAL,compute,VK_ACCESS_SHADER_WRITE_BIT}),
             graph.importImage({objectId.image,colorRange,VK_IMAGE_LAYOUT_GENERAL,compute,VK_ACCESS_SHADER_WRITE_BIT})};
@@ -126,6 +126,12 @@ void NativeTemporalResolve::resize(VkExtent2D extent) {
     reset();
 }
 
+VkImage NativeTemporalResolve::resolvedImage() const {
+    return impl_->slots[impl_->latest.value()]->color.image;
+}
+VkImageView NativeTemporalResolve::resolvedView() const {
+    return impl_->slots[impl_->latest.value()]->color.view;
+}
 VkImageView NativeTemporalResolve::nextColorView() const {
     const auto& s=*impl_;
     return s.slots[s.latest?1u-*s.latest:0u]->color.view;

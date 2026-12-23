@@ -13,7 +13,11 @@ export class BrowserSession {
   private opening?: Promise<void>;
   private token = sessionStorage.getItem('vsim.account') || '';
 
-  constructor() {
+  node = '';
+  nodes:string[] = [];
+  constructor(private readonly target = new URLSearchParams(location.search).get('node') || '',
+              private readonly peer = false,
+              private readonly instrument?:{run_id:string;generation_id:string;platform_id:number;equipment_id:number}) {
     window.addEventListener('pageshow', event => {
       if (event.persisted && this.account && sessionStorage.getItem('vsim.account') !== this.token) location.reload();
     });
@@ -32,6 +36,7 @@ export class BrowserSession {
     const headers = new Headers();
     if (path === '/sessions' && method === 'POST' && this.token)
       headers.set('Authorization', 'Bearer ' + this.token);
+    if (path === '/sessions' && this.target) headers.set('X-World-Node', this.target);
     if (this.id) headers.set('X-Client-Id', this.id);
     if (lease) headers.set('X-Lease-Id', lease);
     if (throughTick) headers.set('X-Through-Tick', throughTick);
@@ -51,13 +56,20 @@ export class BrowserSession {
   private async connect() {
     for (;;) {
       try {
-        const session = await this.call<{client_id: string; account?: string}>('/sessions', 'POST', {client_kind:'browser'});
+        const session = await this.call<{client_id: string; account?: string; node?:string; lobby_nodes?:string[]}>('/sessions', 'POST', {client_kind:'browser',instrument:this.instrument});
+        if(this.target && session.node!==this.target)throw Error('目标世界节点不匹配');
+        if(this.id==='' && this.node && (this.node!==session.node || this.account!==(session.account||''))){
+          location.reload();
+          throw Error('正在重新同步账号和节点');
+        }
+        this.node=session.node||'local';
+        this.nodes=session.lobby_nodes||[this.node];
         this.id = session.client_id;
         this.account = session.account || '';
         if (this.account) sessionStorage.setItem('vsim.account', this.token);
         return;
       } catch (error) {
-        if (!(error instanceof ApiError) || error.code !== 'account_required') throw error;
+        if (this.peer || !(error instanceof ApiError) || error.code !== 'account_required') throw error;
         sessionStorage.removeItem('vsim.account');
         const dialog = document.createElement('dialog');
         dialog.className = 'account-login';

@@ -1,3 +1,4 @@
+#include "EarthScreen.h"
 #include "../ServiceSession.h"
 #include "SharedSceneWorkspace.h"
 #include "ModelLibraryDialog.h"
@@ -48,97 +49,6 @@ using Json = nlohmann::json;
 QString text(const Json& value, const char* key) {
     return QString::fromStdString(value.value(key,std::string()));
 }
-
-class EarthScreen final : public QWidget {
-public:
-    explicit EarthScreen(QWidget* parent = nullptr) : QWidget(parent) {
-        setMinimumSize(430,310);
-        setFocusPolicy(Qt::StrongFocus);
-        setCursor(Qt::OpenHandCursor);
-        setAccessibleName(tr("三维体素地球"));
-    }
-    void image(QPixmap next) { frame_ = std::move(next); update(); }
-    std::function<void()> changed;
-    simcore::geo::nativegeo::EarthNavigation navigation;
-    std::optional<Json> target;
-
-    Json camera() const {
-        Json camera = {{"preset","workspace"},{"yaw_deg",navigation.yaw},{"pitch_deg",navigation.pitch},
-            {"zoom",navigation.zoom},{"pan_x",navigation.panX},{"pan_y",navigation.panY}};
-        if (target) camera["focus_m"] = *target;
-        return camera;
-    }
-    void focus(double zoom, std::optional<Json> next = {}) {
-        navigation = {};
-        target = std::move(next);
-        navigation.zoom = zoom;
-        changed();
-    }
-protected:
-    void paintEvent(QPaintEvent*) override {
-        QPainter painter(this);
-        painter.fillRect(rect(),QColor("#091623"));
-        if (frame_.isNull()) return;
-        auto fitted = frame_.size();
-        fitted.scale(size(),Qt::KeepAspectRatio);
-        const QRect box(QPoint((width()-fitted.width())/2,(height()-fitted.height())/2),fitted);
-        painter.setRenderHint(QPainter::SmoothPixmapTransform);
-        painter.drawPixmap(box,frame_);
-    }
-    void mousePressEvent(QMouseEvent* event) override {
-        button_ = event->button();
-        last_ = event->position();
-        pan_ = event->modifiers().testFlag(Qt::ShiftModifier) ||
-           (button_ == Qt::LeftButton && event->modifiers().testFlag(Qt::ControlModifier));
-        setCursor(Qt::ClosedHandCursor);
-        setFocus();
-    }
-    void mouseReleaseEvent(QMouseEvent*) override {
-        button_ = Qt::NoButton;
-        setCursor(Qt::OpenHandCursor);
-    }
-    void mouseMoveEvent(QMouseEvent* event) override {
-        if (button_ == Qt::NoButton) return;
-        const auto step = event->position() - last_;
-        last_ = event->position();
-        if (button_ == Qt::RightButton)
-            dolly(std::exp(step.y() * simcore::geo::nativegeo::EarthNavigation::dollyPerPixel));
-        else {
-            if (pan_) navigation.pan(step.x(),step.y());
-            else navigation.orbit(step.x(),step.y());
-            changed();
-        }
-    }
-    void mouseDoubleClickEvent(QMouseEvent*) override { focus(1.); }
-    void wheelEvent(QWheelEvent* event) override {
-        const auto steps = event->angleDelta().y() / 120.;
-        dolly(std::pow(simcore::geo::nativegeo::EarthNavigation::zoomPerNotch,steps));
-        event->accept();
-    }
-    void keyPressEvent(QKeyEvent* event) override {
-        switch (event->key()) {
-        case Qt::Key_Home: focus(920.); return;
-        case Qt::Key_End: focus(1.); return;
-        case Qt::Key_Left: navigation.orbit(-12,0); break;
-        case Qt::Key_Right: navigation.orbit(12,0); break;
-        case Qt::Key_Up: navigation.orbit(0,12); break;
-        case Qt::Key_Down: navigation.orbit(0,-12); break;
-        case Qt::Key_Plus: case Qt::Key_Equal: dolly(simcore::geo::nativegeo::EarthNavigation::zoomPerNotch); return;
-        case Qt::Key_Minus: dolly(1. / simcore::geo::nativegeo::EarthNavigation::zoomPerNotch); return;
-        default: QWidget::keyPressEvent(event); return;
-        }
-        changed();
-    }
-private:
-    void dolly(double factor) {
-        navigation.zoom = std::clamp(navigation.zoom * factor,.004,1600.);
-        changed();
-    }
-    QPixmap frame_;
-    QPointF last_;
-    Qt::MouseButton button_ = Qt::NoButton;
-    bool pan_ = false;
-};
 
 class SharedScene final : public QMainWindow {
 public:
@@ -230,6 +140,8 @@ private:
         auto* back = new QPushButton(tr("← 场景列表"),editorPage_);
         auto* models = new QPushButton(tr("模型工作台"),editorPage_);
         runDraft_ = new QPushButton(tr("启动场景仿真"),editorPage_);
+        online_ = new QPushButton(tr("上线到大厅"),editorPage_);
+        online_->hide();
         publish_ = new QPushButton(tr("发布草稿"),editorPage_);
         history_ = new QPushButton(tr("版本历史"),editorPage_);
         runPublished_ = new QPushButton(tr("运行发布版"),editorPage_);
@@ -238,7 +150,7 @@ private:
         revision_ = new QLabel(editorPage_);
         top->addWidget(back); top->addWidget(title_,1); top->addWidget(revision_);
         top->addWidget(models); top->addWidget(history_); top->addWidget(publish_);
-        top->addWidget(runDraft_); top->addWidget(runPublished_);
+        top->addWidget(runDraft_); top->addWidget(runPublished_); top->addWidget(online_);
         layout->addLayout(top);
         connect(back,&QPushButton::clicked,this,[this]{
             ++scope_; project_ = nullptr; layout_ = nullptr; publication_ = nullptr; viewId_.clear();
@@ -251,6 +163,7 @@ private:
         });
         connect(runDraft_,&QPushButton::clicked,this,[this]{startSimulation(false);});
         connect(runPublished_,&QPushButton::clicked,this,[this]{startSimulation(true);});
+        connect(online_,&QPushButton::clicked,this,[this]{listScene();});
         connect(publish_,&QPushButton::clicked,this,[this]{publishDraft();});
         connect(history_,&QPushButton::clicked,this,[this]{showHistory();});
         auto* split = new QSplitter(Qt::Horizontal,editorPage_);
@@ -304,7 +217,7 @@ private:
         auto* composer = new QHBoxLayout;
         input_ = new QPlainTextEdit(editorPage_);
         input_->setObjectName("sharedDeploymentInstruction");
-        input_->setPlaceholderText(tr("凯库拉可输入“多速率仿真示例”、“飞机雷达示例”或“船舶雷达示例”，也可输入部署 JSON"));
+        input_->setPlaceholderText(tr("可输入“凯库拉六人协同”、“多速率仿真示例”、“飞机雷达示例”或“船舶雷达示例”，也可输入部署 JSON"));
         input_->setAccessibleName(tr("智能部署指令"));
         input_->setFixedHeight(48);
         preflight_ = new QPushButton(tr("预检"),editorPage_);
@@ -451,10 +364,32 @@ private:
         runDraft_->setEnabled(available);
         publish_->setEnabled(available);
         history_->setEnabled(available);
+        online_->setVisible(publication_.is_object());
+        online_->setEnabled(available && publication_.is_object());
         runPublished_->setVisible(publication_.is_object());
         runPublished_->setEnabled(available && publication_.is_object());
         if(publication_.is_object())
             runPublished_->setText(tr("运行发布版 r%1").arg(publication_.at("layout_revision").get<qulonglong>()));
+    }
+    void listScene() {
+        if(writing_ || !publication_.is_object())return;
+        const auto scope=scope_;
+        const auto version=publication_;
+        bool ok=false;
+        const auto name=QInputDialog::getText(this,tr("上线到仿真大厅"),
+            tr("发布版 r%1 · 上线后本节点用户可见并可加入，仿真不会自动启动。\n场景名称")
+                .arg(version.at("layout_revision").get<qulonglong>()),QLineEdit::Normal,text(project_,"name"),&ok);
+        if(!ok||scope!=scope_||writing_)return;
+        writing_=true;
+        buttons();
+        api("POST","/lobby",{{"name",name.toStdString()},{"project_id",project_.at("project_id")},
+            {"published_revision_id",project_.at("published_revision_id")},{"layout_snapshot_id",version.at("snapshot_id")}},
+            [this,scope](const Json& value,int status){
+                writing_=false;
+                if(scope==scope_)feedback_->setText(status==201?
+                    tr("已上线至 %1 · %2，可在大厅改名或下线").arg(text(value,"host_node"),text(value,"name")):text(value,"message"));
+                buttons();
+            });
     }
     void publishDraft() {
         if(!layout_.is_object() || writing_)return;
@@ -737,7 +672,7 @@ private:
     QPlainTextEdit* input_;
     QLabel *catalogStatus_, *title_, *revision_, *frameStatus_, *selectedInfo_, *feedback_;
     QPushButton *preflight_, *apply_, *bindModel_, *clearModel_;
-    QPushButton *publish_, *history_, *runDraft_, *runPublished_;
+    QPushButton *online_, *publish_, *history_, *runDraft_, *runPublished_;
 };
 }
 

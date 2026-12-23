@@ -2,6 +2,7 @@
 
 #include "AccountDirectory.h"
 #include <QHttpServer>
+#include <QLockFile>
 #include <vsgraysim/scheduling/ResourceScheduler.h>
 #include <QTcpServer>
 #include <QTemporaryDir>
@@ -30,6 +31,12 @@ private:
     struct Run;
     struct MonitorStream;
     struct FrameWait;
+    void pruneControls(const Run&);
+    bool online(const std::string&) const;
+    QHttpServerResponse coordinate(Run&, const std::string&, const Json&);
+    Json roster(const Run&, const std::string&) const;
+    Run* activeWorld(const std::string&) const;
+    Json lobbyRows(const std::string&) const;
     Json monitorSnapshot(const std::string& account, bool brief=false) const;
     void pushMonitors();
     std::map<std::string,std::unique_ptr<MonitorStream>> monitors_;
@@ -50,6 +57,9 @@ private:
         Clock::time_point expiry;
         std::map<std::string, Submission> submissions;
         std::string author, account, sharedView;
+        // Set once at session creation. Seat ownership is still checked live.
+        std::string instrumentRun, instrumentGeneration;
+        uint32_t instrumentId=0, instrumentPlatform=0;
     };
 
     QHttpServerResponse handle(const QHttpServerRequest&);
@@ -57,6 +67,10 @@ private:
     QHttpServerResponse runRequest(const QHttpServerRequest&, Run&, const QStringList&);
     void launch(Run&, const QString& checkpoint = {});
     void admitStarts();
+    void persist(Run&);
+    bool restoreRuns(const QString& catalog,const std::string& node);
+    QString stateRoot_;
+    std::unique_ptr<QLockFile> stateLock_;
     Json schedulerStatus(const std::string& account) const;
     struct AccountSpace {
         std::unique_ptr<ModelLibrary> models;
@@ -82,6 +96,10 @@ private:
     Json createLease(Run&, const std::string& owner, const Json&);
     const Lease& requireLease(const Run&, const std::string& owner,
                               const std::string& id, const std::string& kind, uint32_t target) const;
+    Json resourceSummary(const Run&) const;
+    Json resourceDetails(const Run&) const;
+    Json clusterStatus() const;
+    Json directorStatus(Run&,const std::string& account) const;
     Json runStatus(const Run&, bool native = false) const;
 
     QString root_, web_, catalogFile_;
@@ -97,6 +115,7 @@ private:
     } socket_;
     QTimer timer_;
     Json catalog_;
+    std::map<std::string,Json> lobby_;
     std::map<std::string, std::unique_ptr<Run>> runs_;
     std::deque<std::string> startupQueue_;
     std::map<std::string, Json> jobs_;

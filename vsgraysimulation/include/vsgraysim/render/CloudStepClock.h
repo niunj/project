@@ -21,6 +21,11 @@ public:
         pending_=std::max(0.,pending_-count*stepSeconds);
         return count;
     }
+    void restore(double seconds,double pending) {
+        if(!std::isfinite(seconds)||!std::isfinite(pending)||pending<0.||pending>seconds+1e-9)
+            throw std::invalid_argument("invalid cloud step remainder");
+        last_=seconds;pending_=pending;active_=true;
+    }
     double pendingSeconds() const {return pending_;}
 private:
     double last_=0.,pending_=0.;

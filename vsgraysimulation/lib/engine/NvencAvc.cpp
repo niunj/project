@@ -5,6 +5,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace vsgraysim::engine {
 namespace {
@@ -15,7 +16,15 @@ struct ContextScope {
     explicit ContextScope(CUcontext context){check(cuCtxPushCurrent(context),"cuCtxPushCurrent");}
     ~ContextScope(){CUcontext ignored;cuCtxPopCurrent(&ignored);}
 };
-struct Encoder final : IVideoEncoder {
+struct ExternalInput {
+    CUexternalMemory memory{};
+    CUexternalSemaphore ready{},returned{};
+    CUdeviceptr pixels{};
+    CUstream stream{};
+    CUevent acquired{};
+    NV_ENC_REGISTERED_PTR registered{};
+};
+struct Encoder final : IVideoEncoder, private ExternalInput {
     void* library=nullptr;
     NV_ENCODE_API_FUNCTION_LIST api{};
     CUdevice device{};
@@ -25,12 +34,14 @@ struct Encoder final : IVideoEncoder {
     NV_ENC_OUTPUT_PTR output{};
     unsigned width{},height{};
     uint64_t sequence=0;
-    CUexternalMemory memory{};
-    CUexternalSemaphore ready{},returned{};
-    CUdeviceptr pixels{};
-    CUstream stream{};
-    CUevent acquired{};
-    NV_ENC_REGISTERED_PTR registered{};
+    ExternalInput spare;
+    unsigned selected=0;
+    void selectExternal(unsigned slot) override {
+        if(slot>1)throw std::out_of_range("invalid NVENC input slot");
+        if(selected==slot)return;
+        std::swap(static_cast<ExternalInput&>(*this),spare);
+        selected=slot;
+    }
 
     void releaseExternal() noexcept {
         if(stream)cuStreamSynchronize(stream);
@@ -117,6 +128,8 @@ struct Encoder final : IVideoEncoder {
         if(session) {
             const bool pushed=cuCtxPushCurrent(context)==CUDA_SUCCESS;
             releaseExternal();
+            selectExternal(selected^1u);
+            releaseExternal();
             if(output)api.nvEncDestroyBitstreamBuffer(session,output);
             if(input)api.nvEncDestroyInputBuffer(session,input);
             api.nvEncDestroyEncoder(session);
@@ -157,7 +170,7 @@ struct Encoder final : IVideoEncoder {
         NV_ENC_INITIALIZE_PARAMS init{};
         init.version=NV_ENC_INITIALIZE_PARAMS_VER;
         init.encodeGUID=NV_ENC_CODEC_H264_GUID;
-        init.presetGUID=NV_ENC_PRESET_P3_GUID;
+        init.presetGUID=NV_ENC_PRESET_P1_GUID;
         init.tuningInfo=NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
         init.encodeWidth=init.darWidth=w;
         init.encodeHeight=init.darHeight=h;
@@ -175,6 +188,9 @@ struct Encoder final : IVideoEncoder {
         cfg.rcParams.zeroReorderDelay=1;
         auto& avc=cfg.encodeCodecConfig.h264Config;
         avc.idrPeriod=1;avc.repeatSPSPPS=1;
+        // Independently decodable slices let software decoders distribute
+        // the IDR over multiple workers without buffering following frames.
+        if(w>=960&&h>=540){avc.sliceMode=3;avc.sliceModeData=4;}
         avc.level=NV_ENC_LEVEL_H264_42;
         init.encodeConfig=&cfg;
         check(api.nvEncInitializeEncoder(session,&init),"nvEncInitializeEncoder");

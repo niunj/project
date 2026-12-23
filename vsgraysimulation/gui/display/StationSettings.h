@@ -24,6 +24,7 @@ class StationSettings final : public QPushButton {
         const auto state=settings_.value("actual",Json::object());
         for(const auto& [k,label]:std::initializer_list<std::pair<const char*,const char*>>{
             {"motor_rpm","电机 rpm"},{"left_deg","左舵 °"},{"right_deg","右舵 °"},{"airspeed_mps","空速 m/s"},
+            {"speed_mps","速度 m/s"},{"climb_mps","升降率 m/s"},{"steer_deg","前轮转角 °"},
             {"shaft_rpm","轴速 rpm"},{"rudder_deg","实际舵角 °"},{"turn_dps","转率 °/s"},
             {"fov_deg","水平视场 °"},{"integration_ms","积分 ms"},{"pulse_us","脉宽 μs"},{"bandwidth_mhz","带宽 MHz"}})
             if(state.contains(k)){
@@ -128,7 +129,7 @@ public:
         if(!id)return;
         settings_=owner.at("station");
         const auto type=settings_.value("type","");
-        setText(type=="wing"?tr("手动飞控"):type=="bridge"?tr("驾驶台"):type=="radar"?tr("扫描与波形"):tr("云台与镜头"));
+        setText(type=="car"?tr("车辆驾驶"):type=="rotor"?tr("直升机驾驶"):type=="wing"?tr("手动飞控"):type=="bridge"?tr("驾驶台"):type=="radar"?tr("扫描与波形"):tr("云台与镜头"));
         const auto telemetry=actual();
         setToolTip(telemetry);
         if(readings_)readings_->setText(telemetry);

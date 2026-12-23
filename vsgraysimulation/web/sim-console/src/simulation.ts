@@ -1,3 +1,4 @@
+import {showResources} from './director-resources';
 import './style.css';
 import {watchMonitor} from './monitor';
 import {operationPanel} from './operations';
@@ -17,6 +18,46 @@ const playback = element('playback'), detail = element('detail');
 const course = element<HTMLFormElement>('course'), platform = element<HTMLSelectElement>('platform');
 const heading = element<HTMLInputElement>('heading'), speed = element<HTMLInputElement>('speed');
 const openDisplay = element<HTMLAnchorElement>('open-display'), tabDisplay = element<HTMLAnchorElement>('tab-display');
+const weatherForm=element<HTMLFormElement>('weather-edit');
+const preset=element<HTMLSelectElement>('weather-preset');
+const temp=element<HTMLInputElement>('air-temp');
+const utcTime=element<HTMLSelectElement>('utc-time');
+const utcMinute=element<HTMLSelectElement>('utc-minute'),utcSecond=element<HTMLSelectElement>('utc-second');
+for(const picker of [utcTime,utcMinute,utcSecond]){
+  const limit=picker===utcTime?24:60;
+  for(let i=0;i<limit;i++)picker.add(new Option(String(i).padStart(2,'0'),String(i)));
+}
+const syncUtc=()=>{utcMinute.disabled=utcSecond.disabled=utcTime.value==='';};
+utcTime.onchange=syncUtc;
+const duration=element<HTMLInputElement>('weather-duration');
+const applyWeather=element<HTMLButtonElement>('apply-weather');
+const weatherName=(key?:string)=>Array.from(preset.options).find(o=>o.value===key)?.text??'—';
+let weatherDraft='';
+function updateDirector(current:Run,host:boolean){
+  showResources(host?current.resource_details:undefined);
+  const w=current.world_weather,r=current.resource_summary;
+  const key=current.run_id+'/'+current.generation_id+'/'+w?.revision+'/'+current.access?.role;
+  if(weatherDraft!==key){weatherForm.reset();syncUtc();weatherDraft=key;}
+  element('director-role').textContent=host?'主控席':'只读观察';
+  const sample=element('weather-sample');
+  sample.textContent=w?weatherName(w.preset)+'　'+(w.temperature_k-273.15).toFixed(1)+' °C　风速 '+w.wind_speed_mps.toFixed(1)+' m/s'+
+    (w.remaining_s>0?'\n→ '+weatherName(w.target_preset)+' · '+(w.target_temperature_k!-273.15).toFixed(1)+' °C · 剩余 '+w.remaining_s.toFixed(1)+' s':''):'等待世界采样';
+  if(w?.utc_seconds!=null)sample.textContent+='\nUTC  '+new Date(1000*w.utc_seconds).toISOString().slice(11,19);
+  sample.dataset.revision=w?.revision??'';
+  weatherForm.hidden=!host||!w;
+  const metric=(v?:number,unit='%')=>v===undefined?'—':v.toFixed(1)+unit;
+  element('director-resources').textContent=r?
+    r.node+' · '+r.tasks+' 项任务　待处理 '+(r.pending??'—')+(r.remote_nodes?.length?'\n计算节点 '+r.remote_nodes.join(' / '):'')+'\n节点 CPU '+metric(r.cpu_busy_pct)+'　GPU '+metric(r.gpu_busy_pct)+'\n仿真周期 P95　'+metric(r.cycle_p95_ms,' ms'):'等待资源采样';
+  const manager=element<HTMLAnchorElement>('director-manager');
+  manager.hidden=!host;manager.href=runUrl('/manager',current.run_id);
+}
+weatherForm.onsubmit=e=>{
+  e.preventDefault();
+  if(!run?.world_weather||run.access?.role!=='owner')return;
+  if(!preset.value&&!temp.value&&!utcTime.value){feedback.textContent='请选择天气、气温或 UTC 时刻';return;}
+  void runCommand('/commands','run_control',{command:'set_weather',expected_weather_revision:run.world_weather.revision,
+    arguments:{...(utcTime.value?{utc_seconds:Number(utcTime.value)*3600+Number(utcMinute.value)*60+Number(utcSecond.value)}:{}),...(preset.value?{preset:preset.value}:{}),...(temp.value?{temperature_c:temp.valueAsNumber}:{}),duration_s:duration.valueAsNumber}});
+};
 const closeRun = element<HTMLButtonElement>('close-run');
 const radioMode=element<HTMLSelectElement>('radio-validation-mode');
 const radioControls=element('radio-validation-controls');
@@ -63,6 +104,7 @@ function notify(error: unknown) {
 }
 
 function resetScope() {
+  showResources();
   for (const id of leases.values()) void call('/leases/' + id, 'DELETE').catch(() => {});
   leases.clear();
   observing=0;track(false);
@@ -110,6 +152,7 @@ async function acquire(current: Run, kind: LeaseKind, id?: number) {
 }
 
 function updateClockButtons() {
+  applyWeather.disabled=working||!run?.initialized||run.access?.role!=='owner'||!['paused','running','waiting_for_leases'].includes(run.state);
   for (const node of playback.querySelectorAll<HTMLButtonElement>('[data-clock]')) {
     node.hidden = node.dataset.clock === 'recover' ? run?.state !== 'fault' : run?.state === 'fault';
     node.disabled = working || !run || run.state === 'stopped' || (!run.initialized && run.state !== 'fault') ||
@@ -176,7 +219,7 @@ function updatePlatforms(surface: Surface) {
   controls = surface.prescribed_controls;
   const options = surface.platforms.filter(p => controls[p.platform_id]).map<[string, string]>(p => [String(p.platform_id), p.name]);
   updateChoices(platform, options);
-  course.hidden = !options.length;
+  course.hidden = !!run?.scenario_id || !options.length;
   speed.max = String(controls[platform.value]?.max_speed_mps ?? 0);
 }
 
@@ -214,7 +257,7 @@ async function sync(runs:Run[]) {
     connection.textContent = '服务在线'; connection.dataset.online = 'true';
     const expected = selectedRun;
     runList.replaceChildren(...runs.map(item => {
-      const node = button(item.run_id + ' · ' + (stateLabels[item.state] ?? item.state), () => selectRun(item.run_id));
+      const node = button((item.scenario_name?item.scenario_name+" · ":"")+item.run_id + ' · ' + (stateLabels[item.state] ?? item.state), () => selectRun(item.run_id));
       node.dataset.run = item.run_id;
       node.dataset.kind = item.state;
       node.setAttribute('aria-pressed', String(item.run_id === expected));
@@ -233,11 +276,14 @@ async function sync(runs:Run[]) {
     run = current;
     operations(current);
     playback.hidden=!host;
+    updateDirector(current,host);
     if(!current.platforms?.some(p=>p.platform_id===observing)){
       observing=current.platforms?.[0]?.platform_id??0;
       track(false);
     }
-    title.textContent = projects.find(project => project.project_id === current.project_id)?.name ?? expected;
+    title.textContent = current.scenario_name ?? projects.find(project => project.project_id === current.project_id)?.name ?? expected;
+    document.title=title.textContent+' · '+client.node+' / '+expected+' · 仿真主控';
+    status.dataset.tick=current.clock.tick;status.dataset.state=current.state;status.dataset.revision=current.clock.state_revision??'';
     const cloud=current.local_cloud;
     status.textContent = `${expected} · ${stateLabels[current.state] ?? current.state} · 第 ${current.clock.tick} 步 · ${current.clock.sim_time_s.toFixed(2)} s` + (cloud ? ` · 局部云场 v${cloud.revision} · 场步 ${cloud.field_tick} · 中心液水 ${(1000*cloud.centre_liquid_kg_m3).toPrecision(4)} g/m³` : '');
     closeRun.hidden = !host || current.state !== 'stopped' && current.state !== 'fault';
@@ -250,7 +296,7 @@ async function sync(runs:Run[]) {
     }
     earth.show('run/' + current.run_id + '/' + current.generation_id, {
       run_id: current.run_id, expected_generation_id: current.generation_id
-    }, 'tb',true,current.geo_anchor,!!current.radio_validation,!!current.local_cloud);
+    }, 'tb',true,current.geo_anchor,!!current.radio_validation,!!current.local_cloud||!!current.scenario_id);
     radioControls.hidden=!current.radio_validation;
     if (current.radio_validation) {
       const empty=radioMode.options.length===0;

@@ -112,9 +112,12 @@ uint tracePixel(uvec2 pixel) {
             if(slot<2048u)atomicOr(chartDemand[slot>>5u],1u<<(slot&31u));
         }
     }
+    bool visibleGlass=false;
     if(!opaqueOnly) {
         if(solid.distance<glass.distance)glass.instance=queryInvalidInstance;
-        result.hits[offset+1u]=describeHit(glass,ray,uv);
+        NativePackedSolidHit pane=describeHit(glass,ray,uv);
+        result.hits[offset+1u]=pane;
+        visibleGlass=pane.instancePlusOne!=0u;
     }
     // Bits 2/3 classify the material actually hit, including mixed tiles
     // at silhouettes. Keep the low occupancy and water bits unchanged.
@@ -129,7 +132,7 @@ uint tracePixel(uvec2 pixel) {
         float end=flags!=0u?hit.distance:2.e7;
         if(!(above>2. && (slope>.0001 || above+slope*end>2.+.0001*end)))flags|=2u;
     }
-    return flags;
+    return flags|(visibleGlass?16u:0u);
 }
 
 // Four side planes from the actual projection, including asymmetric views.

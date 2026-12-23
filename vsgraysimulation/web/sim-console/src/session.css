@@ -11,3 +11,6 @@ dialog.account-login input, dialog.account-login button {
 }
 dialog.account-login input { border:1px solid #50708d; background:#081726; color:white }
 dialog.account-login button { background:#86e3d3; color:#102838; border:none; cursor:pointer }
+dialog.listing-editor form div {display:flex;gap:10px}
+dialog.listing-editor form button:first-child {background:#294057;color:#dcecfb}
+dialog.listing-editor form label {line-height:1.65;overflow-wrap:anywhere}

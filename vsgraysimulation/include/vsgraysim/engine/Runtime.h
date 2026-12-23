@@ -38,6 +38,7 @@ public:
     virtual bool pollMeasurements()=0;
     virtual void idleMeasurements()=0;
     virtual void controlMeasurement(uint32_t id,const std::string& action,const std::string& consumer)=0;
+    virtual void applyWeather(const earth::SceneWeather&,uint64_t expectedRevision,const nlohmann::json& origin={})=0;
     virtual void setRadioValidationMode(const std::string&)=0;
     virtual void deferEarthContextToHost()=0;
     virtual Json hostEarthContext() const=0;

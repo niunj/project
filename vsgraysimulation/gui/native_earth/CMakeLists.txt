@@ -1,8 +1,8 @@
 add_library(vsgraysim_qt_surface STATIC ../viewport3d/QtVoxelSurface.cpp)
 target_link_libraries(vsgraysim_qt_surface PUBLIC Qt6::Gui vsgraysim_voxel_vulkan)
-add_library(vsgraysim_earth_window STATIC earth_archive_roam.cpp)
+add_library(vsgraysim_earth_window STATIC earth_archive_roam.cpp SharedEarthWindow.cpp)
 target_include_directories(vsgraysim_earth_window PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(vsgraysim_earth_window PRIVATE vsgraysim_qt_surface vsgraysim_native_earth_capture vsgraysim_earth_tiles vsgraysim::terrain_stream)
+target_link_libraries(vsgraysim_earth_window PRIVATE vsgraysim_qt_surface vsgraysim_vulkan_backend vsgraysim_native_earth_capture vsgraysim_earth_tiles vsgraysim::terrain_stream)
 add_executable(vsgraysim_earth main.cpp)
 target_link_libraries(vsgraysim_earth PRIVATE vsgraysim_earth_window Qt6::Gui)
 

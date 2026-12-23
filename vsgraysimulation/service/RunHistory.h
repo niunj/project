@@ -101,9 +101,9 @@ struct RunArchives {
                 file.write(data)==data.size() && file.commit();
         };
         bool ok=true;
-        for(const QString name:{"recovery.json","measurement-policy.json","deployment-equipment.json"}){
+        for(const QString name:{"recovery.json","measurement-policy.json","deployment-equipment.json","cloud-state.bin"}){
             const QString src=source+"/"+name;
-            if(name=="deployment-equipment.json"&&!QFileInfo::exists(src))continue;
+            if((name=="deployment-equipment.json"||name=="cloud-state.bin")&&!QFileInfo::exists(src))continue;
             std::error_code ec;
             std::filesystem::create_hard_link(src.toStdString(),(tmp+"/"+name).toStdString(),ec);
             if(ec){ok=false;break;}

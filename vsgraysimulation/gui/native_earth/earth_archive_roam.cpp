@@ -1,3 +1,7 @@
+#include <vsgraysim/render/SharedViewport.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cstdio>
 #include <vsgraysim/render/NativeMountedLight.h>
 #include "earth_archive_roam.h"
 #include "../../tools/native_voxel_view.h"
@@ -21,6 +25,7 @@
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QSet>
+#include <QSocketNotifier>
 #include <QTimer>
 #include <QVector3D>
 #include <QWindow>
@@ -225,9 +230,27 @@ RoamPlan readPlan(const QString& path, unsigned frameLimit) {
 
 class ArchiveWindow final : public vsgraysim::viewport3d::QtVoxelSurface {
 public:
-    explicit ArchiveWindow(RoamPlan plan) : plan_(std::move(plan)), chart_(nativeEarthChart(plan_.scene.anchor)) {
+    explicit ArchiveWindow(RoamPlan plan,int socket=-1) : plan_(std::move(plan)), chart_(nativeEarthChart(plan_.scene.anchor)) {
         if(plan_.earthSource)earth_.emplace(std::move(plan_.earthSource));
         animateEnvironment_=plan_.scene.ocean.has_value()||!plan_.foliage.empty();
+        if(socket>=0){
+            sender_.emplace(socket);
+            auto* commands=new QSocketNotifier(STDIN_FILENO,QSocketNotifier::Read,this);
+            auto* returned=new QSocketNotifier(socket,QSocketNotifier::Read,this);
+            connect(commands,&QSocketNotifier::activated,this,[this]{
+                try{controls();wakeCamera();}
+                catch(const std::exception& e){qCritical()<<e.what();QCoreApplication::exit(1);}
+            });
+            connect(returned,&QSocketNotifier::activated,this,[this]{
+                try{if(sender_->writable()&&inputPending_)wakeCamera();}
+                catch(const std::exception& e){qCritical()<<e.what();QCoreApplication::exit(1);}
+            });
+            if(::fcntl(STDIN_FILENO,F_SETFL,O_NONBLOCK)<0)throw std::runtime_error("cannot open viewport controls");
+            connect(this,&QWindow::windowTitleChanged,this,[](const QString& title){
+                std::puts(title.toUtf8().constData());std::fflush(stdout);
+            });
+            refresh();
+        }
         resize(1120, 630);
         selectViewpoint(0);
         connect(&timer_, &QTimer::timeout, this, [this] {
@@ -239,6 +262,11 @@ public:
                 QCoreApplication::exit(1);
             }
         });
+        connect(&cameraWake_,&QTimer::timeout,this,[this]{
+            try{if(inputPending_)updateFrame();}
+            catch(const std::exception& e){qCritical()<<e.what();QCoreApplication::exit(1);}
+        });
+        cameraWake_.setSingleShot(true);
         elapsed_.start();
         timer_.start(25);
     }
@@ -316,15 +344,21 @@ protected:
         yaw_ += float(delta.x()) * .0035f;
         pitch_ = std::clamp(pitch_ - float(delta.y()) * .0035f, -1.53f, 1.53f);
         refresh();
+        wakeCamera();
     }
 
     void wheelEvent(QWheelEvent* event) override {
         const auto delta = float(event->angleDelta().y());
         eye_ += direction() * (movementSpeed() * delta / 360.f);
         refresh();
+        wakeCamera();
     }
 
 private:
+    void wakeCamera(){
+        inputPending_=true;
+        if(!cameraWake_.isActive())cameraWake_.start(0);
+    }
     void refresh() { framesLeft_ = 30; }
 
     void inspectCut(const NativeVoxelView& view,const NativeVoxelScene& scene,
@@ -385,15 +419,50 @@ private:
         refresh();
     }
 
+    void controls(){
+        char bytes[4096];
+        for(;;){
+            auto n=::read(STDIN_FILENO,bytes,sizeof(bytes));
+            if(!n){QCoreApplication::quit();return;}
+            if(n<0)break;
+            input_.append(bytes,n);
+            if(input_.size()>65536)throw std::runtime_error("invalid viewport controls");
+            while(input_.contains('\n')){
+                const auto end=input_.indexOf('\n');
+                auto row=input_.left(end).split(' ');
+                input_.remove(0,end+1);
+                if(row.size()!=3||row[0].size()!=1)continue;
+                int a=row[1].toInt(),b=row[2].toInt();
+                switch(row[0][0]){
+                case 'f':keys_.clear();backwardKey_.invalidate();break;
+                case 'k':{
+                    QKeyEvent key(b?QEvent::KeyPress:QEvent::KeyRelease,a,Qt::NoModifier);
+                    if(b)keyPressEvent(&key);else keyReleaseEvent(&key);
+                    break;
+                }
+                case 'd':yaw_+=a*.0035f;pitch_=std::clamp(pitch_-b*.0035f,-1.53f,1.53f);refresh();break;
+                case 'w':eye_+=direction()*(movementSpeed()*a/360.f);refresh();break;
+                case 'p':if(plan_.cutting){inspectPixel_=QPointF(a,b);refresh();}break;
+                }
+            }
+        }
+    }
     void updateFrame() {
+        if(sender_){
+            controls();
+            if(!sender_->writable())return;
+        }else if (!isExposed() || width() <= 0 || height() <= 0) return;
         const auto elapsed = double(elapsed_.restart()) * .001;
-        if (!isExposed() || width() <= 0 || height() <= 0) return;
+        if(std::exchange(inputPending_,false)||!keys_.empty())motionClock_.start();
+        const bool navigating=motionClock_.isValid()&&motionClock_.elapsed()<140&&!inspectPixel_&&!plan_.cutting;
+        if(navigating)framesLeft_=std::max(framesLeft_,2u);
         advanceCamera(float(std::min(elapsed,.20)));
         if(animateEnvironment_)environmentElapsed_+=elapsed;
         if(!framesLeft_&&!animateEnvironment_)return;
         const VkExtent2D extent{uint32_t(qRound(width() * devicePixelRatio())),
             uint32_t(qRound(height() * devicePixelRatio()))};
-        auto& output=renderer(extent);
+        if(sender_&&!producer_)producer_=std::make_unique<NativeVoxelRenderer>(extent,NativeVoxelRenderer::DisplayWorker{});
+        auto& output=sender_?*producer_:renderer(extent);
         const auto eye = nativeVector(eye_);
         auto view = nativePerspectiveView(eye, nativeVector(eye_ + direction()), fov_,
             float(extent.width) / float(extent.height), .1f, 5.e7f);
@@ -429,8 +498,19 @@ private:
         if(plan_.streamedImagery)imageryStats=plan_.streamedImagery->apply(scene,view,extent.width,extent.height,true,output.terrainImageryBudgetBytes());
         const auto detailed=plan_.streamedImagery?size_t(imageryStats.highPages):selectTerrainImagery(scene,extent.height);
         if(earth_)earthStats=earth_->publish(scene);
+        if(sender_){
+            if(!surface_)surface_=output.createExternalDisplay();
+            if(!output.trySetInteraction(view,navigating))return;
+            output.enqueueExternal(scene,view,surface_);
+            const auto frame=output.collect();
+            if(!frame.externalDisplay||!frame.displayRgba.empty())throw std::runtime_error("unexpected CPU display output");
+            sender_->publish(frame.externalDisplay,extent,frame.tick);
+            if(inspectPixel_)inspectCut(view,scene,frame.solidFallbackObjects);
+            if(framesLeft_)--framesLeft_;
+            return;
+        }
         const bool samplePerformance=gpuTimingRequested();
-        const auto result = output.present(scene, view, extent, 4'000'000u,samplePerformance);
+        const auto result = output.present(scene, view, extent, 4'000'000u,samplePerformance,navigating);
         recordPerformance(result);
         if (result.status == VK_SUCCESS || result.status == VK_SUBOPTIMAL_KHR) {
             if(inspectPixel_)inspectCut(view,scene,result.solidFallbackObjects);
@@ -491,14 +571,19 @@ private:
         return used;
     }
 
+    QByteArray input_;
+    std::unique_ptr<NativeVoxelRenderer> producer_;
+    std::shared_ptr<ExternalDisplayBuffer> surface_;
+    std::optional<SharedViewportSender> sender_;
     RoamPlan plan_;
     NativeVoxelScene frameScene_;
     NativeEarthChart chart_;
     std::optional<NativeEarthLayerQueue> earth_;
-    QTimer timer_;
+    bool inputPending_=false;
+    QTimer timer_,cameraWake_;
     QElapsedTimer elapsed_;
     static constexpr qint64 backwardHoldMs=180;
-    QElapsedTimer backwardKey_;
+    QElapsedTimer backwardKey_,motionClock_;
     QSet<int> keys_;
     QPointF mousePosition_;
     std::optional<QPointF> inspectPixel_;
@@ -516,5 +601,11 @@ int roamNativeEarthArchive(const QString& planPath, unsigned frameLimit) {
     ArchiveWindow window(readPlan(planPath,frameLimit));
     window.show();
     window.requestActivate();
+    return QCoreApplication::exec();
+}
+
+int produceSharedEarth(const QString& planPath,int socket){
+    if(socket<3)throw std::invalid_argument("invalid viewport socket");
+    ArchiveWindow worker(readPlan(planPath,0),socket);
     return QCoreApplication::exec();
 }

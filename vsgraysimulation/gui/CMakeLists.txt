@@ -36,6 +36,7 @@ set(GUI_SOURCES
     SimulationControlWindow.cpp
     SimulationWorkerClient.cpp
     SimulationServicePanel.cpp
+    SimulationDirectorWindow.cpp
     ${BASE_UI_SOURCES}
     PreviewRenderer.cpp
     AssetBrowserWidget.cpp

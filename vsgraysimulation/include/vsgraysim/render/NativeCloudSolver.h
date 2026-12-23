@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <vector>
 #include <memory>
+#include <functional>
 #include <span>
 
 namespace vsgraysim::render {
@@ -78,7 +79,14 @@ public:
     ~NativeCloudSolver();
     void advance(const GpuVoxelCloudFrame&,uint32_t substeps=1);
     void reset();
+    // Persistent planes only. Scratch advection and divergence are overwritten every substep.
+    std::vector<glm::vec4> checkpoint();
+    void restore(uint64_t revision, std::span<const glm::vec4> planes);
     std::span<const glm::vec4> readThermodynamics();
+    // Enqueue on the owner thread. Invoke the returned reader on one
+    // consumer thread. Its immutable mapping lives until the reader is freed.
+    using Readback=std::function<std::span<const glm::vec4>()>;
+    Readback stageThermodynamics();
     const GpuVoxelCloudConfig& config() const;
     uint64_t revision() const;
 private:

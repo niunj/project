@@ -14,7 +14,7 @@ export function acquisitionControls(client:BrowserSession){
     if(!sensor?.acquisition){group.hidden=true;return;}
     group.hidden=false;
     const mode=sensor.acquisition;
-    const radar=sensor.kind==='radar'||sensor.kind==='sar';
+    const radar=sensor.kind==='radar'||sensor.kind==='sar'||sensor.kind==='sonar'||sensor.kind==='depth_sounder';
     const labels={standby:'待机',single:radar?'单次采集':'单帧',continuous:radar?'连续采集':'连续成像'};
     for(const button of buttons){
       const choice=button.dataset.mode as Mode;
@@ -26,7 +26,7 @@ export function acquisitionControls(client:BrowserSession){
     state.textContent=notice||(mode==='held'?'已锁存一帧':mode==='single'?'等待完整采样':
       !sensor.can_operate?'只读 · '+labels[mode]:'');
     group.dataset.actual=mode;
-    group.title='装备 #'+sensor.id+' · 模式生效步 '+sensor.mode_tick+' · 序号 '+sensor.mode_revision;
+    group.title='装备 #'+sensor.id+(sensor.mode_tick==null?'':' · 模式生效步 '+sensor.mode_tick+' · 序号 '+sensor.mode_revision);
   }
   async function send(mode:Mode){
     const source=run, unit=sensor, key=bound;

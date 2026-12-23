@@ -25,7 +25,7 @@ std::shared_ptr<ExternalDisplayBuffer> ExternalDisplayBuffer::create(
     if(!context||context->physical()!=physical||!extent.width||!extent.height||
        VkDeviceSize(extent.width)*extent.height>UINT64_MAX/4)
         throw std::invalid_argument("invalid external display");
-    return allocate(std::move(context),VkDeviceSize(extent.width)*extent.height*4,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    return allocate(std::move(context),VkDeviceSize(extent.width)*extent.height*4,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT);
 }
 
 std::shared_ptr<ExternalDisplayBuffer> ExternalDisplayBuffer::allocate(

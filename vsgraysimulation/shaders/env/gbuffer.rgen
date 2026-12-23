@@ -15,8 +15,14 @@ layout(push_constant) uniform Push {
 layout(location = 0) rayPayloadEXT vec4 prd;   // 载荷未用 (rchit/rmiss 直写 SSBO/图像)
 
 void main() {
+#ifdef RECEIVER_STRIPS
+    prd=vec4(0,pc.viewInv[0].w,0,0);
+    const vec2 pixelCenter=vec2(gl_LaunchIDEXT.xy)+prd.xy+vec2(0.5);
+    const vec2 uv=pixelCenter/vec2(gl_LaunchSizeEXT.x,pc.viewInv[1].w);
+#else
     const vec2 pixelCenter = vec2(gl_LaunchIDEXT.xy) + vec2(0.5);
     const vec2 uv = pixelCenter / vec2(gl_LaunchSizeEXT.xy);
+#endif
     const vec2 clip = uv * 2.0 - 1.0;
 
     const vec4 origin = pc.viewInv * vec4(0.0, 0.0, 0.0, 1.0);

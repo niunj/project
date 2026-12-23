@@ -148,6 +148,8 @@ static void classifiedTiles(uint32_t width) {
         check(std::any_of(both.gpuPassTimings.begin(),both.gpuPassTimings.end(),
             [](const auto& t){return t.name=="resolve visible voxel materials";}),
             "missing visibility-driven compute resolve");
+    check(both.visibleMaterialGroups>=both.solidTilesSubmitted&&both.visibleMaterialGroups<=both.surfaceTileCapacity&&
+          !both.glassTilesSubmitted,"invalid compact material work list");
     const auto [terrain,model,mixed]=both.solidTileClasses;
     check(terrain&&model&&(width==536?mixed>0:mixed==0)&&terrain+model+mixed==both.solidTilesSubmitted&&
           both.solidTilesSubmitted<=both.surfaceTileCapacity,"missing or duplicated deferred tile class");
@@ -186,6 +188,18 @@ static void cachedModelTiles() {
           "disjoint primary coverage lost a model or filled the gap");
     check(dry.solidTileClasses[1]>0&&dry.cachedModelTiles==dry.solidTileClasses[1]&&dry.materialFitBytes,
           "full-rate compute material cache not consumed by model tiles");
+    auto lit=view;
+    lit.pointLights={{{3,1,-7},{1,1,1},.12f,6.f},{{-3,1,-7},{2,2,2},.15f,6.f}};
+    const auto fresh=renderer.render(scene,lit);
+    lit.eye[0]+=.008f;
+    lit.viewProjection=nativePerspectiveView(lit.eye,{0,0,-1},1.1f,1280.f/384.f,.04f,80.f).viewProjection;
+    const auto pan=renderer.render(scene,lit);
+    if(fresh.receiverHistoryBytes) {
+        check(pan.receiverHistoryEligible&&!pan.pointVisibilityReused&&!pan.solidUploadBytes,
+              "camera pan did not retain receiver history");
+        lit.pointLights[0].position[0]+=.5f;
+        check(!renderer.render(scene,lit).receiverHistoryEligible,"moved source retained stale receiver history");
+    }
     scene.weather.surfaceWetness=.8f;
     ++scene.revision;
     const auto wet=renderer.render(scene,view);

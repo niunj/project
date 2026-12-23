@@ -18,15 +18,15 @@ layout(set=2,binding=6,SOLID_HDR) writeonly uniform image2D indirectOut;
 layout(set=2,binding=7,SOLID_HDR) writeonly uniform image2D specularOut;
 #include "native_voxel_solid_resolve.glsl"
 
-layout(std430,set=2,binding=8) readonly buffer SurfaceList {uvec4 header[8];float tiles[];} work;
+layout(std430,set=2,binding=8) readonly buffer SurfaceList {uvec4 header[9];uint tiles[];} work;
 layout(push_constant) uniform MaterialRange {uint capacity;uint bucket;} range;
 void main() {
     ivec2 p=ivec2(gl_GlobalInvocationID.xy);
     if(range.capacity!=0u) {
-        uint i=3u*(range.bucket*range.capacity*4u+gl_WorkGroupID.y);
-        if(gl_WorkGroupID.x!=0u && work.tiles[i+2u]<16.)return;
-        uvec2 quadrant=uvec2(gl_WorkGroupID.x&1u,gl_WorkGroupID.x>>1u);
-        p=ivec2(work.tiles[i],work.tiles[i+1u])+ivec2(8u*quadrant+gl_LocalInvocationID.xy);
+        uint index=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+        if(gl_NumWorkGroups.x>1u&&index>=work.header[5u+range.bucket].w)return;
+        uint cell=work.tiles[(42u+4u*range.bucket)*range.capacity+index];
+        p=ivec2(8u*uvec2(cell&65535u,cell>>16u)+gl_LocalInvocationID.xy);
     }
     if(any(greaterThanEqual(p,imageSize(colorOut))))return;
     // The owner is resolved against all rasterized surfaces, including cutouts.

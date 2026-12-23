@@ -64,6 +64,7 @@ public:
         source->setPrescribedCourse(id,heading,speed,climb);
     }
     void servicePresentationCommands() override {source->servicePresentationCommands();}
+    void applyWeather(const earth::SceneWeather& w,uint64_t revision,const Json& origin) override {source->applyWeather(w,revision,origin);}
     void setRadioValidationMode(const std::string& mode) override {source->setRadioValidationMode(mode);}
     void deferEarthContextToHost() override {source->deferEarthContextToHost();}
     Json hostEarthContext() const override {return source->hostEarthContext();}

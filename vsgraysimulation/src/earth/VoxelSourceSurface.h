@@ -126,7 +126,14 @@ std::shared_ptr<VoxelSurfaceAppearance> sourceAppearance(const Collector& source
         auto weights=[&](double pu,double pv){const double du=pu-a[u],dv=pv-a[v];const double b=(du*e1[v]-dv*e1[u])/den,c=(e0[u]*dv-e0[v]*du)/den;return glm::dvec3(1-b-c,b,c);};
         auto nAt=[&](const glm::dvec3& w){auto n=glm::dvec3(source.attributes[i].normal)*w.x+glm::dvec3(source.attributes[i+1].normal)*w.y+glm::dvec3(source.attributes[i+2].normal)*w.z;return glm::length(n)>1e-9?glm::normalize(n):geometric;};
         const auto [slot,write,uniform]=slots[k];
-        const double tileU=slot%columns*tile+1.5,tileV=slot/columns*tile+1.5,span=tile-3.;
+        // Fine opaque charts are sampled at LOD 0 in the solid compiler.
+        // Keep their endpoints just inside texel centres. A full gutter on
+        // each side would leave only two samples on a four-texel chart.
+        // Cutouts, transmission and continuous facade lattices keep gutters.
+        const bool compact=tile<maxTile&&tile<=5&&!referenceAtlas&&!aligned&&!uniform&&attr.image&&!attr.blend&&
+            attr.alphaCutoff<0.f&&attr.transmission<=0.f&&!displayGlass;
+        const double border=compact?.501:1.5;
+        const double tileU=slot%columns*tile+border,tileV=slot/columns*tile+border,span=tile-2.*border;
         for(const auto& q:p.points){
             const auto w=weights(q[u],q[v]);
             const glm::vec2 uv(float((tileU+(uniform?.5:(q[u]-loU)/width)*span)/out->width),
@@ -136,7 +143,7 @@ std::shared_ptr<VoxelSurfaceAppearance> sourceAppearance(const Collector& source
         if(!write)continue;
         for(int y=0;y<tile;++y)for(int x=0;x<tile;++x){
             const auto chartSample=[&](int t){
-                const double coordinate=(t-1.)/span;
+                const double coordinate=(t+.5-border)/span;
                 return aligned?coordinate:std::clamp(coordinate,0.,1.);
             };
             const auto uvWeights=weights(loU+chartSample(x)*width,loV+chartSample(y)*height);

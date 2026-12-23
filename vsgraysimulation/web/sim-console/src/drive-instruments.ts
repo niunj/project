@@ -5,6 +5,13 @@ const flight:Meter[]=[
   ['airspeed_mps','真空速','m/s',0,40,1],['alpha_deg','迎角','°',-30,30,1],
   ['motor_rpm','电机','rpm',0,9000,0],['left_deg','左升降副翼','°',-22,22,1],['right_deg','右升降副翼','°',-22,22,1]
 ];
+const car:Meter[]=[
+  ['speed_mps','车速','m/s',-5,25,2,'speed_mps'],['steer_deg','前轮转角','°',-32,32,2,'steer_deg']
+];
+const rotor:Meter[]=[
+  ['speed_mps','前飞速度','m/s',0,65,2,'speed_mps'],['climb_mps','升降率','m/s',-8,8,2,'climb_mps'],
+  ['turn_dps','偏航角速度','°/s',-45,45,2,'turn_dps']
+];
 const bridge:Meter[]=[
   ['rudder_deg','实际舵角','°',-35,35,1,'rudder_deg'],['shaft_rpm','轴速','rpm',-60,150,1,'target_rpm'],
   ['turn_dps','转向率','°/min',-110,110,2],['surge_mps','纵向速度','m/s',-6,12,2],['sway_mps','横向速度','m/s',-2,2,3]
@@ -21,13 +28,14 @@ export function driveInstruments(root:HTMLElement){
     root.hidden=!platform||state?.mode!=='manual_model';
     if(!platform||!state||root.hidden)return;
     const fresh=state.sample_tick!=null&&String(state.sample_tick)===String(platform.time?.tick);
-    const meters=platform.model_id==='skywalker-x8'?flight:bridge;
+    const meters=platform.model_id==='skywalker-x8'?flight:platform.model_id==='ah64d'?rotor:
+      platform.model_id==='mercedes-amg-g63'?car:bridge;
     for(const [field,title,unit,lo,hi,places,cmd] of meters){
       const item=document.createElement('div'),label=document.createElement('span');
       const read=document.createElement('b'),rail=document.createElement('div');
       const sample=state.actual?.[field];
       const actual=fresh&&typeof sample==='number'&&Number.isFinite(sample)?sample:undefined;
-      const factor=field==='turn_dps'?60:1;
+      const factor=meters===bridge&&field==='turn_dps'?60:1;
       const command=cmd==='target_rpm'?state.actual?.[cmd]:cmd?state.input?.[cmd]:undefined;
       const target=typeof command==='number'&&Number.isFinite(command)&&(cmd!=='target_rpm'||fresh&&(state.sample_tick??0)>(state.command_tick??0))?command:undefined;
       label.textContent=title+' '+unit;

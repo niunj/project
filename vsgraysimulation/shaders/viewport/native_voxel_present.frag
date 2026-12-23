@@ -35,7 +35,7 @@ void main() {
         return;
     }
     vec3 color = max(sampleLinearHdr(uv), vec3(0.0));
-    vec3 mapped = filmicRadiance(color * parameters.exposure);
+    vec3 mapped = parameters.hasOverlay < 0.0 ? color : filmicRadiance(color * parameters.exposure);
     if (parameters.hasOverlay > 0.5) {
         vec4 overlay = texture(overlayDisplayLinear,uv);
         mapped = overlay.rgb + (1.0-overlay.a)*mapped;

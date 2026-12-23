@@ -139,9 +139,8 @@ public:
                 snapshot->timeSeconds()*snapshot->utcOrigin.value("time_scale",1.)/3600.+snapshot->anchor.lon_deg/15.+24.,24.);
             atmosphere.thermal_scene_seconds=snapshot->timeSeconds();
             if(snapshot->weather.enabled) {
-                const auto weather=snapshot->weather.sample(snapshot->timeSeconds());
-                atmosphere.thermal_air_delta_k=weather.temperature-293.15;
-                atmosphere.thermal_wetness=weather.wetness;
+                atmosphere.thermal_air_delta_k=earth::surfaceAir(snapshot->weather,snapshot->timeSeconds(),900.)-293.15;
+                atmosphere.thermal_wetness=snapshot->weather.surface(snapshot->timeSeconds()).wetness;
             }
             pipeline_->setEnv(atmosphere);
             if(environmentTick_!=snapshot->tick||environmentEye_!=eye||environmentVersion_!=snapshot->revision) {
@@ -155,7 +154,8 @@ public:
                         for(int c=0;c<3;++c)transform[c][r]=axes[r][c];
                         transform[3][r]=-(axes[r][0]*clouds->origin[0]+axes[r][1]*clouds->origin[1]+axes[r][2]*clouds->origin[2]);
                     }
-                    for(const auto& object:clouds->objects) {
+                    for(const auto* selected:earth::sensorClouds(*clouds,eye)) {
+                        const auto& object=*selected;
                         objects.insert(objects.end(),object.centerAndDensity.begin(),object.centerAndDensity.end());
                         objects.insert(objects.end(),object.radiiAndReach.begin(),object.radiiAndReach.end());
                         objects.insert(objects.end(),{clouds->wind[0],object.stratiform,clouds->wind[2],object.ageSeconds});

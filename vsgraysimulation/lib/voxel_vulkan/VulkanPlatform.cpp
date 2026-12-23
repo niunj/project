@@ -1,4 +1,5 @@
 #include "VulkanPipelineCache.h"
+#include "tasks/GpuDevices.h"
 #include <vsgraysim/render/VulkanPlatform.h>
 #include <algorithm>
 #include <array>
@@ -124,7 +125,8 @@ VulkanAdapter selectVulkanAdapter(VkInstance instance,VkSurfaceKHR surface,VkPhy
 VulkanDevice::VulkanDevice(std::shared_ptr<VulkanInstance> instance,VulkanAdapter adapter,
                            std::span<const char* const> extensions,const void* featureChain)
     :instance_(std::move(instance)) {
-    float priority=1.f;
+    universalQueues_=gpu_tasks::queueCount(adapter);
+    std::array<float,8> priorities{1.f,.85f,.85f,.8f,.8f,.8f,.8f,.8f};
     std::array<VkDeviceQueueCreateInfo,4> queues{};
     VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     info.pNext=featureChain;
@@ -134,8 +136,8 @@ VulkanDevice::VulkanDevice(std::shared_ptr<VulkanInstance> instance,VulkanAdapte
         auto& queue=queues[info.queueCreateInfoCount++];
         queue={VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         queue.queueFamilyIndex=family;
-        queue.queueCount=1;
-        queue.pQueuePriorities=&priority;
+        queue.queueCount=family==adapter.graphics?universalQueues_:1;
+        queue.pQueuePriorities=priorities.data();
     }
     info.pQueueCreateInfos=queues.data();
     info.enabledExtensionCount=uint32_t(extensions.size());

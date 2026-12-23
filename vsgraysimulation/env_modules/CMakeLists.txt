@@ -88,3 +88,11 @@ target_include_directories(cloud_viewpoints PRIVATE "${CMAKE_SOURCE_DIR}/env_mod
 
 add_executable(voxel_model_states tools/voxel_model_states.cpp)
 target_link_libraries(voxel_model_states PRIVATE vsgraysim_native_publication)
+
+if(BUILD_TESTING AND UNIX)
+    add_executable(sim_native_gpu_tasks ../tests/native_gpu_tasks.cpp)
+    target_link_libraries(sim_native_gpu_tasks PRIVATE vsgraysim_native_receiver)
+    add_test(NAME native_gpu_task_graph COMMAND sim_native_gpu_tasks)
+    add_test(NAME native_gpu_single_queue COMMAND sim_native_gpu_tasks)
+    set_tests_properties(native_gpu_single_queue PROPERTIES ENVIRONMENT "VSGRAYSIM_GPU_QUEUES=1")
+endif()

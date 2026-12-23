@@ -22,7 +22,7 @@ export function motionText(p: Platform) {
   return fields.join(' · ');
 }
 export type Station={
-  type:'wing'|'bridge'|'camera'|'radar'; active?:boolean; tick?:number; actual?:Record<string,number|string>;
+  type:'wing'|'rotor'|'car'|'bridge'|'camera'|'radar'; active?:boolean; tick?:number; actual?:Record<string,number|string>;
   fields:{key:string;label:string;value:string|number;min?:number;max?:number;options?:Record<string,string>}[];
 };
 export type Equipment = { station?:Station; id: number; name: string; platform_id: number; kind: string; powered: boolean;
@@ -33,10 +33,14 @@ export type Surface = {
   prescribed_controls: Record<string, { station?:Station; max_speed_mps: number; max_climb_mps?:number; model?:string }>;
 };
 export type Run = {
-  access?:{owner:string; role:'owner'|'pilot'|'observer';revision:number;members?:Record<string,number>;available?:string[]};
+  resource_details?:import('./director-resources').ResourceDetails;
+  world_weather?:{utc_seconds?:number;revision:string;preset:string;temperature_k:number;wind_speed_mps:number;remaining_s:number;target_preset?:string;target_temperature_k?:number};
+  resource_summary?:{node:string;remote_nodes?:string[];active_workers?:number;tasks:number;cpu_busy_pct?:number;gpu_busy_pct?:number;cycle_p95_ms?:number;pending?:number};
+  scenario_id?:string; scenario_name?:string;
+  access?:{owner:string; role:'owner'|'pilot'|'operator'|'observer';revision:number;members?:Record<string,number>;available?:string[]};
   events?:{seq:number;tick:string;seconds:number;actor:string;kind:string;text:string}[];
   run_id: string; generation_id: string; project_id: string; state: string;
-  clock: { tick: string; sim_time_s: number; content_revision: string }; initialized: boolean; error?: string;
+  clock: { tick: string; sim_time_s: number; content_revision: string; state_revision?: string }; initialized: boolean; error?: string;
   platforms?: Platform[]; equipment?: Equipment[]; geo_anchor?: Anchor;
   prescribed_controls?: Surface['prescribed_controls'];
   local_cloud?: {revision: string; field_tick: string; centre_liquid_kg_m3: number; sha256: string};
@@ -64,6 +68,9 @@ export function updateChoices(select: HTMLSelectElement, options: [string, strin
   select.replaceChildren(...options.map(([key, label]) => new Option(label, key)));
   if (options.some(([key]) => key === previous)) select.value = previous;
 }
-export function runUrl(path: string, run: string) {
-  return run ? path + '?' + new URLSearchParams({run}) : path;
+export function runUrl(path: string, run: string, node = new URLSearchParams(location.search).get('node')) {
+  const query=new URLSearchParams();
+  if(run)query.set('run',run);
+  if(node)query.set('node',node);
+  return query.size ? path + '?' + query : path;
 }

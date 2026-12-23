@@ -1,4 +1,6 @@
+import {listPublication} from './listing';
 import './manager.css';
+import {worldLobby} from './world-lobby';
 import {experiments} from './experiments';
 import {BrowserSession,element} from './client';
 import {watchMonitor,type Snapshot} from './monitor';
@@ -6,13 +8,28 @@ import {runUrl,stateLabels} from './run-data';
 import type {Project} from './design-panel';
 
 const client=new BrowserSession();
+const lobby=worldLobby(client);
 const refreshArchives=experiments(client);
 const versions=element<HTMLSelectElement>('version'), start=element<HTMLButtonElement>('start');
 const filter=element<HTMLSelectElement>('filter'), search=element<HTMLInputElement>('search');
 const feedback=element('feedback');
 let projects:Project[]=[], selected:Project|undefined, latest:Snapshot|undefined, loaded='', online=false, busy=false, epoch=0;
 const key=(p:Project)=>new URLSearchParams({project:p.project_id,revision:p.published_revision_id}).toString();
-function enable(){start.disabled=!online||busy||!selected||!versions.value;}
+const share=element<HTMLButtonElement>('online-version');
+function enable(){
+  start.disabled=!online||busy||!selected||!versions.value;
+  share.disabled=start.disabled||versions.value.startsWith('draft:');
+}
+versions.onchange=enable;
+share.onclick=async()=>{
+  if(!selected||share.disabled)return;
+  busy=true;enable();list();versions.disabled=true;
+  try{
+    const result=await listPublication(client.call,selected,versions.value,versions.selectedOptions[0].text);
+    if(result)feedback.textContent=result;
+  }catch(e){feedback.textContent=String(e);}
+  finally{busy=false;versions.disabled=false;list();enable();}
+};
 function list(){
   const visible=projects.filter(p=>[p.name,p.area,p.project_id].join(' ').toLowerCase().includes(search.value.toLowerCase()));
   element('projects').replaceChildren(...visible.map(p=>{
@@ -29,11 +46,12 @@ async function choose(p:Project){
   element('project').textContent=p.name;
   element('area').textContent=[p.area,p.published_revision_id].filter(Boolean).join('  /  ');
   element('description').textContent=p.description||'';
-  element<HTMLAnchorElement>('edit').href='/design?'+key(p);
+  element<HTMLAnchorElement>('edit').href='/design?'+key(p)+'&node='+encodeURIComponent(client.node);
   const cover=element<HTMLImageElement>('cover');cover.hidden=true;
   cover.onload=()=>{if(current===epoch)cover.hidden=false;};
   if(p.thumbnail)cover.src=p.thumbnail;else cover.removeAttribute('src');
-  history.replaceState(null,'','/workspace?'+key(p));
+  const pinned=new URLSearchParams(location.search).has('node');
+  history.replaceState(null,'','/workspace?'+key(p)+(pinned?'&node='+encodeURIComponent(client.node):''));
   feedback.textContent='读取版本…';
   const url='/projects/'+encodeURIComponent(p.project_id), q='?revision='+encodeURIComponent(p.published_revision_id);
   try{
@@ -65,8 +83,8 @@ start.onclick=async()=>{
 function render(data:Snapshot){
   const {runs,scheduler}=data;
   const cluster=scheduler.cluster;
-  const values=[['场景工程',projects.length],['运行中',runs.filter(r=>r.state==='running').length],
-    ['待启动 / 异常',scheduler.waiting.length+' / '+runs.filter(r=>r.state==='fault').length],
+  const values=[['场景工程',projects.length],['本节点运行中',runs.filter(r=>r.state==='running').length],
+    ['本节点待启动 / 异常',scheduler.waiting.length+' / '+runs.filter(r=>r.state==='fault').length],
     ['装备计算节点',cluster?.enabled?(cluster.online?cluster.nodes.length:'离线'):'本机']];
   element('summary').replaceChildren(...values.map(([name,value])=>{
     const div=document.createElement('div'),b=document.createElement('b');div.textContent=String(name);b.textContent=String(value);div.append(b);return div;
@@ -80,12 +98,12 @@ function render(data:Snapshot){
     root.replaceChildren(...shown.map(r=>{
       const row=document.createElement('div');row.className='instance';
       const text=document.createElement('div'),title=document.createElement('b'),detail=document.createElement('small');
-      title.textContent=(projects.find(p=>p.project_id===r.project_id&&p.published_revision_id===r.published_revision_id)?.name||r.project_id)+' · '+r.run_id;
-      detail.textContent=(r.role==='pilot'?'操纵席 · ':r.role==='observer'?'观察席 · ':'')+(stateLabels[r.state]||r.state)+(r.recoverable?' · 可恢复':'')+(r.error?' · '+r.error:'');
+      title.textContent=(r.scenario_name||projects.find(p=>p.project_id===r.project_id&&p.published_revision_id===r.published_revision_id)?.name||r.project_id)+' · '+r.run_id;
+      detail.textContent=(r.role==='operator'?'装备席 · ':r.role==='pilot'?'操纵席 · ':r.role==='observer'?'观察席 · ':'')+(stateLabels[r.state]||r.state)+(r.recoverable?' · 可恢复':'')+(r.error?' · '+r.error:'');
       text.append(title,detail);row.append(text,document.createElement('time'));
       for(const [label,path] of [['任务','/manager'],['主控','/simulation'],['显控','/display']]){
         if(path==='/manager'&&r.role&&r.role!=='owner')continue;
-        const link=document.createElement('a');link.textContent=label;link.href=runUrl(path,r.run_id);row.append(link);
+        const link=document.createElement('a');link.textContent=label;link.href=runUrl(path,r.run_id,client.node);row.append(link);
       }
       return row;
     }));
@@ -132,15 +150,16 @@ async function catalog(id:string){
     const result=await client.call<{projects:Project[]}>('/projects');
     if(id!==client.id)return;
     projects=result.projects;
+    if(latest)render(latest);
     list();
-    const p=projects.find(item=>key(item)===location.search.slice(1))||projects[0];
+    const q=new URLSearchParams(location.search);const p=projects.find(item=>item.project_id===q.get('project')&&item.published_revision_id===q.get('revision'))||projects[0];
     if(p)await choose(p);
   }catch(e){loaded='';element('projects').textContent=String(e);}
 }
 search.oninput=list;filter.onchange=()=>{if(latest)render(latest);};
 watchMonitor(client,data=>{
-  latest=data;void invitations();element('identity').textContent=(data.account||'本地单用户')+'  /  '+data.scheduler.node;
+  lobby.frame(data);latest=data;void invitations();element('identity').textContent=(data.account||'本地单用户')+'  /  '+data.scheduler.node;
   element('logout').hidden=!data.account;
   if(loaded!==client.id)void catalog(client.id);
   render(data);
-}, ok=>{online=ok;enable();},true);
+}, ok=>{online=ok;lobby.online(ok);enable();},true);

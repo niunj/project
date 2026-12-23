@@ -38,6 +38,8 @@ public:
 
     void resize(VkExtent2D);
     VkImageView nextColorView() const;
+    VkImage resolvedImage() const;
+    VkImageView resolvedView() const;
     NativeGraphPassId append(NativeFrameGraph&,const NativeTemporalInputs&,
                              NativeGraphPassId after,const NativeTemporalFrame& state,NativeGraphImageId* presentation=nullptr);
     void commit() noexcept;

@@ -1,7 +1,7 @@
 import {element,type BrowserSession} from './client';
 import type {Run,Station} from './run-data';
 
-const names:Record<string,string>={wing:'手动飞控',bridge:'驾驶台',radar:'扫描与波形',camera:'云台与镜头'};
+const names:Record<string,string>={car:'车辆驾驶',rotor:'直升机驾驶',wing:'手动飞控',bridge:'驾驶台',radar:'扫描与波形',camera:'云台与镜头'};
 const measures:Record<string,string>={
   motor_rpm:'电机 rpm',left_deg:'左舵 °',right_deg:'右舵 °',airspeed_mps:'空速 m/s',
   shaft_rpm:'轴速 rpm',rudder_deg:'舵角 °',turn_dps:'转率 °/s',

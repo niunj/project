@@ -18,7 +18,7 @@ macro(receiver_kernel key source)
     string(MAKE_C_IDENTIFIER "${key}" symbol)
     set(header "${sensor_dir}/${symbol}.h")
     add_custom_command(OUTPUT "${header}"
-        COMMAND "${native_sensor_glslang}" -V --target-env vulkan1.2 "-I${sensor_glsl}"
+        COMMAND "${native_sensor_glslang}" -V --target-env vulkan1.2 -DRECEIVER_STRIPS=1 "-I${sensor_glsl}"
                 ${ARGN} --vn "kernel_${symbol}" "${sensor_glsl}/${source}" -o "${header}"
         DEPENDS "${sensor_glsl}/${source}" ${sensor_includes} VERBATIM)
     list(APPEND receiver_headers "${header}")

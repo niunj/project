@@ -121,10 +121,12 @@ vec3 nativeSolidSurfaceColor(uint instance,SolidCell material,vec3 position,floa
                    textureLod(solidSurfaceColor,address/vec2(extent),0.0).rgb;
     // Constrain every tap to its own chart. A hardware mip chain across
     // this atlas would blend unrelated 4x4 and 8x8 voxel faces.
-    if(paged&&voxelFrame.waterCounts.y>=2u&&cellFootprint*side>.70){
+    // Model decals use the same footprint as paged terrain. Only pay
+    // for extra taps when the projected footprint exceeds one texel.
+    if((paged?voxelFrame.waterCounts.y>=2u:shape.flags.y==0u)&&cellFootprint*side>1.0){
         vec3 ray=normalize(mat3(shape.inversePose)*(position-voxelFrame.eye.xyz));
         vec2 tangent=vec2(ray[(axis+1u)%3u],ray[(axis+2u)%3u]);
-        float ratio=min(voxelFrame.waterCounts.y==3u?4.:2.,1./max(.20,abs(ray[axis])));
+        float ratio=min((!paged||voxelFrame.waterCounts.y==3u)?4.:2.,1./max(.20,abs(ray[axis])));
         // groundFootprint is already stretched by the incidence angle.
         float span=min(side*.82,cellFootprint*side);
         if(span>1.&&ratio>1.15){
@@ -134,7 +136,8 @@ vec3 nativeSolidSurfaceColor(uint instance,SolidCell material,vec3 position,floa
             for(int i=0;i<taps;++i){
                 vec2 at=local*side+axisStep*((float(i)+.5)/float(taps)-.5);
                 at=firstTexel+clamp(at,vec2(.5),vec2(side-.5));
-                filtered+=textureLod(terrainColorPool,(pageOrigin+roundEven(at*256.)/256.)/vec2(extent),0.).rgb;
+                filtered+=paged?textureLod(terrainColorPool,(pageOrigin+roundEven(at*256.)/256.)/vec2(extent),0.).rgb:
+                                textureLod(solidSurfaceColor,at/vec2(extent),0.).rgb;
             }
             rgb=mix(rgb,filtered/float(taps),smoothstep(1.,1.9,span)*smoothstep(1.15,1.7,ratio));
         }
@@ -302,8 +305,13 @@ float solidShadowAt(vec3 position,vec3 geometryNormal,float cellSize,bool terrai
     float visibility=-1.;
 #ifndef NATIVE_SOLID_GLASS
     visibility=sharedSolarVisibility(pixel,packedHit,cellSize);
-    if(visibility==0.)return 0.;
+#else
+    uint pixels=view.frame.x*view.frame.y;
+    uint plane=5u+view.frame.w;
+    if(view.solarVisibility.w<0.&&uint(nativeProbeField.solarVisibility.length())/pixels>=plane+1u+view.frame.w)
+        visibility=uintBitsToFloat(nativeProbeField.solarVisibility[plane*pixels+uint(pixel.y)*view.frame.x+uint(pixel.x)]);
 #endif
+    if(visibility==0.)return 0.;
     float pageVisibility=nativePagedSunVisibility(position,geometryNormal,!terrainSurface);
     if(pageVisibility==0.)return 0.;
     if(!cachedModel&&visibility<0.0)visibility=nativeSolidSunVisibility(position,geometryNormal,cellSize,sampleDisk);
@@ -343,18 +351,28 @@ vec3 solidDirectLight(vec3 position,vec3 geometryNormal,vec3 normal,vec3 directi
         lights&=lights-1u;
         vec3 lightDirection;
         vec3 flux;
-#ifndef NATIVE_SOLID_GLASS
         uint pixels=view.frame.x*view.frame.y;
-        if(cachedModel||(view.solarVisibility.w<0.&&uint(nativeProbeField.solarVisibility.length())/pixels>=5u+view.frame.w)) {
-            uint packed=nativeProbeField.solarVisibility[(5u+lamp)*pixels+uint(pixel.y)*view.frame.x+uint(pixel.x)];
-            if(packed==0u)continue;
-            vec3 v=vec3(uvec3(packed,packed>>10u,packed>>20u)&1023u)/1023.;
-            flux=nativePointFlux(view.lights[lamp],position,v,lightDirection);
-        } else
+        uint first=5u;
+#ifdef NATIVE_SOLID_GLASS
+        first+=1u+view.frame.w;
 #endif
-        flux=nativeSolidPointAt(view.lights[lamp],position,geometryNormal,cellSize,sampleDisk,lightDirection);
-        if(any(greaterThan(flux,vec3(0))))
-            direct+=solidDirectBrdf(geometryNormal,normal,direction,lightDirection,color,dielectric,roughness,metallic,solidCoverage)*flux;
+        if(cachedModel||(view.solarVisibility.w<0.&&uint(nativeProbeField.solarVisibility.length())/pixels>=first+view.frame.w)) {
+            uint packed=nativeProbeField.solarVisibility[(first+lamp)*pixels+uint(pixel.y)*view.frame.x+uint(pixel.x)];
+            if(packed==0u)continue;
+            flux=nativePointFlux(view.lights[lamp],position,nativeUnpackPointVisibility(packed),lightDirection);
+        } else {
+            flux=nativeSolidPointAt(view.lights[lamp],position,geometryNormal,cellSize,sampleDisk,lightDirection);
+        }
+        if(any(greaterThan(flux,vec3(0)))) {
+            // Approximate the lamp disk in GGX half-vector space. Flux
+            // already contains attenuation. Broaden the normalized lobe
+            // instead of clipping bright reflections at a fixed radiance.
+            vec3 delta=view.lights[lamp].positionRadius.xyz-position;
+            float radius=view.lights[lamp].positionRadius.w;
+            float variance=.25*radius*radius/max(1.e-8,dot(delta,delta));
+            float lampRoughness=sqrt(sqrt(min(1.,pow(roughness,4.)+variance)));
+            direct+=solidDirectBrdf(geometryNormal,normal,direction,lightDirection,color,dielectric,lampRoughness,metallic,solidCoverage)*flux;
+        }
     }
     if(!sectionCap&&dot(normal,voxelFrame.moonDirection.xyz)>0.0&&any(greaterThan(voxelFrame.moonRadiance.rgb,vec3(0)))) {
         float visibility=1.0;
@@ -394,7 +412,7 @@ SolidLighting shadeSolid(vec3 position,vec3 geometryNormal,vec3 normal,vec3 up,v
         dielectric.y*nativeAmbientFresnel(vec3(mix(.04,.0204,pooling)),roughness,nv).x;
     vec3 diffuseResponse=solidCoverage*(1.0-metallic)*(1.0-ambientDielectric)*color*ao;
     vec3 receiverSky=nativeWeatherSky(position,normal);
-    vec3 indirect=layer==3u?vec3(0):solidDiffuseBounce(position,geometryNormal,normal,up,receiverSky,
+    vec3 indirect=(layer==3u||all(equal(diffuseResponse,vec3(0))))?vec3(0):solidDiffuseBounce(position,geometryNormal,normal,up,receiverSky,
                                                         diffuseResponse,sectionCap);
     float viewDistance=length(position-voxelFrame.eye.xyz);
     if(layer==2u||diffuseOnly)return SolidLighting(direct,indirect,vec3(0),diffuseResponse,vec3(0));

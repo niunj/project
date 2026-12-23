@@ -20,6 +20,19 @@ set_target_properties(vsgraysim_launcher PROPERTIES
     AUTOUIC ON
 )
 
+if(BUILD_TESTING)
+    find_package(Qt6Test QUIET)
+    if(TARGET Qt6::Test)
+        add_executable(vsgraysim_director_ui_test EXCLUDE_FROM_ALL ../tests/qt_director.cpp)
+        target_link_libraries(vsgraysim_director_ui_test PRIVATE vsgraysim_gui_lib Qt6::Test Qt6::Network)
+        add_executable(vsgraysim_lobby_views_test ../tests/qt_lobby_views.cpp)
+        target_include_directories(vsgraysim_lobby_views_test PRIVATE launcher "${CMAKE_SOURCE_DIR}/gui")
+        target_link_libraries(vsgraysim_lobby_views_test PRIVATE Qt6::Widgets Qt6::Network Qt6::Test)
+        add_test(NAME qt_lobby_views COMMAND vsgraysim_lobby_views_test)
+        set_tests_properties(qt_lobby_views PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endif()
+endif()
+
 # ---- 2. 场景设计软件 (含地形编辑能力: 程序化生成/笔刷/水面/分析/工程存取) ----
 add_executable(vsgraysim_scene_designer
     scene_designer/main.cpp

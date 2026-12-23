@@ -1,3 +1,5 @@
+#include <CatalogAdditions.h>
+#include "ViewportPeer.h"
 #include <vsgraysim/engine/VideoInterop.h>
 #include <vsgraysim/engine/GpuViewGroup.h>
 #include <vsgraysim/engine/Project.h>
@@ -21,6 +23,7 @@
 #include <QUuid>
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <set>
 
 namespace vsgraysim::service {
@@ -103,10 +106,20 @@ Json baseFingerprint(const QString& topic, const QString& root, const Json& auth
         result["scene"] = fileDigest(QString::fromStdString(source.scenePath));
     if (!authored.at("deployments").empty()) {
         const auto catalogPath = QDir(root).filePath("config/deployment/catalog.json");
-        const auto catalog = read(catalogPath);
+        auto catalog = read(catalogPath);
         if (!catalog.is_object())
             throw WorkspaceError{503,"publication_source","部署目录无法读取"};
         result["deployment_catalog"] = fileDigest(catalogPath);
+        bool extended=false;
+        for(const auto& obj:authored.at("deployments")){
+            extended|=!catalog.at("models").contains(obj.at("model").get<std::string>());
+            for(const auto& sensor:obj.value("sensors",Json::array()))
+                extended|=!catalog.at("sensors").contains(sensor.at("profile").get<std::string>());
+        }
+        if(extended){
+            result["coastal_additions"]=fileDigest(QDir(root).filePath("config/deployment/coastal-additions.json"));
+            scene_deployment::extendCoast(catalog,catalogPath.toStdString());
+        }
         auto& assets = result["deployment_assets"] = Json::object();
         for (const auto& action : authored.at("deployments")) {
             const auto model = action.at("model").get<std::string>();
@@ -335,12 +348,52 @@ void recordEdit(Json& layout, const Json& expected, const std::set<std::string>&
 namespace {
 // One owner for compatible scene publications. Each encoder receives only
 // the descriptor pair for its own slot, never another client's inputs.
+// Measure only completed frame deliveries. A mirrored pair carries the same
+// submission number, although the two encoders can finish out of order.
+struct DeliveryWindow {
+    struct Sample {Clock::time_point time; double ms; uint64_t sequence;};
+    std::deque<Sample> samples;
+    int pid=0;
+    void record(int process,uint64_t sequence,double ms) {
+        if(process!=pid){samples.clear();pid=process;}
+        if(sequence){
+            // Encoders may finish in either order. A high-water mark alone
+            // would discard a late, distinct camera's submission.
+            for(auto& item:samples)if(item.sequence==sequence){
+                item.ms=std::max(item.ms,ms);
+                return;
+            }
+        }
+        samples.push_back({Clock::now(),ms,sequence});
+        if(samples.size()>600)samples.pop_front();
+    }
+    Json describe(const scheduling::Lease& ticket,const char* kind)const {
+        Json data={{"pid",ticket.pid},{"kind",kind},{"state",ticket.parked?"parked":ticket.loading?"loading":"ready"},
+                   {"cpu_pct",ticket.usage.cpuPercent},{"rss_mib",ticket.usage.rss/1048576},{"unit","frame"}};
+        if(ticket.gpuBytes)data["gpu_mib"]=*ticket.gpuBytes/1048576;
+        if(ticket.pid!=pid||samples.empty())return data;
+        const auto cutoff=Clock::now()-2s;
+        std::vector<double> times;
+        size_t count=0;
+        for(auto& sample:samples){
+            times.push_back(sample.ms);
+            if(sample.time>=cutoff)++count;
+        }
+        const auto i=(times.size()-1)*95/100;
+        std::nth_element(times.begin(),times.begin()+i,times.end());
+        data["p95_ms"]=times[i];
+        data["rate"]=count/2.;
+        return data;
+    }
+};
 struct GpuGroup {
+    DeliveryWindow deliveries;
     struct Channel {
         process::Mailbox requests{engine::stream::maxViewRequest};
         process::Mailbox pixels{engine::stream::rawCapacity};
         engine::stream::VideoLink video;
         bool used=false;
+        std::function<void()> onRestart;
     };
     std::array<Channel,engine::stream::groupSlots> slots;
     process::Mailbox heartbeat{1024};
@@ -353,6 +406,11 @@ struct GpuGroup {
         auto& spec=worker.spec;
         spec.executable=renderer.toStdString();
         spec.arguments={".","--gpu-owner"};
+#if defined(__GLIBC__)
+        // Bound retained arenas across parallel asset decoding and shader jobs.
+        if(!std::getenv("MALLOC_ARENA_MAX"))spec.environment["MALLOC_ARENA_MAX"]="4";
+        if(!std::getenv("MALLOC_TRIM_THRESHOLD_"))spec.environment["MALLOC_TRIM_THRESHOLD_"]="524288";
+#endif
         spec.workingDirectory=root.toStdString();
         spec.pass=heartbeat.descriptors();
         for(auto& channel:slots){
@@ -372,13 +430,21 @@ struct GpuGroup {
 };
 }
 
+struct WebWorkspace::RunRenderers {
+    // Live-world keys include the generation-specific status path. Camera,
+    // output, encoder, session and access control stay private to each view.
+    std::map<std::string,std::weak_ptr<GpuGroup>> groups;
+};
+
 struct WebWorkspace::View {
+    DeliveryWindow deliveries;
     std::shared_ptr<GpuGroup> group;
     unsigned index=0;
     ~View(){
         if(group){
             auto& slot=group->slots[index];
             try {slot.requests.publish("close","1");} catch(const std::exception&){}
+            slot.onRestart={};
             slot.used=false;
         }
     }
@@ -390,6 +456,7 @@ struct WebWorkspace::View {
     process::Mailbox requests{engine::stream::maxViewRequest};
     process::Mailbox::Record latest;
     process::ProcessPool::Handle worker;
+    std::unique_ptr<ViewportPeer> peer;
     std::unique_ptr<QSocketNotifier> ready;
     Json stamp;
     QByteArray payload;
@@ -397,7 +464,7 @@ struct WebWorkspace::View {
 };
 
 WebWorkspace::WebWorkspace(QString projectRoot, QString scratch, const ModelLibrary& models, scheduling::ResourceScheduler& scheduler, QString account)
-    : root_(std::move(projectRoot)), scratch_(std::move(scratch)),
+    : runRenderers_(std::make_shared<RunRenderers>()), root_(std::move(projectRoot)), scratch_(std::move(scratch)),
       renderer_(QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("../app/vsgraysim_web_view")),
       drafts_(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + (account.isEmpty()?QString("/layouts"):"/users/"+account+"/layouts")), models_(models), scheduler_(scheduler) {}
 
@@ -409,6 +476,15 @@ WebWorkspace::~WebWorkspace() {
 bool WebWorkspace::available() const { return QFileInfo(renderer_).isExecutable(); }
 
 void WebWorkspace::setFrameNotification(std::function<void()> notify) {notify_=std::move(notify);}
+
+void WebWorkspace::appendRunProcesses(const QString& statusPath,Json& rows,std::set<int>& owners)const{
+    for(const auto& [_,view]:views_){
+        if(view->statusPath!=statusPath||view->id.empty())continue;
+        if(auto& group=view->group;group&&owners.insert(group->ticket->pid).second)
+            rows.push_back(group->deliveries.describe(*group->ticket,"render"));
+        rows.push_back(view->deliveries.describe(*view->ticket,view->group?"encoder":"view"));
+    }
+}
 
 WebWorkspace::Json WebWorkspace::workerStatus() const {
     Json jobs=Json::array();
@@ -660,16 +736,29 @@ WebWorkspace::Json WebWorkspace::publications(const QString& topic,const std::st
 
 WebWorkspace::Json WebWorkspace::publishedLayout(const QString& topic,const std::string& project,
                                                  const std::string& revision,const std::string& id) const {
-    if (!validDigest(id)) throw WorkspaceError{400,"invalid_publication","场景发布编号无效"};
-    const QDir folder(layoutPath(project,revision)+".publications");
-    const auto record=readPublication(folder.filePath(QString::fromStdString(id)+".json"),id,project,revision);
-    const auto& payload=record.at("payload");
-    const auto& stored=payload.at("layout");
-    if (baseFingerprint(topic,root_,stored)!=payload.at("base_fingerprint"))
-        throw WorkspaceError{409,"publication_base_changed","发布使用的基底已更改，请恢复该基底版本再启动"};
+    const auto stored=checkedPayload(topic,project,revision,id,publicationPayload(project,revision,id));
     auto result=readonlyLayout(composeLayout(topic,project,revision,stored));
     result["snapshot_id"]=id;
     return result;
+}
+
+// Export only the sealed scene, never the publisher's session or editable workspace.
+WebWorkspace::Json WebWorkspace::publicationPayload(const std::string& project,const std::string& revision,
+                                                     const std::string& id) const {
+    if (!validDigest(id)) throw WorkspaceError{400,"invalid_publication","场景发布编号无效"};
+    const QDir folder(layoutPath(project,revision)+".publications");
+    return readPublication(folder.filePath(QString::fromStdString(id)+".json"),id,project,revision).at("payload");
+}
+
+WebWorkspace::Json WebWorkspace::checkedPayload(const QString& topic,const std::string& project,
+        const std::string& revision,const std::string& id,const Json& payload) const {
+    if(payload.at("format")!=publicationFormat || payload.at("project_id")!=project ||
+       payload.at("base_revision_id")!=revision || digest(payload)!=id)
+        throw WorkspaceError{409,"publication_integrity","上线快照校验失败"};
+    const auto& stored=payload.at("layout");
+    if (baseFingerprint(topic,root_,stored)!=payload.at("base_fingerprint"))
+        throw WorkspaceError{409,"publication_base_changed","发布使用的基底已更改，请恢复该基底版本再启动"};
+    return stored;
 }
 
 WebWorkspace::Json WebWorkspace::previewDeployment(Json layout, const Json& plan) const {
@@ -682,7 +771,9 @@ WebWorkspace::Json WebWorkspace::previewDeployment(Json layout, const Json& plan
     auto& objects = layout.at("objects");
     auto& deployments = layout.at("deployments");
     auto& positions = layout.at("positions");
-    const auto catalog = read(QDir(root_).filePath("config/deployment/catalog.json"));
+    const auto catalogPath=QDir(root_).filePath("config/deployment/catalog.json");
+    auto catalog=read(catalogPath);
+    if(catalog.is_object())scene_deployment::extendCoast(catalog,catalogPath.toStdString());
     const auto models = catalog.is_object() ? catalog.at("models") : Json::object();
     for (auto& action : actions) {
         const auto op = action.at("op").get<std::string>();
@@ -731,10 +822,14 @@ WebWorkspace::Json WebWorkspace::previewDeployment(Json layout, const Json& plan
         }
         if (op != "add_target" && op != "place")
             throw WorkspaceError{400,"unsupported_plan","支持添加、移动目录模型、设置航线和挂载传感器"};
-        const auto position = localPosition(action.at("position"),layout.at("geo_anchor"));
+        auto coordinates=action.at("position");
+        const auto agl=coordinates.value("agl_m",-1.);
+        if(op=="add_target")coordinates.erase("agl_m");
+        const auto position = localPosition(coordinates,layout.at("geo_anchor"));
         if (std::any_of(position.begin(),position.end(),[](const Json& value){ return std::abs(value.get<double>()) > 1e6; }))
             throw WorkspaceError{400,"deployment_position","坐标超出工程可编辑范围"};
         action["position"] = {{"local_m",position}};
+        if(agl>=0)action["position"]["agl_m"]=agl;
         if (op == "add_target") {
             if (deployments.size() >= layout.at("added_target_budget").get<size_t>())
                 throw WorkspaceError{400,"deployment_limit","此工程的目标容量已满"};
@@ -830,7 +925,7 @@ void WebWorkspace::saveLayout(const std::string& project, const std::string& rev
 
 WebWorkspace::Json WebWorkspace::open(const std::string& owner, const QString& topic,
                                      const QString& statusPath, const Json& camera, const Json& positions, const Json& model,
-                                     const Json& bindings, const Json& deployment, const Json& sharedLayout, bool measurement, bool video) {
+                                     const Json& bindings, const Json& deployment, const Json& sharedLayout, bool measurement, bool video, bool rtcOnly) {
     if (!available()) throw WorkspaceError{503, "renderer_unavailable", "请构建原生浏览器视口进程"};
     const auto next = validatedCamera(camera,model.is_object());
     const bool shared = sharedLayout.is_object();
@@ -859,12 +954,17 @@ WebWorkspace::Json WebWorkspace::open(const std::string& owner, const QString& t
         std::shared_ptr<GpuGroup> group;
         unsigned index=0;
         if(!identity.empty()){
-            for(auto& [name,other]:views_)
+            if(!statusPath.isEmpty()){
+                auto& groups=runRenderers_->groups;
+                std::erase_if(groups,[](const auto& item){return item.second.expired();});
+                if(auto it=groups.find(identity);it!=groups.end())group=it->second.lock();
+            }else for(auto& [name,other]:views_)
                 if(other->group&&other->group->key==identity){group=other->group;break;}
             if(!group){
                 auto budget=scheduler_.request(scheduling::Role::GpuOwner,{1,2816,1152});
                 if(!budget)throw WorkspaceError{429,"gpu_limit","GPU 渲染资源不足"};
                 group=std::make_shared<GpuGroup>(identity,std::move(budget),renderer_,root_);
+                if(!statusPath.isEmpty())runRenderers_->groups[identity]=group;
             }
             while(index<group->slots.size()&&group->slots[index].used)++index;
             if(index==group->slots.size())throw WorkspaceError{429,"view_limit","共享视口已满"};
@@ -891,6 +991,15 @@ WebWorkspace::Json WebWorkspace::open(const std::string& owner, const QString& t
             view.group=group;
             view.index=index;
             group->slots[index].used=true;
+            group->slots[index].onRestart=[this,&view]{
+                if(view.id.empty())return;
+                view.state["epoch"]=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+                view.state.erase("resume_from");
+                view.ticket->loading=true;
+                view.stamp=nullptr;
+                view.payload.clear();
+                write(view);
+            };
             for(int fd:group->slots[index].pixels.descriptors())spec.pass.push_back(fd);
             spec.pass.push_back(group->slots[index].video.fd[1]);
         }else for(int fd:view.requests.descriptors())spec.pass.push_back(fd);
@@ -898,6 +1007,7 @@ WebWorkspace::Json WebWorkspace::open(const std::string& owner, const QString& t
         QObject::connect(view.ready.get(),&QSocketNotifier::activated,view.ready.get(),[this,&view] {
             view.mailbox.acknowledge();
             view.worker->pulse(Clock::now());
+            if(view.peer)view.peer->notify();
             if(notify_)notify_();
         });
     }
@@ -913,13 +1023,15 @@ WebWorkspace::Json WebWorkspace::open(const std::string& owner, const QString& t
     const bool resume=view.worker->active()&&!view.state.value("stopping",false)&&
         !different&&view.id.empty()&&view.state.value("parked",false)&&
         view.state.value("layout_revision",Json(-1))==(shared?sharedLayout.at("revision"):Json(-1));
-    if (different || view.id.empty() || view.state.value("video",false)!=video || !view.worker->active()) {
+    if (different || view.id.empty() || view.state.value("video",false)!=video || view.state.value("rtc_only",false)!=rtcOnly || !view.worker->active()) {
         const bool reuse=view.worker->active()&&
             !model.is_object()&&view.state.value("model",Json(nullptr)).is_null()&&!view.state.value("stopping",false);
         const auto previous=view.state.value("epoch",std::string{});
 
+        view.peer.reset();
         view.id = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
         view.topic = topic;
+        if(view.statusPath!=statusPath)view.deliveries={};
         view.statusPath = statusPath;
         view.state = {{"id",view.id},{"topic",topic.toStdString()},{"status_path",statusPath.toStdString()},
                       {"camera",next},{"camera_revision",0},{"positions",positions},{"model",model},
@@ -927,6 +1039,7 @@ WebWorkspace::Json WebWorkspace::open(const std::string& owner, const QString& t
                       {"shared_earth",shared},{"layout_revision",shared ? sharedLayout.at("revision") : Json(-1)},
                       {"project_id",project},{"published_revision_id",revision},{"layout_snapshot_id",pinned}};
         view.state["video"]=video;
+        view.state["rtc_only"]=rtcOnly;
         if(reuse) {
             view.state["epoch"]=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
             if(resume)view.state["resume_from"]=previous;
@@ -1015,6 +1128,30 @@ void WebWorkspace::camera(const std::string& owner, const std::string& id, const
     else write(current);
 }
 
+WebWorkspace::Json WebWorkspace::rtc(const std::string& owner,const std::string& id,
+                                     const Json& offer,std::function<QByteArray(Frame)> pack) {
+    auto& v=view(owner,id);
+    if(!ViewportPeer::available()||!v.state.value("rtc_only",false))
+        throw WorkspaceError{409,"rtc_unavailable","WebRTC requires an AVC viewport and the RTC worker"};
+    if(pack){
+        if(!offer.is_object()||offer.value("type","")!="offer"||!offer.contains("sdp")||!offer["sdp"].is_string())
+            throw WorkspaceError{400,"invalid_offer","Expected a WebRTC offer"};
+        v.peer=std::make_unique<ViewportPeer>(offer,[this,owner,id,pack=std::move(pack),after=QByteArray{},delivery=view_runtime::CameraDelivery{}]() mutable {
+            auto f=frame(owner,id,after);
+            if(f.payload.isEmpty())return QByteArray{};
+            if(f.stamp.value("codec","")!="h264")throw std::runtime_error("AVC required");
+            after=QByteArray::fromStdString(f.stamp.at("token").get<std::string>());
+            const auto requested=view(owner,id).state.at("camera").value("input_revision",int64_t(-1));
+            // Consume the old token but keep the peer's credit. No stale
+            // refinement is fragmented onto the reliable channel.
+            if(!delivery.accept(f.stamp.value("camera_input_revision",int64_t(-1)),requested))return QByteArray{};
+            return pack(std::move(f));
+        },[this,owner,id](const Json& input){camera(owner,id,input);});
+    }
+    if(!v.peer)throw WorkspaceError{404,"rtc_not_found","No active RTC session"};
+    return v.peer->status();
+}
+
 WebWorkspace::Frame WebWorkspace::frame(const std::string& owner, const std::string& id, const QByteArray& after) {
     auto& current = view(owner, id);
     if(current.group&&!current.group->worker.active()){
@@ -1034,6 +1171,15 @@ WebWorkspace::Frame WebWorkspace::frame(const std::string& owner, const std::str
         if(!stamp.is_object()||stamp.value("view_id","")!=id||stamp.value("epoch","")!=current.state.at("epoch"))return {};
         stamp["token"]=stamp.at("epoch").get<std::string>()+"/"+stamp.at("sequence").get<std::string>();
         current.ticket->observeFrame(stamp.value("gpu_ms",0.));
+        if(!current.statusPath.isEmpty()){
+            const double render=stamp.value("render_ms",0.);
+            const double encode=stamp.value("encode_ms",0.);
+            current.deliveries.record(current.ticket->pid,0,current.group?encode:render+encode);
+            if(auto& group=current.group){
+                group->ticket->observeFrame(stamp.value("gpu_ms",0.));
+                group->deliveries.record(group->ticket->pid,stamp.value("gpu_submission",uint64_t{}),render);
+            }
+        }
         current.stamp=std::move(stamp);
         current.payload=QByteArray::fromStdString(message.payload);
     }
@@ -1048,6 +1194,7 @@ void WebWorkspace::close(const std::string& owner) {
         const auto it = views_.find(slot);
         if (it == views_.end()) continue;
         auto& view = *it->second;
+        view.peer.reset();
         view.id.clear();
         view.state["stopping"]=true;
         view.used = Clock::now() - 15s;
@@ -1057,6 +1204,7 @@ void WebWorkspace::close(const std::string& owner) {
 
 void WebWorkspace::close(const std::string& owner,const std::string& id) {
     auto& current=view(owner,id);
+    current.peer.reset();
     current.id.clear();
     if(current.state.at("model").is_null()&&current.worker->active()) {
         current.used=Clock::now();
@@ -1076,14 +1224,7 @@ void WebWorkspace::sweep() {
     std::set<GpuGroup*> checked;
     for(auto& [key,v]:views_)if(auto* group=v->group.get();group&&checked.insert(group).second){
         group->worker.poll(now,[&]{
-            for(auto& [name,member]:views_)if(member->group.get()==group){
-                member->state["epoch"]=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
-                member->state.erase("resume_from");
-                member->ticket->loading=true;
-                member->stamp=nullptr;
-                member->payload.clear();
-                write(*member);
-            }
+            for(auto& slot:group->slots)if(slot.onRestart)slot.onRestart();
         });
         group->ticket->pid=group->worker.child.pid();
     }

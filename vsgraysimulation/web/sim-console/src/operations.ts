@@ -2,7 +2,7 @@ import {BrowserSession,element} from './client';
 import {stateLabels,updateChoices,type Run} from './run-data';
 
 const labels:Record<string,string>={...stateLabels,launch:'创建实例',initialize:'完成初始化',checkpoint:'保存检查点',
-  step:'单步',pause:'暂停',stop:'停止',play:'运行',recover:'恢复实例',set_prescribed_course:'设定航向与航速',
+  set_weather:'调整世界环境',step:'单步',pause:'暂停',stop:'停止',play:'运行',recover:'恢复实例',set_prescribed_course:'设定航向与航速',
   equipment_task:'调整装备任务',radio_validation:'调整传播模型',queued:'排队'};
 const types:Record<string,string>={state:'状态',command:'已确认',failed:'失败',note:'备注',seat:'席位',archive:'归档',fault:'异常'};
 export function operationPanel(client:BrowserSession,current:()=>Run|undefined,notice:(text:string)=>void){
@@ -40,7 +40,7 @@ export function operationPanel(client:BrowserSession,current:()=>Run|undefined,n
       assignment.replaceChildren();
     }
     element('session-tools').hidden=false;
-    element('my-seat').textContent=({owner:'主控席',observer:'观察席',pilot:'操纵席'})[a.role];
+    element('my-seat').textContent=({owner:'主控席',observer:'观察席',pilot:'操纵席',operator:'装备席'})[a.role];
     element('invite-seat').hidden=a.role!=='owner'||!client.account;
     element('archive').hidden=a.role!=='owner'||!['paused','stopped'].includes(r.state);
     updateChoices(assignment,[['0','观察席'],...(a.available??[]).map<[string,string]>(id=>[id,
@@ -62,7 +62,15 @@ export function operationPanel(client:BrowserSession,current:()=>Run|undefined,n
       li.dataset.kind=e.kind;
       time.textContent=e.seconds.toFixed(2)+' s  ·  #'+e.tick+'  '+(e.actor||'');
       const [op,...rest]=e.text.split(' ');
-      const text=e.kind==='state'||e.kind==='command'||e.kind==='failed'?[labels[op]||op,...rest].join(' '):e.text;
+      let text=e.kind==='state'||e.kind==='command'||e.kind==='failed'?[labels[op]||op,...rest].join(' '):e.text;
+      if(op==='set_weather'&&(e.kind==='command'||e.kind==='failed')){
+        try{
+          const data=JSON.parse(rest.join(' '));
+          const name=Array.from(element<HTMLSelectElement>('weather-preset').options).find(option=>option.value===data.preset)?.text;
+          const clock=Number.isInteger(data.utc_seconds)?'UTC '+new Date(data.utc_seconds*1000).toISOString().slice(11,19):'';
+          text=[labels[op],name,clock,data.temperature_c!=null?data.temperature_c+' °C':'',data.duration_s?'过渡 '+data.duration_s+' s':'立即'].filter(Boolean).join(' · ');
+        }catch{/* Older history may only contain the command name. */}
+      }
       li.append(time,(types[e.kind]||labels[e.kind]||e.kind)+' · '+text);
       return li;
     }));

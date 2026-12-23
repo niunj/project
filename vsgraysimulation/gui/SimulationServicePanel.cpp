@@ -2,6 +2,8 @@
 #include "SimulationWorkerClient.h"
 
 #include <QComboBox>
+#include <QDesktopServices>
+#include <QUrlQuery>
 #include <QInputDialog>
 #include <QPlainTextEdit>
 #include <QMessageBox>
@@ -89,11 +91,21 @@ SimulationServicePanel::SimulationServicePanel(SimulationWorkerClient& client, c
     layout->addRow(radioLabel_,radioModes_);
     radioModes_->hide();radioLabel_->hide();
     auto* manager=new QPushButton(tr("任务管理中心"),this);
-    connect(manager,&QPushButton::clicked,this,[this,run]{
+    const auto browser=[this,endpoint,run](const QString& path){
+        auto url=endpoint.resolved(QUrl(path));
+        QUrlQuery query;
+        query.addQueryItem("run",run);
+        query.addQueryItem("node",QString::fromStdString(client_.status().at("resource_summary").value("node","local")));
+        url.setQuery(query);
+        QDesktopServices::openUrl(url);
+    };
+    connect(manager,&QPushButton::clicked,this,[this,run,browser]{
+        if(client_.director()){browser("/manager");return;}
         const auto exe=QCoreApplication::applicationDirPath()+"/vsgraysim_task_manager";
         if(!::vsgraysim::ui::openDesktopApplication(exe,{"--run",run}))
             notice_->setText(tr("无法启动任务管理中心"));
     });
+    manager->setObjectName("directorManager");
     layout->addRow(openDisplay_,manager);
     events_=new QPlainTextEdit(this);
     events_->setObjectName("serviceEvents");
@@ -132,7 +144,8 @@ SimulationServicePanel::SimulationServicePanel(SimulationWorkerClient& client, c
             {"platform_id",selectedRole==choices[1]?Json(nullptr):Json(selectedRole==choices[0]?0u:platform)}});
     });
     connect(platforms_, &QComboBox::currentIndexChanged, this, [this] { updateStatus(client_.status()); });
-    connect(openDisplay_, &QPushButton::clicked, this, [this, endpoint, run] {
+    connect(openDisplay_, &QPushButton::clicked, this, [this, endpoint, run,browser] {
+        if(client_.director()){browser("/display");return;}
         const auto executable = QCoreApplication::applicationDirPath() + "/vsgraysim_control";
         if (!::vsgraysim::ui::openDesktopApplication(executable, {"--service-run=" + run, "--service-url=" + endpoint.toString()}))
             notice_->setText(tr("无法启动 Qt 显控，请检查应用部署目录。"));
@@ -157,13 +170,39 @@ void SimulationServicePanel::focusPlatform(){
 }
 
 void SimulationServicePanel::updateStatus(const Json& status) {
+    const bool host=status.value("access",Json::object()).value("role","")=="owner";
+    if(client_.director()){
+        auto* form=static_cast<QFormLayout*>(layout());
+        for(auto* field:{heading_,speed_})form->setRowVisible(field,false);
+        apply_->hide();
+        openDisplay_->setText(tr("打开显控"));
+        findChild<QPushButton*>("directorManager")->setEnabled(host&&status.contains("resource_summary"));
+        seat_->setVisible(host);archive_->setVisible(host);
+    }
     archive_->setEnabled(status.value("state","")=="paused"||status.value("state","")=="stopped");
-    seat_->setEnabled(status.contains("access")&&!status.value("account","").empty());
+    seat_->setEnabled(host&&(client_.director()||!status.value("account","").empty()));
     QStringList lines;
     const auto history=status.value("events",Json::array());
     for(auto it=history.rbegin();it!=history.rend();++it){
+        auto action=QString::fromStdString(it->value("text",""));
+        const auto kind=it->value("kind","");
+        if(kind=="state"||kind=="command"||kind=="failed"){
+            static const QMap<QString,QString> names{{"play","运行"},{"pause","暂停"},{"step","单步"},{"checkpoint","保存检查点"},
+                {"running","运行中"},{"paused","已暂停"},{"initialize","完成初始化"},{"stop","停止"},{"recover","恢复"}};
+            if(action.startsWith("set_weather ")){
+                const auto args=Json::parse(action.mid(12).toStdString(),nullptr,false);
+                action=tr("调整世界环境");
+                if(args.is_object()){
+                    if(auto* list=window()->findChild<QComboBox*>("weatherPreset");list&&args.contains("preset"))
+                        action+=" · "+list->itemText(list->findData(QString::fromStdString(args.at("preset").get<std::string>())));
+                    if(args.contains("temperature_c"))action+=tr(" · %1 °C").arg(args.at("temperature_c").get<double>());
+                    if(args.value("duration_s",0.)>0)action+=tr(" · 过渡 %1 s").arg(args.at("duration_s").get<double>());
+                }
+            }else action=names.value(action,action);
+            if(kind=="failed")action=tr("失败 · ")+action;
+        }
         lines<<QString("#%1  %2  %3").arg(QString::fromStdString(it->value("tick","")),
-            QString::fromStdString(it->value("actor","")),QString::fromStdString(it->value("text","")));
+            QString::fromStdString(it->value("actor","")),action);
     }
     const auto text=lines.join('\n');
     if(text!=events_->toPlainText())events_->setPlainText(text);
@@ -192,7 +231,7 @@ void SimulationServicePanel::updateStatus(const Json& status) {
         return unit.value("powered", false);
     });
     equipmentStatus_->setText(tr("%1 台 · %2 台通电").arg(units.size()).arg(powered));
-    openDisplay_->setEnabled(status.value("initialized", false) &&
+    openDisplay_->setEnabled((!client_.director()||status.contains("resource_summary"))&&status.value("initialized", false) &&
         status.value("state", std::string{}) != "stopped" && status.value("state", std::string{}) != "fault");
     const auto id = selected(platforms_);
     focus_->setEnabled(id!=0);follow_->setEnabled(id!=0);

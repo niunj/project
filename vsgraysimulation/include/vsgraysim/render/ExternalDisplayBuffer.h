@@ -26,6 +26,7 @@ public:
     void submitted() {reused_=true;}
 private:
     friend class GpuPageExchange;
+    friend class SharedViewportSender;
     static std::shared_ptr<ExternalDisplayBuffer> allocate(std::shared_ptr<VoxelDeviceContext>,
                                                            VkDeviceSize,VkBufferUsageFlags);
     ExternalDisplayBuffer()=default;

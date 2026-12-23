@@ -22,6 +22,8 @@ public:
     // Keep at most one immutable display volume in flight. publish() is a
     // barrier by default, including pause, single step and shutdown.
     void stageDisplay();
+    nlohmann::json checkpoint(const std::filesystem::path& file);
+    void restore(const std::filesystem::path& file,const nlohmann::json& meta,const CloudTick& state);
     const nlohmann::json& publish(bool allowPending=false);
 private:
     struct Impl;

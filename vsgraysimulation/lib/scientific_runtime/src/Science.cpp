@@ -319,7 +319,7 @@ std::vector<SpectralWeight> Science::response(const std::string& id,ScienceMode 
 namespace {
 struct AirLayer {
     int level;
-    double fraction, km, temperature, dry, wet, haze, rain, aerosol;
+    double fraction, km, temperature, dry, wet, haze, rain, snow, aerosol;
 };
 constexpr double levels[]={0,3000,8000,15000};
 constexpr double pressures[]={1,.692,.351,.119};
@@ -336,12 +336,15 @@ AirLayer layer(const AirState& air,double height,double km){
     double wet=vapor/101325.*288.15/air.temperatureK*std::exp(-height/2000.);
     double aerosol=optics::aerosol(air.aerosolTurbidity,air.humidity,air.windMps);
     double budget=optics::suspendedBudget(air.visibilityM,aerosol);
-    auto weather=optics::precipitation(budget,air.rainMmHour,air.snowMmHour,air.cloudBaseM,air.cloudTopM);
+    // Measured visibility already includes hydrometeors. Assign its residual
+    // to haze instead of adding a second visibility loss. Inconsistent clear
+    // visibility cannot mask an explicit rain/snow rate.
+    auto weather=optics::precipitation(1.f,air.rainMmHour,air.snowMmHour,air.cloudBaseM,air.cloudTopM);
     double precip=weather[0]+weather[1];
     double fall=precip>0?std::clamp((weather[3]-height)/(weather[3]-weather[2]),0.,1.):0.;
     return {i,std::min(f,1.),km,T,std::max(0.,p*288.15/T-wet)/.99,wet/.01,
             1000.*std::max(0.,budget-precip)*std::exp(-height/air.fogHeightM),
-            1000.*precip*fall,.004444*aerosol*std::exp(-height/1200.)};
+            1000.*weather[0]*fall,1000.*weather[1]*fall,.004444*aerosol*std::exp(-height/1200.)};
 }
 double planckNm(double nm,double temperature) {
     constexpr double k=1.380649e-23,h=6.62607015e-34,c=299792458.;
@@ -383,7 +386,7 @@ BandTransport Science::transport(const AirState& air,const InfraredPath& path,Sc
     BandTransport out;
     for(int i=0;i<count;++i){
         layers[i]=layer(air,path.observerM+dh*((i+.5)/count),.001*path.distanceM/count);
-        out.weatherOpticalDepth+=layers[i].rain*layers[i].km;
+        out.weatherOpticalDepth+=(layers[i].rain+layers[i].snow)*layers[i].km;
     }
     const double observerT=layer(air,path.observerM,0).temperature;
     const int bins=(grid.stop-grid.start)/10;
@@ -406,7 +409,11 @@ BandTransport Science::transport(const AirState& air,const InfraredPath& path,Sc
             const float* lower=&grid.k[(a.level*bins+b)*32];
             const float* upper=lower+bins*32;
             const double B=planckNm(nm,a.temperature);
-            const double weather=a.haze+a.rain+a.aerosol*scatter;
+            const double weather=a.haze+a.rain+a.snow+a.aerosol*scatter;
+            // Large-particle approximation. Thermal emission comes only from
+            // absorption, never the whole scattering optical depth. Effective
+            // absorption fractions are engineering assumptions, not a Mie LUT.
+            const double absorption=nm>=3000?.5*a.rain+.35*a.snow:0.;
             for(int j=0;j<16;++j) {
                 double base=lower[2*j]*a.dry+lower[2*j+1]*a.wet;
                 double above=upper[2*j]*a.dry+upper[2*j+1]*a.wet;
@@ -414,7 +421,7 @@ BandTransport Science::transport(const AirState& air,const InfraredPath& path,Sc
                 double ext=gas+weather;
                 if(ext<=0)continue;
                 double next=t[j]*std::exp(-ext*a.km);
-                out.pathRadiance+=(t[j]-next)*B*(gas/ext)*weight/16.;
+                out.pathRadiance+=(t[j]-next)*B*((gas+absorption)/ext)*weight/16.;
                 t[j]=next;
             }
         }

@@ -113,7 +113,7 @@ def exercise(url,output):
         env=dict(os.environ,VSGRAYSIM_SERVICE_URL=url,VSGRAYSIM_NATIVE_PRODUCT_PROBE='1',VSGRAYSIM_FORMAL_CHAIN_DIR=str(output.resolve()),
                  XDG_CONFIG_HOME=str(output.resolve()/'qt'),VSGRAYSIM_ACCESS_TOKEN=tokens[0])
         with (output/'qt.log').open('w') as log:
-            subprocess.run([str(app),'--service-run',job['run_id'],url],cwd=output.resolve(),
+            subprocess.run([str(app),'--service-run',job['run_id'],url,'--native-preview'],cwd=output.resolve(),
                            env=env,stdout=log,stderr=log,timeout=45,check=True)
         row=json.loads((output/'simulation.json').read_text())
         assert row['backend']=='native_vulkan' and row['tick']==2 and abs(row['scene_seconds']-.04)<1e-6,row

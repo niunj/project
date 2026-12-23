@@ -50,11 +50,15 @@ public:
             auto prior=std::exchange(previous,{});
             if(prior.snapshot==input.snapshot&&prior.camera.width==input.camera.width&&
                prior.camera.height==input.camera.height&&prior.overlays==input.overlays&&
-               prior.includeGlobalContext==input.includeGlobalContext&&prior.voxelColumns==input.voxelColumns&&
+               prior.navigating==input.navigating&&prior.includeGlobalContext==input.includeGlobalContext&&prior.voxelColumns==input.voxelColumns&&
                prior.natureOverride==input.natureOverride&&prior.waterAppearance==input.waterAppearance) {
                 ready=preparing.get();
                 preparedCamera=prior.camera;
                 if(prior.camera==input.camera)return ready;
+                if(earth::lateLatchNativeCamera(*ready,prior.camera,input.camera)){
+                    preparedCamera=input.camera;
+                    return ready;
+                }
             } else preparing={};
         }
         // Coalesce all navigation events since the previous job. Never
@@ -85,7 +89,7 @@ public:
         frame.view.frameBudgetMs=budgetMs;
         Presentation delivery;
         auto& result=delivery.result;
-        result=renderer.present(frame.scene,frame.view,extent,4'000'000u,measure);
+        result=renderer.present(frame.scene,frame.view,extent,4'000'000u,measure,frame.navigating);
         switch(result.status) {
         case VK_SUCCESS:
         case VK_SUBOPTIMAL_KHR:

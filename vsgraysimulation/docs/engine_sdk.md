@@ -56,30 +56,52 @@ void inspectScene(const std::string& topic) {
 - 离屏端准备好可绘制数据后再读回，编码成功并实际发布后才保留剖切帧。参见 [离屏宿主](../app/web_view/main.cpp)。普通画面不积压拾取历史。
 - 输入坐标相对图像内容区，先减去边框和黑边，按相同单位换算为 `[0,1]`。桌面端可用 [ViewPoint::fromPixels](../include/vsgraysim/engine/Interaction.h)。按实际显示的帧号查询，剖切最多保留四帧。过期返回 `expired`，未命中返回 `miss`。命中结果带对象、格坐标和场景版本。显示拾取与物理射线用途分开。
 
-### 可直接复用的远程调用顺序
+### 三条交互输出路径
 
-所有路径以 `/api/v1` 为前缀。可运行的完整客户端见 [凯库拉离屏测试](../tests/native_kaikoura_service.py)。
+| 部署 | 输出与同步 | 输入 |
+| --- | --- | --- |
+| 同进程 Qt | [QtEarthFrameExecutor](../gui/viewport3d/QtEarthFrameExecutor.cpp) 在窗口线程提交原生 Vulkan 交换链。主动截图才请求 CPU 读回 | Qt 本地事件 |
+| 同机独立进程 | [SharedViewport](../include/vsgraysim/render/SharedViewport.h) 共享一块 Vulkan RGBA8 显存，接收端在 GPU 上复制到可采样的 sRGB 图像，然后直呈 | 独立控制管道传递鼠标、滚轮、键盘和剖切操作 |
+| 远程原生视口 | [WebRTC 工作进程](../lib/media_runtime/rtc/main.go) 通过可靠有序的 DataChannel 传送 NVENC H.264 和帧元数据，[浏览器](../web/sim-console/src/viewport-rtc.ts) 用 WebCodecs 解码 | 默认通过独立的已鉴权 HTTP 相机接口回送绝对姿态和拾取请求。可指定 `?controls=rtc` 在同一通道回送控制 |
 
-1. `POST /sessions`，用返回的 `client_id` 填写后续请求头 `X-Client-Id`。用 `GET /projects` 读取真实工程和发布版本。运行模式先获取运行代次与世界租约。
-2. `POST /views` 传入 `project_id`、`published_revision_id` 或 `run_id`、`expected_generation_id`，以及初始 `camera`。地球视口可带 `"video":"h264"` 请求硬件编码。保存返回的 `view_id`。当前同一客户端按普通视口与测量视口分槽，多个独立地球窗口应分会话。
-3. `PUT /views/{id}/camera` 发送完整相机状态，如 `{"preset":"scene","yaw_deg":7,"pitch_deg":0,"zoom":1,"input_revision":3}`。序号在同一视口严格递增，范围为 0 到 2⁵³−1。连续带序号的请求会忽略重复和乱序值，204 仅表示请求已处理。兼容旧客户端的无序号请求不受此保障，同一视口不要混用。
-4. `GET /views/{id}/frame` 带 `X-Wait-For-Frame: 1`，第二次起带上次的 `X-After-Frame`。服务最多等待约 900 ms，204 继续等待，200 根据响应类型解码。连续视频模式再带 `X-Video-Stream: 1`。用 `X-Frame-Token` 去重，`X-Camera-Revision` 确认相机，`X-Sim-Tick` 对齐仿真。暂停时相机可以改变而 tick 保持不动。
-5. 在剖切相机请求中附上 `section_pick`，包含 `seq`、`frame_serial`、`x`、`y`。帧号使用实际绘制图像的 `X-Native-Frame`，结果从 `X-Section-Pick` 读取并匹配请求序号。切换视口或重新连接应撤销未完成的拾取。
-6. 关闭时中止等待，调用 `DELETE /views/{id}`，释放本客户端的租约，最后关闭会话。发生重启后先核对代次再重新订阅。
+地球测试程序默认直呈，指定 `--shared-gpu` 启用双进程。两种模式共用同一份漫游配方。在项目根目录执行以下命令，去掉 `--frames 8` 即可持续漫游。
 
-### 降低交互延迟的设计约束
+```sh
+bin=build/no-vsg-product/gui/native_earth/vsgraysim_earth
+plan=models/Terrain/Regions/kaikoura/semantic/roam.json
+"$bin" "$plan" --frames 8
+"$bin" --shared-gpu "$plan" --frames 8
+```
 
-每个视口最多保留一个在途相机请求和一个待发送的最新姿态。拖拽期间用显示刷新节奏合并增量，发送绝对姿态，指针抬起立即发送末值。帧请求也只保持一个在途，解码结束后再次核对视口代次和已显示序号，禁止旧图像覆盖新图像。拾取、编辑、控制和保存需要独立的可靠请求与版本确认，不能被拖拽队列丢弃。
+同机路径要求 Linux 上的同一块 GPU、相同驱动 UUID 和兼容的外部内存与信号量 FD。只在可信父子进程间传递 SOCK_SEQPACKET 端点。首帧传一次专用分配和两枚二进制信号量的 FD，后续帧仅发序号、尺寸和 tick 等元数据。生产端在 GPU 完成后发布，接收端提交所有权获取、复制和释放，完成栅栏后才确认这一代。断链后销毁旧连接，禁止重用未归还的页。接收端采样时只做一次 sRGB 解码和显示编码，已经映射的颜色不再过电影曲线。当前一个连接只支持一个消费者和固定的源尺寸，窗口缩放等比显示，换设备或源尺寸时需重建连接。
 
-### 远程地球视频
+### 交互延迟与帧版本
 
-[协议常量](../include/vsgraysim/engine/ViewportStream.h) · [NVENC 实现](../lib/engine/NvencAvc.cpp) · [浏览器解析与解码](../web/sim-console/src/viewport-video.ts) · [双视口验证](../tests/kaikoura_viewport_video.py) · [浏览器验证](../tests/kaikoura_browser_video.py)
+移动时窗口、编码器和拾取仍使用原始画幅。渲染器按已完成帧的 GPU 计时选择 100%、80%、67% 或 50% 的内部宽高。连续两帧超出预留预算才降档，连续 24 帧有足够余量才提高预览档。视口共用的附件只能在提交全部回收后切换。已指定固定超分辨率的离屏任务保留原有配置。
 
-- 单帧可返回 `video/h264`。连续响应类型为 `application/vnd.voxel.avc-stream`，每条记录依次包含两个大端无符号 32 位长度、UTF-8 JSON 元数据和 AVC Annex B 数据。长度分别对应元数据和码流，最大为 64 KiB 和 4 MiB。元数据取各项 X 响应头，按 HTTP 头规则忽略大小写。客户端按长度拼包，HTTP 分段与帧边界没有必然关系。
-- 帧携带参数集和 IDR。单次响应达到 12 帧、累计 1 MiB 或等待约 900 ms 时结束，客户端带最后令牌续接。网络差时独立帧方便丢旧帧，代价是带宽较高。单帧大小可能令最后一条记录跨过累计阈值。
-- 编码器按 Vulkan 物理 UUID 选择 CUDA 设备。设备或客户端不支持时可返回 JPEG，前端按实际 `Content-Type` 和 `X-Frame-Codec` 处理。设备能力由运行时决定，`avc_stream` 只声明服务支持该协议。部分模型预览仍是 JPEG。
-- 关闭普通地球视口后，同客户端约 15 秒内可重用活着的渲染进程。相同工程、代次和布局可复用已加载世界。新租约重置拾取、相机序列和时域历史。关闭整个会话释放进程。
-- 当前编码输入来自 RGBA 主机读回。设备图像直接编码、广域网络实时媒体协议、跨客户端设备页复用和稳定 C ABI 仍为目标。Qt 本机窗口不依赖视频传输。
+- Qt 窗口与视频输出共用八相位投影抖动及 GPU 时域重建。按运动、深度和对象标识拒绝错误历史。移动时在环境合成后重建，停稳后恢复原始网格并清除预览历史。剖切、诊断图层、画面叠线及精确捕获不采用动态降采样。
+- 本地工程的独立视频视口按不可变快照异步准备地形。每个视口最多挂起一个准备任务，同一场景串行更新共享发布缓存。对于姿态小幅变化的地固相机，提交前按最新姿态重算眼点和投影。跳转、换版本和投影变更保留精确准备流程。成对镜像渲染与实时外部快照继续同步准备，避免跨版本合帧。
+- 支持 Mailbox 的交换链优先呈现最新帧。可设置 `VSGRAYSIM_PRESENT_MODE=fifo` 强制队列顺序呈现，设置 `VSGRAYSIM_NATIVE_FIXED_RESOLUTION=1` 关闭交互缩放。视频诊断头 `X-Internal-Width`、`X-Internal-Height`、`X-Terrain-Async` 和 `X-Late-Camera` 分别提供内部尺寸、异步准备状态和姿态更新状态。浏览器验收脚本启用 `KAIKOURA_DYNAMIC_CHECK=1` 时检查最后一次输入对应的原分辨率精修帧。
+
+- Qt 在暂停场景漫游时限制未完成的渲染提交。上一帧仍在运行时直接返回事件循环，下一次请求使用最新相机。交换链取图保留独立的超时保护。共享 GPU 窗口通过套接字通知收帧和归还，只有拷贝未完成或窗口暂时不可用时才安排短延时重试。
+- 离屏宿主对每个视口最多保留一份已提交画面。同机位的双视口可共享一次绘制。相机移动优先于后台精修，普通压力下相机输入不等固定帧间隔。移动预览将地形子瓦片接纳预算从 96 调到 12，分簇几何误差目标由 1 像素放宽到 1.5 像素。根覆盖与完整兄弟组仍要保留，停稳后按原预算精修。截面查看仍保留完整结构。
+- [调度策略](../lib/view_runtime/include/vsgraysim/view_runtime/ViewScheduler.h) 允许一次低成本预览被更新输入替换。持续拖动时保证后续预览能提交。相机版本与仿真 tick 分开，同一机位仍可接收动画。只合并相机状态，仿真控制、编辑指令、拾取回报仍按原协议处理。
+- 每个远程地球视口只建一个 NVENC 会话，按需导入两块外部显存。编码采用 P1 低延迟预设，至少 960 × 540 时请求每帧 4 个 H.264 切片，仍逐帧发送独立 IDR。每块独立校验会话与帧序号，收到返回信号确认后才能复用。两个槽都忙时不再追加工作。浏览器只保留最新的完整视频帧，并在解码前及提交画布前核对版本。结束拖动后拒绝落后于最终机位的帧。
+- 可用 `X-Video-Slot` 检查缓冲轮换。启用 `VSGRAYSIM_NATIVE_CPU_STAGE_TIMINGS=1` 后，`X-Render-Cpu` 提供准备、录制与等待时间。部分计时相互嵌套，不能直接求和。浏览器测试用输入事件到画布更新衡量交互延迟，连续拖动另记每个已显示版本的输入时间和最后一次移动到最终画面的耗时。该指标不含显示器扫描时间。
+
+### 远程建链和交互
+
+服务构建默认开启 `VSGRAYSIM_BUILD_WEBRTC`，需要 Go 1.24 或更新工具链。依赖由 [go.mod](../lib/media_runtime/rtc/go.mod) 和 go.sum 锁定，离线编译先准备模块缓存。将 `vsgraysim_rtc` 和 `vsgraysim_sim_service` 放在同一目录。只编译本地功能时可用 `-DVSGRAYSIM_BUILD_WEBRTC=OFF`。本机测试可用 localhost，远端浏览器需通过 HTTPS 访问并支持 H.264 WebCodecs。服务侧可用 `VSGRAYSIM_RTC_ICE_SERVERS` 配置 Pion 的 ICE 服务器 JSON 数组。默认直连，跨 NAT 的可达性需要另行验证。
+
+1. 在 `/api/v1` 下建立会话，使用原来的 `X-Client-Id` 和工程权限。创建视口时 `POST /views` 携带 `"video":"webrtc"`、初始相机和工程版本或运行代次。
+2. 创建可靠、有序的 `viewport-avc-v1` 数据通道。等待 ICE 收集完成后 `POST /views/{id}/rtc` 发 offer，用同一地址 GET 获取 answer。空闲时每 5 秒检查会话，避免静止画面超过租期。
+3. 视频方向使用 [帧协议](../include/vsgraysim/engine/ViewportStream.h)。每帧包含两个大端 32 位长度、UTF-8 JSON 头、Annex B 参数集和 IDR。元数据上限 64 KiB，编码帧上限 4 MiB，单条通道消息最大 16 KiB。发送端按可写额度从最新帧邮箱取数据，客户端解码期间只保留一张最新完整帧。独立帧占用带宽较高，可靠传输在丢包时可能产生队头阻塞。
+4. 相机回传只发相机 JSON，不接受对端指定身份或视口。默认的 HTTP 控制与视频分离，避免传输大帧时控制消息一起排队。服务端复用现有相机参数校验和递增的 `input_revision`。剖切需要等到对应相机版本且带 `X-Voxel-Section` 的画面。拾取传回可见画面的 `X-Native-Frame` 及归一化坐标，用 `X-Section-Pick` 的序号核对结果。
+5. 退出时关闭对端并 `DELETE /views/{id}`。同一客户端可短期复用已加载的渲染进程，关闭整个会话会清理资源。
+
+地球视口优先将 Vulkan 外部显存交给 NVENC。查看 `X-Video-Path` 和 `X-Host-Readback-Bytes` 区分直接编码和主机中转。模型工作台可从主机图像编码。WebRTC 模式要求 AVC，无法编码时报告错误。原有 `video=h264` 请求和未声明视频格式的老客户端保留 HTTP 兼容行为，浏览器可显式指定 `?transport=avc` 调试 HTTP AVC。上述三条正式路径均不通过 JPEG 交互。
+
+[浏览器实测脚本](../tests/kaikoura_browser_video.py) 检查传输方式、原始像素读回、连续拖动和建筑体素拾取。该脚本要求 Chrome、Playwright 和支持 NVENC 的 NVIDIA GPU。设置 `KAIKOURA_RTC_INPUT=1` 可复测双向通道。设置 `KAIKOURA_BURST_SERIES=1` 可追加十次不同长度的来回拖动，结果写入测试目录的 `series.json`。[本机双路径测试](../tests/kaikoura_native_delivery.py) 使用同一地形，检查 Qt 呈现和子进程回收。
 
 ## 后续地形、草木和水系统
 

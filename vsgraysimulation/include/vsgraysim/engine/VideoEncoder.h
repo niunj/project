@@ -13,6 +13,8 @@ namespace vsgraysim::engine {
 class IVideoEncoder {
 public:
     virtual ~IVideoEncoder()=default;
+    // Switch between two registered inputs on one session, after confirmReturn.
+    virtual void selectExternal(unsigned slot)=0;
     // Import one dedicated Vulkan storage buffer and the ready/returned
     // semaphores. CUDA takes ownership of each successfully imported FD.
     virtual void bindExternal(std::array<int,3>& fds,uint64_t allocationBytes)=0;

@@ -256,7 +256,7 @@ target_link_libraries(vsgraysim_runtime PUBLIC vsgraysim::world_runtime vsgraysi
 # BrokerNet (src/broker) 依赖 IPC 传输层 (ShmTransport) 实现跨进程链路网关
 target_link_libraries(vsgraysim_runtime PUBLIC vsgraysim_acoustics vsgraysim_terrain_debris vsgraysim_sensor_scene vsgraysim_common vsgraysim_cuda vsgraysim_ipc
                                             vsgraysim_obj_mesh vsgraysim_native_receiver "${VSGRAYSIM_BASE_ROOT}/lib/libzip.so")
-target_link_libraries(vsgraysim_runtime PRIVATE vsgraysim::process_runtime vsgraysim_asset_stream vsgraysim_radio_scene)
+target_link_libraries(vsgraysim_runtime PRIVATE vsgraysim_native_publication vsgraysim::process_runtime vsgraysim_asset_stream vsgraysim_radio_scene)
 # The standalone window and product applications use the same native viewport.
 # A server-only build must not gain a Qt Widgets or window-system dependency.
 add_library(vsgraysim_core STATIC src/layer5_vis/SimulationWindow.cpp)

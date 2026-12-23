@@ -1,5 +1,6 @@
 """Compute agent. Use loopback or an SSH local forward to the controller."""
 import argparse
+import json
 import contextlib
 import os
 from pathlib import Path
@@ -25,6 +26,18 @@ def available_mib():
         return next(int(s.split()[1])//1024 for s in f if s.startswith('MemAvailable:'))
 
 
+def select_device(devices,metrics,leases,requires_atomic):
+    # A lease owns its streams until the epoch ends. Never migrate a CPI or
+    # an exposure in progress. UUIDs refer exclusively to the agent host.
+    def score(d):
+        uid=d['uuid']
+        busy,free=metrics.get(uid,(50,d['free_mib']))
+        return leases.count(uid),busy//10,-free//256,uid
+    candidates=[d for d in devices if d['radar'] or not requires_atomic]
+    require(candidates,'no compatible GPU on this node')
+    return min(candidates,key=score)['uuid']
+
+
 def monitor_resources(args,stop):
     # Driver queries must not delay heartbeats. Report a node-wide peak load
     # and the largest free memory on any one device, never a summed VRAM budget.
@@ -42,11 +55,19 @@ def monitor_resources(args,stop):
             pass
         try:
             if 'vulkan' in args.backends and os.access('/usr/bin/nvidia-smi',os.X_OK):
-                text=subprocess.check_output(['/usr/bin/nvidia-smi','--query-gpu=utilization.gpu,memory.free',
+                text=subprocess.check_output(['/usr/bin/nvidia-smi','--query-gpu=uuid,utilization.gpu,memory.free',
                     '--format=csv,noheader,nounits'],stderr=subprocess.DEVNULL,text=True,timeout=2)
-                values=[list(map(int,row.split(','))) for row in text.splitlines()]
-                sample['gpu_pct']=max(v[0] for v in values)
-                sample['gpu_free_mib']=max(v[1] for v in values)
+                known={d['uuid'] for d in args.devices}
+                cards={}
+                for row in text.splitlines():
+                    uid,usage,free=row.split(',')
+                    uid=uid.strip().removeprefix('GPU-').replace('-','').lower()
+                    if uid in known:
+                        cards[uid]=(int(usage),int(free))
+                args.gpu_metrics=cards
+                if cards:
+                    sample['gpu_pct']=min(v[0] for v in cards.values())
+                    sample['gpu_free_mib']=max(v[1] for v in cards.values())
         except (OSError,subprocess.SubprocessError,ValueError,IndexError):
             pass
         args.sample=sample
@@ -84,7 +105,14 @@ class Session:
                 raise EOFError()
             require(os.path.samestat(self.args.binary,self.args.service.stat()),
                     'installed service changed, restart the agent')
+            uid=None
+            if message['assignment']['backend']=='vulkan':
+                uid=select_device(self.args.devices,self.args.gpu_metrics,
+                                  [child.device_id for child in self.children],
+                                  message['assignment'].get('requires_atomic',False))
+                env['VSGRAYSIM_SENSOR_GPU']=uid
             proc=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,env=env)
+            proc.device_id=uid
             self.children.add(proc)
         try:
             yield proc
@@ -105,7 +133,7 @@ class Session:
         sock.settimeout(120)
         first=read(stream)
         lease=first['lease']
-        message=receive_scene(stream,first,folder)
+        message=receive_scene(stream,first,folder,self.args.local_root)
         require(message['assignment']['backend'] in self.args.backends,'incompatible worker')
         with self.worker(folder,message) as proc:
             while not self.cancel.is_set():
@@ -123,7 +151,7 @@ class Session:
                         return
                 packet=read(stream)
                 require(packet['lease']==lease,'wrong assignment lease')
-                request=receive_scene(stream,packet,folder)
+                request=receive_scene(stream,packet,folder,self.args.local_root)
                 proc.idle=False
                 proc.stdin.write(line(request))
                 proc.stdin.flush()
@@ -155,7 +183,9 @@ class Session:
 def run(args,stop):
     with connect(args.port) as sock,sock.makefile('rb') as stream:
         sock.sendall(line(dict(protocol=PROTOCOL,op='register',node=args.node,token=args.token,
-                               slots=args.slots,backends=args.backends,build=args.build)))
+                               slots=args.slots,backends=args.backends,build=args.build,
+                               radar=any(d['radar'] for d in args.devices),
+                               hub_identity=args.hub_identity)))
         welcome=read(stream,2048)
         session=Session(args,welcome['session'])
         lanes=[]
@@ -181,8 +211,10 @@ def main():
     parser.add_argument('--token-file',required=True,type=Path)
     parser.add_argument('--service',required=True,type=Path)
     parser.add_argument('--work-dir',required=True,type=Path)
+    parser.add_argument('--local-hub-socket',type=Path,
+                        help='Share immutable components with this same-host controller')
     parser.add_argument('--port',type=int,default=8871)
-    parser.add_argument('--slots',type=int,default=1,choices=range(1,17))
+    parser.add_argument('--slots',type=int,choices=range(1,17),help='default one slot per eligible GPU')
     parser.add_argument('--backend',choices=['vulkan','coastal_preview','both'],default='vulkan')
     args=parser.parse_args()
     os.umask(0o077)
@@ -197,7 +229,24 @@ def main():
     args.work_dir.mkdir(mode=0o700,parents=True,exist_ok=True)
     require(args.work_dir.stat().st_uid==os.geteuid() and not args.work_dir.stat().st_mode&0o077,
             'work directory must be private')
+    args.local_root=args.hub_identity=None
+    if args.local_hub_socket:
+        local=args.local_hub_socket.absolute()
+        require(local.is_socket() and not local.is_symlink() and
+                local.parent.stat().st_uid==os.geteuid() and not local.parent.stat().st_mode&0o077,
+                'local hub must be a socket in a private directory')
+        stat=local.stat()
+        if stat.st_dev==args.work_dir.stat().st_dev:
+            args.local_root=local.parent
+            args.hub_identity=[stat.st_dev,stat.st_ino]
     args.backends=['vulkan','coastal_preview'] if args.backend=='both' else [args.backend]
+    args.devices=[]
+    args.gpu_metrics={}
+    if 'vulkan' in args.backends:
+        args.devices=json.loads(subprocess.check_output([str(args.service),'--gpu-devices'],timeout=30))
+        require(args.devices,'no measurement device')
+    if args.slots is None:
+        args.slots=max(1,min(16,len(args.devices)))
     stop=threading.Event()
     for sig in (signal.SIGINT,signal.SIGTERM):
         signal.signal(sig,lambda *_:stop.set())

@@ -24,7 +24,18 @@ type Product = {
     exposure_samples: number; adc_bits: number; analog_gain: number };
 };
 
-const client = new BrowserSession();
+const query=new URLSearchParams(location.search);
+const pin=query.get('station')==='instrument'?{
+  run_id:query.get('run')||'', generation_id:query.get('generation')||'',
+  platform_id:Number(query.get('platform')), equipment_id:Number(query.get('equipment'))
+}:undefined;
+const client = new BrowserSession(undefined,false,pin);
+const instrumentHost=element('instrument-host');
+if(pin){
+  document.body.classList.add('instrument-window');
+  instrumentHost.hidden=false;
+  instrumentHost.textContent='连接装备 #'+pin.equipment_id;
+}
 const call = client.call;
 const earth = new EarthViewport(call, () => client.id);
 const runSelect = element<HTMLSelectElement>('display-run');
@@ -95,8 +106,8 @@ earthCanvas.addEventListener('radio-validation-frame',event=>{
   });
 });
 const leases = new Map<number, { id: string; renewAt: number }>();
-let selectedRun = new URLSearchParams(location.search).get('run') ?? '';
-let requestedUnit=new URLSearchParams(location.search).get('equipment');
+let selectedRun = query.get('run') ?? '';
+let requestedUnit=query.get('equipment');
 let current: Run | undefined;
 let projects: Project[] = [];
 let scope = 0, polling = false, lastFrame = '';
@@ -105,7 +116,8 @@ const station=platformStation(client,earth);
 const acquisition=acquisitionControls(client);
 const instrument=element('instrument'), empty=element('station-empty');
 const platformMode=element('station-platform'), deviceMode=element('station-device');
-let dedicated=requestedUnit!==null, lastList=0;
+let dedicated=!!pin||requestedUnit!==null, lastList=0;
+let operatorOnly=false;
 const channel=element<HTMLSelectElement>('iq-channel');
 let pulse:Product['radar'];
 channel.onchange=()=>{
@@ -121,11 +133,14 @@ for(const control of [reticle,invert])control.onclick=()=>{
   applyImageOptions();
 };
 function stationUrl(){
+  if(pin)return;
   const url=new URL(runUrl('/display',selectedRun),location.origin);
   if(dedicated)url.searchParams.set('equipment',equipmentSelect.value||requestedUnit||'');
   history.replaceState(null,'',url);
 }
 function switchMode(device:boolean) {
+  if((pin||operatorOnly)&&!device)return;
+  deviceMode.textContent=device?'装备':'打开装备 ↗';
   dedicated=device;
   document.body.classList.toggle('device-mode',device);
   platformMode.ariaPressed=String(!device);
@@ -133,13 +148,39 @@ function switchMode(device:boolean) {
   ++scope;
   presented=undefined;
   station.update();
-  if(device)setViewVisible(false);
+  if(device){
+    release(0);
+    setViewVisible(false);
+  }
   resetProduct('等待装备帧');
   stationUrl();
   void poll();
 }
 platformMode.onclick=()=>switchMode(false);
-deviceMode.onclick=element('enlarge').onclick=()=>switchMode(true);
+const windows=new Map<string,Window>();
+function openInstrument(){
+  if(dedicated||!current)return;
+  const unit=current.equipment?.find(e=>String(e.id)===equipmentSelect.value);
+  if(!unit){
+    if(!equipmentSelect.offsetWidth)return;
+    equipmentSelect.focus();
+    try{equipmentSelect.showPicker?.();}catch{/* Native selection still works with the keyboard. */}
+    return;
+  }
+  const url=new URL(runUrl('/display',current.run_id),location.origin);
+  url.searchParams.set('station','instrument');
+  url.searchParams.set('generation',current.generation_id);
+  url.searchParams.set('platform',String(unit.platform_id));
+  url.searchParams.set('equipment',String(unit.id));
+  for(const [key,child] of windows)if(child.closed)windows.delete(key);
+  const previous=windows.get(url.href);
+  if(previous&&!previous.closed){previous.focus();return;}
+  const child=window.open(url.href,'_blank','popup,width=1024,height=760');
+  if(!child){productStatus.textContent='请允许此站点打开装备窗口';return;}
+  child.opener=null;
+  windows.set(url.href,child);
+}
+deviceMode.onclick=element('enlarge').onclick=openInstrument;
 const waitingForGeometry = '等待同一几何版本的装备帧';
 
 function release(key: number) {
@@ -182,6 +223,7 @@ function clearBinding(message: string) {
   presented=undefined;
   ++scope;
   station.update();
+  acquisition();
   instrument.hidden=true;
   empty.hidden=false;
   empty.textContent=selectedRun?message:'请选择运行会话';
@@ -230,9 +272,14 @@ function updateBinding(run: Run) {
   updateChoices(equipmentSelect, [['', units.length ? '请选择装备' : '该平台暂无装备'],
     ...units.map<[string, string]>(unit => [String(unit.id),
       unit.name + ' · ' + (equipmentLabels[unit.kind] ?? unit.kind ?? '装备') + (unit.powered ? '' : '（断电）')])]);
-  if(requested){equipmentSelect.value=String(requested.id);requestedUnit=null;}
+  if(requested){equipmentSelect.value=String(requested.id);requestedUnit=null;stationUrl();}
   const unit = units.find(item => String(item.id) === equipmentSelect.value);
   if (equipmentSelect.value !== previous) selectEquipment(unit);
+  if(pin&&unit){
+    document.title=unit.name+' · 装备 #'+unit.id;
+    instrumentHost.textContent=(selected?.name||'平台 #'+unit.platform_id)+' / '+unit.name+' #'+unit.id+
+      (unit.can_operate?' · 本装备操作':' · 只读');
+  }
   acquisition(dedicated?run:undefined,unit);
   instrument.hidden=!unit;
   empty.hidden=!dedicated||!!unit;
@@ -270,7 +317,8 @@ async function requireLease(run: Run, key: number, expected: number) {
 }
 
 function displayProduct(product: Product) {
-  const signature = [product.generation_id, product.equipment_id, product.frame_id, product.sim_time_s].join('/');
+  const signature = [product.generation_id, product.equipment_id, product.frame_id, product.sim_time_s,
+    product.range_track?.state,product.range_track?.slant_range_m].join('/');
   canvas.dataset.tick=product.through_tick;
   canvas.dataset.sampleTime=String(product.sim_time_s);
   const reference=presented??current?.clock;
@@ -283,7 +331,11 @@ function displayProduct(product: Product) {
   imageSample=undefined;probe.hidden=true;
   lastFrame = signature;
   productRevision = product.content_revision;
-  const rows = [row('数据来源', '平台 #' + product.platform_id + ' · 装备 #' + product.equipment_id + ' · 帧 ' + product.frame_id)];
+  const rows = [row('采样来源', '平台 #' + product.platform_id + ' · 装备 #' + product.equipment_id + ' · 帧 ' + product.frame_id)];
+  if(product.image&&!product.radar)
+    rows.push(row('成像输出',product.kind==='infrared'?'红外图像':'可见光图像'));
+  if(product.image&&!product.radar&&product.measurement_model==='coastal_surface_preview')
+    rows.push(row('海岸成像预览','CPU · 表面视线采样 · 相对灰度，未经标定'));
   if (product.camera) {
     const c = product.camera;
     const ms = Number(BigInt(c.exposure_end_ns) - BigInt(c.exposure_start_ns)) / 1e6;
@@ -301,7 +353,7 @@ function displayProduct(product: Product) {
   if (nav) rows.push(row('定位真值', nav.latitude_deg.toFixed(6) + '°, ' + nav.longitude_deg.toFixed(6) +
     '° · 椭球高 ' + nav.ellipsoid_height_m.toFixed(2) + ' m'));
   if (product.kind === 'depth_sounder')
-    rows.push(row('船载测深', product.bottom === 0
+    rows.push(row('测深结果', product.bottom === 0
       ? '水深 ' + (product.water_depth_m?.toFixed(2)??'—') + ' m · 双程 ' + (product.two_way_ms?.toFixed(2)??'—') + ' ms'
         + (product.clearance_m!=null?' · 换能器离底 '+product.clearance_m.toFixed(2)+' m':'')
       : product.bottom === 1 ? '换能器离水' : '未收到海底回波'));
@@ -314,9 +366,9 @@ function displayProduct(product: Product) {
     const modes:Record<string,string> = {impulse:'等效脉冲',lfm:'线性调频',phase_code:'二相编码'};
     if(product.range_track?.frame_id===product.frame_id){
       const track=product.range_track;
-      rows.push(row('固定波束 · 回波距离',track.slant_range_m!=null?track.slant_range_m.toFixed(1)+' m':
+      rows.push(row('探测结果 · 固定波束斜距',track.slant_range_m!=null?track.slant_range_m.toFixed(1)+' m':
         track.state==='candidate'?'候选回波':'无稳定回波'));
-    }
+    }else rows.push(row('探测结果',product.settings?.scan==='echo_range'?'等待同帧距离判定':'当前帧未提供距离判定'));
     const settings:string[]=[];
     if(radar.waveform)settings.push(modes[radar.waveform]||radar.waveform);
     if(radar.bandwidth_hz&&radar.bandwidth_hz>0)settings.push('带宽 '+Number((radar.bandwidth_hz/1e6).toPrecision(4))+' MHz');
@@ -327,7 +379,7 @@ function displayProduct(product: Product) {
       radar.range_bins + ' × ' + radar.pulses));
     if (iq?.length) {
       const samples=iq.length<radar.range_bins?'前 '+iq.length+' / '+radar.range_bins:String(iq.length);
-      rows.push(row('首脉冲',samples+' 点'+(radar.sample_rate_hz>0?' · '+(radar.sample_rate_hz/1e6).toFixed(2)+' MS/s':'')
+      rows.push(row('仿真输入 · 首脉冲 I/Q',samples+' 点'+(radar.sample_rate_hz>0?' · '+(radar.sample_rate_hz/1e6).toFixed(2)+' MS/s':'')
         +(radar.noise_iq_rms!=null?' · 噪声 RMS '+Number(radar.noise_iq_rms.toPrecision(3)):'')));
       const gate:string[]=[];
       if(radar.range_min_m!=null&&radar.range_max_m!=null)
@@ -426,7 +478,7 @@ earth.frameState=async (key,headers)=>{
 };
 
 function projectName(run: Run) {
-  return projects.find(project => project.project_id === run.project_id)?.name ?? run.project_id;
+  return run.scenario_name ?? projects.find(project => project.project_id === run.project_id)?.name ?? run.project_id;
 }
 
 async function poll() {
@@ -435,11 +487,11 @@ async function poll() {
   try {
     if (!client.id) {
       await client.open();
-      projects = (await call<{ projects: Project[] }>('/projects')).projects;
+      if(!pin)projects = (await call<{ projects: Project[] }>('/projects')).projects;
     }
     // Standalone instruments need no viewport worker or encoded Earth frames.
     const quick=dedicated&&current&&current.run_id===selectedRun&&Date.now()-lastList<1000;
-    const runs=quick?[await call<Run>('/runs/'+selectedRun)]:(await call<{runs:Run[]}>('/runs')).runs;
+    const runs=pin||quick?[await call<Run>('/runs/'+selectedRun)]:(await call<{runs:Run[]}>('/runs')).runs;
     if(!quick)lastList=Date.now();
     connection.textContent = '服务在线';
     connection.dataset.online = 'true';
@@ -462,8 +514,23 @@ async function poll() {
       selectEquipment(run.equipment?.find(unit=>String(unit.id)===equipmentSelect.value));
     }
     current = run;
+    // Resolve the authenticated role before earth.show can allocate a GPU
+    // slot. An equipment lease alone keeps its measurements advancing.
+    const wasOperator=operatorOnly;
+    operatorOnly=!!pin||run.access?.role==='operator';
+    platformMode.hidden=operatorOnly;
+    if(operatorOnly){
+      if(!dedicated)switchMode(true);
+      if(!requestedUnit&&!equipmentSelect.value){
+        const assigned=run.equipment?.filter(unit=>unit.can_operate).sort((a,b)=>a.id-b.id)[0];
+        if(assigned)requestedUnit=String(assigned.id);
+      }
+    }else if(wasOperator&&run.access?.role==='pilot'){
+      switchMode(false);
+    }
     if (productRevision && productRevision !== run.clock.content_revision) resetProduct(waitingForGeometry);
     element('run-title').textContent = projectName(run);
+    if(!dedicated)document.title=projectName(run)+' · '+client.node+' / '+run.run_id+' · 显控';
 
     if (!run.initialized || run.state === 'fault' || run.state === 'stopped') {
       if (leases.size || !element('display-binding').hidden) clearBinding(run.error || '等待仿真后台就绪');
@@ -482,7 +549,7 @@ async function poll() {
     const unit=dedicated?updateBinding(run):presentStatus(stateFor(run));
     if(dedicated&&!lastFrame)showClock(run);
     const expected = scope;
-    await requireLease(run, 0, expected);
+    if(!dedicated)await requireLease(run, 0, expected);
     if (scope !== expected || !unit) return;
     productName.textContent = unit.name;
     if(unit.task_policy==='stopped'){
@@ -501,7 +568,7 @@ async function poll() {
     }
     try {
       const lease = await requireLease(run, unit.id, expected);
-      if (!lease || scope !== expected || presented || unit.sample_available===false) return;
+      if (!lease || scope !== expected || presented || unit.acquisition==='standby'||unit.sample_available===false) return;
       if(dedicated){
         // Publish clock and product together, even when the simulation advances during the HTTP request.
         if(canvas.dataset.tick===run.clock.tick && lastFrame && run.state==='running'){
@@ -550,6 +617,14 @@ async function poll() {
       client.id = '';
       clearBinding('服务重连后将恢复会话选择');
       earth.resetConnection();
+    }
+    if(pin&&error instanceof ApiError&&['instrument_changed','instrument_scope'].includes(error.code||'')){
+      clearBinding(error.message);
+      current=undefined;
+      instrumentHost.textContent=error.message;
+      connection.textContent='装备已断开';
+      connection.dataset.online='false';
+      return;
     }
     if(error instanceof ApiError && (error.status===403||error.status===404)){
       clearBinding('会话不可访问');setViewVisible(false);current=undefined;

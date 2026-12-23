@@ -1,11 +1,12 @@
 #include "LocalCloudField.h"
 #include <vsgraysim/render/CloudStepClock.h>
 #include <vsgraysim/render/NativeCloudSolver.h>
-#include <vsgraysim/asset_runtime/Digest.h>
 #include <vsgraysim/task_runtime/TaskExecutor.h>
 #include <chrono>
 #include <cstring>
 #include <QSaveFile>
+#include <QFile>
+#include <QCryptographicHash>
 #include <cmath>
 #include <deque>
 
@@ -64,26 +65,54 @@ void LocalCloudField::advance(const CloudTick& state) {
     p.windTravel[1]+=frame.ambientWind.z*advanced;
     p.fieldTick=state.tick;
 }
+nlohmann::json LocalCloudField::checkpoint(const std::filesystem::path& file) {
+    auto& p=*impl_;
+    auto planes=p.field->checkpoint();
+    const auto& c=p.field->config();
+    const QByteArrayView bytes(reinterpret_cast<const char*>(planes.data()),qsizetype(planes.size()*sizeof(glm::vec4)));
+    QSaveFile out(QString::fromStdString(file.string()));
+    if(!out.open(QIODevice::WriteOnly)||out.write(bytes.data(),bytes.size())!=bytes.size()||!out.commit())
+        throw std::runtime_error("cannot save cloud solver checkpoint");
+    return {{"format",1},{"shape",{c.width,c.height,c.depth}},{"revision",p.field->revision()},
+        {"field_tick",p.fieldTick},{"wind",p.windTravel},{"pending",p.clock.pendingSeconds()},
+        {"sha256",QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex().toStdString()}};
+}
+void LocalCloudField::restore(const std::filesystem::path& file,const nlohmann::json& meta,const CloudTick& state) {
+    auto& p=*impl_;
+    const auto& c=p.field->config();
+    std::vector<glm::vec4> data(size_t(c.width)*c.height*c.depth*3);
+    QFile in(QString::fromStdString(file.string()));
+    auto* bytes=reinterpret_cast<char*>(data.data());
+    const auto size=qint64(data.size()*sizeof(glm::vec4));
+    if(p.pending.valid()||p.lastPublished||meta.at("format")!=1||meta.at("shape")!=nlohmann::json::array({c.width,c.height,c.depth})||
+       meta.at("field_tick").get<uint64_t>()>state.tick||!in.open(QIODevice::ReadOnly)||in.size()!=size||in.read(bytes,size)!=size||
+       QCryptographicHash::hash(QByteArrayView(bytes,size),QCryptographicHash::Sha256).toHex().toStdString()!=meta.at("sha256"))
+        throw std::runtime_error("invalid cloud solver checkpoint");
+    p.clock.restore(state.seconds,meta.at("pending").get<double>());
+    p.windTravel=meta.at("wind").get<std::array<double,2>>();
+    p.fieldTick=meta.at("field_tick").get<uint64_t>();
+    p.field->restore(meta.at("revision").get<uint64_t>(),data);
+}
 void LocalCloudField::stageDisplay() {
     auto& p=*impl_;
     const auto revision=p.field->revision();
     if(p.pending.valid() || (revision==p.lastPublished && !p.published.is_null()))return;
-    const auto cells=p.field->readThermodynamics();
-    // The solver owns the GPU mapping. The writer must never hold that span
-    // across the next advance or access the Vulkan device from another thread.
-    std::vector<uint8_t> bytes(cells.size_bytes());
-    std::memcpy(bytes.data(),cells.data(),bytes.size());
-    const auto& c=p.field->config();
-    const auto centre=cells[(size_t(c.depth/2)*c.height+c.height/2)*c.width+c.width/2];
+    // Submit on the solver queue before the next step. Only the writer
+    // waits for the dedicated copy fence. No per-publication CPU clone.
+    auto read=p.field->stageThermodynamics();
+    const auto c=p.field->config();
     const auto path=p.directory/("cloud-"+p.generation+"-"+std::to_string(revision)+".bin");
     nlohmann::json metadata={{"generation",p.generation},{"revision",std::to_string(revision)},{"field_tick",std::to_string(p.fieldTick)},
                  {"shape_xyz",{c.width,c.height,c.depth}},{"voxel_m",c.voxelSizeMetres},
                  {"origin_east_up_north_m",{c.originMetres.x,c.originMetres.y,c.originMetres.z}},
                  {"wind_travel_east_north_m",p.windTravel},{"format","rgba32f-le-x-fastest"},{"channels",{"vapour_kg_kg","liquid_kg_m3","temperature_delta_K","rain_kg_m3"}},
-                 {"centre_liquid_kg_m3",centre.y},{"bytes",bytes.size()}};
+                 {"bytes",size_t(c.width)*c.height*c.depth*sizeof(glm::vec4)}};
     if(!p.writer)p.writer=std::make_unique<Impl::Writer>(Impl::Writer::Policy{1,{1},{0},1});
-    p.pending=p.writer->submit(0,[bytes=std::move(bytes),volume=Impl::Volume{revision,path,std::move(metadata)}]() mutable {
-        volume.descriptor["sha256"]=asset::sha256(bytes);
+    p.pending=p.writer->submit(0,[read=std::move(read),c,volume=Impl::Volume{revision,path,std::move(metadata)}]() mutable {
+        const auto cells=read();
+        volume.descriptor["centre_liquid_kg_m3"]=cells[(size_t(c.depth/2)*c.height+c.height/2)*c.width+c.width/2].y;
+        const std::span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(cells.data()),cells.size_bytes());
+        volume.descriptor["sha256"]=QCryptographicHash::hash(QByteArrayView(reinterpret_cast<const char*>(bytes.data()),qsizetype(bytes.size())),QCryptographicHash::Sha256).toHex().toStdString();
         QSaveFile file(QString::fromStdString(volume.path.string()));
         const auto size=qint64(bytes.size());
         if(!file.open(QIODevice::WriteOnly)||file.write(reinterpret_cast<const char*>(bytes.data()),size)!=size||!file.commit())

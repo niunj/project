@@ -1,0 +1,17 @@
+{
+  "models":{
+    "g63-coast":{"base_model":"g63","source_atlas_tile_texels":4,"surface_detail":"source_clipped"},
+    "ah64-coast":{"base_model":"ah64","source_atlas_tile_texels":4,"surface_detail":"source_clipped"},
+    "pedestrian":{"kind":"person","label":"岸上人员","platform_model":"rigid-platform",
+      "source":{"type":"mesh","path":"models/Soldier1/Soldier.obj","up_axis":"y","voxel_size_m":0.02,"source_atlas_tile_texels":4,"surface_detail":"source_clipped","fill_interior":false},
+      "material":{"temperature_k":301.15}}
+  },
+  "sensors":{
+    "coastal-tv":{"label":"海岸表面预览 · TV","settings":{"model_id":"optical-camera","band":"TV","width":96,"height":64,
+      "fov_deg":32,"detector":{"integration_ms":1},"period_seconds":0.4,"output":"P4","aperture":{"position_m":[0,0,0],"look_at_m":[0,-1,0.32],"up":[0,1,0]}}},
+    "coastal-mwir":{"label":"海岸中波红外 · Vulkan","settings":{"model_id":"infrared-mwir","band":"MWIR","width":384,"height":256,
+      "fov_deg":30,"detector":{"integration_ms":1},"period_seconds":0.4,"output":"P4","aperture":{"position_m":[0,0,0],"look_at_m":[0,-1,0.32],"up":[0,1,0]}}},
+    "hull-sounder":{"label":"单波束测深","settings":{"model_id":"single-beam-depth-sounder","seabed_object":"@terrain",
+      "mount_position_m":[0,-4,0],"period_seconds":0.4,"range_m":150}}
+  }
+}

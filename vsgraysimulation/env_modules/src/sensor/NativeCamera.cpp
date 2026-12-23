@@ -157,6 +157,34 @@ void Camera::setEnv(const EnvAnswer& env) {
     data[94] = float(env.thermal_wetness);
     data[95] = float(env.thermal_scene_seconds);
     data[87] = 6.0f;
+    // Only world equipment publishes a medium. Scene preview owns these
+    // uniforms independently and must retain its native cloud bindings.
+    if(const auto& m=env.medium;m.enabled) {
+        data[6]=m.base;data[7]=.8f;data[8]=m.top;data[9]=float(env.cloud_coverage);
+        data[10]=m.density;data[11]=m.speed;data[12]=m.windX;data[13]=m.windZ;
+        data[14]=data[95];data[88]=3;
+        data[82]=m.pixelAngle;
+        // NETD conversion uses the current surface reference in the
+        // detector's band LUT, independent of the P4 histogram window.
+        ubo[27]=std::clamp(293.15f+data[93],data[0]+1.f,data[1]-1.f);
+        if(m.clouds.size()>64)throw std::invalid_argument("native sensor cloud capacity exceeded");
+        std::copy_n(m.sceneToCloud.begin(),16,data+96);
+        data[112]=float(m.clouds.size());data[115]=1;
+        for(size_t i=0;i<m.clouds.size();++i)
+            std::copy_n(m.clouds[i].begin(),16,data+116+16*i);
+        for(unsigned i=0;i<m.harmonics.size();++i){
+            const auto& h=m.harmonics[i];
+            std::copy_n(h.begin(),4,data+16+i*4);
+            std::copy_n(h.begin()+4,2,data+3716+i*4);
+        }
+        data[3718]=float(std::min<unsigned>(m.wakes,m.wakePackets.size()));
+        for(unsigned i=0;i<data[3718];++i)
+            std::copy_n(m.wakePackets[i].begin(),8,data+3792+8*i);
+        data[3780]=float(std::min<unsigned>(m.waves,m.harmonics.size()));
+        data[3781]=data[95];data[3782]=m.seaWind;data[3783]=m.ocean?1.f:0.f;
+        data[3784]=m.airK;data[3785]=.0065f;data[3786]=float(.001*env.sigma_per_km);
+        data[3787]=8000.f;data[3788]=1;data[3789]=.85f;
+    }
     environment[0] = float(env.sigma_per_km);
     environment[1] = float(env.sky_radiance);
     environment[2] = float(env.sun_irradiance);
@@ -182,14 +210,14 @@ void Camera::setSensorView(const glm::dmat4& projection,const glm::dmat4& matrix
     std::copy_n(p,20,params.mapped<float>());
     p[24]=eye.x;p[25]=eye.y;p[26]=eye.z;p[27]=1;
 }
-void Camera::record(VkCommandBuffer cb,ProductStage stage,bool next,bool readout,VkQueryPool timings) {
+void Camera::record(VkCommandBuffer cb,ProductStage stage,bool next,bool readout,VkQueryPool timings,bool traced) {
     if(timings)vkCmdResetQueryPool(cb,timings,0,10);
     auto mark=[&](unsigned slot) {
         if(timings)vkCmdWriteTimestamp(cb,(slot&1)?VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT:VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,timings,slot);
     };
     const auto [w,h]=trace.size;
     if(!readout) {
-        mark(0);trace.record(cb);mark(1);
+        mark(0);if(!traced)trace.record(cb);mark(1);
         mark(2);
         if(trace.scene.cloud)trace.scene.cloud->prepare(cb);
         shade->record(cb,{(w+7)/8,(h+7)/8,1});

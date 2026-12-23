@@ -1,3 +1,4 @@
+#include <tasks/GpuDevices.h>
 #include <vsgraysim/render/NativeCloudSolver.h>
 #include <vsgraysim/render/CloudParameterBlock.h>
 #include "NativeComputeResources.h"
@@ -64,7 +65,16 @@ struct NativeCloudSolver::Impl {
     std::shared_ptr<VoxelDeviceContext> context;
     VkDevice device{};
     VkExtent3D extent;
-    std::array<std::unique_ptr<NativeComputeImage>,9> images;
+    std::array<std::shared_ptr<NativeComputeImage>,9> images;
+    struct DisplayCopy {
+        std::shared_ptr<VoxelDeviceContext> owner;
+        std::shared_ptr<NativeComputeImage> source;
+        MappedBuffer mapped;
+        VoxelFrameContext transferFrame; // destroyed first, waits before releasing image
+    };
+    std::shared_ptr<DisplayCopy> display;
+    uint32_t family{};
+    VkPhysicalDevice physical{};
     std::array<MappedBuffer,VoxelFrameContext::count> parameters;
     MappedBuffer output;
     std::unique_ptr<VulkanComputeDispatch> pipeline;
@@ -81,22 +91,24 @@ struct NativeCloudSolver::Impl {
             throw std::invalid_argument("invalid native cloud domain");
         config.pressureIterations+=config.pressureIterations&1u;
         auto instance=VoxelDeviceContext::defaultInstance();
-        const auto adapter=selectVulkanAdapter(instance->vk());
+        const auto adapter=gpu_tasks::choose(instance->vk(),gpu_tasks::Role::Environment).adapter;
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(adapter.physical,&properties);
         if(std::max({c.width,c.height,c.depth})>properties.limits.maxImageDimension3D||
            properties.limits.maxPerStageDescriptorStorageImages<9||
            !supportsImageFormat(adapter.physical,VK_FORMAT_R32G32B32A32_SFLOAT,
-               VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT|VK_FORMAT_FEATURE_TRANSFER_SRC_BIT))
+               VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT|VK_FORMAT_FEATURE_TRANSFER_SRC_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
             throw std::runtime_error("native cloud domain unsupported by this GPU");
         context=VoxelDeviceContext::acquire(instance,adapter);
         device=context->vk();
+        family=adapter.graphics;
+        physical=adapter.physical;
         VkPhysicalDeviceMemoryProperties memory{};
         vkGetPhysicalDeviceMemoryProperties(adapter.physical,&memory);
         std::array<VkDescriptorImageInfo,9> descriptors{};
         for(size_t i=0;i<images.size();++i) {
-            images[i]=std::make_unique<NativeComputeImage>(device,memory,VkExtent2D{c.width,c.height},
-                VK_FORMAT_R32G32B32A32_SFLOAT,VK_IMAGE_USAGE_TRANSFER_SRC_BIT,1,c.depth);
+            images[i]=std::make_shared<NativeComputeImage>(device,memory,VkExtent2D{c.width,c.height},
+                VK_FORMAT_R32G32B32A32_SFLOAT,VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,1,c.depth);
             descriptors[i]={VK_NULL_HANDLE,images[i]->view,VK_IMAGE_LAYOUT_GENERAL};
         }
         std::array<VkDescriptorSetLayoutBinding,10> bindings{};
@@ -112,7 +124,7 @@ struct NativeCloudSolver::Impl {
             VkDescriptorBufferInfo buffer{parameters[i].buffer,0,sizeof(Block)};
             pipeline->update(i,descriptors,{&buffer,1});
         }
-        output.create(device,memory,size_t(c.width)*c.height*c.depth*sizeof(glm::vec4),VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        output.create(device,memory,size_t(c.width)*c.height*c.depth*sizeof(glm::vec4),VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     }
     VkCommandBuffer begin() {
         auto& frame=frames[slot];
@@ -130,7 +142,7 @@ struct NativeCloudSolver::Impl {
         info.commandBufferCount=1;
         info.pCommandBuffers=&frame.command;
         checkCompute(vkResetFences(device,1,&frame.fence),"reset cloud fence");
-        checkCompute(context->submit(info,frame.fence),"submit cloud commands");
+        checkCompute(context->submitLane(context->queueCount()-1,info,frame.fence),"submit cloud commands");
         frame.submitted();
         slot=(slot+1)%frames.size();
         if(wait)checkCompute(frame.wait(),"read cloud volume");
@@ -171,16 +183,81 @@ struct NativeCloudSolver::Impl {
         reset=false;
         revision+=steps;
     }
-    std::span<const glm::vec4> read() {
-        if(!revision)throw std::logic_error("cloud not initialized");
-        if(readRevision!=revision) {
+    // state0, velocity0, pressure0 (the uniform binding at index 4 is not an image).
+    void transferState(glm::vec4* save,const glm::vec4* load) {
+        if(!revision)throw std::logic_error("initialize cloud before checkpoint I/O");
+        const size_t cells=size_t(extent.width)*extent.height*extent.depth;
+        readRevision=0;
+        for(const auto i:{0,2,4}){
             auto cmd=begin();
-            barrier(cmd,compute,VK_ACCESS_SHADER_WRITE_BIT,transfer,VK_ACCESS_TRANSFER_READ_BIT);
             VkBufferImageCopy copy{};
             copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
             copy.imageExtent=extent;
-            vkCmdCopyImageToBuffer(cmd,images[0]->image,VK_IMAGE_LAYOUT_GENERAL,output.buffer,1,&copy);
-            barrier(cmd,transfer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
+            if(load){
+                std::memcpy(output.slice.mapped,load,cells*sizeof(glm::vec4));
+                output.sync(true);
+                barrier(cmd,compute|transfer|VK_PIPELINE_STAGE_HOST_BIT,accessRW|VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_HOST_WRITE_BIT,
+                        transfer,VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT);
+                vkCmdCopyBufferToImage(cmd,output.buffer,images[i]->image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+                barrier(cmd,transfer,VK_ACCESS_TRANSFER_WRITE_BIT,compute|transfer,accessRW|VK_ACCESS_TRANSFER_READ_BIT);
+                submit(true);
+                load+=cells;
+            }else{
+                barrier(cmd,compute|transfer,accessRW|VK_ACCESS_TRANSFER_WRITE_BIT,transfer,VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT);
+                vkCmdCopyImageToBuffer(cmd,images[i]->image,VK_IMAGE_LAYOUT_GENERAL,output.buffer,1,&copy);
+                barrier(cmd,transfer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
+                submit(true);
+                output.sync(false);
+                std::memcpy(save,output.slice.mapped,cells*sizeof(glm::vec4));
+                save+=cells;
+            }
+        }
+    }
+    void recordRead(VkCommandBuffer cmd,VkBuffer target) {
+        barrier(cmd,compute|transfer,VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,transfer,VK_ACCESS_TRANSFER_READ_BIT);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+        copy.imageExtent=extent;
+        vkCmdCopyImageToBuffer(cmd,images[0]->image,VK_IMAGE_LAYOUT_GENERAL,target,1,&copy);
+        barrier(cmd,transfer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
+    }
+    NativeCloudSolver::Readback stage() {
+        if(!revision)throw std::logic_error("cloud not initialized");
+        const auto count=size_t(extent.width)*extent.height*extent.depth;
+        if(!display||display.use_count()!=1){
+            auto next=std::make_shared<DisplayCopy>();
+            next->owner=context;
+            next->source=images[0];
+            next->transferFrame.initialize(device,family);
+            VkPhysicalDeviceMemoryProperties memory{};
+            vkGetPhysicalDeviceMemoryProperties(physical,&memory);
+            next->mapped.create(device,memory,count*sizeof(glm::vec4),VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            display=std::move(next);
+        }
+        auto& f=display->transferFrame;
+        checkCompute(f.wait(),"retire cloud copy");
+        checkCompute(vkResetCommandPool(device,f.commands,0),"reset cloud copy");
+        VkCommandBufferBeginInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        info.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        checkCompute(vkBeginCommandBuffer(f.command,&info),"begin cloud copy");
+        recordRead(f.command,display->mapped.buffer);
+        checkCompute(vkEndCommandBuffer(f.command),"end cloud copy");
+        VkSubmitInfo submission{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submission.commandBufferCount=1;
+        submission.pCommandBuffers=&f.command;
+        checkCompute(vkResetFences(device,1,&f.fence),"reset cloud copy fence");
+        checkCompute(context->submitLane(context->queueCount()-1,submission,f.fence),"submit cloud copy");
+        f.submitted();
+        return [copy=display,count]{
+            checkCompute(copy->transferFrame.wait(),"complete cloud copy");
+            copy->mapped.sync(false);
+            return std::span<const glm::vec4>(static_cast<const glm::vec4*>(copy->mapped.slice.mapped),count);
+        };
+    }
+    std::span<const glm::vec4> read() {
+        if(!revision)throw std::logic_error("cloud not initialized");
+        if(readRevision!=revision) {
+            recordRead(begin(),output.buffer);
             submit(true);
             output.sync(false);
             readRevision=revision;
@@ -193,6 +270,20 @@ NativeCloudSolver::NativeCloudSolver(GpuVoxelCloudConfig c):impl_(std::make_uniq
 NativeCloudSolver::~NativeCloudSolver()=default;
 void NativeCloudSolver::advance(const GpuVoxelCloudFrame& frame,uint32_t steps){impl_->advance(frame,steps);}
 void NativeCloudSolver::reset(){impl_->reset=true;}
+std::vector<glm::vec4> NativeCloudSolver::checkpoint(){
+    const auto& e=impl_->extent;
+    std::vector<glm::vec4> data(size_t(e.width)*e.height*e.depth*3);
+    impl_->transferState(data.data(),nullptr);
+    return data;
+}
+void NativeCloudSolver::restore(uint64_t revision,std::span<const glm::vec4> data){
+    const auto& e=impl_->extent;
+    if(!revision||data.size()!=size_t(e.width)*e.height*e.depth*3)throw std::invalid_argument("invalid cloud checkpoint");
+    impl_->transferState(nullptr,data.data());
+    impl_->revision=revision;
+    impl_->reset=false;
+}
+NativeCloudSolver::Readback NativeCloudSolver::stageThermodynamics(){return impl_->stage();}
 std::span<const glm::vec4> NativeCloudSolver::readThermodynamics(){return impl_->read();}
 const GpuVoxelCloudConfig& NativeCloudSolver::config() const{return impl_->config;}
 uint64_t NativeCloudSolver::revision() const{return impl_->revision;}

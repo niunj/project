@@ -1,0 +1,40 @@
+{
+  "format": "vsgraysim-service-projects-v1",
+  "projects": [
+    {
+      "coastal_radar_preview": true,
+      "project_id": "kaikoura",
+      "name": "凯库拉海岸",
+      "area": "Kaikoura",
+      "description": "独立用户工作区 · 航迹与装备仿真",
+      "published_revision_id": "initial",
+      "topic": "config/topics/kaikoura-service.vtopic.json"
+    }
+  ],
+  "scenarios": [
+    {
+      "scenario_id": "kaikoura-six",
+      "name": "凯库拉 · 六人协同",
+      "host_node": "air",
+      "project_id": "kaikoura",
+      "published_revision_id": "initial",
+      "plan": "config/deployment/kaikoura-six.json",
+      "access": "participants",
+      "environment": {
+        "utc_origin": {
+          "year": 2026,
+          "month": 12,
+          "day": 21,
+          "hours_utc": 21
+        },
+        "weather": {
+          "initial": {
+            "preset": "clear",
+            "temperature_k": 298.15,
+            "wind_speed_mps": 3
+          }
+        }
+      }
+    }
+  ]
+}

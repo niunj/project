@@ -192,7 +192,7 @@ void radarSegments(ComputeDevice& gpu) {
     std::vector<uint32_t> offsets(nf + 1), meta;
     for (auto p : positions) { const auto b = uint32_t(p[0]); ++offsets[b + 1]; meta.push_back(b | (b << 12)); }
     for (size_t i = 1; i < offsets.size(); ++i) offsets[i] += offsets[i - 1];
-    std::vector<float> params(256 * 8 + 16);
+    std::vector<float> params(256 * 12 + 16);
     params[4] = .1f; // antenna displacement in pulse 1
     params[3] = params[7] = 250.05f; // excluded in pulse 0, included in pulse 1
     const size_t m = 256 * 8;
@@ -273,7 +273,7 @@ void radarDirectPropagation(ComputeDevice& gpu) {
 
 void radarNoise(ComputeDevice& gpu) {
     constexpr uint32_t cells=8192;
-    std::vector<float> zero(cells*2),params(256*8+16);
+    std::vector<float> zero(cells*2),params(256*12+16);
     constexpr size_t receiver=256*8+12;
     params[receiver]=.04f;
     const std::array<uint32_t,4> push{cells,4u,cells/4,1u};
@@ -293,6 +293,25 @@ void radarNoise(ComputeDevice& gpu) {
     }
     require(std::abs(std::sqrt(power/cells)-.04)<.0015&&std::abs(iMean/cells)<.001&&
             std::abs(qMean/cells)<.001&&std::abs(iq/cells)<.00005,"complex receiver noise moments differ from configuration");
+    constexpr size_t m=256*8,w=m+16;
+    params[m+1]=2;params[m+3]=1; // one metre per fast-time cell
+    params[w]=10;params[w+1]=101;params[w+2]=2;
+    require(first==receive(412),"path loss must not attenuate receiver noise");
+    params[receiver]=0;
+    zero[200]=1.;
+    const auto lossy=receive(412);
+    require(std::abs(lossy[200]-std::pow(10.,-2.*.09/10.))<1.e-6,
+            "two-way precipitation loss or finite layer distance is wrong");
+    zero[200]=0;
+    params[w+3]=1;
+    std::copy_n(params.begin()+w,4,params.begin()+w+4);
+    params[256*4+7]=1.57079632679f;
+    const auto wet=receive(412);
+    const size_t k=2*50,next=k+2*(cells/4);
+    require(wet[2]==0&&wet[202]==0&&std::abs(wet[k])+std::abs(wet[k+1])>1.e-6&&
+            std::abs(wet[next]+wet[k+1])<1.e-6&&std::abs(wet[next+1]-wet[k])<1.e-6,
+            "weather clutter extent or pulse phase is wrong");
+    std::cout<<"PASS: Vulkan precipitation layer, two-way attenuation, coherent clutter and noise order\n";
     std::cout<<"PASS: deterministic Vulkan receiver noise, RMS and I/Q independence\n";
 }
 } // namespace

@@ -53,7 +53,18 @@ int main(int argc,char** argv)try{
     path={};
     air.humidity=.9;
     check(ray().transmittance<lwir.transmittance&&ray().pathRadiance>lwir.pathRadiance);
-    air={};air.rainMmHour=30;air.visibilityM=1500;
+    for(const auto band: {std::pair{1000.,3000.},std::pair{3000.,5000.},std::pair{8000.,14000.}}){
+        air={};path={band.first,band.second,1000,100,100,"camera"};
+        const auto clear=ray();
+        air.rainMmHour=6;const auto rain=ray();
+        air.rainMmHour=35;const auto heavy=ray();
+        air.rainMmHour=0;air.snowMmHour=2;const auto snow=ray();
+        check(clear.transmittance>rain.transmittance&&rain.transmittance>heavy.transmittance);
+        check(clear.transmittance>snow.transmittance&&snow.weatherOpticalDepth>rain.weatherOpticalDepth);
+        std::cout<<band.first<<" nm 1 km clear/rain/heavy/snow "
+                 <<clear.transmittance<<" "<<rain.transmittance<<" "<<heavy.transmittance<<" "<<snow.transmittance<<'\n';
+    }
+    path={};air={};air.rainMmHour=30;air.visibilityM=1500;
     check(ray().weatherOpticalDepth>0&&ray().transmittance<lwir.transmittance);
     path.observerM=path.endpointM=3000;
     close(ray().weatherOpticalDepth,0);

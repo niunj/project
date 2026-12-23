@@ -16,7 +16,8 @@ if(NOT TARGET vsgraysim_compute_resource)
     add_subdirectory(../compute_resource "${CMAKE_BINARY_DIR}/lib/compute_resource")
 endif()
 add_library(vsgraysim_vulkan_backend STATIC
-    GpuComputedResourcePool.cpp GpuComputeHub.cpp GpuCacheLedger.cpp GpuProductChannel.cpp GpuProductImage.cpp GpuSharedPage.cpp GpuPageExchange.cpp ExternalDisplayBuffer.cpp VoxelFrameContext.cpp VoxelDeviceContext.cpp VoxelGpuAllocator.cpp
+    tasks/GpuDevices.cpp tasks/GpuTaskRuntime.cpp
+    GpuComputedResourcePool.cpp GpuComputeHub.cpp GpuCacheLedger.cpp GpuProductChannel.cpp GpuProductImage.cpp GpuSharedPage.cpp GpuPageExchange.cpp ExternalDisplayBuffer.cpp SharedViewport.cpp VoxelFrameContext.cpp VoxelDeviceContext.cpp VoxelGpuAllocator.cpp
     VulkanRayScene.cpp VulkanPipelineCache.cpp VulkanComputeDispatch.cpp VulkanPlatform.cpp VulkanSceneDevice.cpp VulkanGraphicsPipeline.cpp VulkanFullscreenPass.cpp)
 get_filename_component(vulkan_backend_public_include "${CMAKE_CURRENT_SOURCE_DIR}/../../include" ABSOLUTE)
 target_include_directories(vsgraysim_vulkan_backend
@@ -70,6 +71,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         FILES_MATCHING PATTERN "*.h" PATTERN "tests" EXCLUDE)
     install(FILES ../../include/vsgraysim/render/VulkanPlatform.h
         ../../include/vsgraysim/render/VulkanSceneDevice.h ../../include/vsgraysim/render/ExternalDisplayBuffer.h
+        ../../include/vsgraysim/render/SharedViewport.h ../../include/vsgraysim/render/NativeVoxelPresentation.h
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/vsgraysim/render")
     configure_package_config_file(VoxelGpuBackendConfig.cmake.in
         "${PROJECT_BINARY_DIR}/VoxelGpuBackendConfig.cmake" INSTALL_DESTINATION "${pkg}")

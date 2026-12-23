@@ -1732,9 +1732,13 @@ void gpu(const std::filesystem::path& directory) {
                 "interior lamp produced no indirect radiance on the visible wall");
         auto far=nativePerspectiveView({-5,2.75f,2},{3,2.75f,2},.8f,1.f,.1f,100.f);
         far.layer=NativeVoxelLayer::Combined;
-        require(renderer.render(room,far).solidProbeRefreshed<=48 &&
-                renderer.render(room,eye).solidProbeRefreshed>=256,
-                "near lighting bank did not deactivate and repopulate on reentry");
+        const auto outside=renderer.render(room,far);
+        const auto returned=renderer.render(room,eye);
+        require(outside.solidProbeRefreshed<=48 &&
+                returned.solidProbeRefreshed+returned.sharedSolidProbes>=256 &&
+                returned.depth==switched.depth && returned.objectIds==switched.objectIds &&
+                std::abs(returned.rgba[4*centre+2]-switched.rgba[4*centre+2])<.0001f,
+                "near lighting bank did not restore identical transport on reentry");
     }
     std::cout<<"GPU section fixtures on "<<renderer.deviceName()<<" GPU ms "
              <<exterior.gpuMs<<' '<<sectioned.gpuMs<<' '<<cavity.gpuMs<<'\n';

@@ -117,6 +117,38 @@ void testLocalDisplayRegion() {
             resumed.solids.back().cellSize==.0625f && resumed.solids.front().pose==resumed.solids.back().pose &&
             resumed.solids.front().pose==sectionPose,
             "checkpoint recovery changed the local detail split or pose");
+    require(first.solids[1].dimensions[0]<first.solids[0].dimensions[0]*2 &&
+            first.solids[1].origin[0]>first.solids[0].origin[0],"detail retained the full parent directory");
+    auto multiple=spec;
+    auto& asset=multiple["objects"][0];
+    asset.erase("visual_detail_region");
+    asset["visual_detail_regions"]=json::array({
+        {{"min_m",{-.5,-2.,-2.}},{"max_m",{.25,2.,2.}},{"subdivision",4}},
+        {{"min_m",{.75,-2.,-2.}},{"max_m",{2.,2.,2.}},{"subdivision",16}}});
+    auto body=VoxelScene::load(multiple);
+    NativeVoxelPublication local;
+    const auto snapshot=body->snapshot();
+    const auto grids=local.update(snapshot);
+    require(grids.solids.size()==3&&grids.solids.back().cellSize==.015625f,
+            "missing compact 16x subgrid");
+    const auto file=assets.path/"detail.vxdraw";
+    writeNativeVoxelScene(file,grids);
+    const auto decoded=readNativeVoxelScene(file);
+    for(int i=0;i<99;++i) {
+        const float x=(i+.37f)/99.f;
+        const auto hit=nativeQuerySolid(decoded,{{x,3.f,.41f},{0.f,-1.f,0.f}});
+        require(hit&&std::abs(hit->distance-(3.f-(.31f+.38f*x)))<.006f,
+                "multiple local grids changed the archive surface or lost a seam");
+    }
+    require(local.update(snapshot,"roof").solids.size()==1&&
+            local.update(snapshot,"roof").solids.front().cellSize==.25f,
+            "multiple detail grids modified physical sections");
+    asset["visual_detail_regions"][1]["min_m"][0]=0.;
+    bool overlapRejected=false;
+    try {(void)VoxelScene::load(multiple);} catch(const std::runtime_error& e) {
+        overlapRejected=std::string_view(e.what()).find("overlapping")!=std::string_view::npos;
+    }
+    require(overlapRejected,"two regions accepted the same physical owner");
     object["visual_detail_region"]["subdivision"]=2;
     bool rejected=false;
     try { (void)VoxelScene::load(spec); } catch(const std::runtime_error& e) {

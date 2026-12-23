@@ -48,7 +48,7 @@ InfraredColumn infraredColumn(const SceneWeatherState& w,double turbidity,double
     // Keep continuous transitions out of the persistent store. A stable
     // profile is shared between the viewport and simulation processes.
     if(persistent) {
-        sdk::Computation task{"science.atmosphere","camera-column-6x8",
+        sdk::Computation task{"science.atmosphere","camera-column-hydrometeor-v2-6x8",
             science.release()+"/"+nlohmann::json(key).dump(),1,{},sizeof(result)};
         auto bytes=sdk::Resources::shared().reuse(task,[&]{
             compute();

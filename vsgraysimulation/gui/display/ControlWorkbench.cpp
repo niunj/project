@@ -24,6 +24,7 @@
 #include <QLineEdit>
 #include <QKeySequence>
 #include <QMenuBar>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -113,6 +114,47 @@ ControlWorkbench::ControlWorkbench(const QString& mode,const QStringList& forced
                 updateSessions();
             });
         } else {
+            // Child instruments own their data leases. Opening one must not
+            // rebuild the cockpit, change the pilot or subscribe the parent.
+            auto* instruments=new EquipmentViewProcesses(this);
+            connect(QCoreApplication::instance(),&QCoreApplication::aboutToQuit,
+                    instruments,&EquipmentViewProcesses::closeAll);
+            auto* open=new QPushButton(tr("本平台装备"),this);
+            open->setObjectName("platform_instruments");
+            auto* menu=new QMenu(open);
+            open->setMenu(menu);
+            statusBar()->addPermanentWidget(open);
+            const auto selected=[this]()->uint32_t{
+                if(cockpit_panels_.empty())return 0;
+                auto* controls=cockpit_panels_.front().panel->controls();
+                const auto meta=BrokerNet::instance().lastSimMeta();
+                if(!meta.online||meta.scene_session_id.empty()||!controls->telemetryFresh()||
+                   (!expected_scene_.empty()&&expected_scene_!=meta.scene_session_id))return 0;
+                return controls->selectedTelemetry().value("platform_id",0u);
+            };
+            connect(menu,&QMenu::aboutToShow,this,[this,menu,selected,instruments]{
+                menu->clear();
+                const auto platform=selected();
+                const auto scene=BrokerNet::instance().lastSimMeta().scene_session_id;
+                if(platform)for(const auto& e:engine::equipment().discover()){
+                    if(e.platform_id!=platform||!e.equipment_id)continue;
+                    auto* action=menu->addAction(tr("%1 · #%2").arg(QString::fromStdString(e.name)).arg(e.equipment_id));
+                    action->setData(e.equipment_id);
+                    connect(action,&QAction::triggered,this,[this,instruments,selected,platform,scene,id=e.equipment_id]{
+                        if(selected()==platform&&scene==BrokerNet::instance().lastSimMeta().scene_session_id)
+                            for(const auto& current:engine::equipment().discover())
+                                if(current.platform_id==platform&&current.equipment_id==id){
+                                    if(!instruments->open(current,scene))statusBar()->showMessage(tr("装备窗口启动失败，请重试"),3000);
+                                    return;
+                                }
+                        statusBar()->showMessage(tr("平台或挂载关系已变化，请重新选择"),3000);
+                    });
+                }
+                if(menu->isEmpty())menu->addAction(platform?tr("该平台暂无挂载装备"):tr("等待平台遥测"))->setEnabled(false);
+            });
+            auto* reap=new QTimer(instruments);
+            connect(reap,&QTimer::timeout,instruments,&EquipmentViewProcesses::poll);
+            reap->start(1000);
             auto* connectButton=new QPushButton(tr("装备连接"),this);
             statusBar()->addPermanentWidget(connectButton);
             connect(connectButton,&QPushButton::clicked,binding,[binding]{binding->setVisible(!binding->isVisible());});
@@ -137,6 +179,7 @@ nlohmann::json ControlWorkbench::connectionStatus() const {
 }
 void ControlWorkbench::connectEquipmentService(const QUrl& origin,const QString& run,const QString& generation,uint32_t id) {
     if(!equipment_view_||!id||generation.isEmpty())return;
+    if(device_power_)device_power_->hide();
     auto* client=new SimulationWorkerClient(this);
     auto* group=new QWidget(this);
     auto* layout=new QHBoxLayout(group);
@@ -170,12 +213,14 @@ void ControlWorkbench::connectEquipmentService(const QUrl& origin,const QString&
         const auto& state=client->status();
         if(!state.contains("equipment")||sessions_.size()!=1||sessions_.front()->equipmentId()!=id||
            expected_scene_!=BrokerNet::instance().lastSimMeta().scene_session_id){
+            if(device_power_)device_power_->hide();
             group->hide();return;
         }
         for(const auto& unit:state["equipment"]){
             if(unit.value("id",0u)!=id||!unit.contains("acquisition"))continue;
             const auto mode=unit.at("acquisition").get<std::string>();
-            const bool radar=unit.value("kind","")=="radar"||unit.value("kind","")=="sar";
+            const auto kind=unit.value("kind","");
+            const bool acquisition=kind=="radar"||kind=="sar"||kind=="sonar"||kind=="depth_sounder";
             const bool stopped=unit.value("task_policy","")=="stopped";
             const bool permitted=unit.value("can_operate",false);
             const auto first=unit.contains("first_mode_frame")?std::optional<uint64_t>{unit.at("first_mode_frame").get<uint64_t>()}:std::nullopt;
@@ -192,8 +237,8 @@ void ControlWorkbench::connectEquipmentService(const QUrl& origin,const QString&
                 if(!b->objectName().startsWith("mode_"))continue;
                 const auto choice=b->objectName().mid(5);
                 b->setVisible(permitted);
-                b->setText(choice=="standby"?tr("待机"):choice=="single"?(radar?tr("单次采集"):tr("单帧")):
-                           radar?tr("连续采集"):tr("连续成像"));
+                b->setText(choice=="standby"?tr("待机"):choice=="single"?(acquisition?tr("单次采集"):tr("单帧")):
+                           acquisition?tr("连续采集"):tr("连续成像"));
                 b->setChecked(choice.toStdString()==mode);
                 b->setEnabled(!b->isChecked());
             }
@@ -201,9 +246,10 @@ void ControlWorkbench::connectEquipmentService(const QUrl& origin,const QString&
             if(device_power_)device_power_->setVisible(permitted);
             return;
         }
+        if(device_power_)device_power_->hide();
         group->hide();
     });
-    client->connectEquipmentControls(origin,run,generation);
+    client->connectEquipmentControls(origin,run,generation,id);
     timer->start(200);
 }
 
@@ -562,7 +608,9 @@ void ControlWorkbench::showSimulationState(bool online,bool running,double secon
     if(equipment_view_){
         const auto device=sessions_.empty()?tr("等待装备 #%1").arg(forced_ids_.value(0)):
             QString::fromStdString(sessions_.front()->equipmentName());
-        state_->setText(device+"    |    "+clock);
+        const auto sample=sessions_.empty()||!sessions_.front()->hasFrame()?tr("等待仿真输入"):
+            tr("采样 %1 s").arg(sessions_.front()->lastSimTime(),0,'f',3);
+        state_->setText(device+"  ·  "+sample+"  |  "+clock);
     }else if(platform_console_)state_->setText(clock);
     else state_->setText(tr("%1 · %2 · %3 个装备").arg(QString::fromStdString(scene),clock).arg(selected_equip_.size()));
 }

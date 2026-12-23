@@ -28,7 +28,7 @@ SonarFrame DepthSounder::sample(const earth::VoxelSceneSnapshot& scene, const gl
     if(frame.transducer_draft_m<.02||scene.ocean->densityAt(p,frame.sim_time)<=0.)return frame;
     frame.bottom=BottomReturn::NoBottom;
     const glm::dvec3 down{0,-1,0};
-    const auto hit=earth::raycastVoxelScene(scene,p,down,rangeMetres,true,seabedObject);
+    const auto hit=earth::raycastVoxelScene(scene,p,down,rangeMetres,true,seabedObject=="@terrain"?std::string_view{}:std::string_view(seabedObject));
     if(waterColumnReturns&&p.y>scene.ocean->bottom){
         const double limit=std::min({rangeMetres,p.y-scene.ocean->bottom,hit?hit->distance:rangeMetres});
         double nearest=limit;

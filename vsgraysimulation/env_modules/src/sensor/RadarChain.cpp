@@ -279,7 +279,7 @@ RadarChain::Result RadarChain::build(vsg::Device& deviceArg,
                                                VkDeviceSize(params_.n_fast) * sizeof(vsg::vec2));
 
     // ---- compute 参数 UBO: ant[256] + beam[256] + m0 + m1 + m2 (DYNAMIC_DATA) ----
-    constexpr uint32_t kUboFloats = kMaxAnt * 8 + 16;
+    constexpr uint32_t kUboFloats = kMaxAnt * 12 + 16;
     paramsData_ = vsg::floatArray::create(kUboFloats);
     std::memset(paramsData_->dataPointer(), 0, size_t(kUboFloats) * sizeof(float));
     paramsData_->properties.dataVariance = vsg::DYNAMIC_DATA;

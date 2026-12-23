@@ -59,7 +59,11 @@ void main() {
     const vec2 uv = bary.x * uvs[i0] + bary.y * uvs[i1] + bary.z * uvs[i2];
     const uint slot = slotIdx[i0];
 
+#ifdef RECEIVER_STRIPS
+    const ivec2 px=ivec2(gl_LaunchIDEXT.xy)+ivec2(prd.xy);
+#else
     const ivec2 px = ivec2(gl_LaunchIDEXT.xy);
+#endif
     imageStore(outG0, px, vec4(T, eps, range, 1.0));
     imageStore(outG1, px, vec4(pos, float(matId)));
     imageStore(outG2, px, vec4(nrm, heatNormal));

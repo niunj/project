@@ -2,6 +2,8 @@
 #include "SimulationService.h"
 #include <vsgraysim/broker/VoxelEquipmentProcess.h>
 
+#include <tasks/GpuDevices.h>
+#include <iostream>
 #include <QCommandLineParser>
 #include <QCoreApplication>
 #include <QDir>
@@ -17,6 +19,15 @@ void requestTermination(int) { terminateRequested = 1; }
 
 int main(int argc, char** argv) {
     using namespace vsgraysim::service;
+    if(argc==2&&std::string_view(argv[1])=="--gpu-devices")try{
+        vsgraysim::render::VulkanInstance instance;
+        auto result=nlohmann::json::array();
+        for(auto& d:vsgraysim::gpu_tasks::measurementDevices(instance.vk(),false))
+            result.push_back({{"name",d.name},{"uuid",d.uuid},{"queues",vsgraysim::gpu_tasks::queueCount(d.adapter)},
+                {"timeline",d.timeline},{"radar",d.atomicAdd},{"free_mib",d.freeBytes>>20},{"local_mib",d.localBytes>>20}});
+        std::cout<<result.dump()<<'\n';
+        return 0;
+    }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
     if (argc > 1 && std::string_view(argv[1]) == "--measurement-worker")
         return vsgraysim::runVoxelMeasurementWorker(argc, argv);
     if (argc > 1 && std::string_view(argv[1]) == "--engine-worker")
@@ -30,7 +41,7 @@ int main(int argc, char** argv) {
     options.addOption({QStringLiteral("port"), "HTTP port (0 picks an available port)", "port", "8765"});
     options.addOption({QStringLiteral("project-root"), "Repository/install data root", "directory", QDir::currentPath()});
     options.addOption({QStringLiteral("catalog"), "Published project catalog relative to project root",
-                       "file", "config/service/projects.json"});
+                       "file"});
     options.addOption({QStringLiteral("web-dir"), "Built browser console directory", "directory", "web/sim-console/dist"});
     options.process(app);
     bool ok = false;

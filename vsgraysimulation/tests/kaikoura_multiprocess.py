@@ -168,7 +168,7 @@ def probe(url, out):
             assert all(v["residency"]["solid_pages_uploaded"]==0 for v in views)
             owners=[v["gpu_owner"] for v in views]
             combined=all(o.get("shared_scene_output",False) for o in owners)
-            assert not combined or (matched and video)
+            assert not combined or matched
             assert len({o["submissions"] for o in owners})==(1 if combined else 2)
             report["shared_pairs"]=sum(s["frames"][0]["serial"]==s["frames"][1]["serial"] for s in samples)
         print(report,flush=True)

@@ -4,6 +4,7 @@
 #include <future>
 #include <functional>
 #include <optional>
+#include <mutex>
 #include <set>
 
 namespace vsgraysim::engine {
@@ -16,6 +17,9 @@ public:
     // Called before opening the CPU world. The constructor only needs extent.
     void warmup();
     earth::NativeEarthViewFrame prepare(IViewService&,earth::NativeEarthViewRequest);
+    // The caller must retain the session until the future is ready.
+    // Only immutable snapshot requests without caller-owned bindings.
+    std::future<earth::NativeEarthViewFrame> prepareAsync(IViewService&,earth::NativeEarthViewRequest);
     void submit(uint64_t slot,earth::NativeEarthViewFrame&& frame,bool cameraCut,Delivery deliver,
                 std::shared_ptr<render::ExternalDisplayBuffer> surface={});
     // Only opt in for equivalent environment/configuration in one owner
@@ -66,5 +70,8 @@ private:
     void ensureRenderer();
     std::future<std::unique_ptr<render::NativeVoxelRenderer>> starting_;
     std::unique_ptr<render::NativeVoxelRenderer> renderer_;
+    std::mutex publicationMutex_;
+    struct PreparationLane;
+    std::shared_ptr<PreparationLane> preparation_; // joins before publication storage is destroyed
 };
 }

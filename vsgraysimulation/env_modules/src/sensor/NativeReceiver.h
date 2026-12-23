@@ -6,6 +6,7 @@
 #include <rocky_env/SensorCloudSource.h>
 #include <rocky_env/SensorSubmission.h>
 #include <VulkanRayScene.h>
+#include <tasks/GpuTaskRuntime.h>
 #include <map>
 #include <string_view>
 #include <cstring>
@@ -39,6 +40,7 @@ struct Context {
     SensorDevicePtr host;
     std::unique_ptr<SensorSubmission> submit;
     SensorReadback staging;
+    std::unique_ptr<vsgraysim::gpu_tasks::TaskRuntime> tasks;
     VkCommandPool pool{};
     VkCommandBuffer cmd{};
     VkSampler sampler{};
@@ -81,6 +83,7 @@ struct Trace {
     Trace(Scene&,VkExtent2D);
     void setSensorView(const glm::dmat4&,const glm::dmat4&);
     void record(VkCommandBuffer);
+    void rows(VkCommandBuffer,vsgraysim::gpu_tasks::Strip) const;
 };
 struct Fullscreen {
     SensorDevicePtr host;
@@ -104,7 +107,7 @@ struct Camera {
     void setEnv(const EnvAnswer&);
     void setFrameSeed(float seed){view.mapped<float>()[20]=seed;}
     void setSensorView(const glm::dmat4&,const glm::dmat4&,const glm::dvec3&,double,double,double,double);
-    void record(VkCommandBuffer,ProductStage,bool next=false,bool readout=false,VkQueryPool timings={});
+    void record(VkCommandBuffer,ProductStage,bool next=false,bool readout=false,VkQueryPool timings={},bool traced=false);
     const Image& stage(ProductStage) const;
 };
 struct Radar {
@@ -113,12 +116,13 @@ struct Radar {
     Buffer paramsBuffer;
     std::map<std::string,std::unique_ptr<Buffer>> buffers;
     std::vector<std::unique_ptr<SensorDispatch>> kernels;
-    Commands clear,pulse,process;
+    Commands clear,pulse,process,acquireOnly;
     glm::uvec4 reduce;
     uint32_t terrainCells=0;
     const RadarChainParams& params()const{return config;}
     Radar(Trace&,const RadarChainParams&);
     void selectPulse(int);
+    void setPulseWeather(uint32_t,const PulseWeather&);
     void setPulses(const std::vector<glm::dvec3>&,bool,const std::vector<glm::dvec3>&,float,uint32_t);
     void queue(GpuMeasurementProduct&,std::vector<Readback>&);
 };

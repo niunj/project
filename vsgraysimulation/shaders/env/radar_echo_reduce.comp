@@ -8,7 +8,11 @@ layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) buffer PartSum { float partSum[]; };   // S×nPulses×nFast 复数交错
 layout(set = 0, binding = 1) buffer EchoBuf { float echo[]; };      // nPulses×nFast 复数交错
 layout(set = 0, binding = 2) uniform ReceiverParams {
+    vec4 ant[256];
+    vec4 beam[256]; // w = hydrometeor Doppler phase
+    vec4 sampling;  // wavelength, c, min range, dt
     layout(offset=8240) vec4 receiver;  // complex RMS, frame seed
+    vec4 precipitation[256]; // entry, exit, one-way dB/km, RMS at one metre
 } pr;
 
 layout(push_constant) uniform PC { uvec4 u; } pc;
@@ -41,6 +45,21 @@ void main() {
     for (uint z = 0u; z < S; ++z) {
         const uint idx = (z * nPulses + n) * nFast + cell;
         acc += vec2(partSum[2u * idx], partSum[2u * idx + 1u]);
+    }
+    vec4 weather=pr.precipitation[n];
+    if(weather.y>weather.x){
+        float dr=.5*pr.sampling.y*pr.sampling.w;
+        float r=pr.sampling.z+float(cell)*dr;
+        float path=max(0.,min(r,weather.y)-weather.x);
+        if(r>=weather.x&&r<weather.y&&r>=.5*dr){
+            // A coherent speckle realization per range cell and CPI.
+            // Receiver noise remains independent across pulses and is added last.
+            vec2 q=receiverNoise(cell,uint(pr.receiver.y)^0x7261696eu);
+            float phase=pr.beam[n].w;
+            float cs=cos(phase),sn=sin(phase);
+            acc+=mat2(cs,sn,-sn,cs)*q*(weather.w/max(1.,r));
+        }
+        acc*=exp(-.0002302585093*weather.z*path);
     }
     if (pr.receiver.x > 0.0) acc += pr.receiver.x * receiverNoise(k, uint(pr.receiver.y));
     echo[2u * k + 0u] = acc.x;

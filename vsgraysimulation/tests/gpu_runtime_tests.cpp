@@ -122,11 +122,11 @@ void batchEquivalence(){
             if(!a.iq.empty()){double peak=0,error=0;for(size_t k=0;k<a.iq.size();++k){peak=std::max(peak,double(std::abs(a.iq[k])));error=std::max(error,double(std::abs(a.iq[k]-b.iq[k])));}require(error<=std::max(1e-12,128*std::numeric_limits<float>::epsilon()*peak),"batched CPI exceeds float32 reduction bound");}
         }
         if(motion==0){
-            require(batch.stats.stationaryCpis==4&&batch.stats.multiEquipmentBatches==4&&batch.stats.maxBatchSize==3,"compatible jobs were not batched");
-            // Four acquisitions. One command buffer for three cameras, one for
-            // the stationary radar. Serial still submits 3 + clear + 8 + FFT.
-            require(batch.stats.graphSubmissions==4*2&&serial.stats.graphSubmissions==4*13,
-                    "unexpected actual graph submission counts");
+            require(batch.stats.stationaryCpis==4&&batch.stats.multiEquipmentBatches==4&&batch.stats.maxBatchSize==4,"compatible jobs were not batched");
+            // Each acquisition joins the three cameras and stationary radar
+            // in one graph. Individual queue submits are counted separately.
+            require(batch.stats.graphSubmissions==4&&serial.stats.graphSubmissions==4*13,
+                    "unexpected receiver graph counts");
         }
         if(motion==1)require(batch.stats.stationaryCpis==0&&batch.stats.dynamicCpis==4,"moving truth incorrectly used stationary CPI");
         if(motion==2)require(batch.stats.maxBatchSize==1,"different committed transforms shared a batch");

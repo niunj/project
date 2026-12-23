@@ -18,7 +18,11 @@ layout(set = 0, binding = 12, rgba32f) uniform image2D outG3;
 layout(location = 0) rayPayloadInEXT vec4 prd;
 
 void main() {
+#ifdef RECEIVER_STRIPS
+    const ivec2 px=ivec2(gl_LaunchIDEXT.xy)+ivec2(prd.xy);
+#else
     const ivec2 px = ivec2(gl_LaunchIDEXT.xy);
+#endif
     imageStore(outG0, px, vec4(0.0, 0.0, 1.0e6, 0.0));
     imageStore(outG1, px, vec4(0.0, 0.0, 0.0, 0.0));
     imageStore(outG2, px, vec4(normalize(gl_WorldRayDirectionEXT), 0.0));

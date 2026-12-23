@@ -1,3 +1,4 @@
+#include "SensorTaskTimer.h"
 #include "NativeReceiver.h"
 #include <simcore/NativeSensorCamera.h>
 #include <simcore/PhysicsState.h>
@@ -22,8 +23,9 @@ void radarReadback(native::Context& context,native::Radar& radar,GpuMeasurementP
 void queueCameraReadback(native::Camera& pipeline, const GpuSensorSpec& spec,
                          GpuMeasurementProduct& product, std::vector<native::Readback>& reads) {
     auto add = [&](ProductStage stage, std::vector<float>& output) {
-        output.resize(size_t(product.width)*product.height*4);
-        reads.push_back(pipeline.stage(stage).read(output.data(),output.size()*sizeof(float)));
+        auto source=pipeline.stage(stage).read(nullptr,size_t(product.width)*product.height*4*sizeof(float));
+        source.rgba=&output;
+        reads.push_back(source);
     };
     add(spec.output, product.rgba);
     if (const auto& camera = spec.profile.visibleCamera) {
@@ -59,6 +61,11 @@ void view(native::Trace& gbuffer,native::Camera* pipeline,const GpuSensorSpec& s
 }
 struct GpuSensorRuntime::Impl {
     native::Context context;
+    TaskPolicy policy{};
+    // One bounded host slot. A sink that moves its result keeps sole ownership.
+    std::vector<float> returnedRgba;
+    std::optional<TaskSample> lastTask;
+    std::unique_ptr<native::SensorTaskTimer> timer;
     std::shared_ptr<native::Scene> scene;
     std::shared_ptr<SensorCloudSource> cloud;
     std::vector<RadarMaterial> materials;
@@ -141,6 +148,13 @@ struct GpuSensorRuntime::Impl {
 };
 GpuSensorRuntime::GpuSensorRuntime():impl_(std::make_unique<Impl>()) {}
 GpuSensorRuntime::~GpuSensorRuntime()=default;
+void GpuSensorRuntime::swap(GpuSensorRuntime& other) noexcept {
+    // A staged terrain replacement should not change owner-side scheduling.
+    impl_.swap(other.impl_);
+    std::swap(impl_->policy,other.impl_->policy);
+    impl_->lastTask.reset();
+    other.impl_->lastTask.reset();
+}
 // Between completed batches only. Keep the scene, acceleration structures,
 // per-stream time and frame sequence. Rebuild only the edited receiver.
 void GpuSensorRuntime::retune(const GpuSensorSpec& spec) {
@@ -221,10 +235,17 @@ void GpuSensorRuntime::replaceScene(const std::vector<SceneInstance>& scene,cons
 
     catch(...) { impl_->faulted=true; throw; }
 }
+void GpuSensorRuntime::setTaskPolicy(TaskPolicy policy){
+    if(policy.strips>64||policy.maxQueues>8)throw std::invalid_argument("invalid sensor task policy");
+    impl_->policy=policy;
+}
+std::optional<GpuSensorRuntime::TaskSample> GpuSensorRuntime::lastTaskSample()const{return impl_->lastTask;}
+
 void GpuSensorRuntime::advanceTo(double time,const Truth& truth,const Environment& environment,const Sink& sink,
         const std::function<bool(uint32_t)>& enabled,double sceneValidFrom) {
     if(!impl_->initialized || impl_->faulted || !truth || !sink) throw std::logic_error("GPU runtime is uninitialized/faulted or lacks truth/product sink");
     try {
+        impl_->lastTask.reset();
         statistics_.lastProducts=0;statistics_.batching=impl_->batching;
         if(impl_->batching){
             struct Sample {GpuAperture aperture;std::vector<glm::dmat4> transforms;std::vector<bool> visible;};
@@ -236,17 +257,128 @@ void GpuSensorRuntime::advanceTo(double time,const Truth& truth,const Environmen
             std::vector<Pending> batch;batch.reserve(16);Sample batchTruth;
             auto flush=[&]{
                 if(batch.empty())return;
-                std::vector<native::Commands> graphs;for(const auto& job:batch)graphs.push_back(job.graph);
-                const auto before=impl_->context.executionSubmissions();impl_->context.executeBatch(graphs);statistics_.graphSubmissions+=impl_->context.executionSubmissions()-before;
+                auto& context=impl_->context;
                 if(batch.size()>1)++statistics_.multiEquipmentBatches;
                 statistics_.maxBatchSize=std::max(statistics_.maxBatchSize,uint32_t(batch.size()));
                 std::vector<native::Readback> reads;
                 for(auto& job:batch){auto& p=job.product;auto& instance=*job.instance;
-                    if(instance.image)queueCameraReadback(*instance.image,instance.spec,p,reads);
+                    if(instance.image){
+                        if(batch.size()==1)p.rgba.swap(impl_->returnedRgba);
+                        queueCameraReadback(*instance.image,instance.spec,p,reads);
+                    }
                     else instance.radar->queue(p,reads);
                 }
-                impl_->context.readbackBatch(reads);++statistics_.readbackBatches;
-                for(auto& job:batch){sink(std::move(job.product));++statistics_.measurements;++statistics_.lastProducts;}
+                if(context.tasks&&!impl_->cloud){
+                    namespace gpu=vsgraysim::gpu_tasks;
+                    // Geometry is immutable across this batch. Refit once, then
+                    // write disjoint pixel ranges and join before full-frame
+                    // optics, histogram, radar reduction and one ordered copy.
+                    const auto policy=batch.size()==1?impl_->policy:TaskPolicy{};
+                    if(policy.profile&&!impl_->timer)
+                        impl_->timer=std::make_unique<native::SensorTaskTimer>(*context.host);
+                    auto timer=policy.profile?impl_->timer.get():nullptr;
+                    TaskSample timing{};
+                    auto rt=impl_->scene->acceleration->rayScene();
+                    std::vector<gpu::Task> tasks;
+                    tasks.push_back({{{1,true}},[rt,timer](auto cb){
+                        if(timer)timer->mark(cb,0);
+                        native::synchronize(cb);
+                        if(rt)rt->recordRefit(cb);
+                        if(timer)timer->mark(cb,1);
+                    },{},1,1,0});
+                    const auto lanes=policy.maxQueues?std::min(policy.maxQueues,context.tasks->lanes()):context.tasks->lanes();
+                    uint64_t resource=1;
+                    for(auto& job:batch){
+                        auto instance=job.instance;
+                        auto trace=instance->gbuffer.get();
+                        const auto [w,h]=trace->size;
+                        const uint64_t pixels=uint64_t(w)*h;
+                        // Prefer the fused path for one hardware RT receiver.
+                        // Splitting primary rays adds a join before serial optics.
+                        const bool wholeImage=batch.size()==1&&instance->image&&rt;
+                        const uint32_t automatic=wholeImage?1:std::min<uint64_t>((pixels+262143)/262144,
+                            std::max<size_t>(1,lanes/batch.size()));
+                        const uint32_t parts=policy.strips?policy.strips:automatic;
+                        ++resource;
+                        auto resolve=[instance,timer](VkCommandBuffer cb){
+                            if(timer)timer->mark(cb,2);
+                            if(instance->image)
+                                instance->image->record(cb,instance->spec.output,false,false,{},true);
+                            else {
+                                auto& radar=*instance->radar;
+                                radar.clear(cb);
+                                radar.acquireOnly(cb);
+                                if(!instance->spec.echo_only)radar.process(cb);
+                            }
+                            if(timer)timer->mark(cb,3);
+                        };
+                        auto strips=gpu::splitRows(h,parts);
+                        statistics_.traceStrips+=strips.size();
+                        timing.strips=strips.size();
+                        if(strips.size()==1||lanes==1){
+                            // The per-detector stages are a chain. Keep them
+                            // in one command buffer unless a strip join is needed.
+                            tasks.push_back({{{1,false},{resource,true}},[trace,resolve,strips](auto cb){
+                                for(auto strip:strips)trace->rows(cb,strip);
+                                native::synchronize(cb);
+                                resolve(cb);
+                            },{},pixels});
+                        }else{
+                            unsigned nextLane=0;
+                            for(auto strip:strips){
+                                tasks.push_back({{{1,false},{resource,true,strip.first,strip.first+strip.count}},
+                                    [trace,strip](auto cb){trace->rows(cb,strip);},{},uint64_t(w)*strip.count,0,
+                                    policy.maxQueues?int(nextLane++%lanes):-1});
+                            }
+                            tasks.push_back({{{resource,false}},resolve,{},pixels,0,batch.size()==1?0:-1});
+                        }
+                    }
+                    using Clock=std::chrono::steady_clock;
+                    auto copyStart=Clock::time_point{};
+                    context.staging.copy(*context.host,*context.submit,reads,60000000000ull,[&](auto copy){
+                        const auto begin=timer?Clock::now():Clock::time_point{};
+                        auto result=context.tasks->enqueue(tasks,copy);
+                        if(timer)timing.submitMs=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+                        if(!context.tasks->wait(60000000000ull)){
+                            context.tasks->wait();
+                            throw std::runtime_error("sensor task graph timed out");
+                        }
+                        statistics_.graphTasks+=result.tasks;
+                        statistics_.queueSubmissions+=result.submissions;
+                        statistics_.peakQueues=std::max(statistics_.peakQueues,result.activeQueues);
+                        statistics_.sharedRefits+=rt!=nullptr;
+                        ++statistics_.graphSubmissions;
+                        if(timer){
+                            timing.queues=result.activeQueues;
+                            timing.submissions=result.submissions;
+                            copyStart=Clock::now();
+                        }
+                    },timer);
+                    if(timer){
+                        timing.hostCopyMs=std::chrono::duration<double,std::milli>(Clock::now()-copyStart).count();
+                        auto [refit,trace,resolve,transfer]=timer->read();
+                        timing.refitMs=refit;
+                        timing.traceJoinMs=trace;
+                        timing.resolveMs=resolve;
+                        timing.transferMs=transfer;
+                        impl_->lastTask=timing;
+                    }
+                }else{
+                    std::vector<native::Commands> graphs;
+                    for(const auto& job:batch)graphs.push_back(job.graph);
+                    context.executeBatch(graphs);
+                    ++statistics_.graphSubmissions;
+                    context.readbackBatch(reads);
+                }
+                ++statistics_.readbackBatches;
+                for(auto& job:batch){
+                    sink(std::move(job.product));
+                    auto& rgba=job.product.rgba;
+                    if(batch.size()==1&&job.instance->image&&rgba.capacity()<=32u*1024*1024)
+                        impl_->returnedRgba.swap(rgba);
+                    ++statistics_.measurements;
+                    ++statistics_.lastProducts;
+                }
                 batch.clear();
             };
             auto enqueue=[&](Impl::Instance& instance,GpuMeasurementProduct product,const Sample& s,native::Commands graph){
@@ -292,20 +424,16 @@ void GpuSensorRuntime::advanceTo(double time,const Truth& truth,const Environmen
                         for(uint32_t pulse=0;pulse<parameters.cpi_pulses;++pulse){auto s=sample(spec.id,product.start_time+double(pulse)/parameters.prf);stationary=stationary&&sameScene(start,s)&&sameView(start,s);antennas.push_back(s.aperture.position);beams.push_back(s.aperture.forward);pulses.push_back(std::move(s));}
                         if(std::any_of(batch.begin(),batch.end(),[&](const auto& job){return job.instance==&instance;}))flush();
                         radar.setPulses(antennas,true,beams,float(parameters.beam_width_rad),receiverSeed(spec.id,product.frame_id));
+                        for(uint32_t i=0;i<pulses.size();++i)
+                            radar.setPulseWeather(i,pulses[i].aperture.precipitation);
                         product.coherent=true;product.echo_only=spec.echo_only;product.width=parameters.n_fast;product.height=parameters.cpi_pulses;product.sample_rate_hz=parameters.sample_rate_hz;product.prf=parameters.prf;product.carrier_hz=299792458./parameters.lambda;product.range_min_m=parameters.range_min_m;
                         if(stationary){
-                            // All pulses have the same transform and camera. The
-                            // clear, acquisition and FFT can share one submission.
-                            flush();++statistics_.stationaryCpis;apply(instance,start);radar.selectPulse(-1);
-                            const auto before=impl_->context.executionSubmissions();
-                            impl_->context.execute([&](VkCommandBuffer cb) {
-                                instance.clear(cb);
-                                instance.pulse(cb);
-                                if(!spec.echo_only)instance.process(cb);
+                            ++statistics_.stationaryCpis;
+                            radar.selectPulse(-1);
+                            enqueue(instance,std::move(product),start,[p=&instance](VkCommandBuffer cb){
+                                p->clear(cb);p->pulse(cb);
+                                if(!p->spec.echo_only)p->process(cb);
                             });
-                            statistics_.graphSubmissions+=impl_->context.executionSubmissions()-before;
-                            radarReadback(impl_->context,radar,product);
-                            ++statistics_.readbackBatches;sink(std::move(product));++statistics_.measurements;++statistics_.lastProducts;
                         }
                         else{
                             flush();++statistics_.dynamicCpis;const auto before=impl_->context.executionSubmissions();impl_->context.execute(instance.clear);
@@ -356,11 +484,14 @@ void GpuSensorRuntime::advanceTo(double time,const Truth& truth,const Environmen
                 } else {
                     auto& radar=*instance.radar; const auto& parameters=radar.params();
                     std::vector<glm::dvec3> antennas,beams;
+                    std::vector<PulseWeather> weather;
                     for(uint32_t pulse=0;pulse<parameters.cpi_pulses;++pulse) {
                         const auto aperture=setTruth(product.start_time+double(pulse)/parameters.prf);
                         antennas.push_back(aperture.position); beams.push_back(aperture.forward);
+                        weather.push_back(aperture.precipitation);
                     }
                     radar.setPulses(antennas,true,beams,float(parameters.beam_width_rad),receiverSeed(spec.id,product.frame_id));
+                    for(uint32_t i=0;i<weather.size();++i)radar.setPulseWeather(i,weather[i]);
                     impl_->context.execute(instance.clear);
                     for(uint32_t pulse=0;pulse<parameters.cpi_pulses;++pulse) {
                         setTruth(product.start_time+double(pulse)/parameters.prf);

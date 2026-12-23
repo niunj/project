@@ -91,6 +91,21 @@ void worlds() {
         view->abandonInteractive();
         request.camera.eye[1]-=15.;
         require(receive()==after->revision&&presented==request.camera,"abandoned camera resurfaced");
+        request.navigating=true;
+        require(!view->prepareInteractive(request,presented),"preview was not asynchronous");
+        request.camera.eye[1]+=1.;
+        require(receive()==after->revision&&presented==request.camera,"small motion did not late latch");
+        auto frame=view->prepare(request);
+        const auto prepared=request.camera;
+        request.camera.eye[1]+=2.;
+        auto exact=view->prepare(request);
+        require(earth::lateLatchNativeCamera(frame,prepared,request.camera)&&frame.pendingTiles&&
+            frame.view.viewProjection==exact.view.viewProjection&&frame.view.eye==exact.view.eye,"late projection mismatch");
+        request.camera.eye[1]+=500.;
+        require(!earth::lateLatchNativeCamera(frame,prepared,request.camera),"teleport used stale terrain");
+        request.camera=prepared;
+        request.camera.width+=1;
+        require(!earth::lateLatchNativeCamera(frame,prepared,request.camera),"resize reused previous projection");
     }
     rejected([&]{commitLandscape(*owner,preview);});
     rejected([&]{owner->edit(commands,before->revision);});

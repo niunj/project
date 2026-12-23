@@ -18,6 +18,7 @@ public:
     NativeModelStudio& operator=(const NativeModelStudio&)=delete;
 
     std::optional<render::NativeVoxelFrame> render(const nlohmann::json& camera,double seconds);
+    foundation::DeviceId deviceId() const;
     static bool animates(const nlohmann::json& camera);
     const nlohmann::json& pick() const;
 private:

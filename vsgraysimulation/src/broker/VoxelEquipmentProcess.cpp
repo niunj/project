@@ -1,4 +1,6 @@
 #include <vsgraysim/broker/VoxelEquipmentProcess.h>
+#include <tasks/GpuDevices.h>
+#include <VoxelDeviceContext.h>
 #include <vsgraysim/model_packages/stations/SensorSettings.h>
 #include <vsgraysim/model_packages/stations/RangeTrack.h>
 #include <vsgraysim/task_runtime/InstanceTasks.h>
@@ -11,6 +13,9 @@
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <filesystem>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <fstream>
 #include <iostream>
 #include <chrono>
@@ -60,17 +65,26 @@ void atomicJson(const fs::path& path,const json& value){const auto tmp=path.stri
 }
 struct VoxelEquipmentProcess::Impl {
     using Descriptor=std::shared_ptr<const json>;
+    struct Stamp {
+        uint64_t tick=0, contentRevision=0;
+        double fixedStep=0;
+        Stamp()=default;
+        Stamp(const earth::VoxelSceneSnapshotPtr& s):tick(s->tick),contentRevision(s->contentRevision),fixedStep(s->fixedStep){}
+        double timeSeconds()const{return tick*fixedStep;}
+    };
     struct Work {
         Descriptor descriptor;
         json initial;
         std::vector<uint32_t> active;
-        earth::VoxelSceneSnapshotPtr truth;
+        Stamp truth;
         uint64_t previousRevision;
         Clock::time_point queued;
         std::vector<Descriptor> prefix;
         Descriptor resume;
         std::vector<uint32_t> reset;
         json tuning;
+        bool replay=false;
+        uint64_t committed=0;
     };
     struct Completion {
         std::vector<wire::SensorProduct> products;
@@ -86,6 +100,7 @@ struct VoxelEquipmentProcess::Impl {
     earth::VoxelEquipmentConfig config;
     json document,assignment;
     bool coastal=false;
+    unsigned reservedCpu=0;
     std::map<uint32_t,uint64_t> lastFrame;
     uint64_t sampleItems=0;
     void beforeTick(const std::string&);
@@ -111,6 +126,7 @@ struct VoxelEquipmentProcess::Impl {
     const std::string hub=measurementHub();
     int connection=-1,remotePid=0;
     std::string node,lease;
+    std::vector<std::string> deviceOrder;
     uint64_t snapshotBytes=0, resultBytes=0;
     // Called only with mutex held. Remote PIDs are never local process handles.
     int workerPid()const{return hub.empty()?child.pid():remotePid;}
@@ -162,6 +178,29 @@ struct VoxelEquipmentProcess::Impl {
     uint64_t lostSteps=0, failedTick=0, warmTick=0;
     bool restarting=false, requestWarmup=false;
     Descriptor resume;
+    // Only lightweight poses and the reference to the current immutable
+    // geometry are retained. Never keep old scene snapshots or GPU buffers.
+    std::deque<Descriptor> journal;
+    std::vector<uint32_t> journalIds;
+    uint64_t replayed=0, replayBoundary=0, submitted=0;
+    bool replaying=false;
+    static constexpr size_t journalLimit=256;
+    std::vector<uint32_t> demandIds()const{
+        std::vector<uint32_t> ids;
+        for(const auto& e:config.equipment)if(enabled(e.sensor.id))ids.push_back(e.sensor.id);
+        return ids;
+    }
+    void record(const Descriptor& d,const std::vector<uint32_t>& ids){
+        if(ids!=journalIds||!resetStreams.empty()||(!journal.empty()&&
+           (journal.back()->at("content_revision")!=d->at("content_revision")||
+            journal.back()->at("tick").get<uint64_t>()+1!=d->at("tick")))){
+            journal.clear();
+        }
+        journalIds=ids;
+        if(ids.empty())return;
+        journal.push_back(d);
+        if(journal.size()>journalLimit)journal.pop_front();
+    }
     std::set<uint32_t> resetStreams;
     json tuning=json::object();
     std::map<uint32_t,stations::RangeTrack> tracks;
@@ -194,6 +233,9 @@ struct VoxelEquipmentProcess::Impl {
         for(const auto& device:config.equipment) {
             const auto& spec=device.sensor;
             controls.try_emplace(spec.id);
+            // A new world generation cannot use an exposure that began before
+            // its checkpoint. No held product or partial integration crosses it.
+            if(s.snapshot()->tick)validFrom[spec.id]=s.snapshot()->timeSeconds();
             gates.try_emplace(spec.id);
             deadlines.emplace(spec.id,spec.radar?
                 core::PeriodicTimeline::fromHz(spec.radar->prf).dividedBy(spec.radar->cpi_pulses):
@@ -229,7 +271,8 @@ struct VoxelEquipmentProcess::Impl {
         initial=nullptr;
         resume.reset();
         allocated=false;
-        restarting=false;
+        restarting=replaying=false;
+        if(reason.empty())journal.clear();
         requestWarmup=false;
         active.clear();
         lastProducts=0;
@@ -242,7 +285,7 @@ struct VoxelEquipmentProcess::Impl {
         } else retry.reset();
         for(const auto& [id,_]:controls){
             EquipmentRegistry::instance().setActive(id,false);
-            validFrom[id]=scene.snapshot()->timeSeconds();
+            if(reason.empty()||journal.empty())validFrom[id]=scene.snapshot()->timeSeconds();
         }
     }
     void check() {
@@ -315,12 +358,29 @@ struct VoxelEquipmentProcess::Impl {
         launch.executable=executable;
         launch.arguments={"--measurement-worker",configPath,initialPath,std::to_string(::getpid())};
         launch.captureOutput=true;
+        // No controller UUID crosses the network. A new epoch rebuilds the
+        // scene on the next eligible device and replays the existing journal.
+        if(!deviceOrder.empty())
+            launch.environment["VSGRAYSIM_SENSOR_GPU"]=deviceOrder[(epoch-1)%deviceOrder.size()];
         launch.cost=reservation(coastal);
+        const bool parallel=coastal&&hub.empty()&&config.equipment.size()>1&&
+            process::NodeBudget::hostCapacity().cpu>=4;
+        if(parallel)launch.cost.cpu=2;
+        if(coastal)launch.environment["VSGRAYSIM_COASTAL_HELPER"]=parallel?"1":"0";
         {
             std::lock_guard lock(mutex);
             if(stopping)throw std::runtime_error("measurement worker stopping");
             if(hub.empty()){
-                child.start(launch);
+                // Reserve atomically. Another world may have claimed the last
+                // helper slot. A single CPU can still run the same samples.
+                try {child.start(launch);}
+                catch(const std::system_error& e){
+                    if(!parallel||e.code()!=std::errc::device_or_resource_busy)throw;
+                    launch.cost=reservation(coastal);
+                    launch.environment["VSGRAYSIM_COASTAL_HELPER"]="0";
+                    child.start(launch);
+                }
+                reservedCpu=launch.cost.cpu;
                 input=child.input();
                 output=child.output();
             } else connectHub();
@@ -406,15 +466,15 @@ struct VoxelEquipmentProcess::Impl {
             if (!wire::decodeSensorProduct(payload.data(), payload.size(), product))
                 throw std::runtime_error("invalid GPU product encoding");
             std::visit([&](const auto& frame) {
-                const bool version = frame.surface_revision == work.truth->contentRevision ||
+                const bool version = frame.surface_revision == work.truth.contentRevision ||
                                      frame.surface_revision == work.previousRevision;
                 const bool scheduled = std::find(work.active.begin(), work.active.end(), frame.sensor_id) != work.active.end();
                 const auto spec=std::find_if(config.equipment.begin(),config.equipment.end(),
                     [&](const auto& e){return e.sensor.id==frame.sensor_id;});
                 if (!scheduled || !version || spec==config.equipment.end() ||
                     frame.platform_id!=spec->equipment.platform_id || !std::isfinite(frame.sim_time) ||
-                    frame.sim_time<=(work.truth->tick-result.steps)*work.truth->fixedStep-1e-9 ||
-                    frame.sim_time > work.truth->timeSeconds() + 1e-9)
+                    frame.sim_time<=(work.truth.tick-result.steps)*work.truth.fixedStep-1e-9 ||
+                    frame.sim_time > work.truth.timeSeconds() + 1e-9)
                     throw std::runtime_error("GPU product does not match submitted truth");
             }, product);
             result.products.push_back(std::move(product));
@@ -469,6 +529,7 @@ struct VoxelEquipmentProcess::Impl {
         for (const auto& product : result.products) std::visit([&](const auto& frame) {
             if (!enabled(frame.sensor_id)) return;
             const auto id=frame.sensor_id;
+            if(result.work.replay && frame.sim_time<=result.work.committed*result.work.truth.fixedStep+1e-9)return;
             if(auto it=validFrom.find(id);it!=validFrom.end()){
                 // A complete exposure/CPI must belong to this activation.
                 const auto period=core::toSeconds(deadlines.at(id).at(1));
@@ -504,12 +565,19 @@ struct VoxelEquipmentProcess::Impl {
         rejected = result.rejected;
         scheduler = std::move(result.scheduler);
         lastProducts = uint32_t(result.products.size());
-        completedTick = result.work.truth->tick;
+        if(result.work.replay&&result.work.truth.tick>completedTick)
+            replayed+=std::min<uint64_t>(result.steps,result.work.truth.tick-completedTick);
+        completedTick = std::max(completedTick,result.work.truth.tick);
         jobs+=result.steps;
         ++rpcBatches;
         if (lastProducts) {
             if (timings.size() == 600) timings.erase(timings.begin());
-            timings.push_back({{"sensor_ms",sensorMs},{"roundtrip_ms",roundtripMs},{"queue_ms",result.queueMs},
+            // Retain the actual product membership. One GPU batch can contain
+            // multiple receivers and must never be billed as independent times.
+            std::set<uint32_t> ids;
+            for(const auto& product:result.products)
+                std::visit([&](const auto& frame){ids.insert(frame.sensor_id);},product);
+            timings.push_back({{"worker_start",starts},{"products",ids},{"sensor_ms",sensorMs},{"roundtrip_ms",roundtripMs},{"queue_ms",result.queueMs},
                 {"completion_ms",ms(result.work.queued)},{"publish_ms",ms(begin)}});
         }
     }
@@ -625,23 +693,30 @@ struct VoxelEquipmentProcess::Impl {
 VoxelEquipmentProcess::VoxelEquipmentProcess(earth::VoxelScene& scene, earth::VoxelEquipmentConfig config,
         json document, std::string exe, std::string directory, size_t capacity,earth::VoxelLiveArchiveWriter* archive,
         unsigned workers,std::string generation,bool coastal) {
-    if(bool(scene.snapshot()->ocean)!=coastal)
+    if(coastal&&!scene.snapshot()->ocean)
         throw std::invalid_argument("unsupported measurement medium");
-    std::vector<tasks::MeasurementStream> streams;
+    std::vector<tasks::MeasurementStream> streams,previewStreams;
     for(const auto& e:config.equipment) {
         if(EquipmentRegistry::instance().findById(e.sensor.id))throw std::invalid_argument("equipment id already registered");
         if(!e.mountObject.empty()&&!scene.snapshot()->objects.count(e.mountObject))throw std::invalid_argument("equipment mount object missing");
         const auto& r=e.sensor.radar;
         const auto cost=r?double(r->n_fast)*r->prf:double(e.sensor.profile.width)*e.sensor.profile.height/e.sensor.period_seconds;
-        streams.push_back({e.sensor.id,sensorTypeName(e.equipment.type),cost});
+        auto& group=coastal&&e.equipment.type!=SensorType::IR?previewStreams:streams;
+        group.push_back({e.sensor.id,sensorTypeName(e.equipment.type),cost});
     }
     for(const auto& p:config.platforms)
         if(!scene.snapshot()->objects.count(p.object))throw std::invalid_argument("platform object missing");
     if(generation.empty())generation=fs::path(directory).parent_path().filename().string();
+    std::vector<gpu_tasks::Device> adapters;
+    if(!streams.empty()&&measurementHub().empty()){
+        auto instance=render::VoxelDeviceContext::defaultInstance();
+        adapters=gpu_tasks::measurementDevices(instance->vk(),false);
+        if(!workers)workers=std::min<size_t>(4,adapters.size());
+    }
     if(!workers||workers>4)throw std::invalid_argument("measurement slots must be 1..4");
     const auto budget=process::NodeBudget::hostCapacity();
     const auto used=process::NodeBudget(budget).used();
-    const auto cost=Impl::reservation(coastal);
+    const auto cost=Impl::reservation(streams.empty());
     auto available=[](uint64_t capacity,uint64_t reserved,uint64_t unit){
         return (capacity-std::min(capacity,reserved))/unit;
     };
@@ -653,7 +728,28 @@ VoxelEquipmentProcess::VoxelEquipmentProcess(earth::VoxelScene& scene, earth::Vo
     // The remote coordinator owns slot admission. Local GPU availability
     // cannot cap remote work on a CPU-only world host.
     if(!measurementHub().empty())slots=workers;
-    const auto plan=tasks::measurementPlan(std::move(streams),unsigned(std::max<uint64_t>(slots,1)));
+    // A coastal radar never forces a thermal camera into the CPU preview.
+    // Group by backend before applying the slot budget, one minimum per
+    // active backend. The node lease still guards actual worker admission.
+    const unsigned gpuSlots=unsigned(std::max<uint64_t>(slots,1));
+    using Plan=decltype(tasks::measurementPlan({},1));
+    Plan plan;
+    if(!streams.empty())plan=tasks::measurementPlan(std::move(streams),
+        previewStreams.empty()?gpuSlots:std::max(1u,gpuSlots-1));
+    std::vector<gpu_tasks::Demand> demands;
+    for(auto& part:plan){
+        bool radar=std::any_of(config.equipment.begin(),config.equipment.end(),[&](auto& e){
+            return e.sensor.radar&&std::binary_search(part.ids.begin(),part.ids.end(),e.sensor.id);
+        });
+        demands.push_back({radar,cost.gpuMiB<<20,part.load});
+    }
+    std::vector<std::vector<std::string>> bindings;
+    if(!adapters.empty())bindings=gpu_tasks::place(adapters,demands);
+    const auto gpuCount=plan.size();
+    if(!previewStreams.empty()){
+        auto preview=tasks::measurementPlan(std::move(previewStreams),gpuCount?1u:gpuSlots);
+        for(auto& p:preview){p.slot=plan.size();plan.push_back(std::move(p));}
+    }
     if(!fs::create_directory(directory))throw std::runtime_error("measurement directory must be new");
     for(const auto& part:plan) {
         auto assigned=config;
@@ -663,9 +759,12 @@ VoxelEquipmentProcess::VoxelEquipmentProcess(earth::VoxelScene& scene, earth::Vo
         const auto dir=fs::path(directory)/std::to_string(part.slot);
         if(!fs::create_directory(dir))throw std::runtime_error("measurement slot already exists");
         auto lane=std::make_unique<Impl>(scene,std::move(assigned),document,exe,dir.string(),capacity,archive);
+        const bool preview=part.slot>=gpuCount;
         lane->assignment={{"version",1},{"generation",generation},{"slot",part.slot},
-            {"equipment_ids",part.ids},{"backend",coastal?"coastal_preview":"vulkan"}};
-        lane->coastal=coastal;
+            {"equipment_ids",part.ids},{"backend",preview?"coastal_preview":"vulkan"}};
+        lane->coastal=preview;
+        if(!preview)lane->assignment["requires_atomic"]=demands[part.slot].requiresAtomic;
+        if(!preview&&!bindings.empty())lane->deviceOrder=std::move(bindings[part.slot]);
         lanes_.push_back(std::move(lane));
     }
     for(const auto& e:config.equipment) {
@@ -697,7 +796,7 @@ void VoxelEquipmentProcess::Impl::beforeTick(const std::string& archive) {
     p.collect(false);
     p.active.clear();
     if(p.restarting) {
-        if(p.outstanding)return;
+        if(p.outstanding||p.replaying)return;
         // Rebase only a newly started, unused worker. No samples are
         // synthesised for the interval where the group was unavailable.
         const auto state=p.scene.snapshot();
@@ -745,6 +844,34 @@ void VoxelEquipmentProcess::Impl::advanceMeasurements(const Descriptor& descript
 bool VoxelEquipmentProcess::Impl::poll() {
     auto& p=*this;
     p.collect(false);
+    if(p.replaying){
+        // Startup can overlap motion. Apply backpressure only while replaying
+        // the finite gap, and keep servicing commands between nonblocking polls.
+        if(p.outstanding&&p.submitted==p.warmTick)return true;
+        const auto state=p.scene.snapshot();
+        if(p.journal.empty()||p.journalIds!=p.demandIds()||!p.resetStreams.empty()||
+           p.journal.back()->at("tick")!=state->tick||p.journal.front()->at("tick")>p.submitted){
+            if(p.outstanding)return false;
+            if(p.submitted>p.warmTick){
+                if(state->tick>p.completedTick)p.lostSteps+=state->tick-p.completedTick;
+                p.resetLane({});
+            }
+            p.replaying=false;
+            return true;
+        }
+        while(p.submitted<state->tick&&p.outstanding<p.capacity){
+            const auto offset=p.submitted+1-p.journal.front()->at("tick").get<uint64_t>();
+            Impl::Work work{p.journal.at(offset),nullptr,p.journalIds,state,state->contentRevision,Clock::now()};
+            work.truth.tick=++p.submitted;
+            work.tuning=p.tuning;
+            work.replay=true;
+            work.committed=p.replayBoundary;
+            p.staged=std::move(work);
+            p.submitStaged();
+        }
+        if(p.outstanding||p.submitted!=state->tick)return false;
+        p.replaying=p.restarting=false;
+    }
     if(p.restarting||p.outstanding<p.capacity)return true;
     if(!p.canStage())return false;
     const auto state=p.scene.snapshot();
@@ -829,7 +956,12 @@ void VoxelEquipmentProcess::control(uint32_t id,const std::string& action,const 
 }
 void VoxelEquipmentProcess::flush() {
     for(auto& lane:lanes_)lane->submitStaged();
-    for(auto& lane:lanes_)lane->collect(true);
+    for(auto& lane:lanes_){
+        lane->collect(true);
+        // A pause/step checkpoint is a publication barrier even if it arrived
+        // between replay batches. Never seal an intermediate watermark.
+        while(lane->replaying&&!lane->poll())lane->collect(true);
+    }
 }
 void VoxelEquipmentProcess::Impl::idle() {
     auto& p = *this;
@@ -866,7 +998,7 @@ json VoxelEquipmentProcess::Impl::diagnostics() const {
         {"state",retry.locked()?"fault":p.restarting||(!p.allocated&&retry.attempts&&demanded)?"recovering":
                 p.allocated?(p.outstanding?"busy":"ready"):"idle"},
         {"streams",std::move(streams)},{"failures",retry.failures},{"retry_attempts",retry.attempts},
-        {"last_error",lastError},{"failed_tick",failedTick},{"skipped_steps",lostSteps},
+        {"last_error",lastError},{"failed_tick",failedTick},{"skipped_steps",lostSteps},{"replayed_steps",replayed},{"replay_pending",replaying},
         {"capacity",p.capacity},{"kind",coastal?"coastal_measurements":"gpu_measurements"},{"pending",p.outstanding},{"high_watermark",p.highWatermark},
         {"completed_tick",p.completedTick},{"jobs",p.jobs},{"rpc_batches",p.rpcBatches},{"staged_ticks",p.staged?1+p.staged->prefix.size():0},{"starts",p.starts},{"published",p.published},
         {"rejected_windows",p.rejected},{"sensor_ms",p.sensorMs},{"roundtrip_ms",p.roundtripMs},
@@ -875,6 +1007,7 @@ json VoxelEquipmentProcess::Impl::diagnostics() const {
         {"initialization_ms",p.initializationMs},{"last_products",p.lastProducts},{"scheduler",p.scheduler},
         {"slot",assignment.at("slot")},{"equipment_ids",assignment.at("equipment_ids")},
         {"generation",assignment.at("generation")},{"sample_items",sampleItems},
+        {"local_cpu_slots",p.workerPid()&&hub.empty()?reservedCpu:0},
         {"reserved_ram_mib",p.workerPid()?reservation(coastal).ramMiB:0},
         {"reserved_gpu_mib",p.workerPid()?reservation(coastal).gpuMiB:0},
         {"backend",coastal?"CPU / coastal surface preview":"Vulkan GPU"}};
@@ -887,8 +1020,11 @@ void VoxelEquipmentProcess::advanceMeasurements(const std::string& archive) {
     const auto state=lanes_.front()->scene.snapshot();
     Impl::Descriptor descriptor;
     for(auto& lane:lanes_) {
-        if(lane->restarting||(!lane->allocated&&lane->initial.is_null()))continue;
+        const bool unavailable=lane->restarting||(!lane->allocated&&lane->initial.is_null());
+        if(unavailable&&!lane->retry.attempts)continue;
         if(!descriptor)descriptor=std::make_shared<const json>(voxelSceneDescriptor(state,archive));
+        if(lane->capacity>1)lane->record(descriptor,unavailable?lane->demandIds():lane->active);
+        if(unavailable)continue;
         lane->advanceMeasurements(descriptor,state);
     }
 }
@@ -913,7 +1049,24 @@ void VoxelEquipmentProcess::idle(const std::string& archive) {
         lane->requestWarmup=false;
         lane->warmTick=state->tick;
         lane->used = Clock::now();
-        lane->staged = Impl::Work{nullptr, voxelSceneDescriptor(state, archive),
+        auto first=voxelSceneDescriptor(state,archive);
+        auto& journal=lane->journal;
+        if(lane->retry.attempts&&!journal.empty()&&lane->resetStreams.empty()&&
+           journal.back()->at("tick")==state->tick&&journal.back()->at("content_revision")==state->contentRevision&&
+           journal.front()->at("tick")<=lane->completedTick&&lane->journalIds==lane->demandIds()){
+            // Prime the exposure/CPI history before the last committed sample.
+            uint64_t historySteps=2;
+            for(const auto id:lane->journalIds){
+                const auto seconds=core::toSeconds(lane->deadlines.at(id).at(1));
+                historySteps=std::max(historySteps,uint64_t(std::ceil(seconds/state->fixedStep))+1);
+            }
+            while(journal.size()>1&&journal[1]->at("tick").get<uint64_t>()+historySteps<=lane->completedTick)journal.pop_front();
+            first=*journal.front();
+            lane->replaying=true;
+            lane->replayBoundary=lane->completedTick;
+            lane->submitted=lane->warmTick=first.at("tick").get<uint64_t>();
+        }
+        lane->staged = Impl::Work{nullptr, std::move(first),
                                   {}, state, state->contentRevision, lane->used};
         lane->submitStaged();
     }
@@ -957,7 +1110,7 @@ json VoxelEquipmentProcess::diagnostics() const {
         combined=json::object();
         for(const auto& worker:workers)for(const auto& [key,value]:worker.at("scheduler").items()){
             if(key=="batching")combined[key]=combined.value(key,true)&&value.get<bool>();
-            else if(key=="max_batch_size")combined[key]=std::max(combined.value(key,0u),value.get<unsigned>());
+            else if(key=="max_batch_size"||key=="active_queues_peak")combined[key]=std::max(combined.value(key,0u),value.get<unsigned>());
             else if(value.is_number_unsigned())combined[key]=combined.value(key,uint64_t(0))+value.get<uint64_t>();
         }
         for(const auto* key:{"slot","equipment_ids","reserved_ram_mib","reserved_gpu_mib","topology_stages"})
@@ -974,6 +1127,7 @@ int runVoxelMeasurementWorker(int argc,char** argv){
     try{
         const auto bootstrap=readJson(argv[2],2*1024*1024);
         const auto& assignment=bootstrap.at("assignment");
+        std::string gpuId;
         const bool coastal=assignment.at("backend")=="coastal_preview";
         if(assignment.at("version")!=1 || (!coastal&&assignment.at("backend")!="vulkan"))
             throw std::runtime_error("unsupported measurement assignment");
@@ -984,21 +1138,32 @@ int runVoxelMeasurementWorker(int argc,char** argv){
             throw std::runtime_error("invalid task assignment");
         const auto authored=config;
         json applied=json::object();
-        VoxelSceneReadView view;std::vector<earth::VoxelSceneSnapshotPtr> history{view.update(readJson(argv[3],2*1024*1024))};std::map<std::string,std::function<void(earth::VoxelSceneSnapshotPtr)>> participants;
+        VoxelSceneReadView view(coastal ? &vsgraysim::coastal::project : nullptr);std::vector<earth::VoxelSceneSnapshotPtr> history{view.update(readJson(argv[3],2*1024*1024))};std::map<std::string,std::function<void(earth::VoxelSceneSnapshotPtr)>> participants;
         earth::VoxelSceneReader source{[&]{return history.back();},[&](double t){return earth::sampleVoxelSceneHistory(history,t);},[&]{return history;},[&](const std::string& key,std::function<void(earth::VoxelSceneSnapshotPtr)> prepare){participants[key]=std::move(prepare);},[&](const std::string& key){participants.erase(key);}};
         SimDataBroker::instance().enableHostFrameCache(true);std::vector<std::vector<uint8_t>> payloads;
         auto& broker=SimDataBroker::instance();
         std::unique_ptr<earth::VoxelEquipmentRuntime> runtime;
         std::unique_ptr<CoastalRadarPreview> preview;
-        tasks::InstanceTasks executor(0);
+        const auto helper=std::getenv("VSGRAYSIM_COASTAL_HELPER");
+        tasks::InstanceTasks executor(coastal&&helper&&std::string_view(helper)=="1"?1:0);
         if(coastal){
             if(!history.back()->ocean)throw std::runtime_error("preview requires ocean");
             preview=std::make_unique<CoastalRadarPreview>(config,history.back()->fixedStep);
             broker.serverOnline(true);
         } else {
+            const bool radar=std::any_of(config.equipment.begin(),config.equipment.end(),
+                [](auto& e){return bool(e.sensor.radar);});
+            auto instance=render::VoxelDeviceContext::defaultInstance();
+            gpuId=gpu_tasks::measurementDevices(instance->vk(),radar).front().uuid;
+            if(::setenv("VSGRAYSIM_SENSOR_GPU",gpuId.c_str(),1))throw std::runtime_error("cannot bind measurement adapter");
             runtime=std::make_unique<earth::VoxelEquipmentRuntime>(source,std::move(config),nullptr,true);
             runtime->setTopologyBuildDemand([&](uint32_t id){return broker.isSubscribed(id);});
         }
+#if defined(__GLIBC__)
+        // Return temporary archive decode buffers before admitting a renderer
+        // on the same host. Never trim the heap on a simulation step.
+        ::malloc_trim(0);
+#endif
         auto collect=[&](const auto& frame){payloads.push_back(wire::encodeSensorProduct(wire::SensorProduct(frame)));};broker.setFrameTap(collect,collect,collect,collect);
         writeJson(protocol,{{"ok",true},{"pid",::getpid()},{"assignment",assignment}});PipeReader commands;commands.fd=STDIN_FILENO;
         std::set<uint32_t> previousActive;
@@ -1079,9 +1244,8 @@ int runVoxelMeasurementWorker(int argc,char** argv){
             auto pulses=[&]{
                 const auto begin=Clock::now();
                 executor.beginStep();
-                preview->advance(config,source,executor);
+                sampleItems+=preview->advance(config,source,executor);
                 stats.sensorMs+=ms(begin);
-                sampleItems+=executor.report(tasks::Stage::Equipment).items;
             };
             if(request.contains("prefix")) {
                 const auto& prefix=request.at("prefix");
@@ -1121,7 +1285,9 @@ int runVoxelMeasurementWorker(int argc,char** argv){
             }
             json sizes=json::array();for(const auto& bytes:payloads)sizes.push_back(bytes.size());
             const auto& gpu=stats.gpu;
-            const json scheduler={{"batching",gpu.batching},{"graph_submissions",gpu.graphSubmissions},{"readback_batches",gpu.readbackBatches},{"measurements",gpu.measurements},{"stationary_cpis",gpu.stationaryCpis},{"dynamic_cpis",gpu.dynamicCpis},{"multi_equipment_batches",gpu.multiEquipmentBatches},{"max_batch_size",gpu.maxBatchSize}};
+            const json scheduler={{"device_uuid",gpuId},{"active_queues_peak",gpu.peakQueues},
+                {"graph_tasks",gpu.graphTasks},{"queue_submissions",gpu.queueSubmissions},
+                {"trace_strips",gpu.traceStrips},{"shared_refits",gpu.sharedRefits},{"batching",gpu.batching},{"graph_submissions",gpu.graphSubmissions},{"readback_batches",gpu.readbackBatches},{"measurements",gpu.measurements},{"stationary_cpis",gpu.stationaryCpis},{"dynamic_cpis",gpu.dynamicCpis},{"multi_equipment_batches",gpu.multiEquipmentBatches},{"max_batch_size",gpu.maxBatchSize}};
             writeJson(protocol,{{"ok",true},{"sequence",sequence},{"task",task},{"sample_items",sampleItems},{"payload_sizes",sizes},{"sensor_ms",stats.sensorMs},{"rejected_windows",stats.rejectedWindows},{"scheduler",scheduler}});for(const auto& bytes:payloads)writeAll(protocol,bytes.data(),bytes.size());
         }
         broker.setFrameTap(nullptr,nullptr,nullptr,nullptr);::close(protocol);return 0;

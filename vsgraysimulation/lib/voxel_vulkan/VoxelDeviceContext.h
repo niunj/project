@@ -22,6 +22,8 @@ public:
     const auto& driverId()const noexcept{return driverId_;}
     VkDevice vk() const{return owner->device->vk();}
     const std::shared_ptr<VulkanSceneDevice>& sceneDevice()const{return owner;}
+    uint32_t queueCount()const {return owner->device->universalQueues();}
+    VkResult submitLane(uint32_t,const VkSubmitInfo&,VkFence fence={});
     VkResult waitGraphics();
     VkResult submit(const VkSubmitInfo&,VkFence);
     VkResult waitIdle();

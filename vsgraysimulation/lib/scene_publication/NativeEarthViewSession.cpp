@@ -340,6 +340,27 @@ void NativeEarthViewSession::configure(std::filesystem::path catalog,const Json&
     state_->pointLights=std::move(pointLights);
 }
 
+bool lateLatchNativeCamera(NativeEarthViewFrame& frame,const NativeEarthCamera& a,const NativeEarthCamera& b) {
+    if(!frame.drawable||!frame.navigating||frame.view.section||!frame.view.overlayLines.empty()||
+       a.frame!=NativeEarthCameraFrame::EarthFixed||b.frame!=a.frame||a.width!=b.width||a.height!=b.height||
+       a.verticalFovRadians!=b.verticalFovRadians||a.nearM!=b.nearM||a.farM!=b.farM)return false;
+    auto dist=[](const auto& p,const auto& q){
+        return std::hypot(p[0]-q[0],p[1]-q[1],p[2]-q[2]);
+    };
+    const double range=dist(a.eye,a.target);
+    // Small translations only. Do not carry tile selections through a cut,
+    // a camera roll or a material change in observer altitude.
+    const double limit=std::min(32.,range*.045);
+    if(!(range>0. && limit>0. && dist(a.eye,b.eye)<=limit && dist(a.target,b.target)<=limit &&
+         dist(a.up,b.up)<.045 && dist(b.eye,b.target)>.95*range))return false;
+    const auto pose=makeView(b,frame.scene.anchor);
+    frame.view.eye=pose.eye;
+    frame.view.viewProjection=pose.viewProjection;
+    sortOpticalMedia(frame.view.exhaustMedia,frame.view.eye);
+    frame.pendingTiles=true;
+    return true;
+}
+
 void NativeEarthViewSession::waitForSurfacePrewarm() const {
     state_->surfaces.waitForPrewarm();
 }
@@ -365,6 +386,10 @@ NativeEarthViewFrame NativeEarthViewSession::prepare(const NativeEarthViewReques
         camera.up=celestial.toEarthFixed(camera.up);
     }
     frame.view=makeView(camera,anchor);
+    frame.navigating=request.navigating&&!request.section;
+    // Keep the existing residency cut on a short orbit. Repeated budget
+    // changes evict pages which the stationary follow-up must upload again.
+    if(frame.navigating)frame.view.geometricErrorPixels=1.5f;
     frame.view.nature=request.natureOverride.value_or(state.nature);
     nature::validate(frame.view.nature);
     if(request.waterAppearance&&!request.globeOnly) {
@@ -424,7 +449,7 @@ NativeEarthViewFrame NativeEarthViewSession::prepare(const NativeEarthViewReques
             const render::NativeEarthView earthView{frame.view.viewProjection,frame.view.eye,
                 camera.height,camera.verticalFovRadians};
             settings.voxelColumns=request.voxelColumns&&frame.view.traceSolidVoxels;
-            settings.activationBudget=96;
+            settings.activationBudget=frame.navigating?12:96;
             state.globe.setGroup(request.terrainGroup);
             frame.tiles=state.globe.append(frame.scene,*state.tileSource,earthView,settings);
             frame.pendingTiles|=frame.tiles->requests>0||frame.tiles->residentFallbacks>0||frame.tiles->deferredSplits>0;

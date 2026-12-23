@@ -346,7 +346,7 @@ void main() {
     if(nativeDrawMode==1u || (nativeDrawMode>=4u&&nativeDrawMode!=nativeGrassBladeMode)) {
         vec2 ndc=vec2(float((gl_VertexIndex << 1) & 2),float(gl_VertexIndex & 2))*2.0-1.0;
         // The zero-filled sky binding selects the original full-screen triangle.
-        if((nativeDrawMode==7u||nativeDrawMode==13u)&&vertexPosition.z>0.) {
+        if((nativeDrawMode==7u||nativeDrawMode==8u||nativeDrawMode==13u)&&vertexPosition.z>0.) {
             const vec2 corners[6]=vec2[](vec2(0,0),vec2(1,0),vec2(0,1),vec2(0,1),vec2(1,0),vec2(1,1));
             vec2 pixel=vertexPosition.xy+vertexPosition.z*corners[gl_VertexIndex];
             ndc=pixel*(2.*voxelFrame.metrics.xy)-1.;

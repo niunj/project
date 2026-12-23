@@ -43,6 +43,9 @@ bool triangle(vec3 origin,vec3 direction,uint primitive,out vec3 bary,out float 
 }
 void main() {
     ivec2 pixel=ivec2(gl_GlobalInvocationID.xy),size=imageSize(outG0);
+#ifdef RECEIVER_STRIPS
+    pixel.y+=int(pc.viewInv[0].w);
+#endif
     if(any(greaterThanEqual(pixel,size))) return;
     vec2 clip=(vec2(pixel)+.5)/vec2(size)*2-1;
     vec3 origin=(pc.viewInv*vec4(0,0,0,1)).xyz;

@@ -1,5 +1,7 @@
+#include <tasks/GpuDevices.h>
 #include "VoxelDeviceContext.h"
 #include "GpuPassQuality.h"
+#include "InteractionResolution.h"
 #include "GpuProductChannel.h"
 #include "GpuComputeHub.h"
 #include <vsgraysim/render/ExternalDisplayBuffer.h>
@@ -109,6 +111,8 @@
 #include "native_voxel_solid_shadow_frag.h"
 #include "native_voxel_solid_shadow_frag_banked.h"
 #include "native_voxel_solid_sun_comp.h"
+#include "native_voxel_solid_pane_comp.h"
+#include "native_voxel_solid_pane_comp_banked.h"
 #include "native_voxel_solid_resolve_frag.h"
 #include "native_voxel_solid_hybrid_frag.h"
 #include "native_voxel_solid_deferred_comp.h"
@@ -1830,6 +1834,16 @@ struct PreparedFrame {
     VkDeviceSize solidSunBytes=0;
     std::shared_ptr<Buffer> hitBacking,lightingBacking,previousProbeBacking; // Pin the published generation until the slot retires.
     std::array<float,2> solarRange{}; // ray reach and four-tap disk range, metres
+    // Projection is only an address hint. The shader validates the
+    // original world receiver, cell, face, lamp mask and disk policy.
+    struct ReceiverControl {
+        std::array<float,2> range;
+        uint32_t stride=0,valid=0;
+        NativeMatrix previousClip{};
+    } receiver{};
+    std::shared_ptr<Buffer> receiverRead,receiverWrite;
+    std::optional<ContentKey> receiverKey;
+    NativeMatrix receiverClip{};
     bool cachedModel=false;
     bool fullSolar=false,reuseSolar=false,reusePrimary=false;
     struct PrimaryRegion {
@@ -1879,6 +1893,13 @@ constexpr std::array solidComputeBindings={
 constexpr std::array solidProbeBindings={solidComputeBindings[0],solidComputeBindings[1],solidComputeBindings[2],
     solidComputeBindings[3],VkDescriptorSetLayoutBinding{4,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
     solidComputeBindings[4]};
+
+constexpr std::array solidSunBindings={solidProbeBindings[0],solidProbeBindings[1],solidProbeBindings[2],
+    solidProbeBindings[3],solidProbeBindings[4],
+    VkDescriptorSetLayoutBinding{6,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
+    VkDescriptorSetLayoutBinding{7,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
+    solidProbeBindings[5]};
+static_assert(sizeof(PreparedFrame::ReceiverControl)==80);
 
 struct DrawDemand {
     NativeMatrix cameraClip;
@@ -2097,11 +2118,11 @@ public:
     VkShaderModule module=VK_NULL_HANDLE;
 };
 
-// Four draw records, a water dispatch and three material dispatches (16 bytes each).
+// Four draws, water and three material dispatches, then the glass draw.
 // Screen vertices are tightly packed float triples, one plane per material.
 constexpr VkDeviceSize dispatchOffset=4*sizeof(VkDrawIndirectCommand);
-constexpr VkDeviceSize tileHeader=dispatchOffset+4*16;
-constexpr VkDeviceSize tileBytes(uint32_t capacity) {return tileHeader+VkDeviceSize(capacity)*13*12;}
+constexpr VkDeviceSize tileHeader=dispatchOffset+5*16;
+constexpr VkDeviceSize tileBytes(uint32_t capacity) {return tileHeader+VkDeviceSize(capacity)*(14*12+12*4);}
 constexpr VkDeviceSize tilePlane(uint32_t capacity,uint32_t bucket) {
     return tileHeader+VkDeviceSize(capacity)*bucket*4*12;
 }
@@ -2219,7 +2240,7 @@ std::unique_ptr<VulkanGraphicsPipeline> makePipeline(VkDevice device,VkRenderPas
     const VkVertexInputBindingDescription tileBinding{0,12,VK_VERTEX_INPUT_RATE_INSTANCE};
     const VkVertexInputAttributeDescription tileAttributes[]{
         {0,0,VK_FORMAT_R32G32B32_SFLOAT,0},{1,0,VK_FORMAT_R32G32B32_SFLOAT,0},{2,0,VK_FORMAT_R32G32_SFLOAT,0}};
-    if(mode==DrawMode::Solid||mode==DrawMode::OceanPublish) {
+    if(mode==DrawMode::Solid||mode==DrawMode::SolidGlass||mode==DrawMode::OceanPublish) {
         input.pVertexBindingDescriptions=&tileBinding;
         input.pVertexAttributeDescriptions=tileAttributes;
     }
@@ -2319,7 +2340,7 @@ VulkanAdapter chooseRendererAdapter(const std::shared_ptr<VulkanInstance>& insta
     const std::shared_ptr<VulkanSurface>& surface) {
     if(!instance||(surface&&surface->instance()!=instance->vk()))
         throw std::invalid_argument("native voxel surface must belong to the renderer Vulkan instance");
-    auto adapter=selectVulkanAdapter(instance->vk(),surface?surface->vk():VK_NULL_HANDLE);
+    auto adapter=gpu_tasks::choose(instance->vk(),gpu_tasks::Role::View,surface?surface->vk():VK_NULL_HANDLE).adapter;
     if(std::getenv("VSGRAYSIM_NATIVE_SINGLE_QUEUE"))adapter.transfer=adapter.compute=VK_QUEUE_FAMILY_IGNORED;
     // The bounded feedback job takes <0.1 ms on the reference laptop.
     // Concurrent queues can partition shader resources for the entire frame.
@@ -2371,6 +2392,9 @@ struct ProbeBank {
 
 };
 struct NativeViewHistory : ProbeBank {
+    std::shared_ptr<Buffer> receiverHistory,receiverSpare;
+    std::optional<ContentKey> lastReceiverKey;
+    NativeMatrix lastReceiverClip{};
     GpuAdaptiveQuality adaptive;
     PassQ passQuality;
     uint32_t promotionStalls=0;
@@ -2492,7 +2516,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                upscale.width>properties.limits.maxImageDimension2D||upscale.height>properties.limits.maxImageDimension2D||
                uint64_t(upscale.width)*upscale.height*4>properties.limits.maxStorageBufferRange)
                 throw std::invalid_argument("invalid temporal output extent");
-            if(upscale.width!=requested.width||upscale.height!=requested.height)upscaleExtent=upscale;
+            if(upscale.width!=requested.width||upscale.height!=requested.height){upscaleExtent=upscale;fixedUpscale=true;}
         }
         name=properties.deviceName;
         if(properties.limits.maxPerStageDescriptorStorageBuffers>=7&&properties.limits.maxDescriptorSetStorageBuffers>=7) {
@@ -2948,7 +2972,9 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             const std::array tileSets{frameLayout,tileSetLayout};
             info.pSetLayouts=tileSets.data();
             info.setLayoutCount=uint32_t(tileSets.size());
-            info.pushConstantRangeCount=0;
+            // Both batched surface and visibility variants use native_voxel.vert.
+            // Its projection block is part of the layout even if the draw mode
+            // specialization does not execute the shadow branch.
             require(vkCreatePipelineLayout(device,&info,nullptr,&tileLayout),"create Earth batch layout");
         }
     }
@@ -2963,6 +2989,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         solidEdgeCompute.reset();
         solidCompute.reset();solidProbeCompute.reset();
         solidSunCompute.reset();
+        paneLightCompute.reset();
         vkDestroyPipelineLayout(device,std::exchange(solidLayout,VK_NULL_HANDLE),nullptr);
         vkDestroyDescriptorSetLayout(device,std::exchange(solidReadLayout,VK_NULL_HANDLE),nullptr);
     }
@@ -3066,7 +3093,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 {"solid-solar-visibility",[&] {
                     solidSunCompute=std::make_unique<VulkanComputeDispatch>(device,
                         code(native_voxel_solid_sun_comp,native_voxel_solid_sun_comp_banked),
-                        active(solidProbeBindings),1,2*sizeof(float));
+                        active(solidSunBindings),1,sizeof(PreparedFrame::ReceiverControl));
                 }},
                 {"solid-probes",[&] {
                     solidProbeCompute=std::make_unique<VulkanComputeDispatch>(device,code(native_voxel_probes_comp,native_voxel_probes_comp_banked),
@@ -3896,7 +3923,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             }
             if(i<count||candidates[i].clear)frame.solidProbeJobs.push_back(key);
         }
-        // The second bank is private to the eye. Refresh all changed fine
+        // The fine window follows the eye. Refresh all changed fine
         // slots together so a lamp change cannot reveal a half-lit cabin.
         // An idle bank needs clearing only once, including on initial use.
         if(frame.interiorProbes) {
@@ -3932,22 +3959,22 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 }
         }
         if(frame.solidProbeJobs.empty())return;
-        // World-space 16 m blocks. The private bank is toroidal, so a
+        // World-space 4x4x4 blocks (16 m exterior, 2 m interior). The bank is toroidal, so a
         // physical slot alone never identifies a reusable lighting result.
-        if(frame.probeInputs&&count&&!memory.pressure&&contextOwner->computed.stats().budget) {
+        if(frame.probeInputs&&stats.solidProbeRefreshed&&!memory.pressure&&contextOwner->computed.stats().budget) {
             static const compute::Registry recipes({
                 {"lighting.solidInputs",2,compute::Scope::World,{}},
-                {"lighting.probeBlock",4,compute::Scope::World,{"lighting.solidInputs"}}
+                {"lighting.probeBlock",5,compute::Scope::World,{"lighting.solidInputs"}}
             });
             auto content=*frame.probeInputs;
             content.add(std::as_bytes(std::span(scene.anchor)));
             content.add(std::as_bytes(std::span(frame.solidProbePointLights)));
             content.add(std::as_bytes(std::span(frame.solidProbeLight)));
-            std::map<std::array<int32_t,3>,std::vector<SolidProbeJob>> blocks;
+            std::map<std::array<int32_t,4>,std::vector<SolidProbeJob>> blocks;
             std::vector<SolidProbeJob> dispatch;
             for(const auto& job:frame.solidProbeJobs){
-                if(job[3]!=1)dispatch.push_back(job); // invalidation or fine bank
-                else blocks[{job[0]>>2,job[1]>>2,job[2]>>2}].push_back(job);
+                if(job[3]<=0)dispatch.push_back(job);
+                else blocks[{job[0]>>2,job[1]>>2,job[2]>>2,job[3]}].push_back(job);
             }
             constexpr auto stride=solidProbeDataBytes/solidProbeCount;
             static_assert(stride==352);
@@ -4966,6 +4993,17 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                         stats.pointVisibilityBytes=extra;
                         frame.solidSunBytes+=extra;
                     }
+                    // Pane receivers have their own solar plane and RGB10
+                    // transmittance planes. Never claim the opaque slot of a
+                    // lamp whose shadow cache did not fit the device budget.
+                    const auto panes=VkDeviceSize(extent.width)*extent.height*sizeof(uint32_t)*(1u+lampCount);
+                    if(frame.solidGlass&&!memory.pressure&&(!lampCount||stats.pointVisibilityBytes)&&
+                       panes+stats.pointVisibilityBytes<=std::min<uint64_t>(64ull<<20,memory.cacheBudget()/8)&&
+                       solidProbeDataBytes+frame.solidSunBytes+panes<=properties.limits.maxStorageBufferRange&&
+                       !std::getenv("VSGRAYSIM_REFERENCE_PANE_LIGHTS")) {
+                        stats.glassVisibilityBytes=panes;
+                        frame.solidSunBytes+=panes;
+                    }
                 }
             }
             frame.solarRange={std::max(4096.f,header.shadowEnds[3]),
@@ -5078,13 +5116,8 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             if(frame.fullSolar)gpu.solarVisibility[3]*=-1.f; // negative denotes one entry per pixel
             if(cacheDirectory) {
                 ContentKey key;
-                key.add(std::as_bytes(std::span(gpu.clip)));
-                key.add(std::as_bytes(std::span(gpu.inverseClip)));
-                key.add(std::as_bytes(std::span(gpu.eye).first<3>()));
-                key.add(std::as_bytes(std::span(gpu.solarVisibility)));
-                key.add(std::as_bytes(std::span(&frame.solidSunBytes,1)));
-                key.add(std::as_bytes(std::span(gpu.frame).first<2>()));
-                key.add(std::as_bytes(std::span(frame.solarRange)));
+                key.add(std::as_bytes(std::span(scene.anchor)));
+                key.add(std::as_bytes(std::span(gpu.frame)));
                 // Intensity and colour are applied in the resolve. Neither
                 // changes a shadow path. Position, radius and range do.
                 if(stats.pointVisibilityBytes)for(uint32_t i=0;i<lampCount;++i) {
@@ -5097,8 +5130,19 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                     key.add(std::as_bytes(std::span(inputs[i].originCell)));
                     key.add(std::as_bytes(std::span(inputs[i].glassAbsorption)));
                     key.add(std::as_bytes(std::span(inputs[i].glassOptics)));
-                    key.add(std::as_bytes(std::span(inputs[i].flags).subspan<1,2>()));
+                    key.add(std::as_bytes(std::span(inputs[i].flags).subspan<1,1>()));
                 }
+                if(stats.pointVisibilityBytes&&lampCount>=2&&!std::getenv("VSGRAYSIM_REFERENCE_RECEIVERS"))
+                    frame.receiverKey=key;
+                // A remapped colour chart affects cached paint but leaves
+                // local shadow paths through the same physical cells intact.
+                for(const auto& input:inputs)key.add(std::as_bytes(std::span(input.flags).subspan<2,1>()));
+                key.add(std::as_bytes(std::span(gpu.solarVisibility)));
+                key.add(std::as_bytes(std::span(&frame.solidSunBytes,1)));
+                key.add(std::as_bytes(std::span(frame.solarRange)));
+                key.add(std::as_bytes(std::span(gpu.clip)));
+                key.add(std::as_bytes(std::span(gpu.inverseClip)));
+                key.add(std::as_bytes(std::span(gpu.eye).first<3>()));
                 frame.solarKey=key;
             }
         }
@@ -5291,9 +5335,42 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         stats.pointVisibilityReused=frame.reuseSolar&&stats.pointVisibilityBytes;
         prepareSolidProbes(scene,header,frame,stats,binding);
         if(frame.solidSunBytes) {
+            frame.receiver.range=frame.solarRange;
+            frame.receiverClip=gpu.clip;
+            const auto stride=5u+lampCount;
+            const auto bytes=VkDeviceSize(stride)*sizeof(uint32_t)*extent.width*extent.height;
+            if(bytes>properties.limits.maxStorageBufferRange||2*bytes>std::min<uint64_t>(192ull<<20,memory.cacheBudget()/4))
+                frame.receiverKey.reset();
+            if(frame.receiverKey&&!frame.reuseSolar) {
+                if(reuseDirectory&&lastReceiverKey==frame.receiverKey&&receiverHistory&&receiverHistory->size>=bytes) {
+                    frame.receiverRead=receiverHistory;
+                    frame.receiver.previousClip=lastReceiverClip;
+                    frame.receiver.valid=1;
+                    stats.receiverHistoryEligible=true;
+                }
+                frame.receiver.stride=stride;
+                frame.receiverWrite=receiverSpare&&receiverSpare->size>=bytes?receiverSpare:
+                    std::make_shared<Buffer>(device,memory,bytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,false);
+            }
+            if(frame.receiverKey)stats.receiverHistoryBytes=(receiverHistory?receiverHistory->size:0)+
+                (frame.receiverWrite?frame.receiverWrite->size:(receiverSpare?receiverSpare->size:0));
+            const auto slotInfo=[&](const auto& bank) {
+                return bank?VkDescriptorBufferInfo{bank->buffer,0,bytes}:binding[0];
+            };
             const std::array sunBindings{binding[0],binding[1],binding[2],binding[3],
-                VkDescriptorBufferInfo{solidProbeData->buffer,0,lightingBytes},binding[4]};
+                VkDescriptorBufferInfo{solidProbeData->buffer,0,lightingBytes},
+                slotInfo(frame.receiverRead),slotInfo(frame.receiverWrite),binding[4]};
             solidSunCompute->update(0,{},std::span(sunBindings).first(sunBindings.size()-size_t(!banked)));
+            if(stats.glassVisibilityBytes&&!frame.reuseSolar) {
+                if(!paneLightCompute) {
+                    const auto code=banked?std::span<const uint32_t>(native_voxel_solid_pane_comp_banked):
+                                           std::span<const uint32_t>(native_voxel_solid_pane_comp);
+                    paneLightCompute=std::make_unique<VulkanComputeDispatch>(device,code,
+                        std::span(solidProbeBindings).first(solidProbeBindings.size()-size_t(!banked)),1,sizeof(float));
+                }
+                const std::array panes{binding[0],binding[1],binding[2],binding[3],sunBindings[4],binding[4]};
+                paneLightCompute->update(0,{},std::span(panes).first(panes.size()-size_t(!banked)));
+            }
         }
         frame.solidSet=allocateSet(solidReadLayout);
         const std::array buffers{binding[3],binding[0],binding[1],binding[2],
@@ -6993,7 +7070,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         for(uint32_t i=0;i<8;++i)
             writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,targets,i,0,1,
                        i?VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,&images[i],nullptr,nullptr};
-        const bool sparse=frame.tileCapacity&&frame.tileCapacity<=properties.limits.maxComputeWorkGroupCount[1]/4u;
+        const bool sparse=frame.tileCapacity!=0;
         const VkDescriptorBufferInfo list{sparse?slot().surfaceQueue->buffer:solidHits->buffer,0,
                                            sparse?tileBytes(frame.tileCapacity):sizeof(uint32_t)};
         writes[8]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,targets,8,0,1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,nullptr,&list,nullptr};
@@ -7020,7 +7097,12 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         if(!glass)vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_GRAPHICS,solidLayout,1,1,&frame.solidColorSet,0,nullptr);
         if(glass)vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_GRAPHICS,solidLayout,2,1,&frame.transmissionSet,0,nullptr);
         vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_GRAPHICS,solidLayout,3,1,&frame.solidSet,0,nullptr);
-        drawScreenTiles(glass?0:frame.tileCapacity,visibility,frame.cachedModel);
+        if(glass&&frame.tileCapacity) {
+            const auto buffer=slot().surfaceQueue->buffer;
+            const VkDeviceSize offset=tileHeader+VkDeviceSize(frame.tileCapacity)*13*12;
+            vkCmdBindVertexBuffers(command,0,1,&buffer,&offset);
+            vkCmdDrawIndirect(command,buffer,8*16,1,sizeof(VkDrawIndirectCommand));
+        } else drawScreenTiles(glass?0:frame.tileCapacity,visibility,frame.cachedModel);
         const VkRect2D full{{0,0},extent};
         vkCmdSetScissor(command,0,1,&full);
     }
@@ -7655,16 +7737,36 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 },true});
             if(writeFeedback)graph.addPass({"publish terrain texture demand",{},
                 {{directory,0,VK_WHOLE_SIZE,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT,Access::Read}},{},{}});
-            if(frame.solidSunBytes&&!frame.reuseSolar)
-                beforeOpaque.push_back(graph.addPass({"cache voxel solar visibility",{},
-                    {computeRead(instances),computeRead(directory),computeRead(*solidPageBuffer),computeRead(*solidHit),
-                     {probeData,solidProbeDataBytes,frame.solidSunBytes,compute,VK_ACCESS_SHADER_WRITE_BIT,Access::Write}},
+            if(frame.solidSunBytes&&!frame.reuseSolar) {
+                std::vector<NativeGraphBufferUse> uses{computeRead(instances),computeRead(directory),
+                    computeRead(*solidPageBuffer),computeRead(*solidHit),
+                    {probeData,solidProbeDataBytes,frame.solidSunBytes-stats.glassVisibilityBytes,compute,VK_ACCESS_SHADER_WRITE_BIT,Access::Write}};
+                if(stats.glassVisibilityBytes) {
+                    const auto start=solidProbeDataBytes+frame.solidSunBytes-stats.glassVisibilityBytes;
+                    beforeOpaque.push_back(graph.addPass({"cache voxel pane light paths",{},
+                        {computeRead(instances),computeRead(directory),computeRead(*solidPageBuffer),computeRead(*solidHit),
+                         {probeData,start,stats.glassVisibilityBytes,compute,VK_ACCESS_SHADER_WRITE_BIT,Access::Write}},
+                        {},[&,lamps=header.pointLightInfo[0]](VkCommandBuffer cmd) {
+                            paneLightCompute->bind(cmd);
+                            paneLightCompute->dispatch(cmd,0,{(extent.width+7)/8,(extent.height+7)/8,1u+lamps},
+                                std::as_bytes(std::span(frame.solarRange).first<1>()));
+                        }}));
+                }
+                if(frame.receiverRead)uses.push_back(computeRead(graph.importBuffer({frame.receiverRead->buffer,
+                    frame.receiverRead->size,compute,VK_ACCESS_SHADER_WRITE_BIT,true})));
+                if(frame.receiverWrite) {
+                    const auto bank=graph.importBuffer({frame.receiverWrite->buffer,frame.receiverWrite->size,
+                        compute,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,true});
+                    uses.push_back({bank,0,VK_WHOLE_SIZE,compute,VK_ACCESS_SHADER_WRITE_BIT,Access::Write});
+                }
+                beforeOpaque.push_back(graph.addPass({"cache voxel solar visibility",{},std::move(uses),
                     {},[&](VkCommandBuffer cmd) {
                         solidSunCompute->bind(cmd);
                         const uint32_t group=frame.fullSolar?8:16;
                         solidSunCompute->dispatch(cmd,0,{(extent.width+group-1)/group,(extent.height+group-1)/group,1},
-                            std::as_bytes(std::span(frame.solarRange)));
+                            std::as_bytes(std::span(&frame.receiver,1)));
                     }}));
+            }
             for(const auto id:{*solidHit,instances,directory,*solidPageBuffer,probeData})
                 solidResolveInputs.push_back({id,0,VK_WHOLE_SIZE,fragment,VK_ACCESS_SHADER_READ_BIT,Access::Read});
             if(frame.solidArea)
@@ -7679,9 +7781,11 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 cached?VkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT):0u,cached});
             if(!cached) {
                 graph.addPass({"initialize surface lists",{},{{work,0,tileHeader,transfer,VK_ACCESS_TRANSFER_WRITE_BIT,Access::Write}},
-                    {},[buffer](VkCommandBuffer cmd) {
-                        constexpr VkDrawIndirectCommand commands[8]={{6,0,0,0},{6,0,0,0},{6,0,0,0},{6,0,0,0},
-                            {4,0,1,0},{4,0,1,0},{4,0,1,0},{4,0,1,0}};
+                    {},[buffer,columns=uint32_t(1+(uint64_t(frame.tileCapacity)*4-1)/properties.limits.maxComputeWorkGroupCount[1])](VkCommandBuffer cmd) {
+                        // A 4K view can have more than 65535 visible groups.
+                        // Fan the compact work list out over both dispatch axes.
+                        const VkDrawIndirectCommand commands[9]={{6,0,0,0},{6,0,0,0},{6,0,0,0},{6,0,0,0},
+                            {4,0,1,0},{columns,0,1,0},{columns,0,1,0},{columns,0,1,0},{6,0,0,0}};
                         static_assert(sizeof(commands)==tileHeader);
                         vkCmdUpdateBuffer(cmd,buffer,0,sizeof(commands),commands);
                     }});
@@ -7974,6 +8078,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             if(skyReflection)glassImages.push_back(*skyReflection);
             glassImages.push_back(compositeColor);
             auto glassInputs=drawInputs;
+            if(frame.solidGlass&&tileDraw)glassInputs.push_back(*tileDraw);
             if(frame.solidGlass)glassInputs.insert(glassInputs.end(),solidResolveInputs.begin(),solidResolveInputs.end());
             composed=graph.addPass({"sorted linear glass composite",std::move(glassImages),std::move(glassInputs),{ready},
                 [&](VkCommandBuffer){stats.draws+=renderTransparent(frame,view);}});
@@ -8100,9 +8205,17 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
                 {composed},[&](VkCommandBuffer){renderOverlays(frame,view);}});
         }
 
+        // The upscaled history is the display input. Avoid copying it
+        // back into the smaller opaque attachment or resolving twice.
+        auto colorSource=attachments[0];
+        if(upscaling()) {
+            composed=temporal->append(graph,{attachments[0],attachments[2],attachments[3],attachments[1],
+                outputs[0]->image,outputs[0]->view,outputs[2]->view,outputs[3]->view,outputs[1]->view},
+                composed,history,&colorSource);
+        }
         if(!readbackMode) {
             auto publication=std::vector<NativeGraphImageUse>{
-                    read(attachments[0],readOnly,fragment,VK_ACCESS_SHADER_READ_BIT),
+                    read(colorSource,readOnly,fragment,VK_ACCESS_SHADER_READ_BIT),
                     read(attachments[1],transferSource,transfer,VK_ACCESS_TRANSFER_READ_BIT),
                     read(attachments[2],transferSource,transfer,VK_ACCESS_TRANSFER_READ_BIT),
                     read(attachments[3],transferSource,transfer,VK_ACCESS_TRANSFER_READ_BIT)};
@@ -8123,14 +8236,6 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         if(stats.gpuDisplayConversion) {
             const bool direct=*readbackMode==NativeVoxelReadback::MappedDisplay;
             const auto pixelBuffer=direct?host:graph.importBuffer({displayPixels->buffer,stats.hostReadbackBytes,0,0,false});
-            // The upscaled history is the display input. Avoid copying it
-            // back into the smaller opaque attachment or resolving twice.
-            auto colorSource=attachments[0];
-            if(upscaling()) {
-                composed=temporal->append(graph,{attachments[0],attachments[2],attachments[3],attachments[1],
-                    outputs[0]->image,outputs[0]->view,outputs[2]->view,outputs[3]->view,outputs[1]->view},
-                    composed,history,&colorSource);
-            }
             auto mapping=std::vector<NativeGraphImageUse>{read(colorSource,readOnly,compute,VK_ACCESS_SHADER_READ_BIT)};
             if(overlay)mapping.push_back(read(*overlay,readOnly,compute,VK_ACCESS_SHADER_READ_BIT));
             // The next frame expects the same final auxiliary attachment
@@ -8216,7 +8321,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         // No mutable slot or scene access. Fence reset and destruction join
         // this task first. A single worker preserves submission order.
         pending.delivery=completionWorker->submit(VoxelTaskScheduler::Kind::Upload,
-            [pixels,dev=device,fence=f.fence,buffer=f.readback,size=extent,serial=pending.stats.serial] {
+            [pixels,dev=device,fence=f.fence,buffer=f.readback,size=displayExtent(),serial=pending.stats.serial] {
                 require(vkWaitForFences(dev,1,&fence,VK_TRUE,UINT64_MAX),"wait mapped display");
                 buffer->invalidate();
                 return NativeDisplayCompletion{pixels,size,serial,std::chrono::steady_clock::now()};
@@ -8499,6 +8604,16 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             previousSolidProbeKeys=frame.solidProbeKeys;
             previousProbeHistory=frame.probeHistory;
             previousSolidProbePointLights=frame.solidProbePointLights;
+            if(frame.receiverWrite) {
+                receiverSpare=std::move(receiverHistory);
+                receiverHistory=frame.receiverWrite;
+                lastReceiverKey=frame.receiverKey;
+                lastReceiverClip=frame.receiverClip;
+            } else if(!frame.receiverKey) {
+                lastReceiverKey.reset();
+                receiverHistory.reset();
+                receiverSpare.reset();
+            }
             lastSolarKey=frame.solarKey;
             lastPrimaryKey=frame.primaryKey;
             if(frame.tileCapacity)slot().surfaceKey=frame.tileKey;
@@ -8519,6 +8634,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             slot().solidDirectory.reset();
             slot().solidInstances.reset();
             solidProbesInitialized=false;
+            lastReceiverKey.reset();receiverHistory.reset();receiverSpare.reset();
             solidLowWaterStart=0;
         }
     }
@@ -8549,12 +8665,13 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         std::optional<NativeVoxelView> jittered;
         std::array<float,2> jitter{};
         if(upscaling()) {
-            if(readbackMode!=NativeVoxelReadback::DisplayRgba8||camera.layer!=NativeVoxelLayer::Combined)
+            if((readbackMode&&!isDisplayReadback(*readbackMode))||camera.layer!=NativeVoxelLayer::Combined)
                 throw std::invalid_argument("upscaling requires combined display readback");
             // Centred rotated grid. Offset clip XY by W so depth and the
             // projective transform retain their original precision.
-            constexpr float offsets[4][2]={{-.375f,.125f},{.125f,.375f},{.375f,-.125f},{-.125f,-.375f}};
-            const auto& phase=offsets[reconstructionPhase%4];
+            constexpr float offsets[8][2]={{-.375f,.125f},{.125f,.375f},{.375f,-.125f},{-.125f,-.375f},
+                {-.375f,-.125f},{.125f,-.375f},{.375f,.125f},{-.125f,.375f}};
+            const auto& phase=offsets[reconstructionPhase%8];
             jitter={phase[0]/extent.width,phase[1]/extent.height};
             auto& m=jittered.emplace(camera).viewProjection;
             for(unsigned i=0;i<16;i+=4) {
@@ -8780,6 +8897,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         pendingFrame->exposure=view.exposure;
         pendingFrame->readback=readbackMode;
         stats.extent=displayExtent();
+        stats.renderExtent=extent;
         stats.serial=serial+1;
         stats.revision=scene.revision;
         stats.contentRevision=scene.contentRevision;
@@ -9097,9 +9215,9 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         auto& finished=slot().pending;
         if(upscaling()){++reconstructionPhase;lastJitter=jitter;}
         dispatchReadback();
-        if(!haveOutput)detail::checkpointPipelineCache(device);
+        if(!haveOutput&&!upscaling())detail::checkpointPipelineCache(device);
         haveOutput=true;
-        colorReadStage=!finished->readback?VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT:
+        colorReadStage=upscaling()?VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT:!finished->readback?VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT:
             stats.gpuDisplayConversion?VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT:0;
         if(pendingShadow)submittedShadow=pendingShadow;
         virtualShadows.commit(*frame.shadowPages);
@@ -9205,6 +9323,8 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             if(frame.cachedModel)stats.cachedModelTiles=counts[9];
             stats.solidTilesSubmitted=counts[1]+counts[9]+counts[13];
             stats.oceanTilesSubmitted=counts[5];
+            stats.glassTilesSubmitted=counts[33];
+            stats.visibleMaterialGroups=counts[20]==1?counts[21]+counts[25]+counts[29]:counts[23]+counts[27]+counts[31];
             if(stats.oceanIndirect)stats.oceanWorkgroups=counts[16]*counts[17]*counts[18];
         }
         if(!frame.reusePrimary&&!frame.terrainPlan.table.empty()&&frame.solidArea) {
@@ -9301,6 +9421,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         auto& history=finished->ownerView==activeView?static_cast<NativeViewHistory&>(*this):
             inactiveViews.at(finished->ownerView);
         history.adaptive.complete(finished->qualityTicket,stats.gpuMs);
+        resolution.completed(stats.gpuMs,upscaling());
         if(finished->passTicket.active&&stats.gpuMs>0){
             // Conservative projected occupancy, without a second full-screen reduction.
             auto& area=stats.passCoverage;
@@ -9344,6 +9465,8 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
 
     void enqueue(const NativeVoxelScene& scene,const NativeVoxelView& view,NativeVoxelReadback mode) {
         if(queued&&!frames[head].pending->readback)finishPresentation();
+        if(mode!=NativeVoxelReadback::MappedDisplay&&!configureGrid(displayExtent(),false))
+            throw std::logic_error("collect previews before exact readback");
         submitFrame(scene,view,mode);
     }
 
@@ -9374,12 +9497,43 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
 
     NativeVoxelFrame render(const NativeVoxelScene& scene,const NativeVoxelView& view,NativeVoxelReadback readbackMode) {
         finishPresentation();
+        configureGrid(displayExtent(),false);
         enqueue(scene,view,readbackMode);
         return collect();
     }
 
+    detail::InteractionResolution resolution;
+    bool fixedUpscale=false;
+    bool canPreview(const NativeVoxelView& view) const {
+        return temporal&&solidComputeAvailable&&!view.section&&view.overlayLines.empty()&&
+            view.layer==NativeVoxelLayer::Combined&&!std::getenv("VSGRAYSIM_NATIVE_FIXED_RESOLUTION");
+    }
+    bool configureGrid(VkExtent2D output,bool motion) {
+        if(fixedUpscale)return true;
+        const auto scale=resolution.choose(motion&&output.width>=320&&output.height>=180);
+        const VkExtent2D grid{resolution.scaled(output.width,scale),resolution.scaled(output.height,scale)};
+        if(scale==resolution.percent&&output.width==displayExtent().width&&output.height==displayExtent().height)return true;
+        if(queued)return false;
+        const auto previous=upscaleExtent;
+        upscaleExtent=scale==100?VkExtent2D{}:output;
+        try {resizeTargets(grid);}
+        catch(...){upscaleExtent=previous;throw;}
+        resolution.applied(scale);
+        // Reduced frames contain the entire composite. Native TAA only
+        // contains opaque color. Never feed one history into the other.
+        auto invalidate=[](NativeViewHistory& h) {
+            if(h.temporal)h.temporal->reset();
+            if(h.cloudTemporal)h.cloudTemporal->reset();
+            h.reconstructionPhase=0;h.lastJitter={};h.previousEnvironment.reset();
+            h.haveWaterHistory=false;h.previousCloudFrame={};
+        };
+        invalidate(*this);
+        for(auto& [key,h]:inactiveViews)invalidate(h);
+        return true;
+    }
+
     NativeVoxelPresentResult present(const NativeVoxelScene& scene,const NativeVoxelView& view,
-        VkExtent2D windowExtent,uint64_t acquireTimeoutNs,bool sampleGpu) {
+        VkExtent2D windowExtent,uint64_t acquireTimeoutNs,bool sampleGpu,bool latestOnly) {
         if(!presentation)return {VK_ERROR_INITIALIZATION_FAILED};
         if(!windowExtent.width||!windowExtent.height) {
             NativeVoxelPresentResult suspended;
@@ -9388,14 +9542,18 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         }
         if(queued&&frames[head].pending->readback)throw std::logic_error("collect queued voxel readbacks first");
         NativeVoxelFrame completed;
-        const bool resizing=windowExtent.width!=extent.width||windowExtent.height!=extent.height;
+        const bool preview=latestOnly&&canPreview(view);
+        const bool resizing=windowExtent.width!=displayExtent().width||windowExtent.height!=displayExtent().height||
+            (!preview&&upscaling());
         // Retire signalled slots before selecting residency. When the caller
         // has a frame budget and the GPU is already over it, leave the next
         // view with the UI instead of submitting a second stale camera.
-        const auto limit=view.frameBudgetMs>0.f&&filteredGpuMs>view.frameBudgetMs?1u:frames.size();
+        const auto limit=latestOnly||(view.frameBudgetMs>0.f&&filteredGpuMs>view.frameBudgetMs)?1u:frames.size();
         while(queued) {
             const bool required=resizing||queued>=limit;
-            const auto ready=waitOldest(required?acquireTimeoutNs:0);
+            // Yield to input instead of waiting on the Qt thread. Preserve
+            // the swapchain acquire timeout for an actual new submission.
+            const auto ready=waitOldest(required&&!latestOnly?acquireTimeoutNs:0);
             if(ready==VK_TIMEOUT||ready==VK_NOT_READY) {
                 if(!required)break;
                 NativeVoxelPresentResult busy;
@@ -9407,10 +9565,11 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
             require(ready,"poll previous native voxel frame");
             completed=completeFrame(true);
         }
-        resizeTargets(windowExtent);
-        submitFrame(scene,view,std::nullopt,sampleGpu);
+        if(!configureGrid(windowExtent,preview))return {VK_NOT_READY};
+        submitFrame(scene,view,std::nullopt,sampleGpu||preview);
         const auto& pending=slot().pending;
-        const NativeVoxelHdrSource source{outputs[0]->image,outputs[0]->view,extent,
+        const NativeVoxelHdrSource source{upscaling()?temporal->resolvedImage():outputs[0]->image,
+            upscaling()?temporal->resolvedView():outputs[0]->view,displayExtent(),
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
             VK_ACCESS_SHADER_READ_BIT,view.exposure,VK_NULL_HANDLE,pending->pages.overlayCount?displayOverlay->view:VK_NULL_HANDLE};
         // HDR publication and sampling are ordered on the same graphics queue.
@@ -9478,6 +9637,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
         clearHistory();
     }
     void clearHistory() {
+        lastReceiverKey.reset();receiverHistory.reset();receiverSpare.reset();
         reconstructionPhase=0;lastJitter={};
         shadowHistory={};
         submittedShadow.reset();
@@ -9671,7 +9831,7 @@ struct NativeVoxelRenderer::Impl : NativeViewHistory {
     VkRect2D lastEdgeArea{};
     std::unique_ptr<VulkanComputeDispatch> solidEdgeCompute;
     std::unique_ptr<VulkanComputeDispatch> solidCompute;
-    std::unique_ptr<VulkanComputeDispatch> solidProbeCompute,solidSunCompute;
+    std::unique_ptr<VulkanComputeDispatch> solidProbeCompute,solidSunCompute,paneLightCompute;
     std::optional<ContentKey> lastPrimaryKey;
     GpuPageTable solidSlots;
     std::shared_ptr<const PublishedSolidDirectory> publishedSolidDirectory;
@@ -9716,6 +9876,8 @@ NativeVoxelRenderer::NativeVoxelRenderer(VkExtent2D extent,float expectedExposur
     :NativeVoxelRenderer(extent,VoxelDeviceContext::defaultInstance(),{},expectedExposure) {}
 NativeVoxelRenderer::NativeVoxelRenderer(VkExtent2D extent,std::shared_ptr<VulkanInstance> instance,
     std::shared_ptr<VulkanSurface> surface,float expectedExposure):impl_(std::make_unique<Impl>(extent,std::move(instance),std::move(surface),expectedExposure)) {}
+NativeVoxelRenderer::NativeVoxelRenderer(VkExtent2D extent,float exposure,VkExtent2D output)
+    :impl_(std::make_unique<Impl>(extent,VoxelDeviceContext::defaultInstance(),nullptr,exposure,VulkanWorkload::SceneAndSensors,output)) {}
 NativeVoxelRenderer::NativeVoxelRenderer(VkExtent2D extent,DisplayWorker worker)
     :impl_(std::make_unique<Impl>(extent,VoxelDeviceContext::defaultInstance(),nullptr,1.f,VulkanWorkload::Display,worker.presentationExtent)) {}
 NativeVoxelRenderer::~NativeVoxelRenderer()=default;
@@ -9734,18 +9896,20 @@ void NativeVoxelRenderer::enqueue(const NativeVoxelScene& scene,const NativeVoxe
 void NativeVoxelRenderer::enqueuePipelined(const NativeVoxelScene& scene,const NativeVoxelView& view,
                                              NativeVoxelReadback mode,const CompletionSink& sink) {
     if(impl_->queued&&!impl_->frames[impl_->head].pending->readback)impl_->finishPresentation();
+    if(!impl_->configureGrid(impl_->displayExtent(),false))throw std::logic_error("collect previews before pipelined capture");
     impl_->submitFrame(scene,view,mode,false,{},{},sink);
 }
 void NativeVoxelRenderer::enqueueDisplay(const NativeVoxelScene& scene,const NativeVoxelView& view,
                                          DisplaySelection& selection,const CompletionSink& sink) {
     if(impl_->queued&&!impl_->frames[impl_->head].pending->readback)impl_->finishPresentation();
+    if(!impl_->configureGrid(impl_->displayExtent(),false))throw std::logic_error("collect previews before selection");
     impl_->submitFrame(scene,view,NativeVoxelReadback::DisplayRgba8,false,{},{},sink,&selection);
 }
 std::shared_ptr<ExternalDisplayBuffer> NativeVoxelRenderer::createExternalDisplay() {
     if(!impl_->solidComputeAvailable||std::endian::native!=std::endian::little||
-       uint64_t(impl_->extent.width)*impl_->extent.height*4>impl_->properties.limits.maxStorageBufferRange)
+       uint64_t(impl_->displayExtent().width)*impl_->displayExtent().height*4>impl_->properties.limits.maxStorageBufferRange)
         throw std::runtime_error("external display requires GPU display conversion");
-    return ExternalDisplayBuffer::create(impl_->contextOwner,impl_->adapter.physical,impl_->extent);
+    return ExternalDisplayBuffer::create(impl_->contextOwner,impl_->adapter.physical,impl_->displayExtent());
 }
 void NativeVoxelRenderer::enqueueExternal(const NativeVoxelScene& scene,const NativeVoxelView& view,
                                           std::shared_ptr<ExternalDisplayBuffer> surface,std::shared_ptr<ExternalDisplayBuffer> mirror) {
@@ -9761,8 +9925,8 @@ std::optional<NativeVoxelFrame> NativeVoxelRenderer::tryCollect() {return impl_-
 std::optional<NativeVoxelFrame> NativeVoxelRenderer::collectFor(uint64_t timeoutNs) {return impl_->collectFor(timeoutNs);}
 
 NativeVoxelPresentResult NativeVoxelRenderer::present(const NativeVoxelScene& scene,const NativeVoxelView& view,
-    VkExtent2D windowExtent,uint64_t acquireTimeoutNs,bool sampleGpu) {
-    return impl_->present(scene,view,windowExtent,acquireTimeoutNs,sampleGpu);
+    VkExtent2D windowExtent,uint64_t acquireTimeoutNs,bool sampleGpu,bool latestOnly) {
+    return impl_->present(scene,view,windowExtent,acquireTimeoutNs,sampleGpu,latestOnly);
 }
 
 void NativeVoxelRenderer::replaceSurface(std::shared_ptr<VulkanSurface> surface) {
@@ -9779,7 +9943,13 @@ void NativeVoxelRenderer::setPresentationCallbacks(void* context,NativeVoxelPres
     impl_->presentation->setPresentationCallbacks(context,before,after);
 }
 
-VkExtent2D NativeVoxelRenderer::renderExtent() const {return impl_->extent;}
+bool NativeVoxelRenderer::trySetInteraction(const NativeVoxelView& view,bool moving) {
+    const auto output=impl_->displayExtent();
+    const bool compatible=std::endian::native==std::endian::little&&
+        uint64_t(output.width)*output.height*4<=impl_->properties.limits.maxStorageBufferRange;
+    return impl_->configureGrid(output,compatible&&moving&&impl_->canPreview(view));
+}
+VkExtent2D NativeVoxelRenderer::renderExtent() const {return impl_->displayExtent();}
 void NativeVoxelRenderer::selectView(uint64_t key) {impl_->selectView(key);}
 void NativeVoxelRenderer::releaseView(uint64_t key) {impl_->releaseView(key);}
 void NativeVoxelRenderer::resetHistory() {impl_->resetHistory();}

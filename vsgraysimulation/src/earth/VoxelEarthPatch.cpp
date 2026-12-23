@@ -638,6 +638,42 @@ void validateVoxelEarthView(const VoxelSceneSnapshot& scene,const glm::dvec3& po
         }
         if(covered)return;
     }
+    // A frustum can straddle several loaded tiles. Test a conservative
+    // bounding rectangle against their union, including interior holes.
+    if(patches.size()>1&&downward){
+        double bottom=position.y;
+        std::vector<VoxelBounds> boxes;
+        for(const auto* patch:patches){
+            auto b=patch->bounds();
+            if(b.min.y>position.y)continue;
+            bottom=std::min(bottom,double(b.min.y));
+            boxes.push_back(b);
+        }
+        double x0=position.x,x1=x0,z0=position.z,z1=z0;
+        for(int z:{-1,1})for(int x:{-1,1}){
+            const auto d=f+r*(x*tangent)+u*(z*tangent/aspect);
+            const auto p=position+d*((bottom-position.y)/d.y);
+            x0=std::min(x0,p.x);x1=std::max(x1,p.x);
+            z0=std::min(z0,p.z);z1=std::max(z1,p.z);
+        }
+        std::vector<double> cuts{x0,x1};
+        for(const auto& box:boxes)for(double edge:{box.min.x,box.max.x})
+            if(edge>x0&&edge<x1)cuts.push_back(edge);
+        std::sort(cuts.begin(),cuts.end());
+        std::sort(boxes.begin(),boxes.end(),[](const auto& a,const auto& b){return a.min.z<b.min.z;});
+        bool covered=x1>x0&&z1>z0;
+        for(size_t i=1;i<cuts.size()&&covered;++i){
+            if(cuts[i]==cuts[i-1])continue;
+            double reach=z0;
+            for(const auto& b:boxes){
+                if(b.min.z>reach+1e-8)break;
+                if(b.min.x<=cuts[i-1]+1e-8&&b.max.x>=cuts[i]-1e-8)
+                    reach=std::max(reach,double(b.max.z));
+            }
+            covered=reach>=z1-1e-8;
+        }
+        if(covered)return;
+    }
     throw std::out_of_range("Earth measurement footprint exceeds the resident physics working set; load complete coverage before measuring");
 }
 }

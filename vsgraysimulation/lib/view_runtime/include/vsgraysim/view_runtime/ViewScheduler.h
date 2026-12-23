@@ -3,6 +3,31 @@
 #include <cstdint>
 
 namespace vsgraysim::view_runtime {
+// A single late input can supersede an inexpensive in-progress preview.
+// Never discard consecutive moving poses or starve a slow preparation.
+class PreviewAdmission {
+    bool retried_=false;
+public:
+    bool defer(bool motion,double preparedMs,bool newer) {
+        const bool retry=motion&&newer&&!retried_&&preparedMs<=8.;
+        retried_=retry;
+        return retry;
+    }
+};
+
+// Per transport subscription. Revisions describe absolute poses, not tick
+// numbers. A static camera must continue to deliver animation and refinement.
+class CameraDelivery {
+    int64_t sent_=-1;
+public:
+    bool accept(int64_t revision,int64_t requested) {
+        if(revision<0)return true;
+        if(revision<sent_||(revision==sent_&&revision<requested))return false;
+        sent_=revision;
+        return true;
+    }
+};
+
 // At most one outstanding state per slot. Interactive work wins over
 // refinements. Rotate ties and periodically give an older view a chance.
 template<unsigned Slots>
@@ -38,7 +63,7 @@ class ViewScheduler {
     static_assert(Slots>0 && Slots<=32);
     static constexpr unsigned valid=~0u>>(32-Slots);
     ViewArbiter<Slots> arbiter_;
-    unsigned pending_=0;
+    unsigned pending_=0, interactiveInFlight_=0;
     bool paired_=false;
     static unsigned first(unsigned mask) {
         unsigned index=0;
@@ -49,10 +74,27 @@ public:
     struct Decision { unsigned available; bool pair; unsigned deferMs; };
     void request(unsigned slot) { if(slot<Slots)pending_|=1u<<slot; }
     void consumed(unsigned slot) { if(slot<Slots)pending_&=~(1u<<slot); }
-    void close(unsigned slot) { consumed(slot); paired_=false; }
+    void submitted(unsigned slot) {
+        if(slot>=Slots)return;
+        interactiveInFlight_|=pending_&(1u<<slot);
+        consumed(slot);
+    }
+    void close(unsigned slot) {
+        if(slot<Slots)interactiveInFlight_&=~(1u<<slot);
+        consumed(slot);
+        paired_=false;
+    }
+    // Avoid putting a speculative refinement in front of the next camera.
+    // Both changed cameras and a shared mirror can still run together.
+    // Keep the full set in contention when another camera is ready, so
+    // the arbiter still ages a third live view even if the FIFO never drains.
+    unsigned eligible(unsigned ready) const {
+        return !paired_&&interactiveInFlight_&&!(ready&pending_)?0u:ready;
+    }
 
     template<class Equivalent>
     Decision begin(unsigned active,unsigned busy,bool drained,Equivalent equivalent) {
+        interactiveInFlight_&=busy;
         const auto ready=active&valid&~busy;
         const auto rest=ready&(ready-1);
         const bool two=rest&&!(rest&(rest-1));

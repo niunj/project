@@ -96,6 +96,10 @@ void windowTest(const std::filesystem::path& scenePath,const QString& output,con
     const auto& camera=roam.at("viewpoints").at(0);
     auto request=requestFor(world->snapshot(),camera.at("eye_m"),camera.at("target_m"));
     request.camera.verticalFovRadians=camera.at("fov_y").get<float>()*std::numbers::pi_v<float>/180.f;
+    if(qEnvironmentVariableIsSet("KAIKOURA_DYNAMIC_CHECK")){
+        request.camera.width=1440;
+        request.camera.height=900;
+    }
     QtEarthFrameExecutor executor;
     viewport3d::QtVoxelSurface window;
     const VkExtent2D extent{request.camera.width,request.camera.height};
@@ -129,6 +133,41 @@ void windowTest(const std::filesystem::path& scenePath,const QString& output,con
                  <<" ground_revision="<<frame.groundRevision<<std::endl;
     }
     require(presented==6,"native presentation stalled");
+    if(qEnvironmentVariableIsSet("KAIKOURA_DYNAMIC_CHECK")){
+        // Run the very same trajectory with VSGRAYSIM_NATIVE_FIXED_RESOLUTION
+        // for a full-resolution timing control. Match the final camera exactly.
+        const auto original=request.camera;
+        request.navigating=true;
+        for(unsigned i=0;i<26;++i){
+            request.camera=original;
+            request.camera.eye[1]+=i<=13?i*.35:(26-i)*.35;
+            timer.restart();
+            auto moving=executor.session.prepare(request);
+            const auto prepareMs=timer.restart();
+            unsigned retries=0;
+            qint64 executeMs=0;
+            QElapsedTimer submit;
+            submit.start();
+            while(true){
+                QGuiApplication::processEvents();
+                submit.restart();
+                const auto delivery=executor.execute(window,moving,extent,false,true);
+                executeMs+=submit.elapsed();
+                if(delivery.presented){
+                    if(i>1)std::cout<<"motion_gpu_ms="<<delivery.presentation.previousGpuMs.value_or(-1.)
+                        <<" prepare_ms="<<prepareMs<<" submit_ms="<<executeMs<<" wall_ms="<<timer.elapsed()
+                        <<" retries="<<retries<<" serial="<<delivery.presentation.submissionSerial<<std::endl;
+                    break;
+                }
+                ++retries;
+                require(delivery.pending&&timer.elapsed()<5000,"moving Qt viewport stalled");
+                QThread::msleep(1);
+            }
+        }
+        request.camera=original;
+        request.navigating=false;
+        frame=executor.session.prepare(request);
+    }
     const auto capture=executor.execute(window,frame,extent,true).capture;
     require(capture.size()==window.size()&&capture.save(output),"capture failed");
     if(!coastOutput.isEmpty()) {

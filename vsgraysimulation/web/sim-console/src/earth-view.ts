@@ -1,3 +1,4 @@
+import {rtcFrames} from './viewport-rtc';
 import {ViewportVideo, supportsViewportVideo, viewportCodec, viewportPackets} from './viewport-video';
 import {VoxelEarthView, type RunSurface} from './voxel-earth-view';
 import {type Anchor, type Vec} from './earth-geo';
@@ -11,7 +12,8 @@ type ViewScope = { key: string; body: object; shared: boolean; forceNative: bool
 type ViewConnection = {
   id: string; scope: ViewScope; client: string; abort: AbortController;
   sentRevision: number; displayedRevision: number; frameToken: string;
-  sending: boolean; reading: boolean; decoder?:ViewportVideo;
+  newestReceived?:number; lastPaint?:number; lastInput?:number;
+  sending: boolean; reading: boolean; decoder?:ViewportVideo; channel?:RTCDataChannel;
 };
 const orbitDegreesPerPixel = .008 * 180 / Math.PI;
 const zoomPerNotch = .82;
@@ -41,6 +43,7 @@ export class EarthViewport {
   private readonly observedTracksButton = document.createElement('button');
   private sectionReverse = false;
   private sectionPick?: SectionPick;
+  private sectionRevision=0;
   private gpu?: VoxelEarthView;
   private localOpening = false;
   private localUnavailable = false;
@@ -63,7 +66,8 @@ export class EarthViewport {
   private modelExperiment?: ModelExperiment;
   private cellPick?: {x:number;y:number;seq:number};
   private cameraVersion = 0;
-  private videoFailed=false;
+  private readonly rtcInput = new URLSearchParams(location.search).get('controls')==='rtc';
+  private readonly rtc = new URLSearchParams(location.search).get('transport')!=='avc';
   private minimumCameraVersion = 0;
   // Return a commit closure so pixels and state change in the same paint.
   frameState?: (key:string,headers:Headers)=>Promise<(()=>boolean|void)|undefined>;
@@ -128,15 +132,22 @@ export class EarthViewport {
       } else this.rotate(dx, dy);
       drag.x = event.clientX;
       drag.y = event.clientY;
+      this.flushInput();
     });
     this.canvas.addEventListener('lostpointercapture', () => {
       this.dragging = undefined;
+      this.minimumCameraVersion=Math.max(this.minimumCameraVersion,this.cameraVersion);
+      this.flushInput(true);
       delete this.canvas.dataset.dragging;
     });
     this.canvas.addEventListener('contextmenu', event => event.preventDefault());
     this.canvas.addEventListener('dblclick', () => this.setPreset(this.camera.preset));
     this.canvas.addEventListener('click', event=>{
       if(event.altKey && !this.sectionPanel.hidden && this.canvas.dataset.renderer==='native_voxel') {
+        if(!this.canvas.dataset.sectionReady){
+          this.sectionStatus.textContent='剖切画面加载中，完成后请点选';
+          return;
+        }
         const rect=this.canvas.getBoundingClientRect();
         const serial=Number(this.canvas.dataset.nativeFrame);
         if(rect.width>0 && rect.height>0 && Number.isSafeInteger(serial) && serial>0) {
@@ -160,6 +171,7 @@ export class EarthViewport {
       if (keys[event.key]) {
         event.preventDefault();
         this.rotate(...keys[event.key]);
+        this.flushInput();
       }
       if (event.key === '+' || event.key === '=') this.zoom(zoomPerNotch);
       if (event.key === '-') this.zoom(1 / zoomPerNotch);
@@ -211,14 +223,17 @@ export class EarthViewport {
       this.sectionButton.setAttribute('aria-pressed',String(!this.sectionPanel.hidden));
       this.sectionPick=undefined;
       if(this.gpu) this.resetConnection();
-      ++this.cameraVersion;
+      this.sectionRevision=++this.cameraVersion;
+      delete this.canvas.dataset.sectionReady;
+      this.sectionStatus.textContent='等待剖切画面';
     });
     for(const input of [this.sectionAxis,this.sectionTarget,this.sectionPosition])
-      input.addEventListener('input',()=>{ ++this.cameraVersion; });
+      input.addEventListener('input',()=>{this.sectionRevision=++this.cameraVersion;delete this.canvas.dataset.sectionReady;});
     this.sectionSide.addEventListener('click',()=>{
       this.sectionReverse=!this.sectionReverse;
       this.sectionSide.setAttribute('aria-pressed',String(this.sectionReverse));
-      ++this.cameraVersion;
+      this.sectionRevision=++this.cameraVersion;
+      delete this.canvas.dataset.sectionReady;
     });
   }
 
@@ -332,6 +347,7 @@ export class EarthViewport {
     if (this.scope?.shared) {
       this.camera = homeCamera('tb');
       this.setZoom(scale === 'globe' ? 920 : 1);
+      this.minimumCameraVersion=this.cameraVersion;
       return;
     }
     if (this.studio() || this.camera.preset === scale) return;
@@ -363,7 +379,7 @@ export class EarthViewport {
     if (wasNative!==this.usesNative()) this.resetConnection();
     this.slider.value = '0';
     for (const button of this.presets) {
-      if (this.scope?.shared) button.removeAttribute('aria-pressed');
+      if (this.scope?.shared && !('run_id' in this.scope.body)) button.removeAttribute('aria-pressed');
       else button.setAttribute('aria-pressed', String(button.dataset.preset === preset));
     }
     ++this.cameraVersion;
@@ -378,7 +394,10 @@ export class EarthViewport {
     if (this.studio()) this.onModelManualCamera?.();
     this.camera.zoom = this.scope?.shared ? clamp(zoom, .004, 1600) : clamp(zoom, .25, 4);
     this.slider.valueAsNumber = -Math.log2(this.camera.zoom);
+    if(this.scope?.shared&&'run_id' in this.scope.body)for(const button of this.presets)
+      button.setAttribute('aria-pressed',String(button.dataset.preset===(this.camera.zoom>180?'globe':'tb')));
     ++this.cameraVersion;
+    this.flushInput();
   }
 
   private rotate(dx: number, dy: number) {
@@ -465,10 +484,10 @@ export class EarthViewport {
     const generation = this.generation;
     const camera = this.cameraRequest(scope);
     try {
-      const video=!this.videoFailed && !('model_id' in scope.body) && await supportsViewportVideo();
+      if(!await supportsViewportVideo())throw Error('原生视口需要 HTTPS 或 localhost 及 H.264 WebCodecs');
       if(this.generation!==generation || this.token()!==client)return;
       const {view_id} = await this.api<{view_id: string}>('/views', 'POST',
-        {...scope.body, camera,...(video?{video:'h264'}:{})});
+        {...scope.body, camera,video:this.rtc?'webrtc':'h264'});
       if (this.generation !== generation || this.token() !== client) {
         this.closeViewport(view_id,client);
         return;
@@ -606,18 +625,58 @@ export class EarthViewport {
     }
   }
 
+  // Send the first pose immediately. Collapse high-rate events to the latest
+  // absolute pose, retaining the animation frame as a trailing-edge retry.
+  private flushInput(final=false) {
+    const view=this.view;
+    if(!view||view.sending||view.sentRevision>=this.cameraVersion||document.hidden)return;
+    if(!final&&performance.now()-(view.lastInput??-Infinity)<8)return;
+    void this.sendCamera(view);
+  }
+
   private async sendCamera(view: ViewConnection) {
+    view.lastInput=performance.now();
     view.sending = true;
     const camera = this.cameraRequest(view.scope);
     try {
-      await this.api('/views/' + view.id + '/camera', 'PUT', camera);
+      if(this.rtcInput&&view.channel?.readyState==='open'){
+        // Recompute the newest absolute pose on the next animation frame.
+        if(view.channel.bufferedAmount>16384)return;
+        view.channel.send(JSON.stringify(camera));
+      } else await this.api('/views/' + view.id + '/camera', 'PUT', camera);
       view.sentRevision = camera.input_revision;
     } catch (error) {
       if (this.view === view && this.token() === view.client) this.report(error);
     } finally {
       view.sending = false;
-      if(document.hidden && this.view===view && camera.input_revision<this.cameraVersion)
+      if(this.view===view && camera.input_revision<this.cameraVersion && !view.channel?.bufferedAmount &&
+         (document.hidden||!this.dragging||performance.now()-view.lastInput>=8))
         void this.sendCamera(view);
+    }
+  }
+
+  private async *frames(view:ViewConnection) {
+    if(this.rtc){
+      this.canvas.dataset.transport='webrtc';
+      yield* rtcFrames(this.api,view.id,view.abort.signal,view);
+      return;
+    }
+    while(this.view===view&&!document.hidden){
+      const response = await fetch('/api/v1/views/' + view.id + '/frame', {
+        headers: {'X-Client-Id': view.client, 'X-After-Frame': view.frameToken, 'X-Wait-For-Frame': '1','X-Video-Stream':'1'},
+        signal: AbortSignal.any([view.abort.signal, AbortSignal.timeout(3500)])
+      });
+      if (this.view!==view) return;
+      if (response.status === 204) {
+        if (response.headers.get('X-Frame-Wait') !== '1')
+          await new Promise(resolve => setTimeout(resolve, 140));
+        continue;
+      }
+      if (response.status === 404) { this.resetConnection(); return; }
+      if (!response.ok) throw new Error((await response.json()).message ?? '视口暂不可用');
+      const streaming=response.headers.get('Content-Type')==='application/vnd.voxel.avc-stream';
+      this.canvas.dataset.transport=streaming?'avc-stream':'single-frame';
+      yield* viewportPackets(response);
     }
   }
 
@@ -625,60 +684,54 @@ export class EarthViewport {
     view.reading = true;
     const current = () => this.view === view && this.token() === view.client;
     try {
-      while (current() && !document.hidden) {
-        const response = await fetch('/api/v1/views/' + view.id + '/frame', {
-          headers: {'X-Client-Id': view.client, 'X-After-Frame': view.frameToken, 'X-Wait-For-Frame': '1','X-Video-Stream':'1'},
-          signal: AbortSignal.any([view.abort.signal, AbortSignal.timeout(3500)])
-        });
-        if (!current()) return;
-        if (response.status === 204) {
-          if (response.headers.get('X-Frame-Wait') !== '1')
-            await new Promise(resolve => setTimeout(resolve, 140));
-          continue;
-        }
-        if (response.status === 404) { this.resetConnection(); return; }
-        if (!response.ok) throw new Error((await response.json()).message ?? '视口暂不可用');
-        const streaming=response.headers.get('Content-Type')==='application/vnd.voxel.avc-stream';
-        this.canvas.dataset.transport=streaming?'avc-stream':'single-frame';
-        for await(const packet of viewportPackets(response)) {
-          if(!current()||document.hidden)return;
-          view.frameToken=packet.headers.get('X-Frame-Token')??'';
-          const rev=packet.headers.get('X-Camera-Revision');
-          const revision=rev===null?undefined:Number(rev);
-          if(revision!==undefined&&revision<Math.max(view.displayedRevision,this.minimumCameraVersion))continue;
-          const received=Date.now();
-          const state=this.frameState?.(view.scope.key,packet.headers);
-          const scale=this.camera.preset;
-          let decodeStart=performance.now();
-          let bitmap:ImageBitmap|VideoFrame;
-          if(packet.headers.get('X-Frame-Codec')===viewportCodec) {
-            const encoded=await packet.arrayBuffer();
-            if(!current())return;
-            try {
-              view.decoder??=new ViewportVideo(view.abort.signal);
-              decodeStart=performance.now();
-              bitmap=await view.decoder.decode(encoded);
-            } catch(error) {
-              if(current()){this.videoFailed=true;this.resetConnection();}
-              return;
-            }
-          } else bitmap=await createImageBitmap(await packet.blob());
+      for await(const packet of this.frames(view)) {
+        if(!current()||document.hidden)return;
+        view.frameToken=packet.headers.get('X-Frame-Token')??'';
+        const rev=packet.headers.get('X-Camera-Revision');
+        const revision=rev===null?undefined:Number(rev);
+        // Recheck after asynchronous decode. Keep previews flowing during a
+        // long drag even when the sender always leads the latest complete IDR.
+        const obsolete=()=>revision!==undefined&&(
+          revision<Math.max(view.displayedRevision,this.minimumCameraVersion)||
+          (revision<this.cameraVersion&&revision===view.displayedRevision)||
+          (revision<(view.newestReceived??-1)&&performance.now()-(view.lastPaint??-Infinity)<65));
+        if(obsolete())continue;
+        const received=Date.now();
+        const state=this.frameState?.(view.scope.key,packet.headers);
+        const scale=this.camera.preset;
+        let decodeStart=performance.now();
+        let bitmap:ImageBitmap|VideoFrame;
+        if(packet.headers.get('X-Frame-Codec')===viewportCodec) {
+          const encoded='avc' in packet?packet.avc:await packet.arrayBuffer();
+          if(!current())return;
           try {
-            const decodeMs=performance.now()-decodeStart;
-            const commit=await state;
-            if(current()&&this.camera.preset===scale&&(!state||commit)&&
-                (revision===undefined||revision>=this.minimumCameraVersion)&&commit?.()!==false) {
-              this.displayFrame(bitmap,packet.headers,view,revision);
-              const sent=Number(packet.headers.get('X-Sent-Unix-Ms'));
-              this.canvas.dispatchEvent(new CustomEvent('viewport-presented',{detail:{
-                tick:this.canvas.dataset.tick, decodeMs, deliveryMs:sent?received-sent:null,
-                gpuMs:Number(packet.headers.get('X-Gpu-Ms')),renderMs:Number(packet.headers.get('X-Render-Ms')),
-                encodeMs:Number(packet.headers.get('X-Encode-Ms')),codec:this.canvas.dataset.codec,
-                path:packet.headers.get('X-Video-Path')
-              }}));
-            }
-          } finally {bitmap.close();}
-        }
+            view.decoder??=new ViewportVideo(view.abort.signal);
+            decodeStart=performance.now();
+            bitmap=await view.decoder.decode(encoded);
+          } catch(error) {
+            if(current())this.resetConnection();
+            throw error;
+          }
+        } else throw Error('视口未收到 H.264 数据');
+        try {
+          const decodeMs=performance.now()-decodeStart;
+          const commit=await state;
+          if(current()&&this.camera.preset===scale&&(!state||commit)&&
+              !obsolete()&&commit?.()!==false) {
+            this.displayFrame(bitmap,packet.headers,view,revision);
+            view.lastPaint=performance.now();
+            const sent=Number(packet.headers.get('X-Sent-Unix-Ms'));
+            this.canvas.dispatchEvent(new CustomEvent('viewport-presented',{detail:{
+              tick:this.canvas.dataset.tick, decodeMs, deliveryMs:sent?received-sent:null,
+              internalWidth:Number(packet.headers.get('X-Internal-Width')),internalHeight:Number(packet.headers.get('X-Internal-Height')),
+              terrainAsync:packet.headers.get('X-Terrain-Async')==='1',lateCamera:packet.headers.get('X-Late-Camera')==='1',
+              gpuMs:Number(packet.headers.get('X-Gpu-Ms')),renderMs:Number(packet.headers.get('X-Render-Ms')),
+              encodeMs:Number(packet.headers.get('X-Encode-Ms')),codec:this.canvas.dataset.codec,
+              slot:packet.headers.get('X-Video-Slot'),cpu:JSON.parse(packet.headers.get('X-Render-Cpu')??'null'),
+              path:packet.headers.get('X-Video-Path')
+            }}));
+          }
+        } finally {bitmap.close();}
       }
     } catch (error) {
       if (current()) this.report(error);
@@ -688,7 +741,9 @@ export class EarthViewport {
   private displayFrame(bitmap: ImageBitmap|VideoFrame, headers: Headers, view: ViewConnection, revision?: number) {
     const width='displayWidth' in bitmap ? bitmap.displayWidth : bitmap.width;
     const height='displayHeight' in bitmap ? bitmap.displayHeight : bitmap.height;
-    this.canvas.dataset.codec=headers.get('X-Frame-Codec')??'jpeg';
+    this.canvas.dataset.codec=headers.get('X-Frame-Codec')??'';
+    this.canvas.dataset.videoPath=headers.get('X-Video-Path')??'';
+    this.canvas.dataset.hostReadback=headers.get('X-Host-Readback-Bytes')??'';
     if (this.canvas.width !== width || this.canvas.height !== height) {
       this.canvas.width = width; this.canvas.height = height;
     }
@@ -698,15 +753,20 @@ export class EarthViewport {
     this.canvas.dataset.token = view.frameToken;
     this.canvas.dataset.sequence = headers.get('X-Frame-Sequence') ?? '';
     this.canvas.dataset.tick = headers.get('X-Sim-Tick') ?? '';
+    this.canvas.dataset.snapshotRevision=headers.get('X-Snapshot-Revision')??'';
     const layout = headers.get('X-Layout-Revision') ?? '';
     this.canvas.dataset.layoutRevision = layout;
     this.canvas.dataset.cameraRevision = headers.get('X-Camera-Revision') ?? '';
     this.canvas.dataset.cameraZoom = headers.get('X-Camera-Zoom') ?? '';
     this.canvas.dataset.nativeFrame=headers.get('X-Native-Frame')??'';
-    this.canvas.dataset.renderer=headers.get('X-Render-Backend')??'vsg';
+    this.canvas.dataset.renderer=headers.get('X-Render-Backend')??'unknown';
     this.canvas.dataset.solidInstances=headers.get('X-Native-Solid-Instances')??'';
     this.canvas.dataset.solidFallback=headers.get('X-Native-Solid-Fallback')??'';
     this.canvas.dataset.earthTiles=headers.get('X-Earth-Tiles')??'';
+    const ready=!this.sectionPanel.hidden&&revision!==undefined&&revision>=this.sectionRevision&&headers.has('X-Voxel-Section');
+    if(ready&&!this.canvas.dataset.sectionReady&&!this.sectionPick)this.sectionStatus.textContent='Alt + 单击查看体素';
+    if(ready)this.canvas.dataset.sectionReady='1';
+    else delete this.canvas.dataset.sectionReady;
     const available=headers.get('X-Voxel-Solids');
     if(available && this.sectionTarget.dataset.ids!==available) {
       this.sectionTarget.dataset.ids=available;

@@ -13,7 +13,7 @@ import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools/measurement_cluster'))
 from hub import Hub, Node, HEARTBEAT_TIMEOUT
-from agent import Session
+from agent import Session, select_device
 from protocol import SceneSender, line, payload_size, read, receive_scene
 
 
@@ -26,6 +26,15 @@ class ClusterTests(unittest.TestCase):
         self.node.mkdir()
         self.sender=SceneSender()
 
+    def test_device_choice(self):
+        gpu=[dict(uuid='a',free_mib=2048,radar=False),dict(uuid='b',free_mib=4096,radar=True)]
+        self.assertEqual(select_device(gpu,{},[],False),'b')
+        self.assertEqual(select_device(gpu,{},['b'],False),'a')
+        self.assertEqual(select_device(gpu,{},['b'],True),'b')
+        self.assertEqual(select_device(gpu,{'a':(10,512),'b':(90,4096)},[],False),'a')
+        with self.assertRaises(ValueError):
+            select_device(gpu[:1],{},[],True)
+
     def test_load_and_maintenance(self):
         h=object.__new__(Hub)
         h.path=self.root/'hub.sock'
@@ -35,6 +44,8 @@ class ClusterTests(unittest.TestCase):
         h.nodes=h.secrets={'a':a,'b':b}
         job=dict(backend='vulkan',ram=512)
         self.assertIs(h.preferred(job),b)
+        a.radar=True
+        self.assertIs(h.preferred(dict(job,requires_atomic=True)),a)
         b.available_mib=12
         self.assertIs(h.preferred(job),a)
         b.available_mib=2048
@@ -118,7 +129,7 @@ class ClusterTests(unittest.TestCase):
             errors=[]
             def serve():
                 try:
-                    Hub.serve(None,job,types.SimpleNamespace(name='a'),conn,self.reader(conn))
+                    Hub.serve(None,job,types.SimpleNamespace(name='a',shared_pages=False),conn,self.reader(conn))
                 except Exception as exc:
                     errors.append(str(exc))
             t=threading.Thread(target=serve,daemon=True)
@@ -144,7 +155,8 @@ class ClusterTests(unittest.TestCase):
         exe=self.root/'worker'
         exe.write_text('#!/bin/sh\nexec sleep 60\n')
         exe.chmod(0o700)
-        args=types.SimpleNamespace(service=exe,binary=exe.stat(),backends=['vulkan'])
+        args=types.SimpleNamespace(service=exe,binary=exe.stat(),backends=['vulkan'],
+            local_root=None,devices=[dict(uuid='gpu1',free_mib=2048,radar=True)],gpu_metrics={})
         session=Session(args,'session')
         conn,agent=self.pair()
         self.sender.send(conn,dict(initial=self.manifest(1,2),assignment=dict(backend='vulkan'),config={}), 'x')

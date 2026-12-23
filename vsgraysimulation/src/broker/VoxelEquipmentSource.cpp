@@ -47,8 +47,26 @@ glm::dvec3 vector(const json& j) {
 }
 }
 json voxelSceneDescriptor(earth::VoxelSceneSnapshotPtr state,const std::string& archive){
-    json poses=json::object();for(const auto& [id,o]:state->objects)poses[id]={{"pose",matrixJson(o.pose(state->tick,state->fixedStep))},{"velocity",{o.velocity.x,o.velocity.y,o.velocity.z}},{"angular_velocity",{o.angularVelocity.x,o.angularVelocity.y,o.angularVelocity.z}}};
-    json descriptor={{"checkpoint_file",archive},{"revision",state->revision},{"content_revision",state->contentRevision},{"tick",state->tick},{"fixed_step_seconds",state->fixedStep},{"objects",poses}};
+    const bool pagedCoast=state->ocean&&fs::path(archive).filename().string().starts_with("geometry-");
+    json poses=json::object();
+    for(const auto& [id,o]:state->objects){
+        const auto pose=o.pose(state->tick,state->fixedStep);
+        // Preserve all dynamic transforms. Only encode a pure translation
+        // when it reconstructs the exact matrix and both velocities are zero.
+        if(pagedCoast&&o.body.motion=="static"&&(o.role=="terrain"||o.role=="structure")&&
+           o.velocity==glm::dvec3(0.)&&o.angularVelocity==glm::dvec3(0.)&&
+           pose==earth::spatial::translation(glm::dvec3(pose[3]))){
+            poses[id]={pose[3][0],pose[3][1],pose[3][2]};
+            continue;
+        }
+        poses[id]={{"pose",matrixJson(pose)},{"velocity",{o.velocity.x,o.velocity.y,o.velocity.z}},
+                   {"angular_velocity",{o.angularVelocity.x,o.angularVelocity.y,o.angularVelocity.z}}};
+    }
+    json descriptor={{"checkpoint_file",archive},{"revision",state->revision},{"content_revision",state->contentRevision},{"tick",state->tick},{"fixed_step_seconds",state->fixedStep}};
+    descriptor["objects"]=std::move(poses);
+    if(pagedCoast)descriptor["static_translations"]=1;
+    descriptor["utc_origin"]=state->utcOrigin;
+    descriptor["weather"]=state->weather.encode();
     if(state->visualAssets)descriptor["world_assets"]=state->visualAssets->manifest.string();
     return descriptor;
 }
@@ -202,10 +220,17 @@ bool VoxelEquipmentSource::initialize(const json& options,
         }
         const bool coastalPreview=options.value("coastal_radar_preview",false) && scene_->snapshot()->ocean &&
             !config.visualOnly && !config.equipment.empty() && std::all_of(config.equipment.begin(),config.equipment.end(),
-                [](const auto& e){ return e.equipment.type==SensorType::RADAR; });
+                [](const auto& e){ return e.equipment.type==SensorType::RADAR || e.equipment.type==SensorType::IR ||
+                  (e.equipment.type==SensorType::VIS&&
+                   int(e.sensor.output)==4&&e.sensor.profile.width<=96&&e.sensor.profile.height<=64&&
+                   e.sensor.period_seconds>=.2); });
         if(!coastalPreview&&!config.visualOnly)for(const auto& e:config.equipment)
             if(!e.previewWaveform.samples.empty())throw std::invalid_argument("requested waveform needs the coastal preview backend");
-        if(!coastalPreview&&!config.visualOnly&&!config.equipment.empty()&&project_.document.value("clouds",json::object()).value("cover",.5)!=0)throw std::invalid_argument("GPU voxel equipment currently supports explicit clear-sky land topics only");
+        const bool infrared=std::any_of(config.equipment.begin(),config.equipment.end(),
+            [](const auto& e){return e.equipment.type==SensorType::IR;});
+        if(!coastalPreview&&!config.visualOnly&&project_.document.value("clouds",json::object()).value("cover",.5)!=0&&
+           std::any_of(config.equipment.begin(),config.equipment.end(),[](const auto& e){return e.equipment.type==SensorType::VIS;}))
+            throw std::invalid_argument("visible GPU equipment requires a clear-sky topic");
         if(project_.document.value("sky",json::object()).value("time_scale",1.)!=1)throw std::invalid_argument("equipment and sky must use the same simulation UTC");
         if(options.contains("initial_positions") || options.contains("initial_model_bindings")){
             scene_->setPaused(true);
@@ -218,7 +243,7 @@ bool VoxelEquipmentSource::initialize(const json& options,
         for(const auto& sounder:config.sounders){
             const auto snapshot=scene_->snapshot();
             const auto bed=snapshot->objects.find(sounder.seabedObject);
-            if(!snapshot->ocean||bed==snapshot->objects.end()||bed->second.role!="terrain"||bed->second.body.motion!="static")
+            if(!snapshot->ocean||(sounder.seabedObject!="@terrain"&&(bed==snapshot->objects.end()||bed->second.role!="terrain"||bed->second.body.motion!="static")))
                 throw std::invalid_argument("depth sounder requires an ocean and a designated static seabed terrain");
             const auto id=sounder.equipment.equipment_id;
             if(!config.visualOnly&&EquipmentRegistry::instance().findById(id))throw std::invalid_argument("depth sounder ID already registered");
@@ -249,12 +274,13 @@ bool VoxelEquipmentSource::initialize(const json& options,
             if(!::mkdtemp(directory.data()))throw std::runtime_error("cannot create published scene cache");archiveDirectory_=directory;
         }
         if(options.contains("incremental_geometry_publication")&&
-           options.at("incremental_geometry_publication").get<bool>()&&!scene_->snapshot()->ocean)
+           options.at("incremental_geometry_publication").get<bool>()&&
+           (!scene_->snapshot()->ocean||coastalPreview))
             liveArchive_=std::make_unique<earth::VoxelLiveArchiveWriter>(archiveDirectory_);
         if(config.visualOnly){
             std::lock_guard lock(publicationMutex_);
             diagnostics_={{"visual_only",true}};
-        }else if(coastalPreview&&(!options.contains("measurement_worker")||!options.contains("measurement_slots"))){
+        }else if(coastalPreview&&!infrared&&(!options.contains("measurement_worker")||!options.contains("measurement_slots"))){
             coastalRadar_=std::make_unique<CoastalRadarPreview>(config,fixedStep_);
             std::lock_guard lock(publicationMutex_);
             diagnostics_["coastal_radar_preview"]=true;
@@ -264,7 +290,8 @@ bool VoxelEquipmentSource::initialize(const json& options,
                 options.at("measurement_worker").get<std::string>(),archiveDirectory_+"/gpu-pool",
                 options.value("measurement_queue_capacity",size_t(1)),liveArchive_.get(),
                 options.value("measurement_slots",1u),options.value("measurement_generation",std::string{}),coastalPreview);
-            if(coastalPreview){std::lock_guard lock(publicationMutex_);diagnostics_["coastal_radar_preview"]=true;}
+            if(coastalPreview&&std::any_of(config.equipment.begin(),config.equipment.end(),
+                [](const auto& e){return e.equipment.type!=SensorType::IR;})){std::lock_guard lock(publicationMutex_);diagnostics_["coastal_radar_preview"]=true;}
             {std::lock_guard lock(publicationMutex_);diagnostics_["gpu_pool"]=measurement_process_->diagnostics();}
         }else if(!config.equipment.empty())runtime_=std::make_unique<earth::VoxelEquipmentRuntime>(*scene_,config,device_,false);
         if(!config.visualOnly)for(const auto& sounder:config.sounders){
@@ -272,6 +299,7 @@ bool VoxelEquipmentSource::initialize(const json& options,
             SimDataBroker::instance().resetEquipmentChannel(id);
             EquipmentRegistry::instance().registerEquipment(sounder.equipment);
             registeredSounders_.insert(id);
+            sonarModes_[id]="continuous";
         }
         publishState();initialized=true;
     } catch(const std::exception& error) {
@@ -327,6 +355,7 @@ json VoxelEquipmentSource::stationState(){
                  {"fields",stations::withValues(model->fields(),data.value("input",json::object()))}};
             row.update(data);
         }
+        for(const auto& [id,mode]:sonarModes_)out["sounders"][std::to_string(id)]=mode;
         if(!measurement_process_)return;
         for(const auto& spec:authoredEquipment_.equipment){
             const auto key=std::to_string(spec.sensor.id);
@@ -369,7 +398,7 @@ void VoxelEquipmentSource::stationCommand(const std::string& op,uint32_t id,cons
             auto input=stations::settings(stations::sensorFields(s,authoredEquipment_),args);
             auto next=stations::tune(s,authoredEquipment_,input);
             const auto& profile=next.sensor.profile;
-            if(!state->ocean){
+            if(!state->ocean||next.equipment.type==SensorType::IR){
                 const auto aperture=earth::voxelEquipmentAperture(next,*state);
                 try{
                     earth::validateVoxelEarthView(*state,aperture.position,aperture.forward,aperture.up,profile.fov_deg,
@@ -451,6 +480,7 @@ void VoxelEquipmentSource::unregisterSounders() {
         SimDataBroker::instance().resetEquipmentChannel(id);
     }
     registeredSounders_.clear();
+    sonarModes_.clear();
 }
 
 void VoxelEquipmentSource::advanceSounders(const earth::VoxelSceneSnapshot& state) {
@@ -460,7 +490,8 @@ void VoxelEquipmentSource::advanceSounders(const earth::VoxelSceneSnapshot& stat
         const auto id=sounder.equipment.equipment_id;
         if(!registeredSounders_.count(id))continue;
         const auto info=registry.findById(id);
-        if(!info||!info->powered||!broker.isSubscribed(id)){
+        auto& mode=sonarModes_.at(id);
+        if(mode=="standby"||mode=="held"||!info||!info->powered||!broker.isSubscribed(id)){
             registry.setActive(id,false);
             continue;
         }
@@ -474,7 +505,9 @@ void VoxelEquipmentSource::advanceSounders(const earth::VoxelSceneSnapshot& stat
                 if(!position){registry.setActive(id,false);return;}
                 auto frame=sounder.sample(*truth,*position);
                 frame.frame_id=ordinal;
-                registry.setActive(id,broker.publishSonar(frame));
+                const bool published=broker.publishSonar(frame);
+                if(published&&mode=="single")mode="held";
+                registry.setActive(id,published);
             });
     }
 }
@@ -510,6 +543,11 @@ void VoxelEquipmentSource::onTick(const TimeTick& tick) {
                 const auto model=stations::driveModel(platform.modelId);
                 position+=model->advance(body,channel.at("actual"),channel.at("input"),dt,
                     {wind,previous.anchor.alt_m+position.y});
+                if(platform.modelId=="mercedes-amg-g63"){
+                    const auto ground=earth::raycastVoxelScene(previous,{position.x,position.y+4,position.z},{0,-1,0},9.,true);
+                    if(ground)position.y=ground->position.y-before.localBounds().min.y;
+                    else {position=glm::dvec3(pose[3]);body.velocity={};channel["actual"]["speed_mps"]=0.;}
+                }
                 channel["sample_tick"]=next.tick;
                 after.motionOriginTick=next.tick;
                 after.basePose=earth::spatial::translation(position)*earth::spatial::rotation(body.orientation*offset);
@@ -536,7 +574,9 @@ void VoxelEquipmentSource::onTick(const TimeTick& tick) {
             sensors={{"sensor_ms",stats.sensorMs},{"published",stats.published},{"rejected_windows",stats.rejectedWindows}};
         }
         std::lock_guard lock(publicationMutex_);diagnostics_={{"scene_ms",ms(physicsBegin,advanced)},{"scene_publication_ms",ms(advanced,published)},{"source_tick_ms",ms(begin,finished)},{"sensor_ms",sensors.at("sensor_ms")},{"published",sensors.at("published")},{"rejected_windows",sensors.at("rejected_windows")},{"visual_only",equipment_config_.visualOnly}};if(measurement_process_)diagnostics_["gpu_pool"]=sensors;
-        if(coastalRadar_||(measurement_process_&&scene_->snapshot()->ocean))diagnostics_["coastal_radar_preview"]=true;
+        if(coastalRadar_||(measurement_process_&&scene_->snapshot()->ocean&&
+            std::any_of(equipment_config_.equipment.begin(),equipment_config_.equipment.end(),
+                [](const auto& e){return e.equipment.type!=SensorType::IR;})))diagnostics_["coastal_radar_preview"]=true;
         using tasks::Stage;
         for(const auto& [name,key]:std::initializer_list<std::pair<const char*,Stage>>{
                 {"motion",Stage::Motion},{"environment",Stage::Environment},{"physics",Stage::Physics},
@@ -598,6 +638,22 @@ void VoxelEquipmentSource::servicePresentationCommands() {
             if(result.stage=="applied")publishState();
             net.completeFlightControl(result);
         }
+    });
+}
+
+void VoxelEquipmentSource::applyWeather(const earth::SceneWeather& weather,uint64_t revision,const json& origin) {
+    // Serialize with physics on the owner thread. Do not stop the timing bus,
+    // advance time, or rebuild geometry to publish a weather-only change.
+    onOwner([&]{
+        const auto paused=scene_->paused();
+        scene_->setPaused(true);
+        try {
+            json change={{"kind","environment"},{"weather",weather.encode()}};
+            if(!origin.empty())change["utc_origin"]=origin;
+            scene_->edit(json::array({change}),revision);
+        } catch(...) {scene_->setPaused(paused);throw;}
+        scene_->setPaused(paused);
+        publishState();
     });
 }
 
@@ -758,6 +814,14 @@ bool VoxelEquipmentSource::hasDataDemand() const {
 }
 void VoxelEquipmentSource::controlMeasurement(uint32_t id,const std::string& action,const std::string& consumer) {
     onOwner([&]{
+        if(registeredSounders_.count(id)){
+            if(action=="acquisition"&&(consumer=="single"||consumer=="standby"||consumer=="continuous")){
+                sonarModes_[id]=consumer;
+                return;
+            }
+            if(action=="auto")return;
+            throw std::invalid_argument("unsupported depth sounder policy");
+        }
         if(!measurement_process_)throw std::invalid_argument("no measurement workers");
         measurement_process_->control(id,action,consumer);
     });
@@ -877,7 +941,8 @@ earth::VoxelSceneSnapshotPtr VoxelSceneReadView::update(const json& descriptor) 
     if(path!=archivePath_||!geometry||geometry->contentRevision!=content) {
         const auto document=read(path,256ULL*1024*1024);
         if(document.at("format")==earth::VoxelLiveArchiveReader::format)
-            geometry=liveArchive_.read(document,path,geometry);
+            geometry=projection_?projection_(liveArchive_,document,path,geometry):
+                                 liveArchive_.read(document,path,geometry);
         else geometry=earth::VoxelScene::load(document,path)->snapshot();
         if(geometry->contentRevision!=content)throw std::invalid_argument("published voxel geometry revision mismatch");
         // Cloud pages have a much shorter lifetime than a large cold geometry
@@ -901,6 +966,8 @@ earth::VoxelSceneSnapshotPtr VoxelSceneReadView::update(const json& descriptor) 
     }
     state->tick=descriptor.at("tick").get<uint64_t>();state->revision=descriptor.at("revision").get<uint64_t>();
     if(!content||content>1000000000000ULL||state->tick>1000000000000ULL||state->revision>1000000000000ULL||state->revision<content||descriptor.at("fixed_step_seconds").get<double>()!=state->fixedStep)throw std::invalid_argument("invalid published voxel time/revision");
+    if(descriptor.contains("utc_origin"))state->utcOrigin=descriptor.at("utc_origin");
+    if(descriptor.contains("weather"))state->weather=earth::SceneWeather::load(descriptor.at("weather"));
     const auto audio=descriptor.find("scene_presentation");
     if(audio!=descriptor.end()&&audio->is_object()&&audio->contains("version")&&audio->at("version")==1&&
        audio->contains("tick")&&audio->at("tick")==state->tick&&audio->contains("revision")&&audio->at("revision")==state->revision)
@@ -910,8 +977,27 @@ earth::VoxelSceneSnapshotPtr VoxelSceneReadView::update(const json& descriptor) 
         const auto revision=std::stoull(pub.at("revision").get<std::string>());
         const auto tick=std::stoull(pub.at("field_tick").get<std::string>());
         if(tick>state->tick)throw std::invalid_argument("cloud publication is ahead of scene");
-        if(!cloud_||cloud_->generation!=pub.at("generation")||cloud_->revision!=revision||
-           cloud_->sha256!=pub.at("sha256") || cloud_->fieldTick!=tick) {
+        const auto origin=pub.at("origin_east_up_north_m").get<std::array<float,3>>();
+        const auto wind=pub.value("wind_travel_east_north_m",std::array<double,2>{});
+        const bool sameField=cloud_&&cloud_->generation==pub.at("generation")&&cloud_->revision==revision&&
+            cloud_->sha256==pub.at("sha256")&&cloud_->fieldTick==tick&&cloud_->size==pub.at("shape_xyz").get<std::array<uint32_t,3>>()&&
+            cloud_->cellMetres==pub.at("voxel_m").get<float>()&&pub.at("bytes")==cloud_->liquidKgM3.size()*16&&
+            pub.at("format")=="rgba32f-le-x-fastest";
+        if(sameField&&(cloud_->origin!=origin||cloud_->windTravel!=wind)){
+            // A weather override can move a verified volume without updating
+            // its density page. Older snapshots must retain the old transform.
+            auto moved=std::make_shared<render::PublishedCloudVolume>(*cloud_);
+            for(size_t axis=0;axis<3;++axis){
+                if(!std::isfinite(origin[axis]))throw std::invalid_argument("invalid cloud origin");
+                const float shift=origin[axis]-cloud_->origin[axis];
+                moved->liquidMin[axis]+=shift;
+                moved->liquidMax[axis]+=shift;
+            }
+            if(!std::isfinite(wind[0])||!std::isfinite(wind[1]))throw std::invalid_argument("invalid cloud wind travel");
+            moved->windTravel=wind;
+            moved->origin=origin;
+            cloud_=std::move(moved);
+        } else if(!sameField) {
             auto field=std::make_shared<render::PublishedCloudVolume>();
             field->generation=pub.at("generation");field->sha256=pub.at("sha256");
             field->revision=revision;field->fieldTick=tick;
@@ -962,8 +1048,17 @@ earth::VoxelSceneSnapshotPtr VoxelSceneReadView::update(const json& descriptor) 
         state->publishedCloud=cloud_;
     } else cloud_.reset();
     const auto& poses=descriptor.at("objects");if(!poses.is_object()||poses.size()!=state->objects.size())throw std::invalid_argument("published voxel object set differs from geometry");
+    const bool translations=descriptor.value("static_translations",0)==1;
     for(auto& [id,object]:state->objects) {
-        const auto& value=poses.at(id);const auto& m=value.at("pose");if(!m.is_array()||m.size()!=16)throw std::invalid_argument("invalid published voxel pose");
+        const auto& value=poses.at(id);
+        if(translations&&value.is_array()&&object.body.motion=="static"&&
+           (object.role=="terrain"||object.role=="structure")){
+            object.basePose=earth::spatial::translation(vector(value));
+            object.motionOriginTick=state->tick;
+            object.velocity=object.angularVelocity=glm::dvec3(0.);
+            continue;
+        }
+        const auto& m=value.at("pose");if(!m.is_array()||m.size()!=16)throw std::invalid_argument("invalid published voxel pose");
         for(int c=0;c<4;++c)for(int r=0;r<4;++r){double v=m[4*c+r].get<double>();if(!std::isfinite(v))throw std::invalid_argument("nonfinite published voxel pose");object.basePose[c][r]=v;}
         object.motionOriginTick=state->tick;object.velocity=vector(value.at("velocity"));object.angularVelocity=vector(value.at("angular_velocity"));
     }

@@ -15,6 +15,7 @@ layout(set=0,binding=3) uniform Params {
     vec4 m1;
     vec4 m2;
     vec4 m3; // (noise RMS, seed, coherent surface, one-way dB/km)
+    vec4 precipitation[256];
 } pr;
 layout(push_constant) uniform Grid { uvec4 size; }; // width, height, tile width, tile height
 
@@ -42,6 +43,9 @@ void main() {
         float voltageGain=1.0;
         if(pr.m2.z>.5)voltageGain=pow(max(dot(delta/range,pr.beam[pulse].xyz),0.0),pr.m2.y);
         if(pr.m3.z>.5)voltageGain*=directRadarVoltage(range,pr.m3.w);
+        const vec4 layer=pr.precipitation[pulse];
+        float weatherPath=max(0.,min(range,layer.y)-layer.x);
+        voltageGain*=exp(-.0002302585093*layer.z*weatherPath);
         const float power=dot(s.xy,s.xy)*voltageGain*voltageGain;
         if(power>best.w)best=vec4(delta,power);
     }

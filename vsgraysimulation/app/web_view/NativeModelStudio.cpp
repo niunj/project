@@ -256,6 +256,8 @@ struct NativeModelStudio::State {
 };
 
 NativeModelStudio::NativeModelStudio(const Json& specification):state_(std::make_unique<State>(specification)) {}
+foundation::DeviceId NativeModelStudio::deviceId() const {return state_->renderer->deviceId();}
+
 NativeModelStudio::~NativeModelStudio()=default;
 
 bool NativeModelStudio::animates(const Json& camera) {

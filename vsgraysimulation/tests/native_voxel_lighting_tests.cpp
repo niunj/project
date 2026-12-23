@@ -4,6 +4,7 @@
 #include <chrono>
 #include <thread>
 #include "../lib/rendering/NativeShadowPages.h"
+#include "../lib/rendering/InteractionResolution.h"
 #include "../lib/rendering/NativeWaterSurface.h"
 #include <bit>
 
@@ -449,6 +450,43 @@ void absorption(NativeVoxelRenderer& renderer,NativeVoxelView view) {
     const float expected=(191.f+64.f*.96f*.96f)/255.f;
     check(std::abs(throughSheet[0]/visible[0]-expected)<.012f,
         "thin clear glass lost the background or its two Fresnel interfaces");
+}
+
+// Exercise a glass receiver in front of a different opaque receiver. A
+// non-multiple of eight also covers the last, partial pane workgroup.
+void paneLighting(NativeVoxelRenderer& renderer,NativeVoxelView view) {
+    if(std::getenv("VSGRAYSIM_REFERENCE_PANE_LIGHTS")||std::getenv("VSGRAYSIM_REFERENCE_LOCAL_LIGHTS")||
+       std::getenv("VSGRAYSIM_REFERENCE_SOLID_SUN")||std::getenv("VSGRAYSIM_REFERENCE_MATERIAL_FIT"))return;
+    auto scene=ground();
+    auto pane=std::make_shared<NativeSolidPage>();
+    constexpr auto flags=NativeSolidCell::Contour|NativeSolidCell::Glass|NativeSolidCell::Thin;
+    for(uint32_t z=0;z<8;++z)for(uint32_t x=0;x<8;++x)
+        cell(*pane,x,3,z)=surface(0x80a8c0u,128,127u<<8,96,flags);
+    scene.solids.push_back(solid("window",pane));
+    scene.solids.back().glass=true;
+    view.sunDirection={0,1,0};
+    view.sunlight={.1f,.1f,.1f};
+    view.skyLight={};
+    view.pointLights={{{4,5,4},{1,0,0},.18f,2.5f}};
+    renderer.resetHistory();
+    const auto first=renderer.render(scene,view);
+    // Tile counters are optional diagnostics. Verify actual pane lighting below.
+    check(first.glassVisibilityBytes==2ull*extent.width*extent.height*sizeof(uint32_t),
+          "missing separate pane solar and lamp receivers");
+    view.pointLights[0].intensity[0]=3.f;
+    const auto brighter=renderer.render(scene,view);
+    check(brighter.solarCacheHit&&brighter.pointVisibilityReused&&!brighter.solidUploadBytes&&
+          centre(brighter)[0]>centre(first)[0]+.005f,"lamp intensity lost cached pane lighting");
+    view.pointLights[0].position[0]+=6.f;
+    const auto moved=renderer.render(scene,view);
+    check(!moved.solarCacheHit&&!moved.pointVisibilityReused&&centre(moved)[0]<centre(brighter)[0]&&
+          moved.depth==first.depth&&moved.objectIds==first.objectIds,"moved lamp left stale pane visibility");
+    view.pointLights[0].position[0]-=6.f;
+    setenv("VSGRAYSIM_REFERENCE_PANE_LIGHTS","1",1);
+    const auto reference=renderer.render(scene,view);
+    unsetenv("VSGRAYSIM_REFERENCE_PANE_LIGHTS");
+    check(!reference.glassVisibilityBytes&&std::abs(centre(reference)[0]-centre(brighter)[0])<.003f,
+          "pane cache differs from the direct per-ray path");
 }
 
 void offscreenReflection(NativeVoxelRenderer& renderer) {
@@ -1118,6 +1156,43 @@ void visibilityOwners(NativeVoxelRenderer& renderer,NativeVoxelView view) {
           "coplanar primitives in one draw selected the wrong surface");
 }
 
+void interactionPresentation(NativeVoxelView view) {
+    detail::InteractionResolution policy;
+    policy.completed(12.,false);
+    check(policy.choose(true)==100,"fast cameras lost native detail");
+    policy.applied(80);
+    policy.completed(45.,true);
+    check(policy.choose(true)==80,"isolated spike changed interaction resolution");
+    policy.completed(40.,true);
+    check(policy.choose(true)==67&&policy.choose(false)==100,"adaptive downshift or restore failed");
+    policy.applied(50);
+    for(int n=0;n<24;++n)policy.completed(12.,true);
+    check(policy.choose(true)==67,"sustained headroom did not improve sampling");
+    if(std::getenv("VSGRAYSIM_NATIVE_FIXED_RESOLUTION"))return;
+    constexpr VkExtent2D target{421,255};
+    NativeVoxelRenderer renderer(target,NativeVoxelRenderer::DisplayWorker{});
+    const auto scene=ground();
+    view.layer=NativeVoxelLayer::Combined;
+    check(renderer.trySetInteraction(view,true),"cannot select preview grid");
+    renderer.enqueue(scene,view,NativeVoxelReadback::MappedDisplay);
+    auto lease=renderer.displayCompletion();
+    check(!renderer.trySetInteraction(view,false),"resized in-flight attachments");
+    auto preview=renderer.collect();
+    check(preview.renderExtent.width==211&&preview.renderExtent.height==128&&preview.temporalResolved&&
+          preview.displayBytes().size()==421*255*4,"odd-sized GPU reconstruction failed");
+    check(lease.valid()&&lease.get().extent.width==421&&lease.get().extent.height==255,"mapped lease size");
+    for(size_t i=3;i<preview.displayBytes().size();i+=4)
+        check(preview.displayBytes()[i]==255,"preview contains uninitialized pixels");
+    renderer.selectView(1);
+    check(renderer.trySetInteraction(view,false),"cannot restore native grid");
+    auto native=renderer.render(scene,view);
+    check(native.renderExtent.width==421&&native.depth.size()==421*255&&native.motion.size()==421*255*4,
+          "inspection reused preview attachments");
+    renderer.selectView(0);
+    const auto exact=renderer.render(scene,view,NativeVoxelReadback::DisplayRgba8);
+    check(exact.renderExtent.height==255&&!exact.radianceHistoryBound,"stale history after viewport switch");
+}
+
 void temporalPresentation(NativeVoxelView view) {
     // Odd sizes expose unguarded history edges and differences in workgroup
     // rounding. The source is smaller, but every published pixel must exist.
@@ -1220,6 +1295,7 @@ int main() try {
     voxelAtlasShadow(*renderer,view);
     geometricTerminator(*renderer,view);
     absorption(*renderer,view);
+    paneLighting(*renderer,view);
     offscreenReflection(*renderer);
     solidEmission(*renderer);
     dielectricSpecularStrength(*renderer,view);
@@ -1234,6 +1310,7 @@ int main() try {
     rotatedCanopyWind(*renderer);
     visibilityOwners(*renderer,view);
     displayReadback(*renderer,view);
+    interactionPresentation(view);
     temporalPresentation(view);
     std::cout<<"Verified solid and clipped shadows, geometric light falloff, solid HDR emission, specular filtering, offscreen reflection, glass absorption, and bounded dirty radiance probes on "
         <<renderer->deviceName()<<'\n';

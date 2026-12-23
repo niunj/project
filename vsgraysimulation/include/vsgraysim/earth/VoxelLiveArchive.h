@@ -19,6 +19,8 @@ private:
 
 class VoxelLiveArchiveReader {
 public:
+    // Aggregate for a terrain plus its independently budgeted structure and vehicle components.
+    static constexpr uint64_t revisionBytes = 512ULL * 1024 * 1024;
     static constexpr const char* format = "voxel-live-geometry-v1";
     VoxelLiveArchiveReader();
     ~VoxelLiveArchiveReader();

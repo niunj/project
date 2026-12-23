@@ -13,9 +13,20 @@ float nativeWashMargin(vec3 p,float footprint,float vegetation,float exposure) {
     if(abs(h)>margin+1.25)return 0.;
     vec3 noise=nativeGroundDetail(p.xz,1.6,footprint);
     float swell=min(.48,voxelFrame.ocean.phases[2].w*.32);
+    // Same low-frequency swell and simulation phase as the water pass.
+    // Keep the high-water damp band while only the fresh wash advances.
+    float tide=0.;
+    for(uint i=0u;i<min(voxelFrame.ocean.spectral.x,6u);++i) {
+        vec4 wave=voxelFrame.ocean.spectrum[i];
+        float resolved=1.-smoothstep(.55,2.6,wave.y*footprint);
+        tide+=wave.x*resolved*cos(wave.y*dot(wave.zw,p.xz)+voxelFrame.ocean.phases[i].x);
+    }
     float reach=margin*(1.+noise.x*.55)+swell;
     float fade=smoothstep(0.,max(.5,voxelFrame.ocean.region.w),edge);
-    float wash=(1.-smoothstep(.04*reach,reach+footprint*.25,h))*smoothstep(-.65,-.08,h);
+    float band=max(.035,footprint*.55);
+    float damp=1.-smoothstep(.04*reach,reach+band,h);
+    float film=1.-smoothstep(-band,band+reach*.22,h-clamp(tide,-swell,swell));
+    float wash=mix(damp,film,.34)*smoothstep(-.65,-.08,h);
     return fade*wash*exposure*(1.-clamp(vegetation,0.,1.))*(1.-smoothstep(.5,2.,footprint));
 }
 void nativeWetShore(vec3 p,float footprint,float vegetation,float exposure,inout vec3 base,inout vec3 surface) {

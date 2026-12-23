@@ -1,0 +1,41 @@
+{
+  "format": "scene-deployment-v1",
+  "actions": [
+    {
+      "op": "add_target",
+      "id": "wing",
+      "model": "skywalker-x8",
+      "position": {
+        "local_m": [
+          -500,
+          110,
+          245
+        ]
+      }
+    },
+    {
+      "op": "attach_sensor",
+      "object": "wing",
+      "profile": "coastal-lfm-preview",
+      "name": "wing-radar"
+    },
+    {
+      "op": "add_target",
+      "id": "ship",
+      "model": "survey-vessel",
+      "position": {
+        "local_m": [
+          500,
+          0,
+          -535
+        ]
+      }
+    },
+    {
+      "op": "attach_sensor",
+      "object": "ship",
+      "profile": "coastal-phase-preview",
+      "name": "ship-radar"
+    }
+  ]
+}

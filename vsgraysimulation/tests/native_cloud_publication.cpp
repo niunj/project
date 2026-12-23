@@ -36,5 +36,16 @@ int main(){
     QFile latest(dir.filePath("cloud-session-7.bin"));
     if(!latest.open(QIODevice::ReadOnly) || QCryptographicHash::hash(latest.readAll(),QCryptographicHash::Sha256).toHex().toStdString()!=final.at("sha256"))
         throw std::runtime_error("asynchronous cloud hash mismatch");
+    const auto file=dir.filePath("resume.bin").toStdString();
+    field.advance({16,.32,std::nullopt});
+    auto saved=field.checkpoint(file);
+    LocalCloudField resumed({16,.32,std::nullopt},{{"wind_speed",5.},{"wind_az",90.}},dir.path().toStdString(),"resumed");
+    resumed.restore(file,saved,{16,.32,std::nullopt});
+    for(unsigned i=17;i<=27;++i){
+        field.advance({i,i*.02,std::nullopt});
+        resumed.advance({i,i*.02,std::nullopt});
+    }
+    for(auto key:{"revision","field_tick","wind_travel_east_north_m","sha256"})
+        if(field.publish().at(key)!=resumed.publish().at(key))throw std::runtime_error("cloud continuation diverged");
     std::cout<<live.dump()<<"\n";
 }

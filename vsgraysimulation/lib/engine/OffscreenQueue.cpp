@@ -1,5 +1,6 @@
 #include <vsgraysim/engine/OffscreenQueue.h>
 #include <algorithm>
+#include <vsgraysim/task_runtime/TaskExecutor.h>
 #include <stdexcept>
 
 namespace vsgraysim::engine {
@@ -19,6 +20,7 @@ void OffscreenQueue::ensureRenderer() {
 }
 
 earth::NativeEarthViewFrame OffscreenQueue::prepare(IViewService& session,earth::NativeEarthViewRequest request){
+    std::lock_guard lock(publicationMutex_);
     // A cut can require a different set of solids. Never replace the common
     // publication just because a single operator opened the section tool.
     request.publication=request.section?nullptr:&publication_;
@@ -27,6 +29,25 @@ earth::NativeEarthViewFrame OffscreenQueue::prepare(IViewService& session,earth:
         request.sharedTerrain=&preparedTerrain_;
     }
     return session.prepare(request);
+}
+
+struct OffscreenQueue::PreparationLane {
+    tasks::TaskExecutor<1> worker{{1,{1},{0}}};
+};
+
+std::future<earth::NativeEarthViewFrame> OffscreenQueue::prepareAsync(
+        IViewService& service,earth::NativeEarthViewRequest request) {
+    if(!request.snapshot||request.imagery||request.publication||request.sharedTerrain||request.terrainGroup)
+        throw std::invalid_argument("async preparation requires an owned snapshot without external bindings");
+    if(!preparation_)preparation_=std::make_shared<PreparationLane>();
+    std::packaged_task<earth::NativeEarthViewFrame()> task(
+        [this,&service,request=std::move(request)]() mutable {return prepare(service,std::move(request));});
+    auto result=task.get_future();
+    preparation_->worker.submit(0,[run=std::move(task),wake=wake_]() mutable {
+        run(); // publish the future, including any exception, before waking the owner
+        if(wake)wake();
+    });
+    return result;
 }
 
 std::shared_ptr<render::ExternalDisplayBuffer> OffscreenQueue::createExternalDisplay(){
@@ -43,7 +64,7 @@ void OffscreenQueue::submit(uint64_t slot,earth::NativeEarthViewFrame&& frame,bo
 void OffscreenQueue::stage(uint64_t slot,earth::NativeEarthViewFrame&& frame,bool cut,Delivery deliver,
                            std::shared_ptr<render::ExternalDisplayBuffer> surface,
                            earth::NativeEarthViewRequest request,std::function<void()> arm){
-    if(!surface||!request.snapshot||request.section||request.globeOnly||!frame.drawable||!deliver||!arm||busy(slot))
+    if(bool(surface)!=bool(arm)||!request.snapshot||request.section||request.globeOnly||!frame.drawable||!deliver||busy(slot))
         throw std::invalid_argument("invalid mirrored view candidate");
     flush();
     request.publication=nullptr;
@@ -52,12 +73,13 @@ void OffscreenQueue::stage(uint64_t slot,earth::NativeEarthViewFrame&& frame,boo
 
 bool OffscreenQueue::join(uint64_t slot,const earth::NativeEarthViewRequest& b,const Delivery& deliver,
                           const std::shared_ptr<render::ExternalDisplayBuffer>& surface,std::function<void()> arm){
-    if(!staged_||!surface||!deliver||!arm||busy(slot)||staged_->surface==surface)return false;
+    if(!staged_||!deliver||busy(slot)||bool(surface)!=bool(arm)||
+       bool(staged_->surface)!=bool(surface)||(surface&&staged_->surface==surface))return false;
     const auto& a=staged_->request;
     // One immutable publication, one authoritative tile demand and one
     // temporal history. The snapshot supplies the anchor and simulation time.
     if(a.snapshot!=b.snapshot||b.section||b.globeOnly||a.camera!=b.camera||
-       a.overlays!=b.overlays||a.voxelColumns!=b.voxelColumns||
+       a.navigating!=b.navigating||a.overlays!=b.overlays||a.voxelColumns!=b.voxelColumns||
        a.natureOverride!=b.natureOverride||a.waterAppearance!=b.waterAppearance||
        a.imagery!=b.imagery||a.imageryBudgetBytes!=b.imageryBudgetBytes||
        a.includeGlobalContext!=b.includeGlobalContext||a.simulationSeconds!=b.simulationSeconds)return false;
@@ -82,6 +104,12 @@ void OffscreenQueue::launch(Candidate job,std::optional<Candidate> peer){
     // only on divergence, without disturbing the other camera's history.
     const bool cut=job.cut||mirrored_.contains(slot);
     if(cut||full()||busy(slot))drain();
+    const auto& frame=job.input.frame;
+    const bool moving=frame.navigating;
+    if(!renderer_->trySetInteraction(frame.view,moving)){
+        drain();
+        if(!renderer_->trySetInteraction(frame.view,moving))throw std::logic_error("offscreen resize still busy");
+    }
     renderer_->selectView(slot);
     if(cut)renderer_->resetHistory();
     mirrored_.erase(slot);
@@ -90,8 +118,9 @@ void OffscreenQueue::launch(Candidate job,std::optional<Candidate> peer){
         auto send=std::move(job.input.deliver);
         job.input.deliver=[send=std::move(send),other=std::move(peer->input.deliver),surface=peer->surface]
             (earth::NativeEarthViewFrame& frame,render::NativeVoxelFrame&& result){
-            // Each session retains its own pick history and lease. An external
-            // frame contains metadata only, no mapped pixels or CPU images.
+            // Retain the mapped buffer through both synchronous mailbox copies.
+            // The two sessions still own independent hit tests and encoders.
+            result.sharedSceneOutput=true;
             auto replica=frame;
             auto stats=result;
             stats.externalDisplay=surface;
@@ -110,7 +139,7 @@ void OffscreenQueue::launch(Candidate job,std::optional<Candidate> peer){
     }
     if(peer)mirrored_.insert(peer->input.slot);
     if(job.arm)job.arm();
-    if(peer)peer->arm();
+    if(peer&&peer->arm)peer->arm();
     if(wake_)renderer_->notifyOnCompletion(wake_);
 }
 bool OffscreenQueue::busy(uint64_t slot) const {

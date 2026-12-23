@@ -16,7 +16,7 @@ struct Pressure {
 };
 struct Limits {
     Cost total;
-    std::array<unsigned,5> workers{4,3,3,4,3};
+    std::array<unsigned,5> workers{4,6,3,4,3};
     unsigned loadingWorlds=1;
     bool sharedNode=false;
 };

@@ -197,6 +197,14 @@ vec3 temporalBlend(ivec2 pixel,ivec2 size,vec3 current,float depth,uint objectId
     vec3 limitHi=min(upper,max(center,mean+1.50*deviation));
     vec3 prior=ycocg(history/weight);
     vec3 clamped=clamp(prior,limitLo,limitHi);
+    if(any(notEqual(grid,size))) {
+        // Clip toward the current sample as one colour, avoiding the
+        // hue shift of independent channel saturation on moving highlights.
+        vec3 offset=prior-center;
+        vec3 extent=mix(center-limitLo,limitHi-center,greaterThan(offset,vec3(0)));
+        vec3 ratio=(extent+1.e-6)/(abs(offset)+1.e-6);
+        clamped=center+offset*min(1.,min(ratio.x,min(ratio.y,ratio.z)));
+    }
 
     float pixelSpeed=length(velocity*vec2(size));
     // Luma alone misses chroma flicker: a glint that alternates between a
@@ -224,6 +232,14 @@ vec3 temporalBlend(ivec2 pixel,ivec2 size,vec3 current,float depth,uint objectId
     return max(vec3(0),mix(current,rgbFromYCoCg(clamped),blend));
 }
 
+// Four-tap interpolating cubic per axis. Disallow the negative lobes
+// across a disocclusion and bound the final result by the local footprint.
+vec4 reconstructionWeights(float t) {
+    float u=1.-t;
+    return vec4(-.5*t*u*u,1.-2.5*t*t+1.5*t*t*t,
+                .5*t+2.*t*t-1.5*t*t*t,-.5*u*t*t);
+}
+
 void main() {
     ivec2 dst=ivec2(gl_GlobalInvocationID.xy);
     ivec2 grid=imageSize(nextColor);
@@ -243,21 +259,26 @@ void main() {
         // bilinearly interpolated across foreground/background boundaries.
         ivec2 base=ivec2(floor(source));
         vec2 f=fract(source);
-        vec3 filtered=vec3(0);
-        float total=0.;
-        for(int j=0;j<2;++j)for(int i=0;i<2;++i) {
-            ivec2 q=clamp(base+ivec2(i,j),ivec2(0),size-1);
-            float w=(i==0?1.-f.x:f.x)*(j==0?1.-f.y:f.y);
+        vec4 wx=reconstructionWeights(f.x),wy=reconstructionWeights(f.y);
+        vec3 filtered=vec3(0),lo=current.rgb,hi=current.rgb;
+        float total=0.,support=0.;
+        for(int j=0;j<4;++j)for(int i=0;i<4;++i) {
+            ivec2 q=clamp(base+ivec2(i-1,j-1),ivec2(0),size-1);
             float z=texelFetch(currentDepth,q,0).r;
+            if(texelFetch(currentObject,q,0).r!=objectId||(z!=depth&&!matchesDepth(z,depth)))continue;
             vec3 c=texelFetch(currentColor,q,0).rgb;
             if(!finiteRadiance(c))continue;
-            if(texelFetch(currentObject,q,0).r!=objectId||(!(z==depth)&&!matchesDepth(z,depth)))w*=.35;
+            float w=wx[i]*wy[j];
+            if(i>=1&&i<=2&&j>=1&&j<=2) {
+                lo=min(lo,c);hi=max(hi,c);
+                support+=(i==1?1.-f.x:f.x)*(j==1?1.-f.y:f.y);
+            }
             filtered+=c*w;
             total+=w;
         }
         vec2 delta=vec2(pixel)-source;
-        confidence=exp(-4.*dot(delta,delta));
-        if(total>0.)current.rgb=mix(filtered/total,current.rgb,.40*confidence);
+        confidence=exp(-4.*dot(delta,delta))*support;
+        if(total>.2)current.rgb=mix(current.rgb,clamp(filtered/total,lo,hi),smoothstep(.25,.85,support));
     }
     current.rgb=temporalBlend(pixel,size,max(current.rgb,vec3(0)),depth,objectId,location,grid,confidence);
     imageStore(nextColor,dst,current);

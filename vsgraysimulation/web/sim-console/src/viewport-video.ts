@@ -36,13 +36,17 @@ export class ViewportVideo {
     if(this.decoder.state!=='closed')this.decoder.close();
   }
 
-  decode(data:ArrayBuffer):Promise<VideoFrame> {
+  decode(data:ArrayBuffer|Uint8Array<ArrayBuffer>):Promise<VideoFrame> {
     if(this.pending || this.decoder.state!=='configured')throw new Error('视频解码器不可用');
     return new Promise((resolve,reject)=>{
       const timer=window.setTimeout(()=>this.dispose(new Error('视频解码超时')),2000);
       this.pending={resolve,reject,timer};
       try {
-        this.decoder.decode(new EncodedVideoChunk({type:'key',timestamp:++this.timestamp*33333,data}));
+        // Each access unit owns its buffer. No other frames or pick metadata
+        // reference it once the transport has parsed the headers.
+        const buffer=data instanceof ArrayBuffer?data:data.buffer;
+        const init:EncodedVideoChunkInit & {transfer:ArrayBuffer[]}={type:'key',timestamp:++this.timestamp*33333,data,transfer:[buffer]};
+        this.decoder.decode(new EncodedVideoChunk(init));
       } catch(error) {this.dispose(error as Error);}
     });
   }

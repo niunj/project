@@ -1,3 +1,4 @@
+#include "VoxelVisualRegion.h"
 #include <vsgraysim/engine/Resources.h>
 #include <vsgraysim/asset_runtime/Budget.h>
 #include <vsgraysim/asset_runtime/File.h>
@@ -249,6 +250,9 @@ void synchronizePoseTracks(VoxelSceneSnapshot& scene,tasks::InstanceTasks* execu
     });
     for(size_t i=0;i<tracks.size();++i)commit(*tracks[i],samples[i]);
 }
+bool staticStructure(const VoxelSceneObject& o) {
+    return o.role=="structure" && o.body.motion=="static" && !o.earth;
+}
 void budgets(VoxelSceneSnapshot& scene) {
     asset::SceneBudget::count(scene.objects);
     for(const auto& [id,object]:scene.objects)
@@ -264,7 +268,7 @@ void budgets(VoxelSceneSnapshot& scene) {
     }
     synchronizePoseTracks(scene);
     synchronizeVoxelRotorPoses(scene);
-    size_t cells=0,vertices=0,earthBytes=0,modelBytes=0;
+    size_t cells=0,vertices=0,earthBytes=0,modelBytes=0,structureBytes=0,structureVertices=0;
     std::set<const VoxelEarthPatch*> patches;
     std::set<const EarthSurfaceSnapshot*> imagerySurfaces;
     for(auto& [id,o]:scene.objects) {
@@ -272,13 +276,19 @@ void budgets(VoxelSceneSnapshot& scene) {
         const auto& surface=o.surface();
         cells+=o.volume->cellCount();vertices+=surface.vertices().size();
         // Instances of the same immutable surface share its CPU imagery.
+        // Static structures in a detailed region and the deployed vehicles have
+        // separate budgets. Their physical cells still share a single hard cap.
+        const bool structure=staticStructure(o);
+        if(structure)structureVertices+=surface.vertices().size();
         if(imagerySurfaces.insert(&surface).second)
-            (o.earth ? earthBytes : modelBytes)+=surface.imagery_rgba.size();
-        if(modelBytes>128ULL*1024*1024)throw std::invalid_argument("voxel scene exceeds 128 MiB model imagery budget");
+            (o.earth ? earthBytes : structure ? structureBytes : modelBytes)+=surface.imagery_rgba.size();
+        if(modelBytes>128ULL*1024*1024 || structureBytes>128ULL*1024*1024)
+            throw std::invalid_argument("voxel scene exceeds 128 MiB model or structure imagery budget at "+id+
+                " ("+std::to_string(modelBytes)+", "+std::to_string(structureBytes)+" bytes)");
         if(o.earth&&patches.insert(o.earth.get()).second)earthBytes+=o.earth->residentBytes();
         if(earthBytes>128ULL*1024*1024)throw std::invalid_argument("voxel scene exceeds 128 MiB Earth height/imagery budget");
         if(!o.collision)o.collision=std::make_shared<VoxelTerrainPhysics>(o.volume);
-        if(cells>maxSceneCells||vertices>maxSceneVertices)throw std::invalid_argument(
+        if(cells>maxSceneCells||vertices-structureVertices>maxSceneVertices||structureVertices>maxSceneVertices)throw std::invalid_argument(
             "voxel scene exceeds cell/mesh budget at "+id+": "+std::to_string(cells)+
             " cells, "+std::to_string(vertices)+" surface vertices");
         if(o.motionOriginTick>scene.tick)throw std::invalid_argument("motion epoch is in the future");
@@ -493,6 +503,7 @@ VoxelSceneObject object(const json& j,const fs::path& directory,Cache& cache,uin
         out.provenance.erase("foliage_wind");
         out.provenance.erase("visual_voxel_subdivision");
         out.provenance.erase("visual_detail_region");
+        out.provenance.erase("visual_detail_regions");
         out.provenance.erase("native_voxel_surface");
         out.provenance.erase("visual_surface_texels");
         out.provenance.erase("visual_surface_fine_texels");
@@ -547,18 +558,11 @@ VoxelSceneObject object(const json& j,const fs::path& directory,Cache& cache,uin
             throw std::invalid_argument("visual voxel subdivision requires a supported source-clipped grid and a factor of 1, 2, 4 or 8");
         out.provenance["visual_voxel_subdivision"]=subdivision;
     }
-    if(visualMetadata.contains("visual_detail_region")) {
-        const auto& region=visualMetadata.at("visual_detail_region");
-        const auto lower=triple(region.at("min_m"),"detail minimum");
-        const auto upper=triple(region.at("max_m"),"detail maximum");
-        const auto base=out.provenance.value("visual_voxel_subdivision",1u);
-        const auto factor=uint32_t(integer(region.at("subdivision"),
-            detail::maximumVisualVoxelSubdivision,"detail subdivision"));
-        if(base<2||factor<=base||!detail::validVisualVoxelSubdivision(factor)||
-           !detail::supportsVisualVoxelSubdivision(out.volume->dimensions(),factor)||
-           !glm::all(glm::lessThan(lower,upper)))
-            throw std::invalid_argument("visual_detail_region requires ordered bounds and a finer supported display grid");
-        out.provenance["visual_detail_region"]=region;
+    if(visualMetadata.contains("visual_detail_region")||visualMetadata.contains("visual_detail_regions")) {
+        detail::visualRegions(visualMetadata,out.volume->dimensions(),out.volume->gridOrigin(),
+            out.volume->resolution_m,out.provenance.value("visual_voxel_subdivision",1u));
+        const auto key=visualMetadata.contains("visual_detail_regions")?"visual_detail_regions":"visual_detail_region";
+        out.provenance[key]=visualMetadata.at(key);
     }
     if(visualMetadata.contains("foliage_wind")) {
         const auto& wind=visualMetadata.at("foliage_wind");
@@ -801,9 +805,13 @@ VoxelScene::Preparation VoxelScene::prepareFileAsync(const std::string& path,uns
     result.document=std::async(std::launch::async,[absolute,timeoutMs,cancellation]{return isolatedAsset({{"kind","scene"},{"path",absolute}},std::string(),timeoutMs,cancellation);});return result;
 }
 std::unique_ptr<VoxelScene> VoxelScene::open(const std::string& path) {
-    if(fs::file_size(path)>256ULL*1024*1024)throw std::invalid_argument("voxel document exceeds 256 MiB");
+    const auto bytes=fs::file_size(path);
+    if(bytes>VoxelLiveArchiveReader::revisionBytes)throw std::invalid_argument("voxel document exceeds revision budget");
     std::ifstream input(path);if(!input)throw std::runtime_error("cannot open voxel scene: "+path);
-    json document;input>>document;if(document.value("format",std::string())==VoxelScenePackage::format)document=VoxelScenePackage::checkpoint(path);return load(document,fs::absolute(path).string());
+    json document;input>>document;
+    if(bytes>256ULL*1024*1024&&document.value("format",std::string())!="voxel-scene-checkpoint-v1")
+        throw std::invalid_argument("voxel document exceeds 256 MiB");
+    if(document.value("format",std::string())==VoxelScenePackage::format)document=VoxelScenePackage::checkpoint(path);return load(document,fs::absolute(path).string());
 }
 struct VoxelScene::LiveGeometry {
     EarthPatches patches;
@@ -1140,7 +1148,9 @@ void VoxelScene::edit(const json& commands,uint64_t revision,VoxelSceneSnapshotP
     }
     for(const auto& queued:impl_->pending)if(!next->objects.count(queued.value.at("object").get<std::string>()))
         throw std::invalid_argument("cancel pending events before deleting their object");
-    voxel::advance(*next,false,topology);next->contacts.clear();
+    voxel::advance(*next,false,topology);
+    // A same-tick weather publication does not invalidate physical contacts.
+    if(prepared||commands.size()!=1||commands.front().at("kind")!="environment")next->contacts.clear();
     // Retain only assets used by the published scene; repeated imports/deletes
     // must not retain every historical volume for the lifetime of the editor.
     std::set<const VoxelTerrain*> used;for(const auto& [id,o]:next->objects)used.insert(o.volume.get());
@@ -1236,13 +1246,17 @@ VoxelScene::Advance VoxelScene::advanceTo(double seconds,uint32_t budget,tasks::
         }
         std::optional<std::chrono::steady_clock::time_point> crushBegin;
         if(!impl_->dynamics.impacts.empty()){
-            size_t cells=0,vertices=0;
-            for(const auto& [id,o]:next->objects){cells+=o.volume->cellCount();vertices+=o.surface().vertices().size();}
+            size_t cells=0,meshCounts[2]={};
+            for(const auto& [id,o]:next->objects){
+                cells+=o.volume->cellCount();
+                meshCounts[staticStructure(o)]+=o.surface().vertices().size();
+            }
             for(const auto& [id,impact]:impl_->dynamics.impacts){
                 if(impact.impulse<=0.)continue;
                 auto& o=next->objects.at(id);
                 if(o.volume!=snapshot()->objects.at(id).volume)continue;
                 if(!crushBegin)crushBegin=std::chrono::steady_clock::now();
+                auto& vertices=meshCounts[staticStructure(o)];
                 const auto beforeCells=o.volume->cellCount(),beforeVertices=o.surface().vertices().size();
                 if(cells>maxSceneCells||vertices>maxSceneVertices)continue;
                 if(crushVoxelObject(o,next->tick,next->fixedStep,impact,maxSceneCells-cells+beforeCells,
@@ -1352,7 +1366,7 @@ json encodeVoxelSceneSnapshot(VoxelSceneSnapshotPtr current) {
     return encodeVoxelCheckpoint(std::move(current),false);
 }
 namespace {
-constexpr uint64_t liveRevisionBudget = 256ULL * 1024 * 1024;
+constexpr uint64_t liveRevisionBudget = VoxelLiveArchiveReader::revisionBytes;
 constexpr uint64_t liveHistoryBudget = 2 * liveRevisionBudget;
 
 void removeLiveFile(const fs::path& path) {
@@ -1361,7 +1375,7 @@ void removeLiveFile(const fs::path& path) {
 }
 uint64_t writeLiveFile(const fs::path& path,const json& value) {
     const auto data=value.dump();
-    if(data.size()>liveRevisionBudget)throw std::runtime_error("live voxel geometry exceeds document budget");
+    if(data.size()>256ULL*1024*1024)throw std::runtime_error("live voxel geometry exceeds document budget");
     auto temporary=path;
     temporary += ".pending";
     try {
@@ -1453,6 +1467,19 @@ std::string VoxelLiveArchiveWriter::publish(VoxelSceneSnapshotPtr snapshot) {
             earthRefs[patch]=key;
         }
         auto item=encodedObject(object,patch);
+        // Optional broad phase for immutable, independently pageable objects.
+        // Include both the occupied grid and any overhanging reconstructed skin.
+        if(snapshot->ocean && object.body.motion=="static" && object.parentId.empty() &&
+           !object.poseTrack && !object.rotor && (object.role=="structure"||object.role=="terrain")) {
+            auto low=object.volume->gridOrigin();
+            const auto n=object.volume->dimensions();
+            auto high=low+glm::dvec3(n[0],n[1],n[2])*object.volume->resolution_m;
+            for(const auto& point:object.surface().vertices()) {
+                low=glm::min(low,point);
+                high=glm::max(high,point);
+            }
+            item["query_extent"]={low.x,low.y,low.z,high.x,high.y,high.z};
+        }
         item["volume_ref"]=writer.store(revision,object.volume,[&]{return object.volume->encodeVolume(false);});
         if(const auto appearance=object.volume->appearance())
             item["appearance_ref"]=writer.store(revision,appearance,[&]{return encodeVoxelSurfaceAppearance(*appearance);});
@@ -1564,8 +1591,8 @@ void VoxelScene::saveCheckpoint(const std::string& filename) const {
     const auto temporary=destination.string()+".tmp-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+"-"+std::to_string(nonce++);
     try {
         // Whitespace can multiply a detailed model atlas/corner checkpoint size.
-        // Compact JSON preserves every value and the existing document budget.
-        const auto bytes=document.dump();if(bytes.size()+1>256ULL*1024*1024)throw std::runtime_error("voxel checkpoint exceeds 256 MiB document budget");
+        // A self-contained checkpoint holds the entire live revision.
+        const auto bytes=document.dump();if(bytes.size()+1>VoxelLiveArchiveReader::revisionBytes)throw std::runtime_error("voxel checkpoint exceeds revision budget");
         {std::ofstream out(temporary,std::ios::binary|std::ios::trunc);if(!out)throw std::runtime_error("cannot create checkpoint temporary file");out<<bytes<<'\n';out.flush();if(!out)throw std::runtime_error("checkpoint write failed");out.close();if(!out)throw std::runtime_error("checkpoint close failed");}
         fs::rename(temporary,destination);
     } catch(...) {std::error_code error;fs::remove(temporary,error);throw;}

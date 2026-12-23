@@ -37,7 +37,10 @@ struct PackedTexture {
 };
 
 void packSensorTextures(std::map<TextureKey,PackedTexture>& textures, uint32_t width, uint32_t height,
-                        rockyenv::sensor::SensorTextures& output) {
+                        rockyenv::sensor::SensorTextures& output,bool coastal) {
+    // Large textured ships and aircraft share the same layer dimensions
+    // with the chart. Search for a compact layout before committing pages.
+    const auto budget=coastal?2*sensorImageBudget:sensorImageBudget;
     struct Shelf { uint32_t y, used, height; };
     struct Page { std::vector<Shelf> shelves; uint32_t used=0; };
     std::vector<PackedTexture*> sorted;
@@ -59,7 +62,7 @@ void packSensorTextures(std::map<TextureKey,PackedTexture>& textures, uint32_t w
             };
             const size_t index=std::distance(pages.begin(),std::find_if(pages.begin(),pages.end(),pageFor));
             if(index==pages.size()) {
-                if((pages.size()+1)*layerBytes>sensorImageBudget) return 0;
+                if((pages.size()+1)*layerBytes>budget) return 0;
                 pages.emplace_back();
             }
             auto& page=pages[index];
@@ -77,11 +80,11 @@ void packSensorTextures(std::map<TextureKey,PackedTexture>& textures, uint32_t w
         return pages.size();
     };
     auto layers=layout(width,height);
-    if(!layers) {
+    if(!layers || uint64_t(width)*height*4*layers>sensorImageBudget) {
         // A large body atlas plus several small part atlases can leave almost
         // empty equal-size layers. Try wider/taller pages within the same budget.
         uint32_t bestWidth=width,bestHeight=height;
-        uint64_t bestBytes=sensorImageBudget+1;
+        uint64_t bestBytes=budget+1;
         for(uint32_t scaleX:{4,5,6,7,8}) for(uint32_t scaleY:{4,5,6,7,8}) {
             const auto w=std::min(8192u,(width*scaleX+3)/4);
             const auto h=std::min(8192u,(height*scaleY+3)/4);
@@ -98,7 +101,8 @@ void packSensorTextures(std::map<TextureKey,PackedTexture>& textures, uint32_t w
         height=bestHeight;
         layers=layout(width,height);
     }
-    if(!layers)throw std::runtime_error("packed voxel scene exceeds 128 MiB sensor imagery budget");
+    if(!layers)throw std::runtime_error("packed voxel scene exceeds "+std::to_string(budget>>20)+
+        " MiB sensor imagery budget ("+std::to_string(width)+"x"+std::to_string(height)+", "+std::to_string(sorted.size())+" charts)");
     std::vector<std::shared_ptr<rockyenv::sensor::SensorTexture>> images;
     for(size_t i=0;i<layers;++i) {
         auto page=std::make_shared<rockyenv::sensor::SensorTexture>(width,height);
@@ -176,7 +180,7 @@ VoxelSceneSensorData makeVoxelSceneSensorData(VoxelSceneSnapshotPtr snapshot,boo
         packedTextures.try_emplace(textureKey(o),PackedTexture{&surface,{color[0].get<float>(),color[1].get<float>(),color[2].get<float>(),0.f}});
     }
     const bool usePacking=size_t(width)*height*4*(packedTextures.size()+flatColors)>sensorImageBudget;
-    if(usePacking)packSensorTextures(packedTextures,width+2,height+2,result.textures);
+    if(usePacking)packSensorTextures(packedTextures,width+2,height+2,result.textures,bool(result.snapshot->ocean));
     for(const auto& [id,o]:result.snapshot->objects) {
         auto convert=[&](const nlohmann::json& m){
             rockyenv::sensor::RadarMaterial material;

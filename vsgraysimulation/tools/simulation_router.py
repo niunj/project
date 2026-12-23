@@ -1,4 +1,4 @@
-"""Loopback gateway for account-pinned services, including SSH forwarded peers."""
+"""Loopback gateway with pinned sessions and opt-in multi-node identities."""
 import argparse
 import asyncio
 import hashlib
@@ -14,18 +14,24 @@ LOGIN = API + 'sessions'
 
 
 def load_nodes(config):
-    nodes, owners, users = {}, {}, set()
-    for name, spec in json.loads(config.read_text())['nodes'].items():
+    data = json.loads(config.read_text())
+    shared = data.get('shared_accounts') is True
+    nodes, owners, users = {}, {}, {}
+    for name, spec in data['nodes'].items():
+        if not re.fullmatch('[A-Za-z0-9_-]{1,64}', name):
+            raise ValueError('Invalid routing name')
         port = spec['port']
         if type(port) is not int or not 1 <= port <= 65535 or port in nodes:
             raise ValueError('A different local port is required for each compute node')
         nodes[port] = (name, spec.get('native_ipc') is True)
         for account, digest in json.loads((config.parent / spec['accounts_file']).read_text()).items():
-            if (not re.fullmatch('[a-z0-9][a-z0-9_-]{0,47}', account) or account in users
-                    or not re.fullmatch('[0-9a-f]{64}', digest) or digest in owners):
+            if (not re.fullmatch('[a-z0-9][a-z0-9_-]{0,47}', account)
+                    or not re.fullmatch('[0-9a-f]{64}', digest)
+                    or (account in users and (not shared or users[account] != digest))
+                    or (digest in owners and owners[digest][0] != account)):
                 raise ValueError('Invalid or duplicate account mapping')
-            owners[digest] = (account, port)
-            users.add(account)
+            users[account] = digest
+            owners.setdefault(digest, (account, {}))[1][name] = port
     if not nodes or not owners:
         raise ValueError('No assigned accounts')
     return nodes, owners
@@ -68,9 +74,14 @@ def create_app(config):
             digest = hashlib.sha256(auth[7:].encode()).hexdigest()
             if not auth.startswith('Bearer ') or digest not in owners:
                 return error(401,'account_required','请输入有效的仿真访问令牌')
-            account, port = owners[digest]
+            account, allowed = owners[digest]
+            requested = request.headers.get('X-World-Node')
+            if requested and requested not in allowed:
+                return error(403,'node_forbidden','当前账号无权连接该节点')
             headers['Authorization'] = auth
-            ports = [port]
+            # Only initial discovery can pick another host. A bound session or
+            # an explicitly addressed world is never redirected on failure.
+            ports = [allowed[requested]] if requested else list(allowed.values())
         elif client in sessions:
             port = sessions[client][0]
             sessions[client] = (port, now+60)
@@ -101,8 +112,10 @@ def create_app(config):
                         info = json.loads(data)
                         if info.get('account') != account:
                             return error(502,'node_account','计算节点账号配置不一致')
+                        if len(allowed)>1 and info.get('node') != name:
+                            return error(502,'node_identity','场景节点标识不一致')
                         sessions[info['client_id']] = (port, time.monotonic()+60)
-                        return web.json_response(dict(info, remote=not native, node=name),status=201,
+                        return web.json_response(dict(info, remote=not native, node=name, lobby_nodes=list(allowed)),status=201,
                                                  headers={'Cache-Control':'no-store'})
                     if res.status == 401 or (method == 'DELETE' and path == LOGIN+'/'+client):
                         sessions.pop(client, None)

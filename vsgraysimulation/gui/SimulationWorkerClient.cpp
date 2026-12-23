@@ -111,8 +111,9 @@ void SimulationWorkerClient::poll(){
     }
 }
 
-void SimulationWorkerClient::connectEquipmentControls(const QUrl& endpoint,const QString& run,const QString& generation) {
-    equipmentStation_=true;
+void SimulationWorkerClient::connectEquipmentControls(const QUrl& endpoint,const QString& run,const QString& generation,uint32_t id) {
+    if(!id)return;
+    equipmentStation_=id;
     connectPlatformControls(endpoint,run,generation);
 }
 
@@ -134,6 +135,17 @@ void SimulationWorkerClient::connectPlatformControls(const QUrl& endpoint, const
     connectService(endpoint, run);
 }
 
+void SimulationWorkerClient::connectDirector(const QUrl& url,const QString& run,const QString& node) {
+    director_=true;
+    directorNode_=node;
+    connectService(url,run);
+}
+
+void SimulationWorkerClient::setWeather(const std::string& revision,const Json& args) {
+    sendServiceCommand(runPath("/commands"),"run_control",0,{{"command","set_weather"},
+        {"expected_weather_revision",revision},{"arguments",args}});
+}
+
 void SimulationWorkerClient::connectService(const QUrl& endpoint, const QString& run) {
     network_.setProxy(QNetworkProxy::NoProxy);
     serviceUrl_ = endpoint;
@@ -153,11 +165,12 @@ void SimulationWorkerClient::request(const QByteArray& method, const QString& pa
     url.setPath("/api/v1" + path);
     QNetworkRequest request(url);
     ::vsgraysim::gui::authorizeServiceSession(request);
+    if(path=="/sessions"&&!directorNode_.isEmpty())request.setRawHeader("X-World-Node",directorNode_.toUtf8());
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     request.setTransferTimeout(3500);
     request.setRawHeader("X-Client-Id", serviceClient_.toUtf8());
     if (!lease.isEmpty()) request.setRawHeader("X-Lease-Id", lease.toUtf8());
-    if (method == "POST") {
+    if (method == "POST" || method=="PUT") {
         request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
         request.setRawHeader("Idempotency-Key", QUuid::createUuid().toByteArray(QUuid::WithoutBraces));
     }
@@ -210,7 +223,7 @@ void SimulationWorkerClient::releaseClock() {
         serviceLeases_.clear();
         return;
     }
-    if (status_.value("account", std::string{}).empty()) return;
+    if (!director_ && status_.value("account", std::string{}).empty()) return;
     const auto it = serviceLeases_.find({"run_control", 0});
     if (it == serviceLeases_.end()) return;
     const auto lease = it->second;
@@ -263,7 +276,10 @@ void SimulationWorkerClient::pollService() {
     servicePolled_ = now;
     if (serviceClient_.isEmpty()) {
         serviceReading_ = true;
-        request("POST", "/sessions", {{"client_kind","qt"}}, [this](Json reply, bool ok) {
+        Json config={{"client_kind","qt"}};
+        if(equipmentStation_)config["instrument"]={{"run_id",serviceRun_.toStdString()},
+            {"generation_id",pinnedGeneration_.toStdString()},{"equipment_id",equipmentStation_}};
+        request("POST", "/sessions", std::move(config), [this](Json reply, bool ok) {
             serviceReading_ = false;
             if (ok) serviceClient_ = QString::fromStdString(reply.at("client_id").get<std::string>());
             else if (serviceNotice) serviceNotice(QString::fromStdString(reply.value("message", "连接失败")));
@@ -281,7 +297,7 @@ void SimulationWorkerClient::pollService() {
     }
 
     serviceReading_ = true;
-    request("GET", runPath(pinnedGeneration_.isEmpty() ? "/native-preview" : equipmentStation_ ? "/equipment" : "/platforms"), nullptr, [this](Json reply, bool ok) {
+    request("GET", runPath(director_?"/director":pinnedGeneration_.isEmpty() ? "/native-preview" : equipmentStation_ ? "/equipment" : "/platforms"), nullptr, [this](Json reply, bool ok) {
         serviceReading_ = false;
         if (!ok) {
             status_ = {{"state","fault"},{"error",reply.value("message", "连接中断")},{"initialized",false}};
@@ -296,6 +312,7 @@ void SimulationWorkerClient::pollService() {
             return;
         }
         if (generation != serviceGeneration_) {
+            serviceJob_.clear();
             serviceGeneration_ = generation;
             serviceLeases_.clear();
         }
@@ -304,6 +321,10 @@ void SimulationWorkerClient::pollService() {
                 return item.first.first=="platform_control" &&
                     !reply.at("prescribed_controls").contains(std::to_string(item.first.second));
             });
+        }
+        if(director_){
+            reply["tick"]=std::stoull(reply.at("clock").at("tick").get<std::string>());
+            reply["running"]=reply.at("state")=="running";
         }
         status_ = std::move(reply);
         if (changed) changed(status_);

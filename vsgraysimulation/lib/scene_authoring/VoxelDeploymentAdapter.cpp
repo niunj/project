@@ -1,3 +1,4 @@
+#include "CatalogAdditions.h"
 #include <vsgraysim/engine/World.h>
 #include <simcore/NativeGeodesy.h>
 #include "VoxelDeploymentAdapter.h"
@@ -119,6 +120,7 @@ Adapter::Adapter(const std::filesystem::path& catalog) {
     std::ifstream input(catalog);
     if(!input) throw std::runtime_error("cannot open deployment catalog: "+catalog.string());
     input>>catalog_;
+    scene_deployment::extendCoast(catalog_,catalog);
     if(catalog_.at("format")!="voxel-deployment-catalog-v1") throw std::invalid_argument("unsupported deployment catalog");
     root_=std::filesystem::absolute(catalog).parent_path().parent_path().parent_path();
 }
@@ -250,6 +252,12 @@ Edit Adapter::stage(const Json& input,VoxelSceneSnapshotPtr scene,const Json& to
                 sensor["id"]=sensorId;
                 sensor["name"]=action.value("name",profile.at("label").get<std::string>());
                 sensor["platform_id"]=platform->at("id");
+                if(sensor.value("model_id","")=="single-beam-depth-sounder"){
+                    equipment["depth_sounders"].push_back(std::move(sensor));
+                    equipment["visual_only"]=false;
+                    equipmentChanged=true;
+                    continue;
+                }
                 sensor["platform_name"]=platform->at("name");
                 sensor["platform_kind"]=platform->at("kind");
                 auto& aperture=sensor["aperture"];
@@ -316,8 +324,25 @@ void Adapter::applyInWorker(VoxelScene& runtime, Json& topic, const Json& plan, 
     auto edit = stage(plan,runtime.snapshot(),topic,topicPath);
     VoxelSceneSnapshotPtr prepared;
     if (!edit.imports.at("objects").empty()) {
-        auto preparation = VoxelScene::prepareImportAsync(edit.imports);
-        prepared = preparation.snapshot.get();
+        // Respect the isolated importer request budget. Commit only after
+        // every independent root model in the same local chart is ready.
+        auto batch=edit.imports;
+        batch["objects"]=Json::array();
+        std::shared_ptr<VoxelSceneSnapshot> combined;
+        auto flush=[&]{
+            auto preparation=VoxelScene::prepareImportAsync(batch);
+            const auto part=preparation.snapshot.get();
+            if(!combined)combined=std::make_shared<VoxelSceneSnapshot>(*part);
+            else for(const auto& [id,obj]:part->objects)
+                if(!combined->objects.emplace(id,obj).second)throw std::logic_error("duplicate staged object");
+            batch["objects"].clear();
+        };
+        for(const auto& object:edit.imports.at("objects")){
+            if(!batch.at("objects").empty()&&batch.dump().size()+object.dump().size()+1>12000)flush();
+            batch["objects"].push_back(object);
+        }
+        flush();
+        prepared=std::move(combined);
     }
     commit(runtime,topic,edit,std::move(prepared));
 }

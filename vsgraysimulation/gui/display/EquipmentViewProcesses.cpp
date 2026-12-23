@@ -25,7 +25,15 @@ EquipmentViewProcesses::~EquipmentViewProcesses(){
 }
 bool EquipmentViewProcesses::open(const EquipmentInfo& equipment,const std::string& scene){
     if(!directory_.isValid()||scene.empty())return false;
-    auto it=views_.find(equipment.equipment_id);if(it!=views_.end()&&it->second.process->running()){it->second.process->send("raise\n");return true;}
+    auto it=views_.find(equipment.equipment_id);
+    if(it!=views_.end()&&it->second.process->running()){
+        if(it->second.scene!=scene||it->second.equipment.platform_id!=equipment.platform_id){
+            close(equipment.equipment_id);
+            return false;
+        }
+        it->second.process->send("raise\n");
+        return true;
+    }
     if(it==views_.end()&&views_.size()>=24)return false;
     auto& view=views_[equipment.equipment_id];if(!view.path.isEmpty())QFile::remove(view.path);
     view.process=std::make_shared<process::Child>();view.equipment=equipment;view.scene=scene;view.report=nlohmann::json::object();
@@ -37,6 +45,10 @@ bool EquipmentViewProcesses::open(const EquipmentInfo& equipment,const std::stri
     const auto* app=QCoreApplication::instance();
     const auto run=app->property("displayServiceRun").toString();
     if(!run.isEmpty())args<<"--service-run="+run<<"--service-url="+app->property("displayServiceUrl").toString();
+#ifdef VSGRAYSIM_FORMAL_VALIDATION
+    if(qEnvironmentVariableIsSet("VSGRAYSIM_WORKER_PROBE")&&app->arguments().contains("--test-platform-controls=1"))
+        args<<"--test-equipment-controls=1";
+#endif
     return launch(*view.process,args,{0,128,0});
 }
 void EquipmentViewProcesses::close(uint32_t id,bool force){auto it=views_.find(id);if(it==views_.end())return;if(force)it->second.process->kill();else {it->second.process->send("quit\n");it->second.process->closeInput();}}

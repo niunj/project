@@ -17,7 +17,13 @@ struct GpuSensorSpec {
     bool echo_only=false; // SAR acquisition: raw echo, no fabricated focused image
     ProductStage output=ProductStage::Image;
 };
-struct GpuAperture { glm::dvec3 position{},forward{0,0,-1},up{0,1,0}; };
+struct PulseWeather {
+    float startM=0,endM=0,dbKm=0,rmsAtOneM=0,phase=0;
+};
+struct GpuAperture {
+    glm::dvec3 position{},forward{0,0,-1},up{0,1,0};
+    PulseWeather precipitation{};
+};
 struct GpuMeasurementProduct {
     uint32_t sensor_id=0,width=0,height=0;
     uint64_t frame_id=0;
@@ -56,13 +62,24 @@ public:
         const std::vector<RadarMaterial>&,const SensorTextures*)>;
     TexturedSceneBuilder captureTexturedSceneBuilder(bool reuse=true,std::function<bool(uint32_t)> demand={}) const;
     uint64_t rejectedSceneWindows()const{return rejected_scene_windows_;}
-    void swap(GpuSensorRuntime& other) noexcept { impl_.swap(other.impl_); }
+    void swap(GpuSensorRuntime& other) noexcept;
     void replaceScene(const std::vector<SceneInstance>&,const std::vector<RadarMaterial>&,
                       const SensorTextures* textures=nullptr);
     void advanceTo(double time,const Truth&,const Environment&,const Sink&,
                    const std::function<bool(uint32_t)>& enabled={}, double sceneValidFrom=0);
     const std::string& deviceName() const;
     bool hardwareRayTracing() const;
+    // Single-receiver graphs only. Zero means automatic. Profiling is opt-in.
+    // maxQueues is capped by available queues. Set strips explicitly to
+    // override whole-image hardware ray tracing. A sink may swap a previous
+    // RGBA vector back into the product, or keep the delivered result.
+    struct TaskPolicy {uint32_t strips=0, maxQueues=0; bool profile=false;};
+    struct TaskSample {
+        uint32_t strips{},queues{},submissions{};
+        double refitMs{},traceJoinMs{},resolveMs{},transferMs{},submitMs{},hostCopyMs{};
+    };
+    void setTaskPolicy(TaskPolicy);
+    std::optional<TaskSample> lastTaskSample() const;
     struct SceneBuildStatistics {
         SceneResourceStats resources;
         double resourcesMs=0,accelerationSubmitMs=0,graphsMs=0;
@@ -74,6 +91,8 @@ public:
         uint64_t stationaryCpis=0,dynamicCpis=0,multiEquipmentBatches=0;
         uint32_t maxBatchSize=0,lastProducts=0;
         bool batching=true;
+        uint64_t graphTasks=0,queueSubmissions=0,traceStrips=0,sharedRefits=0;
+        uint32_t peakQueues=0;
     };
     const Statistics& statistics()const{return statistics_;}
 private:

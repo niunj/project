@@ -403,7 +403,9 @@ void writeCapture(const std::filesystem::path& directory,NativeVoxelFrame& frame
         <<"\nsolid-pool-bytes "<<frame.solidPoolBytes<<"\nsolid-pool-peak-bytes "<<frame.solidPoolPeakBytes
         <<"\nsolid-working-set-bytes "<<frame.solidWorkingSetBytes<<"\nsolid-page-budget-bytes "<<frame.solidPageBudgetBytes
         <<"\nsolid-hit-buffer-bytes "<<frame.solidHitBufferBytes<<"\nsolid-pool-copy-bytes "<<frame.solidPoolCopyBytes
-        <<"\npoint-visibility-bytes "<<frame.pointVisibilityBytes<<"\npoint-visibility-reused "<<frame.pointVisibilityReused
+        <<"\nglass-tiles-submitted "<<frame.glassTilesSubmitted<<"\nvisible-material-groups "<<frame.visibleMaterialGroups
+        <<"\nreceiver-history-bytes "<<frame.receiverHistoryBytes<<"\nreceiver-history-eligible "<<frame.receiverHistoryEligible
+        <<"\nglass-visibility-bytes "<<frame.glassVisibilityBytes<<"\npoint-visibility-bytes "<<frame.pointVisibilityBytes<<"\npoint-visibility-reused "<<frame.pointVisibilityReused
         <<"\nsolid-primary-reused "<<frame.solidPrimaryReused<<"\nmaterial-fit-bytes "<<frame.materialFitBytes<<"\nmaterial-fit-reused "<<frame.materialFitReused
         <<"\nopaque-order-reused "<<frame.opaqueOrderReused<<"\nsurface-tile-capacity "<<frame.surfaceTileCapacity<<"\nsurface-queue-reused "<<frame.surfaceQueueReused
         <<"\ngpu-material-tables "<<frame.gpuMaterialTables<<"\ngpu-tables-reused "<<frame.gpuTablesReused
@@ -658,7 +660,7 @@ int captureNativeEarth(int argc,char** argv) try {
             "[--cloud-variation DENSITY_SCALE ALTITUDE_OFFSET_M FOOTPRINT_AREA_SCALE] "
             "[--aim-cloud] [--no-regional-cloud-shadow] [--utc-date YEAR MONTH DAY] [--utc-hour HOURS] [--elapsed SECONDS] [--warmup N] [--pipeline|--serial] [--route FILE] "
             "[--fov DEGREES] [--exposure EV_SCALE] [--layer NAME] [--sun X Y Z] [--triangle-primary] [--linear-solid-instances] "
-            "[--readback all|hdr-color|display|display-copy] [--solid-lod-pixels PX] [--solid-budget-mib MIB] [--object-light OBJECT X Y Z R G B RADIUS RANGE] "
+            "[--readback all|hdr-color|display|display-copy] [--render-scale 0.5..1] [--solid-lod-pixels PX] [--solid-budget-mib MIB] [--object-light OBJECT X Y Z R G B RADIUS RANGE] "
             "[--planetary] [--earth-map GEODETIC_TILE_CATALOG] [--earth-voxel-columns|--earth-reference-surface] [--earth-patch-bounds X0 Z0 X1 Z1] "
             "[--earth-patch-blend-m M] [--earth-tile-wait-ms N] [--earth-activation-budget N] "
             "[--cloud-layer BASE_M TOP_M COVER] [--earth-visible-tiles N] [--terrain-imagery-tiers MANIFEST] [--water-appearance MANIFEST] [--nature PROFILE.json] [--water-zones LANDSCAPE.json] [--water-impact X Z BIRTH_S RADIUS_M SPEED_MPS] "
@@ -675,6 +677,7 @@ int captureNativeEarth(int argc,char** argv) try {
     const auto eye=vec(4),target=vec(7);
     NativeVoxelView view;
     std::vector<NativeMountedLight> lamps;
+    float renderScale=1.f;
     auto readbackMode=NativeVoxelReadback::AllAttachments;
     float fovDegrees=60.f;
     Component selected=Component::Combined;
@@ -843,6 +846,9 @@ int captureNativeEarth(int argc,char** argv) try {
         } else if(option=="--ocean-render-half-extent"&&input<argc) {
             view.minimumOceanRenderHalfExtentM=number<float>(argv[input++]);
             if(view.minimumOceanRenderHalfExtentM<0.f)throw std::invalid_argument("invalid ocean render extent");
+        } else if(option=="--render-scale"&&input<argc) {
+            renderScale=number<float>(argv[input++]);
+            if(!(renderScale>=.5f&&renderScale<=1.f))throw std::invalid_argument("render scale must be in [0.5,1]");
         } else if(option=="--readback"&&input<argc) {
             const std::string_view value=argv[input++];
             if(value=="all")readbackMode=NativeVoxelReadback::AllAttachments;
@@ -921,7 +927,13 @@ int captureNativeEarth(int argc,char** argv) try {
     // attachments, without changing the exposure of individual samples.
     float peakExposure=view.exposure;
     for(const auto& sample:route)peakExposure=std::max(peakExposure,sample.exposure.value_or(view.exposure));
-    NativeVoxelRenderer renderer(extent,peakExposure);
+    if(renderScale<1.f) {
+        if(!isDisplayReadback(readbackMode)||view.layer!=NativeVoxelLayer::Combined)
+            throw std::invalid_argument("render-scale requires combined display output");
+        readbackMode=NativeVoxelReadback::DisplayRgba8;
+    }
+    const VkExtent2D internal{uint32_t(std::ceil(extent.width*renderScale)),uint32_t(std::ceil(extent.height*renderScale))};
+    NativeVoxelRenderer renderer(internal,peakExposure,extent);
     const std::filesystem::path directory=argv[1];
     const auto count=route.empty()?snapshotCount:route.size();
     std::optional<NativeVoxelScene> retained;

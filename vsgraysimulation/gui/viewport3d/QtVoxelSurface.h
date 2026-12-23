@@ -22,6 +22,7 @@ public:
     bool gpuTimingRequested() const;
     void recordPerformance(const render::NativeVoxelPresentResult&);
 protected:
+    const auto& sharedInstance()const noexcept{return instance_;}
     virtual void installOverlay(render::NativeVoxelRenderer&) {}
     bool event(QEvent*) override;
     void hideEvent(QHideEvent*) override;

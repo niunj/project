@@ -12,6 +12,7 @@
   <div class="earth-veil"></div>
   <div id="earth-message" class="glass earth-message" role="status" hidden></div>
   <header class="console-bar">
+    <strong id="instrument-host" hidden></strong>
     <a href="/workspace" class="station-home" title="返回工作空间">‹ 工作空间</a>
     <div class="station-modes" aria-label="显控模式">
       <button type="button" id="station-platform" aria-pressed="true">平台</button>
@@ -51,7 +52,7 @@
       <div class="instrument-heading">
         <strong id="product-name">装备观测</strong>
         <span id="product-status" role="status">请选择装备</span>
-        <button id="enlarge" title="切换至装备显控">展开 ↗</button>
+        <button id="enlarge" title="独立窗口 · 保留驾驶视图">打开装备 ↗</button>
         <select id="iq-channel" aria-label="首脉冲通道" hidden>
           <option value="both">I / Q 双通道</option><option value="i">I 同相</option><option value="q">Q 正交</option>
         </select>

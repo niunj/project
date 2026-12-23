@@ -23,7 +23,8 @@ int runEncoder(QApplication& app) {
     FrameCodec codec;
     constexpr int videoFd=7;
     QSocketNotifier surfaces(videoFd,QSocketNotifier::Read);
-    std::string binding,armed;
+    std::array<std::string,2> bindings;
+    std::string armed;
     std::vector<uint8_t> bytes;
     double encodeMs=0;
     QObject::connect(&surfaces,&QSocketNotifier::activated,&app,[&] {
@@ -35,17 +36,22 @@ int runEncoder(QApplication& app) {
             auto stamp=Json::parse(packet.metadata);
             const auto epoch=stamp.at("epoch").get<std::string>();
             if(stamp.value("arm",false)){
+                const auto index=stamp.value("surface_slot",0u);
+                auto& binding=bindings.at(index);
+                if(!armed.empty())throw std::logic_error("missing video completion");
                 if(packet.handles[0]>=0){
                     foundation::DeviceId adapter;
                     stamp.at("adapter").get_to(adapter.uuid);
                     if(!codec.encoder_)codec.encoder_=engine::createNvencAvc(adapter,groupWidth,groupHeight);
+                    codec.encoder_->selectExternal(index);
                     codec.encoder_->bindExternal(packet.handles,stamp.at("external_bytes").get<uint64_t>());
                     binding=epoch;
                 }
                 // A restarting worker can receive a trailing packet for the
                 // old epoch. Only a descriptor-bearing setup can rebind it.
                 if(binding==epoch&&codec.encoder_){
-                    // Only one outstanding surface per view. Start encoding as
+                    codec.encoder_->selectExternal(index);
+                    // Start encoding as
                     // soon as Vulkan signals, independently of CPU retirement
                     // and the next camera's scene preparation.
                     codec.encoder_->acquireExternal();
@@ -76,7 +82,7 @@ int runEncoder(QApplication& app) {
         }catch(const std::exception& error){
             std::cerr<<"External encoder: "<<error.what()<<'\n';
             codec.encoder_.reset();
-            binding.clear();
+            bindings={};
             armed.clear();
             if(token.empty())return;
         }
@@ -98,7 +104,7 @@ int runEncoder(QApplication& app) {
                                groupWidth,groupHeight,groupWidth*4,QImage::Format_RGBA8888);
             QElapsedTimer clock;
             clock.start();
-            const auto bytes=codec.encode(frame,stamp.at("video").get<bool>(),adapter);
+            const auto bytes=codec.encode(frame,stamp.at("video").get<bool>(),adapter,stamp.value("rtc_only",false));
             stamp["encode_ms"]=clock.nsecsElapsed()/1e6;
             stamp["codec"]=codec.avc?"h264":"jpeg";
             stamp.erase("adapter");
@@ -177,7 +183,7 @@ int runGpuOwner(QApplication& app) {
                     if(slot.latest.header!="view-v1")throw std::runtime_error("invalid GPU request");
                     slot.request=Json::parse(slot.latest.payload);
                     if(!slot.capture)slot.capture=std::make_unique<Capture>(QString{},&slot.output,&scene,i);
-                    scheduler.request(i);
+                    if(!slot.capture->matchesCamera(slot.request))scheduler.request(i);
                 }
                 if(slot.capture&&!slot.request.value("parked",false))active|=1u<<i;
               }
@@ -197,17 +203,25 @@ int runGpuOwner(QApplication& app) {
                 const auto& b=channels[second]->request;
                 return a.at("camera")==b.at("camera")&&a.at("topic")==b.at("topic")&&
                     a.value("shared_earth",false)==b.value("shared_earth",false)&&
-                    a.value("video",false)&&b.value("video",false);
+                    a.value("video",false)==b.value("video",false);
             });
             active=decision.available;
             scene.matching=decision.pair;
             if(decision.deferMs){schedule.start(int(decision.deferMs));return;}
-            while(active&&!scene.queue.full()){
-                const auto i=unsigned(scheduler.next(active));
+            while(scheduler.eligible(active)&&!scene.queue.full()){
+                const auto i=unsigned(scheduler.next(scheduler.eligible(active)));
                 auto& slot=*channels[i];
-                slot.capture->update(slot.request);
+                slot.capture->update(slot.request,[&]{
+                    // Peek without advancing slot.latest. The normal refresh
+                    // path owns parsing, session replacement and closing.
+                    process::Mailbox::Record fresh;
+                    fresh.sequence=slot.latest.sequence;
+                    if(!slot.input.read(fresh))return false;
+                    schedule.start(0);
+                    return true;
+                });
                 slot.returned.setEnabled(slot.capture->awaitingReturn());
-                if(scene.queue.busy(i))scheduler.consumed(i);
+                if(scene.queue.busy(i))scheduler.submitted(i);
 
                 active&=~(1u<<i);
                 // Another client may have published while preparing the first
@@ -217,7 +231,7 @@ int runGpuOwner(QApplication& app) {
             scene.queue.flush();
             // A fresh camera or a completed fence wakes immediately. Keep
             // polling live worlds and refinements only when there is capacity.
-            if(!scene.queue.full()&&scene.active) schedule.start(8);
+            if(!scene.queue.full()&&scene.active&&!schedule.isActive()) schedule.start(8);
         } catch(const std::exception& e){
             std::cerr<<"GPU owner: "<<e.what()<<'\n';
             app.exit(2);

@@ -135,7 +135,7 @@ def main():
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--service", type=Path, default=Path("build/service/vsgraysim_sim_service"))
     parser.add_argument("--log", type=Path)
-    parser.add_argument("--catalog", type=Path, help="Catalog within the selected project root")
+    parser.add_argument("--catalog", type=Path, default=Path("config/service/projects.json"), help="Catalog within the selected project root")
     parser.add_argument("--package-project", help="Also validate revision-zero publication of this packaged project")
     args = parser.parse_args()
     root = args.root.resolve()

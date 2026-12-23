@@ -53,7 +53,9 @@ public:
     VulkanDevice(const VulkanDevice&)=delete;
     VulkanDevice& operator=(const VulkanDevice&)=delete;
     VkDevice vk() const {return device_;}
+    uint32_t universalQueues() const {return universalQueues_;}
 private:
+    uint32_t universalQueues_=1;
     std::shared_ptr<VulkanInstance> instance_;
     VkDevice device_=VK_NULL_HANDLE;
 };

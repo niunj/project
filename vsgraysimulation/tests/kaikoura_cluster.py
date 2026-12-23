@@ -85,7 +85,21 @@ def verify(url,output):
         tick=state['tick']
         assert tick==r['world.time']['published']
         assert len({r[w]['node'] for w in workers})==len(nodes)
-        report=dict(tick=tick,workers=[],equipment=[])
+        assert state['time_alignment']['world_tick']==tick
+        assert all(c['through_tick']==tick and not c['age_steps'] for c in state['time_alignment']['equipment'])
+        def metrics():
+            data=u.request(path+'/director')['resource_details']
+            by_id={v['id']:v for v in data['devices']}
+            return data if all(d in by_id and by_id[d].get('pid')==r[d]['pid'] and
+                               by_id[d].get('p95_ms',0)>0 for d in devices) else None
+        detail=wait(metrics,timeout=8,tick=u.renew)
+        assert detail['cluster_online']
+        machines={n['node'] for n in detail['nodes'] if n['state']=='online'}
+        for dev in detail['devices']:
+            assert dev['node'] in machines and dev['node']==r[dev['id']]['node']
+            assert any(p['node']==dev['node'] and p.get('pid')==dev['pid'] and p['p95_ms']>0
+                       for p in detail['processes'])
+        report=dict(tick=tick,workers=[],equipment=[],resources=detail)
         for w in workers:
             row=r[w]
             assert row['remote'] and row['completed_tick']==tick and row['result_bytes'] and row['snapshot_bytes'],row
@@ -107,7 +121,7 @@ def verify(url,output):
                 digest.update(hashlib.sha256(f.read_bytes()).digest())
             assert report.setdefault('geometry_sha256',digest.hexdigest())==digest.hexdigest()
             report['terrain_components']=len(manifest['earth_refs'])
-            report['workers'].append({k:row[k] for k in ('id','node','pid','snapshot_bytes','result_bytes','failures','skipped_steps','initialization_ms')})
+            report['workers'].append({k:row[k] for k in ('id','node','pid','snapshot_bytes','result_bytes','failures','skipped_steps','replayed_steps','initialization_ms')})
         for i,(key,lease,period) in enumerate(zip(devices,leases,[.08,.04,.2]),1):
             row=r[key]
             lane=r[workers[row['worker_slot']]]
@@ -130,7 +144,7 @@ def verify(url,output):
                 assert max(data)>min(data)
                 info=dict(size=[im['width'],im['height']],range=[min(data),max(data)])
             report['equipment'].append(dict(node=row['node'],id=i,frame=product['frame_id'],
-                                            sample_time=product['sim_time_s'],**info))
+                                            sample_time=product['sim_time_s'],published=row['published'],**info))
         print('Validated',report)
         return report
 
@@ -192,9 +206,12 @@ def verify(url,output):
     resume_s=time.monotonic()-start
     u.command(job,'pause')
     after=inspect()
+    recovered=next(w for w in after["workers"] if w["node"]=="reserve")
+    assert recovered["skipped_steps"]==0 and recovered["replayed_steps"]>0, recovered
     assert first['geometry_sha256']==stable['geometry_sha256']==after['geometry_sha256']
     for earlier,later in zip(stable['equipment'],after['equipment']):
         assert int(later['frame'])>int(earlier['frame'])
+        assert later['published']-earlier['published']==int(later['frame'])-int(earlier['frame']), (earlier,later)
         if earlier['node']!=lost:
             assert later['node']==earlier['node']
     assert after['tick']>stable['tick'] and after['equipment'][1]['node']=='reserve'

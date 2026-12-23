@@ -32,6 +32,14 @@ DETAIL_REGIONS = {
     'ship': dict(min_m=[-9., 11., 20.], max_m=[9., 20., 32.], subdivision=4),
 }
 
+# Three disjoint partitions of the same cabin bounds. Each factor is
+# relative to the physical pitch, not relative to the 2x exterior.
+CAR_CONTROL_REGIONS = [
+    dict(min_m=[-.86, .72, .29], max_m=[-.055, 1.54, .72], subdivision=8),
+    dict(min_m=[-.86, .72, .72], max_m=[-.055, 1.54, 1.18], subdivision=4),
+    dict(min_m=[-.055, .72, .29], max_m=[.86, 1.54, 1.18], subdivision=4),
+]
+
 # Example fixtures, not measured OEM lighting. Positions are in model-local
 # metres and intensities use the renderer's linear RGB convention.
 LIGHTS = {
@@ -58,7 +66,9 @@ def review_interiors(args, folder, name, plan):
         return [a+b for a,b in zip(position,offset)]
     views=[dict(name=label,eye_m=located(eye),target_m=located(aim),fov_y=fov)
            for _,label,eye,aim,fov in INTERIORS[name]]
-    archive='car-detail' if name=='car' and args.fine_car else name
+    archive=name
+    if name=='car' and args.fine_car:
+        archive='car-controls' if args.fine_controls else 'car-detail'
     interior=dict(plan, object_overlay=archive+'.vxdraw', viewpoints=views+plan['viewpoints'],
                   lights_on=True, solid_budget_mib=384)
     # The interior cameras look into the uncut asset. Do not offer thickness
@@ -77,6 +87,8 @@ def review_interiors(args, folder, name, plan):
                      '--utc-date',2026,12,8,'--utc-hour',0,'--weather','clear',
                      '--terrain-imagery-tiers',plan['terrain_imagery_tiers'],'--solid-budget-mib',384,
                      '--object-overlay',folder/(archive+'.vxdraw')]
+            if args.render_scale<1:
+                command+=['--render-scale',args.render_scale]
             if enabled:
                 for bulb in LIGHTS[name]:
                     command+=['--object-light',name,*bulb]
@@ -117,12 +129,22 @@ def main():
     parser.add_argument('--targets', nargs='+', choices=list(SHOTS), default=list(SHOTS))
     parser.add_argument('--interiors',action='store_true',help='capture uncut interior views with lamps off/on')
     parser.add_argument('--fine-car',action='store_true',help='refine the cabin skin 2x and controls 4x without changing physical occupancy')
+    parser.add_argument('--fine-controls',action='store_true',
+                        help='G 63 interior with 2x body, 4x dash and 8x driver region')
     parser.add_argument('--bake', action='store_true')
     parser.add_argument('--only-bake', action='store_true')
     parser.add_argument('--plans-only', action='store_true')
     parser.add_argument('--modes', nargs='+', choices=['outer','cut','grid'], default=['outer','cut','grid'])
     parser.add_argument('--height', type=int, default=720)
+    parser.add_argument('--render-scale',type=float,default=1.,
+                        help='internal resolution ratio for display captures (0.5..1). Sections remain native')
     args = parser.parse_args()
+    if args.fine_controls:
+        if not args.interiors or 'car' not in args.targets:
+            parser.error('--fine-controls requires --interiors and the car target')
+        args.fine_car=True
+    if not .5 <= args.render_scale <= 1:
+        parser.error('--render-scale must be between 0.5 and 1')
     folder = args.folder.resolve()
     folder.mkdir(exist_ok=True, parents=True)
     roam = json.loads((REGION/'roam.json').read_text())
@@ -148,10 +170,14 @@ def main():
                     data=json.loads((folder/'car.vscene.json').read_text())
                     data['objects'][0]['visual_voxel_subdivision']=2
                     # Source model coordinates. The neutral pose has +Z forward.
-                    data['objects'][0]['visual_detail_region']=DETAIL_REGIONS[name]
-                    config=folder/'car-detail.vscene.json'
+                    if args.fine_controls:
+                        data['objects'][0]['visual_detail_regions']=CAR_CONTROL_REGIONS
+                    else:
+                        data['objects'][0]['visual_detail_region']=DETAIL_REGIONS[name]
+                    stem='car-controls' if args.fine_controls else 'car-detail'
+                    config=folder/f'{stem}.vscene.json'
                     config.write_text(json.dumps(data,indent=2)+'\n')
-                    subprocess.run([args.build/'vsgraysim_native_export','scene',config,folder/'car-detail.vxdraw'],check=True)
+                    subprocess.run([args.build/'vsgraysim_native_export','scene',config,folder/f'{stem}.vxdraw'],check=True)
                 review_interiors(args,folder,name,plan)
             continue
         if args.only_bake or args.plans_only:
@@ -165,6 +191,8 @@ def main():
                        '--warmup',3,'--exposure',1,'--utc-date',2026,12,8,'--utc-hour',0,
                        '--weather','clear','--terrain-imagery-tiers',REGION/roam['terrain_imagery_tiers'],
                        '--solid-budget-mib',384,'--object-overlay',folder/f'{archive}.vxdraw']
+            if mode=='outer' and args.render_scale<1:
+                command+=['--render-scale',args.render_scale]
             if mode!='outer':
                 command += ['--section', name,0,.50,'--section-reverse']
             if mode=='grid':

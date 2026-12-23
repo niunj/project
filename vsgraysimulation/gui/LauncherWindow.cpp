@@ -325,7 +325,7 @@ void LauncherWindow::buildUi()
 
     // 底部版本信息
     auto* bottom_bar = new QHBoxLayout();
-    auto* workspace=new QPushButton(tr("在线工作空间"),this);
+    auto* workspace=new QPushButton(tr("统一仿真大厅"),this);
     bottom_bar->addWidget(workspace);
     connect(workspace,&QPushButton::clicked,this,[]{
         QProcess::startDetached(QCoreApplication::applicationFilePath(),{"--workspace"});

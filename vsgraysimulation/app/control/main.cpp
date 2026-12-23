@@ -5,6 +5,7 @@
 #include <QDoubleSpinBox>
 #include <QComboBox>
 #include <QPushButton>
+#include <QMenu>
 #include <QStatusBar>
 #endif
 /**
@@ -147,6 +148,10 @@ int main(int argc, char** argv) {
             QMessageBox::warning(nullptr, QObject::tr("共享会话连接失败"), error);
             return 69;
         }
+        if(!viewScene.isEmpty()&&binding.sceneSession!=viewScene){
+            qWarning()<<"Display scene changed before the instrument connected";
+            return 69;
+        }
         app.setProperty("displayServiceRun",serviceRun);
         app.setProperty("displayServiceUrl",endpoint.toString());
         qputenv("VSGRAYSIM_IPC_DIRECTORY", QFile::encodeName(binding.ipcDirectory));
@@ -255,6 +260,21 @@ int main(int argc, char** argv) {
         }
         if(!consoleView.isEmpty() && !viewState.isEmpty() && qEnvironmentVariableIsSet("VSGRAYSIM_WORKER_PROBE")){
             if(argValue(argc,argv,"test-platform-controls")=="1") {
+                QObject::connect(&stateTimer,&QTimer::timeout,&window,[&]{
+                    QFile marker(viewState+".instrument");
+                    if(!marker.open(QIODevice::ReadOnly))return;
+                    const auto id=marker.readAll().trimmed().toUInt();
+                    auto* button=window.findChild<QPushButton*>("platform_instruments");
+                    if(!id||!button||!button->isVisible()||!button->menu())return;
+                    auto* menu=button->menu();
+                    menu->popup(button->mapToGlobal(QPoint(0,0)));
+                    menu->hide();
+                    for(auto* action:menu->actions())if(action->data().toUInt()==id){
+                        action->trigger();
+                        marker.remove();
+                        return;
+                    }
+                });
                 // Exercise the visible widgets in a test service, including the normal lease and acknowledgement.
                 QObject::connect(&stateTimer,&QTimer::timeout,&window,[&,sent=false]()mutable{
                     if(!QFile::exists(viewState+".exercise"))return;

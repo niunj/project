@@ -445,7 +445,9 @@ struct NativeVoxelPresentation::Impl {
         info.preTransform=capabilities.currentTransform;
         info.compositeAlpha=chooseComposition(capabilities.supportedCompositeAlpha);
         info.presentMode=VK_PRESENT_MODE_FIFO_KHR;
-        if(const auto* mode=std::getenv("VSGRAYSIM_PRESENT_MODE");mode&&std::string_view(mode)=="mailbox") {
+        // Keep the latest completed view when the compositor misses a refresh.
+        // FIFO remains available for frame-by-frame playback and unsupported WSI.
+        if(const auto* mode=std::getenv("VSGRAYSIM_PRESENT_MODE");!mode||std::string_view(mode)=="mailbox") {
             const auto supported=enumerate<VkPresentModeKHR>([&](uint32_t* count,VkPresentModeKHR* modes) {
                 return vkGetPhysicalDeviceSurfacePresentModesKHR(adapter.physical,surface->vk(),count,modes);
             },"query native presentation modes");
@@ -557,7 +559,7 @@ struct NativeVoxelPresentation::Impl {
         const float screenAspect=viewport.width/viewport.height;
         const std::array toneMapping{source.exposure,hardwareSrgb(generation.format.format)?0.f:1.f,
             std::max(1.f,screenAspect/sourceAspect),std::max(1.f,sourceAspect/screenAspect),
-            source.displayOverlay?1.f:0.f};
+            source.displayLinear?-1.f:(source.displayOverlay?1.f:0.f)};
 
         transitionSource(slot.commands,source,true);
         beginVoxelRenderScope(slot.commands,generation.renderPass,target.framebuffer,area);

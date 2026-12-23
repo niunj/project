@@ -1,5 +1,6 @@
 """Private v1 streams. Control uses JSON lines and data uses bounded binary tails."""
 import hashlib
+import os
 import json
 from pathlib import Path
 import re
@@ -87,7 +88,7 @@ class SceneSender:
         self.current = None
         self.bytes = 0
 
-    def send(self, sock, message, lease):
+    def send(self, sock, message, lease, *, links=None):
         files = {}
         for desc in descriptors(message):
             path = Path(desc['checkpoint_file'])
@@ -130,14 +131,32 @@ class SceneSender:
             desc['_keep'] = [p.name for p in parts]
         meta = [[name,size,digest] for name,(_,size,digest) in files.items()]
         require(len(meta)<=2049 and sum(entry[1] for entry in meta)<=MAX_SCENE,'batch exceeds transfer limit')
-        sock.sendall(line(dict(lease=lease, body=message, assets=meta)))
-        for part,size,_ in files.values():
+        # A grant lives until the worker acknowledges this exact packet.
+        # Only immutable live components are eligible. Keep the regular byte
+        # stream for remote agents, checkpoints and cross-device directories.
+        grant = {}
+        if links is not None and files:
+            for name,(part,_,_) in files.items():
+                if not name.startswith('component-'):
+                    continue
+                try:
+                    os.link(part, links/name, follow_symlinks=False)
+                    grant[name] = links.name
+                except OSError:
+                    continue
+        packet = dict(lease=lease, body=message, assets=meta)
+        if grant:
+            packet['shared_components']=grant
+        sock.sendall(line(packet))
+        for name,(part,size,_) in files.items():
+            if name in grant:
+                continue
             with part.open('rb') as data:
                 transfer(data,sock.sendall,size)
             self.bytes += size
 
 
-def receive_scene(stream, packet, folder):
+def receive_scene(stream, packet, folder, local_root=None):
     entries = packet['assets']
     require(isinstance(entries,list) and len(entries)<=2049,'component limit')
     total=0
@@ -150,10 +169,23 @@ def receive_scene(stream, packet, folder):
         require(total<=MAX_SCENE,'revision exceeds limit')
         target=folder/name
         tmp=folder/'incoming.tmp'
-        digest=hashlib.sha256()
-        with tmp.open('wb') as f:
-            transfer(stream,f.write,size,digest)
-        require(digest.hexdigest()==expected,'snapshot checksum mismatch')
+        grant=packet.get('shared_components',{}).get(name)
+        if grant is not None:
+            require(local_root is not None and name.startswith('component-') and
+                    isinstance(grant,str) and re.fullmatch(r'pages-[a-z0-9_]{8,64}',grant),
+                    'invalid local page grant')
+            directory=local_root/grant
+            source=directory/name
+            require(not directory.is_symlink() and not source.is_symlink() and
+                    source.is_file() and source.stat().st_size==size,'invalid local page')
+            os.link(source,tmp,follow_symlinks=False)
+            actual=fingerprint(tmp)
+        else:
+            digest=hashlib.sha256()
+            with tmp.open('xb') as f:
+                transfer(stream,f.write,size,digest)
+            actual=digest.hexdigest()
+        require(actual==expected,'snapshot checksum mismatch')
         tmp.replace(target)
     message=packet['body']
     keep=None

@@ -48,6 +48,7 @@ void Context::initialize(bool validation,SensorDevicePtr device) {
     vkGetPhysicalDeviceProperties(host->physical(),&props);
     name=props.deviceName;
     submit=std::make_unique<SensorSubmission>(host);
+    tasks=host->taskRuntime();
     VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,nullptr,
         VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,host->queueFamily()};
     check(vkCreateCommandPool(host->vk(),&ci,nullptr,&pool));
@@ -290,12 +291,21 @@ void Trace::setSensorView(const glm::dmat4& projection,const glm::dmat4& view) {
 }
 void Trace::record(VkCommandBuffer cb) {
     synchronize(cb);
-    VkExtent3D groups{(size.width+7)/8,(size.height+7)/8,1};
-    if(auto rt=scene.acceleration->rayScene()) {
-        rt->recordRefit(cb);
-        groups={size.width,size.height,1};
-    }
-    pass->record(cb,groups,std::as_bytes(std::span(inverse)));
+    if(auto rt=scene.acceleration->rayScene())rt->recordRefit(cb);
+    rows(cb,{0,size.height});
     synchronize(cb);
+}
+void Trace::rows(VkCommandBuffer cb,vsgraysim::gpu_tasks::Strip strip) const {
+    if(!strip.count||strip.first>=size.height||strip.count>size.height-strip.first||
+       (strip.first%8)||((strip.count%8)&&strip.first+strip.count!=size.height))
+        throw std::invalid_argument("invalid receiver strip");
+    // Only xyz of the affine inverse view is consumed. Pack the row offset
+    // and full film height in its unused bottom row within the 128-byte ABI.
+    auto push=inverse;
+    push[0][0].w=float(strip.first);
+    push[0][1].w=float(size.height);
+    VkExtent3D groups{(size.width+7)/8,(strip.count+7)/8,1};
+    if(scene.acceleration->rayScene())groups={size.width,strip.count,1};
+    pass->record(cb,groups,std::as_bytes(std::span(push)));
 }
 }
